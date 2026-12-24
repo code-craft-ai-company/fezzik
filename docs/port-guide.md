@@ -43,6 +43,10 @@ name: `from fezzik.base.units import (LU);`. The roots are `packages/` here and 
 | `tls`, `net` | TLS 1.3 client; HTTP, cookies, cache |
 | `dom` | mutation, events, ranges, forms, observers; no script language in it |
 | `engine` | the embedder's interface (engine, page, loader, bridge), the JavaScript bindings and the Loup bindings |
+| `ipc`, `sandbox` | messages between the browser's processes; what shuts a helper process in |
+| `guest` | Loup as a language of pages |
+| `profile` | history, bookmarks, downloads, settings, site permissions, open pages; on `storage` |
+| `files` | storage, locks and downloads in real files |
 
 `base` is shared by all. Only the lead changes it; ask for a change in your report, or work around it.
 
