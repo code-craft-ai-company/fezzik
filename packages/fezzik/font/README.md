@@ -35,6 +35,9 @@ hostile input: reads outside a file answer 0, and steps, depth and sizes are bou
 - `generalCategory(cp: int): int` (`GC_*`), `isLetter`, `isMark`, `isPunctuation`, `isSpaceSeparator`, `isDefaultIgnorable`, `isEmojiPresentation`,
   `isExtendedPictographic`, `isWide`, `combiningClass`, `joiningType`, `mirrorOf`, `decomposeOnce`, `composePair`.
 
+`shapeIn` takes a language as HTML's `lang` has it; `fezzik.font.languages` has the OpenType tags of about 75. Runs of up to 1024
+characters are kept, 500,000 characters in all, so that a second layout does not shape again.
+
 ## Not yet
 
 - Shaping: HarfBuzz's vowel constraints (a dotted circle between certain vowels), `stch`, Arabic without GSUB, AAT `morx`/`kerx`, vertical text.

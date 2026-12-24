@@ -56,3 +56,8 @@ A list or bytes field is freed twice when `f(p.field)` is the last use of a `p` 
 can still look right. Write `let m = g(x)?; f(m)`. Shown by `docs/loup-findings/unwrapped_argument.loup`. No issue found in Loup's tracker.
 
 `debug.assert`'s `expectEq` makes a native build describe every class in reach, and fails for some (loup#587). Use `expect(a == b)` in tests.
+
+`list.push(self.f)` stores freed memory, with both compilers (checked with valgrind), when `f` is a struct field inherited from a class of another
+module. Name it first: `let f = self.f; list.push(f);`. Shown by `docs/loup-findings/pushed_inherited_field.txt`.
+
+Reported by the author of `fezzik.style`, not reproduced by a small program: on the bootstrap interpreter `x with (a = true, b = if …)` gave 0.

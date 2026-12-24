@@ -45,9 +45,10 @@ How it works: a rule's declarations are read once (`cascade`, `values`); a value
 - 3-D transforms are laid flat.
 - `min()`, `max()` and `clamp()` with percentages are kept as bounds of a `Len`, one below and one above; sums that need more than those
   take the viewport's width for the reference.
-- Unknown counter styles and `@counter-style` become decimal. `mask-border`, `filter: url()` with more than the reference.
+- Unknown counter styles, and those of `@counter-style`, become decimal. `mask-border` is not understood; `filter: url()` keeps only the reference.
 - `ch` and `ex` are half the font size: the font is not asked. `cqw` and its fellows measure the viewport.
-- `@property` types are not checked, `dir=auto` does not look at the text, `::first-line` and `::first-letter` only through `pseudo`.
+- `@property` types are not checked, `dir=auto` does not look at the text.
+- `background-repeat`, `-clip`, `-origin` and `-size` without an image answer their initial values in the computed style.
 - Transforms with different kinds of steps change at the half instead of as matrices.
 
 ## Sources
