@@ -1,0 +1,452 @@
+@mode(host.dual)
+
+# From declarations to a style: blocks of declarations made ready once, which of them wins for an element, and the values
+# that need the element: https://drafts.csswg.org/css-cascade-5/
+
+from fezzik.base.style import (ComputedStyle);
+from fezzik.css.sheet import (Declaration, ORIGIN_AUTHOR);
+from fezzik.css.tokens import (T_FUNCTION, Token, sameWord);
+from fezzik.style.apply import (copyField, inheritAll, setField, settle, settleLineHeight);
+from fezzik.style.cursor import (Viewport);
+from fezzik.style.extra import (ExtraStyle);
+from fezzik.style.props import (FIRST_RESET, LONGHANDS, P_BOTTOM, P_COLOR, P_COLOR_SCHEME, P_DIRECTION, P_FONT_SIZE,
+    P_HEIGHT, P_LEFT, P_LINE_HEIGHT, P_MARGIN_LEFT, P_MARGIN_TOP, P_MAX_HEIGHT, P_PADDING_LEFT, P_PADDING_TOP, P_RIGHT,
+    P_TOP, P_VERTICAL_ALIGN, P_WIDTH, S_BORDER_WIDTH, S_MARGIN, S_PADDING, inherits, physicalOf, propertyOf);
+from fezzik.style.val import (Val, WIDE_INHERIT, WIDE_INITIAL, WIDE_REVERT, WIDE_REVERT_LAYER, WIDE_UNSET);
+from fezzik.style.values import (ValueReader, longhandsOf, wideKeyword);
+from fezzik.style.vars import (References, hasReferences);
+
+## A declaration whose value needs the element.
+class Source {
+    pub let prop: int;
+    pub let tokens: list[Token];
+    # With var(), env() or attr().
+    pub let refers: bool;
+    pub let base: string;
+    pub let numbersArePx: bool;
+    # For which element it was last read, and what came out.
+    pub var stamp: int = -1;
+    pub var props: list[int] = [];
+    pub var vals: list[Val] = [];
+    pub var used: int = 0;
+    pub var asked: list[string] = [];
+    pub var answers: list[string] = [];
+
+    pub func constructor(prop: int, tokens: list[Token], refers: bool, base: string, numbersArePx: bool) {
+        self.prop = prop;
+        self.tokens = tokens;
+        self.refers = refers;
+        self.base = base;
+        self.numbersArePx = numbersArePx;
+    }
+
+    pub safe modifier func keep(stamp: int, props: list[int], vals: list[Val], used: int): void {
+        self.stamp = stamp;
+        self.props = props;
+        self.vals = vals;
+        self.used = used;
+    }
+
+    pub safe modifier func keepAnswers(asked: list[string], answers: list[string]): void {
+        self.asked = asked;
+        self.answers = answers;
+    }
+
+    pub safe modifier func setStamp(stamp: int): void { self.stamp = stamp; }
+}
+
+## Declarations of the same importance, as longhands.
+pub class Half {
+    pub var props: list[int] = [];
+    pub var vals: list[Val] = [];
+    ## For Val.Later the number of the source.
+    pub var sources: list[int] = [];
+    pub var names: list[string] = [];
+    pub var customs: list[list[Token]] = [];
+
+    pub safe modifier func add(prop: int, val: Val, source: int): void {
+        self.props.push(prop);
+        self.vals.push(val);
+        self.sources.push(source);
+    }
+
+    pub safe modifier func addCustom(name: string, tokens: list[Token]): void {
+        self.names.push(name);
+        self.customs.push(tokens);
+    }
+
+    pub func isEmpty(): bool { return self.props.len() == 0 and self.names.len() == 0; }
+}
+
+pub class Block {
+    pub let normal: Half = Half();
+    pub let important: Half = Half();
+    ## Whether attributes of the element are in its values.
+    pub let usesAttributes: bool;
+    pub func constructor(usesAttributes: bool) { self.usesAttributes = usesAttributes; }
+}
+
+## One block in the order of the cascade.
+pub struct Turn {
+    pub let block: int;
+    pub let origin: int;
+    pub let layer: int;
+    pub let important: bool;
+}
+
+# Lengths for which quirks mode takes numbers.
+func isQuirkLength(p: int): bool {
+    return (p >= P_WIDTH and p <= P_MAX_HEIGHT) or (p >= P_TOP and p <= P_LEFT) or (p >= P_MARGIN_TOP and p <= P_MARGIN_LEFT) or
+        (p >= P_PADDING_TOP and p <= P_PADDING_LEFT) or p == P_FONT_SIZE or p == P_VERTICAL_ALIGN or p == S_MARGIN or
+        p == S_PADDING or p == S_BORDER_WIDTH;
+}
+
+func mentionsAttributes(tokens: list[Token]): bool {
+    for (t in tokens) {
+        if (t.kind == T_FUNCTION and sameWord(t.text, "attr")) { return true; }
+    }
+    return false;
+}
+
+pub class Cascade {
+    let reader: ValueReader = ValueReader();
+    let refs: References = References();
+    pub var blocks: list[Block] = [];
+    var sources: list[Source] = [];
+    ## The initial values.
+    pub var initial: ComputedStyle = ComputedStyle();
+    pub var initialExtra: ExtraStyle = ExtraStyle();
+    ## Whether the reader likes it dark.
+    var prefersDark: bool = false;
+    pub var quirks: bool = false;
+    var viewport: Viewport = Viewport(width = 1280.0, height = 720.0);
+    # Of the root element, in px.
+    var rootFontSize: float = 16.0;
+    var rootLineHeight: float = 19.2;
+    # Names of registered custom properties that are not inherited, and the initial values of all registered ones.
+    var unshared: list[string] = [];
+    var registered: dict[string, string] = {};
+
+    # For the element at hand: which declaration has a property, when `stamps` says that one has.
+    var serial: int = 0;
+    var phase: int = 0;
+    var stamps: list[int] = [];
+    var winTurn: list[int] = [];
+    var winItem: list[int] = [];
+
+    ## What `compute` made.
+    pub var style: ComputedStyle = ComputedStyle();
+    pub var extra: ExtraStyle = ExtraStyle();
+
+    pub func constructor() {
+        self.stamps = [];
+        self.winTurn = [];
+        self.winItem = [];
+        for (i in 0..LONGHANDS) {
+            self.stamps.push(0);
+            self.winTurn.push(0);
+            self.winItem.push(0);
+        }
+    }
+
+    pub safe modifier func setMedium(px: int): void {
+        self.reader.mediumSize = px as float;
+        self.initial.fontSize = px * 64;
+    }
+
+    pub safe modifier func setView(width: int, height: int, dark: bool): void {
+        self.viewport = Viewport(width = width as float, height = height as float);
+        self.prefersDark = dark;
+    }
+
+    pub safe modifier func setQuirks(on: bool): void { self.quirks = on; }
+
+    ## The root element's font size and line height in layout units.
+    pub safe modifier func setRoot(style: ComputedStyle): void {
+        self.rootFontSize = (style.fontSize as float) / 64.0;
+        self.rootLineHeight = lineHeightPx(style);
+    }
+
+    pub safe modifier func setRegistered(initials: dict[string, string], unshared: list[string]): void {
+        self.registered = initials;
+        self.unshared = unshared;
+        self.initial.custom = initials;
+    }
+
+    ## Drops all blocks: their numbers mean nothing afterwards.
+    pub safe modifier func forget(): void {
+        self.blocks = [];
+        self.sources = [];
+    }
+
+    # ---- Blocks
+
+    ## Makes declarations ready and gives the number of the block.
+    pub safe modifier func addBlock(list_: list[Declaration], base: string, origin: int): int {
+        var attributes = false;
+        for (d in list_) {
+            if (mentionsAttributes(d.value)) { attributes = true; }
+        }
+        let block = Block(attributes);
+        self.reader.fontSize = 16.0;
+        self.reader.viewport = self.viewport;
+        self.reader.base = base;
+        for (d in list_) {
+            let half = if (d.important) { block.important } else { block.normal };
+            if (d.name.startsWith("--")) {
+                half.addCustom(d.name, d.value);
+                continue;
+            }
+            let p = propertyOf(d.name);
+            if (p < 0) { continue; }
+            let px = self.quirks and origin == ORIGIN_AUTHOR and isQuirkLength(p);
+            if (hasReferences(d.value)) {
+                let source = self.addSource(Source(p, d.value, true, base, px));
+                for (l in longhandsOf(p)) { half.add(l, Val.Later, source); }
+                continue;
+            }
+            self.reader.numbersArePx = px;
+            if (!self.reader.parse(p, d.value)) { continue; }
+            let props = self.reader.outProps;
+            if (self.reader.used == 0) {
+                let vals = self.reader.outVals;
+                for (i in 0..props.len()) { half.add(props[i], vals[i], -1); }
+            } else {
+                let source = self.addSource(Source(p, d.value, false, base, px));
+                for (l in props) { half.add(l, Val.Later, source); }
+            }
+        }
+        self.blocks.push(block);
+        return self.blocks.len() - 1;
+    }
+
+    safe modifier func addSource(s: Source): int {
+        self.sources.push(s);
+        return self.sources.len() - 1;
+    }
+
+    func half(t: Turn): Half {
+        let b = self.blocks[t.block];
+        return if (t.important) { b.important } else { b.normal };
+    }
+
+    # ---- Values
+
+    # The value of an item for the element at hand; what cannot be read then is as if it were `unset`.
+    safe modifier func valueOf(half: Half, item: int): Val {
+        let at = half.sources[item];
+        if (at < 0) { return half.vals[item]; }
+        let source = self.sources[at];
+        let stamp = self.serial * 4 + self.phase;
+        if (source.stamp != stamp) { self.readSource(edits: source, stamp); }
+        let p = half.props[item];
+        for (var i = source.props.len() - 1; i >= 0; i = i - 1) {
+            if (source.props[i] == p) { return source.vals[i]; }
+        }
+        return Val.Wide(kind = WIDE_UNSET);
+    }
+
+    safe modifier func readSource(edits source: Source, stamp: int): void {
+        var tokens = source.tokens;
+        if (source.refers) {
+            # With the same answers and nothing of the element in it, the value is the last one.
+            if (source.stamp >= 0 and source.used == 0 and self.refs.same(source.asked, source.answers)) {
+                source.setStamp(stamp);
+                return;
+            }
+            match (self.refs.replace(tokens)) {
+                Some(t) => { tokens = t; }
+                None => {
+                    source.keep(stamp, [], [], 0);
+                    source.keepAnswers(self.refs.asked, self.refs.answers);
+                    return;
+                }
+            }
+            source.keepAnswers(self.refs.asked, self.refs.answers);
+        }
+        self.reader.base = source.base;
+        self.reader.numbersArePx = source.numbersArePx;
+        let fine = self.reader.parse(source.prop, tokens);
+        # Another element can have other attributes.
+        let used = if (source.refers and mentionsAttributes(source.tokens)) { 64 } else { self.reader.used };
+        if (fine) {
+            source.keep(stamp, self.reader.outProps, self.reader.outVals, used);
+        } else {
+            source.keep(stamp, [], [], used);
+        }
+    }
+
+    # ---- The cascade
+
+    ## Computes a style from blocks, the weakest first, into `style` and `extra`.
+    pub safe modifier func compute(turns: list[Turn], up: ComputedStyle, above: ExtraStyle, isRoot: bool,
+            attributes: dict[string, string]): void {
+        self.serial = self.serial + 1;
+        let s = ComputedStyle();
+        let e = ExtraStyle();
+        inheritAll(edits: s, edits: e, up, above);
+        self.refs.attributes = attributes;
+        self.defineCustoms(turns, up);
+        s.custom = self.refs.custom;
+
+        self.phase = 0;
+        self.reader.viewport = self.viewport;
+        self.reader.fontSize = (up.fontSize as float) / 64.0;
+        self.reader.lineHeight = lineHeightPx(up);
+        self.reader.rootFontSize = if (isRoot) { self.reader.fontSize } else { self.rootFontSize };
+        self.reader.rootLineHeight = if (isRoot) { self.reader.lineHeight } else { self.rootLineHeight };
+        self.reader.color = up.color;
+
+        # Logical properties need the direction before the others.
+        var rtl = up.rightToLeft;
+        for (g in 0..turns.len()) {
+            let half = self.half(turns[g]);
+            let at = half.props.index_of(P_DIRECTION);
+            if (at < 0) { continue; }
+            for (i in at..half.props.len()) {
+                if (half.props[i] != P_DIRECTION) { continue; }
+                match (self.valueOf(half, i)) {
+                    Val.Int(n) => { rtl = n == 1; }
+                    Val.Wide(kind) => { rtl = if (kind == WIDE_INITIAL) { false } else { up.rightToLeft }; }
+                    _ => {}
+                }
+            }
+        }
+        var touched: list[int] = [];
+        for (g in 0..turns.len()) {
+            let props = self.half(turns[g]).props;
+            for ((i, l) in props.enumerate()) {
+                let p = if (l < LONGHANDS) { l } else { physicalOf(l, rtl) };
+                if (self.stamps[p] != self.serial) {
+                    self.stamps[p] = self.serial;
+                    touched.push(p);
+                }
+                self.winTurn[p] = g;
+                self.winItem[p] = i;
+            }
+        }
+        touched.sort(func(a: int, b: int): int { return a - b; });
+        for (p in touched) {
+            let phase = if (p <= P_COLOR_SCHEME) { 0 } else if (p <= P_FONT_SIZE) { 1 } else if (p <= P_LINE_HEIGHT) { 2 } else { 3 };
+            while (self.phase < phase) { self.nextPhase(edits: s, e, isRoot); }
+            let v = self.winner(turns, p, rtl);
+            match (v) {
+                Val.Wide(kind) => {
+                    if (kind == WIDE_INHERIT and p >= FIRST_RESET) {
+                        copyField(edits: s, edits: e, up, above, p);
+                    } else if (kind == WIDE_INITIAL and p < FIRST_RESET) {
+                        copyField(edits: s, edits: e, self.initial, self.initialExtra, p);
+                    }
+                }
+                Val.Later => {}
+                _ => { setField(edits: s, edits: e, p, v, up); }
+            }
+        }
+        while (self.phase < 3) { self.nextPhase(edits: s, e, isRoot); }
+        settle(edits: s, edits: e, up, above, isRoot);
+        self.style = s;
+        self.extra = e;
+    }
+
+    # What is known after the properties of a phase: the scheme, then colour and font size, then the line height.
+    safe modifier func nextPhase(edits s: ComputedStyle, e: ExtraStyle, isRoot: bool): void {
+        self.phase = self.phase + 1;
+        match (self.phase) {
+            1 => { self.reader.dark = if (e.scheme == 3) { self.prefersDark } else { e.scheme == 2 }; }
+            2 => {
+                self.reader.color = s.color;
+                self.reader.fontSize = (s.fontSize as float) / 64.0;
+                if (isRoot) { self.reader.rootFontSize = self.reader.fontSize; }
+            }
+            _ => {
+                settleLineHeight(edits: s, e);
+                self.reader.lineHeight = lineHeightPx(s);
+                if (isRoot) { self.reader.rootLineHeight = self.reader.lineHeight; }
+            }
+        }
+    }
+
+    # The value of the declaration that wins, or of that to which `revert` goes back.
+    safe modifier func winner(turns: list[Turn], p: int, rtl: bool): Val {
+        var g = self.winTurn[p];
+        var v = self.valueOf(self.half(turns[g]), self.winItem[p]);
+        while (true) {
+            var kind = -1;
+            match (v) {
+                Val.Wide(k) => { kind = k; }
+                _ => {}
+            }
+            if (kind != WIDE_REVERT and kind != WIDE_REVERT_LAYER) { return v; }
+            let from_ = turns[g];
+            var found = false;
+            var j = g - 1;
+            while (j >= 0 and !found) {
+                let t = turns[j];
+                if (!t.important and (t.origin < from_.origin or
+                        (kind == WIDE_REVERT_LAYER and t.origin == from_.origin and t.layer < from_.layer))) {
+                    let half = self.half(t);
+                    for (var i = half.props.len() - 1; i >= 0; i = i - 1) {
+                        let l = half.props[i];
+                        if (l == p or (l >= LONGHANDS and physicalOf(l, rtl) == p)) {
+                            v = self.valueOf(half, i);
+                            g = j;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                j = j - 1;
+            }
+            if (!found) { return Val.Wide(kind = WIDE_UNSET); }
+        }
+        return v;
+    }
+
+    # Puts the element's custom properties into `refs`.
+    safe modifier func defineCustoms(turns: list[Turn], up: ComputedStyle): void {
+        var custom = up.custom;
+        for (n in self.unshared) {
+            match (self.registered.get(n)) {
+                Some(v) => { custom[n] = v; }
+                None => { custom.remove(n); }
+            }
+        }
+        var own: dict[string, list[Token]] = {};
+        var some = false;
+        for (t in turns) {
+            let half = self.half(t);
+            for ((i, name) in half.names.enumerate()) {
+                own[name] = half.customs[i];
+                some = true;
+            }
+        }
+        if (some) {
+            for (name in own.keys()) {
+                let tokens = own[name];
+                if (tokens.len() != 1) { continue; }
+                let wide = wideKeyword(tokens[0].text);
+                if (wide < 0) { continue; }
+                own.remove(name);
+                if (wide == WIDE_INITIAL) {
+                    match (self.registered.get(name)) {
+                        Some(v) => { custom[name] = v; }
+                        None => { custom.remove(name); }
+                    }
+                } else if (wide == WIDE_INHERIT) {
+                    match (up.custom.get(name)) {
+                        Some(v) => { custom[name] = v; }
+                        None => {}
+                    }
+                }
+            }
+        }
+        self.refs.custom = custom;
+        if (some) { self.refs.define(own); }
+    }
+}
+
+## The line height in px; about what a font has when it is `normal`.
+pub func lineHeightPx(s: ComputedStyle): float {
+    if (s.lineHeight.kind == 1) { return (s.lineHeight.units as float) / 64.0; }
+    return (s.fontSize as float) * 1.2 / 64.0;
+}

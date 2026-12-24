@@ -1,0 +1,323 @@
+@mode(host.scripted)
+
+from debug.assert import (expect, expectEq);
+from fezzik.net.cache import (CacheAnswer, HttpCache, MemoryStorage);
+from fezzik.net.connect import (Connection, Connector, ProxySettings, proxyFor);
+from fezzik.net.cookies import (CookieContext, CookieJar);
+from fezzik.net.csp import (parseCsp);
+from fezzik.net.dates import (parseDate);
+from fezzik.net.fetch import (NetworkSession);
+from fezzik.net.hpack import (HpackDecoder, HpackEncoder);
+from fezzik.net.hsts import (HstsStore);
+from fezzik.net.http1 import (Http1Parser, writeRequest);
+from fezzik.net.http2 import (Http2Client);
+from fezzik.net.loader import (Loader, SchemeHandler);
+from fezzik.net.types import (Header, InterceptAction, LoadObserver, Request, RequestInterceptor, Response, getRequest, headerOf, makeResponse);
+from fezzik.net.websocket import (WS_CLOSE, WS_TEXT, WebSocketParser, openingProblem, openingRequest, writeFrame);
+from fezzik.tls.certs import (TrustStore);
+from fezzik.tls.host import (Clock, Entropy);
+from fezzik.tls.wire import (hexText, utf8Bytes);
+from fezzik.url.base64 import (decodeBase64);
+from fezzik.url.url import (Url, parseUrl);
+
+func u(text: string): Url {
+    return parseUrl(text, None)!;
+}
+
+func hex(s: string): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < s.length()) {
+        out.push("0123456789abcdef".index_of(s.slice(i, i + 1)) * 16 + "0123456789abcdef".index_of(s.slice(i + 1, i + 2)));
+        i = i + 2;
+    }
+    return out;
+}
+
+# "status body" of an answer that comes `step` bytes at a time, or the error.
+safe func parse(text: string, step: int, ends: bool): string {
+    let p = Http1Parser("GET", 1000);
+    let b = utf8Bytes(text);
+    var i = 0;
+    while (i < b.length()) {
+        p.feed(b.slice(i, if (i + step < b.length()) { i + step } else { b.length() }));
+        i = i + step;
+    }
+    if (ends) {
+        p.endOfStream();
+    }
+    if (p.error != "") {
+        return p.error;
+    }
+    return if (p.done()) { p.status.to_string() + " " + bytesFromInts(p.body).decode() + " " + p.keepAlive().to_string() } else { "waiting" };
+}
+
+safe func test_http1(): void {
+    for (step in [1, 3, 1000]) {
+        expectEq(parse("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", step, false), "200 hello true", "");
+        expectEq(parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=b\r\nabc\r\n2\r\nde\r\n0\r\nX: y\r\n\r\n", step, false),
+            "200 abcde true", "");
+        expectEq(parse("HTTP/1.0 200 OK\r\n\r\nto the end", step, true), "200 to the end false", "");
+    }
+    expectEq(parse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel", 9, true), "The answer was cut short.", "");
+    expectEq(parse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello", 9, false), "The answer gives two different lengths.", "");
+    expectEq(parse("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n", 9, false), "The answer is too large.", "");
+    expectEq(parse("SSH-2.0-x\r\n\r\n", 9, false), "The server did not answer with HTTP.", "");
+    expectEq(writeRequest("GET", "/", [Header(name = "A", value = "b\r\nC: d")], b""), [], "");
+}
+
+# RFC 7541 C.4 and C.6.
+safe func test_hpack(): void {
+    let d = HpackDecoder(4096, 100000);
+    let first = d.decode(hex("828684418cf1e3c2e5f23a6ba0ab90f4ff"))!;
+    expectEq(first[3], Header(name = ":authority", value = "www.example.com"), "");
+    let second = d.decode(hex("828684be5886a8eb10649cbf"))!;
+    expectEq([second[3].value, second[4].name, second[4].value], ["www.example.com", "cache-control", "no-cache"], "");
+    expect(d.decode(hex("ff80808080808001")).is_none(), "a number too large");
+    let headers = [Header(name = ":method", value = "GET"), Header(name = "x-y", value = "z"), Header(name = "cookie", value = "a=b")];
+    expectEq(HpackDecoder(4096, 100000).decode(HpackEncoder().encode(headers))!, headers, "");
+}
+
+safe func test_http2(): void {
+    let c = Http2Client();
+    let s = c.open("GET", [Header(name = ":method", value = "GET")], b"", 1000)!;
+    c.takeOutput();
+    # SETTINGS, HEADERS with :status 200, and DATA that ends the stream.
+    let wire = hex("000000040000000000" + "00000101040000000188" + "0000020001000000016869");
+    for (x in wire) {
+        c.feed(bytesFromInts([x]));
+    }
+    expect(s.done and s.error == "", s.error);
+    expectEq([s.status, s.body.length()], [200, 2], "");
+    expectEq(hexText(c.takeOutput().toList()), "000000040100000000", "");
+    c.feed(bytesFromInts(hex("000000000000000009")));
+    expect(c.error != "", "data for a stream that was never opened");
+}
+
+safe func test_cookies(): void {
+    let jar = CookieJar();
+    let here = CookieContext();
+    let there = CookieContext(sameSite = false);
+    let link = CookieContext(sameSite = false, topNavigation = true);
+    let a = u("https://www.example.com/dir/page");
+    expect(jar.store("a=1; Path=/; HttpOnly", a, 1000, here), "a");
+    expect(jar.store("b=2; Domain=example.com; Max-Age=10; SameSite=Strict; Path=/", a, 1000, here), "b");
+    expect(jar.store("c=3; Secure; SameSite=None", a, 1000, here), "c");
+    expect(not jar.store("d=4; Domain=com", a, 1000, here), "a public suffix");
+    expect(not jar.store("e=5; Domain=other.com", a, 1000, here), "another domain");
+    expect(not jar.store("__Host-f=6; Secure; Domain=example.com; Path=/", a, 1000, here), "__Host- with a domain");
+    expect(not jar.store("g=7; SameSite=None", a, 1000, here), "None without Secure");
+    expect(not jar.store("h=8; Secure", u("http://www.example.com/"), 1000, here), "Secure over http");
+    expect(not jar.setFromScript("a=9; Path=/", a, 1000, here) or jar.cookieHeader(a, 1000, here).contains("a=1"), "a script cannot replace it");
+    expectEq(jar.cookieHeader(a, 1001, here), "c=3; a=1; b=2", "");
+    expectEq(jar.cookieHeader(a, 1001, there), "c=3", "");
+    expectEq(jar.cookieHeader(a, 1001, link), "c=3; a=1", "");
+    expectEq(jar.scriptCookies(a, 1001, here), "c=3; b=2", "");
+    expectEq(jar.cookieHeader(u("http://example.com/"), 1001, here), "b=2", "");
+    expectEq(jar.cookieHeader(a, 20000, here), "c=3; a=1", "");
+    jar.store("a=; Path=/; Max-Age=0", a, 2000, here);
+    expectEq(jar.cookieHeader(a, 20000, here), "c=3", "");
+    expectEq(parseDate("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784111777), "");
+    expectEq(parseDate("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784111777), "");
+    expectEq(parseDate("Sun Nov  6 08:49:37 1994"), Some(784111777), "");
+    expectEq(parseDate("30 Feb 2020 00:00:00"), None, "");
+}
+
+safe func test_policies(): void {
+    let h = HstsStore();
+    h.note("example.com", "max-age=10; includeSubDomains", 0);
+    expect(h.covers("a.example.com", 5000) and not h.covers("a.example.com", 11000) and not h.covers("com", 0), "hsts");
+    let p = parseCsp("default-src 'self'; script-src 'nonce-abc' https://cdn.test/js/; img-src *", false)[0];
+    let me = "https://me.test";
+    expect(p.allowsUrl("font-src", u("https://me.test/f"), me, "", true, false), "self");
+    expect(not p.allowsUrl("font-src", u("https://you.test/f"), me, "", true, false), "not self");
+    expect(p.allowsUrl("script-src-elem", u("https://cdn.test/js/a.js"), me, "", true, false), "a path");
+    expect(not p.allowsUrl("script-src-elem", u("https://cdn.test/other"), me, "", true, false), "another path");
+    expect(p.allowsUrl("script-src-elem", u("https://any.test/"), me, "abc", true, false), "a nonce");
+    expect(p.allowsInline("script-src-elem", "abc", "") and not p.allowsInline("script-src-elem", "", "") and not p.allowsEval(), "inline");
+    expect(not p.allowsUrl("img-src", u("data:,"), me, "", true, false), "a star is for the web");
+    let s = ProxySettings(https = "http://p:1", direct = ["10.0.0.0/8", ".local"]);
+    expectEq([proxyFor(s, true, "a.test"), proxyFor(s, true, "10.1.2.3"), proxyFor(s, true, "x.local"), proxyFor(s, false, "a.test")],
+        ["http://p:1", "", "", ""], "");
+}
+
+func rfcAccept(data: list[int]): list[int] {
+    return (decodeBase64(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") ?? b"").toList();
+}
+
+safe func test_websocket(): void {
+    let key = utf8Bytes("the sample nonce");
+    let request = openingRequest("wss://a.test/", "https://a.test", [], key);
+    expectEq(headerOf(request.headers, "sec-websocket-key"), Some("dGhlIHNhbXBsZSBub25jZQ=="), "");
+    var answer = Response(status = 101, headers = [Header(name = "Upgrade", value = "WebSocket"), Header(name = "Connection", value = "Upgrade"),
+        Header(name = "Sec-WebSocket-Accept", value = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")]);
+    expectEq(openingProblem(answer, key, [], rfcAccept), "", "");
+    expectEq(hexText(writeFrame(WS_TEXT, b"Hello", hex("37fa213d")).toList()), "818537fa213d7f9f4d5158", "");
+    let p = WebSocketParser(1000);
+    var got: list[string] = [];
+    for (x in hex("010348656c" + "8900" + "80026c6f" + "880203e8")) {
+        for (m in p.feed(bytesFromInts([x]))) {
+            got.push(m.opcode.to_string() + m.text + m.code.to_string());
+        }
+    }
+    expectEq(got, ["90", "1Hello0", "81000"], "");
+    let q = WebSocketParser(1000);
+    q.feed(bytesFromInts(hex("8181000000")));
+    expectEq(q.failure, 1002, "");
+}
+
+class TestClock implements Clock {
+    pub func constructor() {
+    }
+
+    pub func unixMillis(): int {
+        return 1800000000000;
+    }
+}
+
+class TestEntropy implements Entropy {
+    pub func constructor() {
+    }
+
+    pub func random(n: int): list[int] {
+        return utf8Bytes("x".repeat(n));
+    }
+}
+
+# A server of canned answers by path.
+class TestConnection implements Connection {
+    let waiting: list[string];
+
+    pub func constructor() {
+        self.waiting = [];
+    }
+
+    pub func receive(): bytes {
+        return bytesFromInts(utf8Bytes(self.waiting.pop()));
+    }
+
+    pub func send(data: bytes): void {
+        let text = data.decode();
+        let path = text.split(" ")[1];
+        self.waiting.push(match path {
+            "/moved" => "HTTP/1.1 302 Found\r\nLocation: /end\r\nSet-Cookie: k=v\r\nContent-Length: 0\r\n\r\n",
+            "/end" => "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-Cookie: " + text.contains("Cookie: k=v").to_string() + "\r\n\r\nend",
+            "/open" => "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\n\r\nok",
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nclosed",
+        });
+    }
+
+    pub func close(): void {
+    }
+}
+
+class TestConnector implements Connector {
+    pub func constructor() {
+    }
+
+    pub func connect(host: string, port: int): Connection {
+        if (host == "down.test") {
+            throw IoError("no route");
+        }
+        return TestConnection();
+    }
+}
+
+class App implements SchemeHandler {
+    pub func constructor() {
+    }
+
+    pub func load(request: Request): Response {
+        return makeResponse(200, "text/html", b"<p>app");
+    }
+}
+
+class Watcher implements RequestInterceptor {
+    pub func constructor() {
+    }
+
+    pub func intercept(request: Request): InterceptAction {
+        if (request.url.contains("ads")) {
+            return InterceptAction.Refuse(reason = "No ads.");
+        }
+        if (request.url.contains("canned")) {
+            return InterceptAction.Answer(response = makeResponse(200, "", b"canned"));
+        }
+        if (request.url.endsWith("/alias")) {
+            return InterceptAction.Change(request = getRequest("http://a.test/moved"));
+        }
+        return InterceptAction.Proceed;
+    }
+
+    pub func received(request: Request, response: Response): Response {
+        return response;
+    }
+}
+
+class Impatient implements LoadObserver {
+    pub func constructor() {
+    }
+
+    pub func progress(received: int, total: int): bool {
+        return received == 0;
+    }
+}
+
+func short(r: Response): string {
+    return if (r.kind == "error") { r.error } else { r.kind + " " + r.status.to_string() + " " + r.body.decode() };
+}
+
+safe func test_loader(): void {
+    let session = NetworkSession(TestConnector(), TrustStore(), TestClock(), TestEntropy());
+    let l = Loader(session);
+    l.registerScheme("app", App());
+    l.setInterceptor(Watcher());
+    let moved = l.load(getRequest("http://a.test/moved"));
+    expectEq([short(moved), moved.url, headerOf(moved.headers, "x-cookie") ?? ""], ["basic 200 end", "http://a.test/end", "true"], "");
+    expect(moved.redirected, "redirected");
+    expectEq(short(l.load(getRequest("http://a.test/alias"))), "basic 200 end", "");
+    expectEq(short(l.load(getRequest("app://main/index.html"))), "default 200 <p>app", "");
+    expectEq(short(l.load(getRequest("data:,a%20b"))), "basic 200 a b", "");
+    expectEq(short(l.load(getRequest("http://ads.test/"))), "No ads.", "");
+    expectEq(short(l.load(getRequest("https://canned.test/"))), "default 200 canned", "");
+    expectEq(short(l.load(getRequest("http://down.test/"))), "Cannot connect to down.test: no route", "");
+    expectEq(short(l.loadWith(getRequest("http://a.test/end"), Impatient())), "The loading was cancelled.", "");
+    var cross = getRequest("http://a.test/open");
+    cross.mode = "cors";
+    cross.credentials = "same-origin";
+    cross.origin = "http://b.test";
+    expectEq(short(l.load(cross)), "cors 200 ok", "");
+    cross.url = "http://a.test/closed";
+    expectEq(short(l.load(cross)), "The server does not allow http://b.test to read its answer.", "");
+    cross.mode = "same-origin";
+    expectEq(short(l.load(cross)), "This request may only go to the page's own server.", "");
+    cross.mode = "no-cors";
+    expectEq(short(l.load(cross)), "opaque 200 closed", "");
+    cross.topLevelUrl = "https://b.test/";
+    cross.destination = "script";
+    expectEq(short(l.load(cross)), "The page is encrypted, but this address is not.", "");
+}
+
+func test_cache(): void {
+    let c = HttpCache(MemoryStorage(1000000));
+    let q = getRequest("https://a.test/x");
+    let r = Response(status = 200, headers = [Header(name = "Cache-Control", value = "max-age=10"), Header(name = "ETag", value = "\"1\"")], body = b"b");
+    c.store(q, r, 0, 0);
+    expectEq(kindOf(c.look(q, 9000)), "fresh", "");
+    expectEq(kindOf(c.look(q, 11000)), "check \"1\"", "");
+    var other = q;
+    other.topLevelUrl = "https://b.test/";
+    expectEq(kindOf(c.look(other, 0)), "miss", "");
+    other = q;
+    other.method = "POST";
+    c.store(other, r, 0, 0);
+    expectEq(kindOf(c.look(q, 0)), "miss", "");
+}
+
+func kindOf(a: CacheAnswer): string {
+    return match a {
+        CacheAnswer.Miss => "miss",
+        CacheAnswer.Fresh(response) => "fresh",
+        CacheAnswer.Check(entry, headers) => "check " + headers[0].value,
+    };
+}

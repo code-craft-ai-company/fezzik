@@ -1,0 +1,635 @@
+@mode(host.dual)
+
+# The client side of HTTP/2 (RFC 9113) without I/O. Server push is off.
+
+from fezzik.net.hpack import (HpackDecoder, HpackEncoder);
+from fezzik.net.http1 import (appendAll);
+from fezzik.net.types import (Header, headerValues, isFieldValue, isToken, wholeNumber);
+from fezzik.tls.wire import (u16, u24, u32, utf8Bytes);
+
+const F_DATA: int = 0;
+const F_HEADERS: int = 1;
+const F_PRIORITY: int = 2;
+const F_RESET: int = 3;
+const F_SETTINGS: int = 4;
+const F_PUSH: int = 5;
+const F_PING: int = 6;
+const F_GOAWAY: int = 7;
+const F_WINDOW: int = 8;
+const F_CONTINUATION: int = 9;
+
+const E_NONE: int = 0;
+const E_PROTOCOL: int = 1;
+const E_FLOW: int = 3;
+const E_SIZE: int = 6;
+const E_CANCEL: int = 8;
+const E_COMPRESSION: int = 9;
+const E_CALM: int = 11;
+
+const MAX_FRAME: int = 16384;
+const MAX_BLOCK: int = 262144;
+const MAX_WINDOW: int = 2147483647;
+# What the server may send before it hears of us again: for a stream, and for all of them.
+const STREAM_WINDOW: int = 4194304;
+const CONNECTION_WINDOW: int = 16777216;
+# Frames in a row that carry nothing to a caller.
+const MAX_IDLE: int = 2000;
+
+pub class Http2Stream {
+    pub let id: int;
+    let bodiless: bool;
+    let maxBody: int;
+    pub var status: int;
+    pub var headers: list[Header];
+    pub var body: list[int];
+    ## What content-length said, or -1.
+    pub var length: int;
+    pub var headDone: bool;
+    pub var done: bool;
+    ## "" or what went wrong.
+    pub var error: string;
+    ## The server did not work on it: it can go out again on another connection.
+    pub var refused: bool;
+    # The request's body from `sent` on waits for the window.
+    var outgoing: list[int];
+    var sent: int;
+    var window: int;
+    # Bytes taken since the last WINDOW_UPDATE.
+    var taken: int;
+
+    pub func constructor(id: int, method: string, outgoing: list[int], window: int, maxBody: int) {
+        self.id = id;
+        self.bodiless = method == "HEAD";
+        self.maxBody = maxBody;
+        self.status = 0;
+        self.headers = [];
+        self.body = [];
+        self.length = -1;
+        self.headDone = false;
+        self.done = false;
+        self.error = "";
+        self.refused = false;
+        self.outgoing = outgoing;
+        self.sent = 0;
+        self.window = window;
+        self.taken = 0;
+    }
+
+    pub safe modifier func finish(why: string): void {
+        if (not self.done) {
+            self.done = true;
+            self.error = why;
+        }
+    }
+
+    pub safe modifier func markRefused(): void {
+        self.refused = true;
+    }
+
+    ## The end of the body.
+    pub safe modifier func complete(): void {
+        let short = self.length >= 0 and self.length != self.body.length() and not self.bodiless and self.status != 304;
+        self.finish(if (not self.headDone) { "The server gave no answer." } else if (short) { "The answer was cut short." } else { "" });
+    }
+
+    ## False when the block is no valid head.
+    pub safe modifier func setHead(block: list[Header]): bool {
+        var status = -1;
+        var plain: list[Header] = [];
+        for (h in block) {
+            if (h.name.startsWith(":")) {
+                if (h.name != ":status" or status >= 0 or plain.length() > 0 or h.value.length() != 3) {
+                    return false;
+                }
+                status = wholeNumber(h.value);
+            } else {
+                if (not isToken(h.name) or h.name != h.name.toLowerCase() or not isFieldValue(h.value) or h.name == "transfer-encoding"
+                    or h.name == "connection") {
+                    return false;
+                }
+                plain.push(h);
+            }
+        }
+        if (status < 100 or status == 101) {
+            return false;
+        }
+        if (status < 200) {
+            return true;
+        }
+        for (v in headerValues(plain, "content-length")) {
+            let n = wholeNumber(v);
+            if (n < 0 or (self.length >= 0 and n != self.length)) {
+                return false;
+            }
+            self.length = n;
+        }
+        self.status = status;
+        self.headers = plain;
+        self.headDone = true;
+        return true;
+    }
+
+    ## False when the body gets too large.
+    pub safe modifier func take(data: list[int], from_: int, end: int): bool {
+        if (self.body.length() + end - from_ > self.maxBody) {
+            return false;
+        }
+        var i = from_;
+        while (i < end) {
+            self.body.push(data[i]);
+            i = i + 1;
+        }
+        return true;
+    }
+
+    ## Counts `n` received bytes; answers how much the window must grow again, 0 for not yet.
+    pub safe modifier func credit(n: int): int {
+        self.taken = self.taken + n;
+        if (self.taken * 2 < STREAM_WINDOW or self.done) {
+            return 0;
+        }
+        let t = self.taken;
+        self.taken = 0;
+        return t;
+    }
+
+    ## How much the server may still send: false when it sent more.
+    pub func within(n: int): bool {
+        return self.taken + n <= STREAM_WINDOW;
+    }
+
+    ## False when the window gets too large.
+    pub safe modifier func widen(n: int): bool {
+        self.window = self.window + n;
+        return self.window <= MAX_WINDOW;
+    }
+
+    pub func unsent(): int {
+        return self.outgoing.length() - self.sent;
+    }
+
+    pub func sendable(): int {
+        let n = self.unsent();
+        return if (self.window < n) { self.window } else { n };
+    }
+
+    pub safe modifier func nextPart(n: int): list[int] {
+        let part = self.outgoing.slice(self.sent, self.sent + n);
+        self.sent = self.sent + n;
+        self.window = self.window - n;
+        return part;
+    }
+}
+
+pub class Http2Client {
+    var out: list[int];
+    var input: list[int];
+    let decoder: HpackDecoder;
+    let encoder: HpackEncoder;
+    var streams: dict[int, Http2Stream];
+    var nextId: int;
+    # The server's settings.
+    var peerWindow: int;
+    var peerFrame: int;
+    var peerStreams: int;
+    var window: int;
+    var taken: int;
+    # A header block that goes on in CONTINUATION frames.
+    var block: list[int];
+    var blockStream: int;
+    var blockEnds: bool;
+    var gotSettings: bool;
+    var idle: int;
+    var closing: bool;
+    ## "" or why the connection ended.
+    pub var error: string;
+
+    pub func constructor() {
+        self.out = utf8Bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        self.input = [];
+        self.decoder = HpackDecoder(4096, MAX_BLOCK);
+        self.encoder = HpackEncoder();
+        self.streams = {};
+        self.nextId = 1;
+        self.peerWindow = 65535;
+        self.peerFrame = MAX_FRAME;
+        self.peerStreams = 100;
+        self.window = 65535;
+        self.taken = 0;
+        self.block = [];
+        self.blockStream = 0;
+        self.blockEnds = false;
+        self.gotSettings = false;
+        self.idle = 0;
+        self.closing = false;
+        self.error = "";
+        # ENABLE_PUSH 0, INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE.
+        self.out = self.out + u24(18) + [F_SETTINGS, 0] + u32(0) + u16(2) + u32(0) + u16(4) + u32(STREAM_WINDOW) + u16(6) + u32(MAX_BLOCK);
+        self.out = self.out + u24(4) + [F_WINDOW, 0] + u32(0) + u32(CONNECTION_WINDOW - 65535);
+    }
+
+    safe modifier func frame(kind: int, flags: int, stream: int, payload: list[int]): void {
+        for (x in u24(payload.length()) + [kind, flags] + u32(stream)) {
+            self.out.push(x);
+        }
+        for (x in payload) {
+            self.out.push(x);
+        }
+    }
+
+    pub safe modifier func takeOutput(): bytes {
+        self.pump();
+        let b = bytesFromInts(self.out);
+        self.out = [];
+        return b;
+    }
+
+    ## Can another request go out on this connection?
+    pub func canOpen(): bool {
+        return self.error == "" and not self.closing and self.streams.len() < self.peerStreams and self.nextId < 1000000000;
+    }
+
+    pub func usable(): bool {
+        return self.error == "" and not self.closing;
+    }
+
+    ## Starts a request. The pseudo-headers come first; names are in lower case. None when a header cannot be sent.
+    pub safe modifier func open(method: string, headers: list[Header], body: bytes, maxBody: int): Option[Http2Stream] {
+        for (h in headers) {
+            let name = if (h.name.startsWith(":")) { h.name.slice(1) } else { h.name };
+            if (not isToken(name) or not isFieldValue(h.value)) {
+                return None;
+            }
+        }
+        let s = Http2Stream(self.nextId, method, body.toList(), self.peerWindow, maxBody);
+        self.nextId = self.nextId + 2;
+        self.streams[s.id] = s;
+        let coded = self.encoder.encode(headers);
+        let ends = if (body.length() == 0) { 1 } else { 0 };
+        var at = 0;
+        var kind = F_HEADERS;
+        while (at < coded.length()) {
+            let end = if (coded.length() - at > self.peerFrame) { at + self.peerFrame } else { coded.length() };
+            let last = if (end == coded.length()) { 4 } else { 0 };
+            self.frame(kind, last + (if (kind == F_HEADERS) { ends } else { 0 }), s.id, coded.slice(at, end));
+            kind = F_CONTINUATION;
+            at = end;
+        }
+        self.pump();
+        return Some(s);
+    }
+
+    ## The caller does not want the answer any more.
+    pub safe modifier func cancel(stream: Http2Stream): void {
+        if (self.streams.containsKey(stream.id)) {
+            self.frame(F_RESET, 0, stream.id, u32(E_CANCEL));
+            self.streams.remove(stream.id);
+        }
+    }
+
+    # Sends as much of the bodies as the windows allow.
+    safe modifier func pump(): void {
+        if (self.error != "") {
+            return;
+        }
+        for (id in self.streams.keys()) {
+            let s = self.streams[id];
+            while (s.unsent() > 0 and s.sendable() > 0 and self.window > 0) {
+                var n = s.sendable();
+                n = if (n > self.window) { self.window } else { n };
+                n = if (n > self.peerFrame) { self.peerFrame } else { n };
+                let part = s.nextPart(n);
+                self.window = self.window - n;
+                self.frame(F_DATA, if (s.unsent() == 0) { 1 } else { 0 }, id, part);
+            }
+        }
+    }
+
+    safe modifier func fail(code: int, why: string): void {
+        if (self.error != "") {
+            return;
+        }
+        self.frame(F_GOAWAY, 0, 0, u32(0) + u32(code));
+        self.stop(why);
+    }
+
+    safe modifier func stop(why: string): void {
+        self.error = why;
+        for (id in self.streams.keys()) {
+            self.streams[id].finish(why);
+        }
+        self.streams = {};
+    }
+
+    safe modifier func resetStream(s: Http2Stream, code: int, why: string): void {
+        let stream = s;
+        self.frame(F_RESET, 0, stream.id, u32(code));
+        stream.finish(why);
+        self.streams.remove(stream.id);
+    }
+
+    ## The transport ended.
+    pub safe modifier func endOfStream(): void {
+        if (self.error == "") {
+            self.stop("The server closed the connection.");
+        }
+    }
+
+    pub safe modifier func feed(data: bytes): void {
+        for (x in data.toList()) {
+            self.input.push(x);
+        }
+        var at = 0;
+        while (self.error == "" and self.input.length() - at >= 9) {
+            let size = self.input[at] * 65536 + self.input[at + 1] * 256 + self.input[at + 2];
+            if (size > MAX_FRAME) {
+                self.fail(E_SIZE, "The server sent a frame that is too long.");
+                break;
+            }
+            if (self.input.length() - at < 9 + size) {
+                break;
+            }
+            let kind = self.input[at + 3];
+            let flags = self.input[at + 4];
+            let stream = number(self.input, at + 5) % 2147483648;
+            let payload = self.input.slice(at + 9, at + 9 + size);
+            at = at + 9 + size;
+            self.received(kind, flags, stream, payload);
+        }
+        self.input = self.input.slice(at, self.input.length());
+    }
+
+    safe modifier func received(kind: int, flags: int, stream: int, p: list[int]): void {
+        if (not self.gotSettings and kind != F_SETTINGS) {
+            self.fail(E_PROTOCOL, "The server does not speak HTTP/2 as it said.");
+            return;
+        }
+        if (self.blockStream != 0 and (kind != F_CONTINUATION or stream != self.blockStream)) {
+            self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        self.idle = self.idle + 1;
+        if (self.idle > MAX_IDLE) {
+            self.fail(E_CALM, "The server keeps the connection busy without sending anything.");
+            return;
+        }
+        if (kind == F_DATA) {
+            self.onData(flags, stream, p);
+        } else if (kind == F_HEADERS) {
+            self.onHeaders(flags, stream, p);
+        } else if (kind == F_CONTINUATION) {
+            if (self.blockStream == 0) {
+                self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+                return;
+            }
+            self.block = self.block + p;
+            self.blockPart((flags & 4) != 0);
+        } else if (kind == F_RESET) {
+            self.onReset(stream, p);
+        } else if (kind == F_SETTINGS) {
+            self.onSettings(flags, stream, p);
+        } else if (kind == F_PING) {
+            if (p.length() != 8 or stream != 0) {
+                self.fail(E_SIZE, "The server broke the rules of HTTP/2.");
+            } else if ((flags & 1) == 0) {
+                self.frame(F_PING, 1, 0, p);
+            }
+        } else if (kind == F_GOAWAY) {
+            self.onGoAway(p);
+        } else if (kind == F_WINDOW) {
+            self.onWindow(stream, p);
+        } else if (kind == F_PUSH) {
+            self.fail(E_PROTOCOL, "The server sent something that was not asked for.");
+        }
+        # PRIORITY and unknown frames mean nothing here.
+    }
+
+    # Where the content of a padded frame starts and ends, [] when the padding is wrong.
+    func unpadded(flags: int, p: list[int]): list[int] {
+        if ((flags & 8) == 0) {
+            return [0, p.length()];
+        }
+        if (p.length() == 0 or p[0] >= p.length()) {
+            return [];
+        }
+        return [1, p.length() - p[0]];
+    }
+
+    safe modifier func onData(flags: int, id: int, p: list[int]): void {
+        let part = self.unpadded(flags, p);
+        if (id == 0 or id >= self.nextId or part.length() == 0) {
+            self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        # Padding counts, and so does data for a stream that is gone.
+        self.taken = self.taken + p.length();
+        if (self.taken > CONNECTION_WINDOW) {
+            self.fail(E_FLOW, "The server sent more than it may.");
+            return;
+        }
+        if (self.taken * 2 >= CONNECTION_WINDOW) {
+            self.frame(F_WINDOW, 0, 0, u32(self.taken));
+            self.taken = 0;
+        }
+        match self.streams.get(id) {
+            Some(s) => {
+                if (part[1] > part[0]) {
+                    self.idle = 0;
+                }
+                if (not s.headDone or not s.within(p.length())) {
+                    self.resetStream(s, E_PROTOCOL, "The server broke the rules of HTTP/2.");
+                    return;
+                }
+                if (not s.take(p, part[0], part[1])) {
+                    self.resetStream(s, E_CANCEL, "The answer is too large.");
+                    return;
+                }
+                if ((flags & 1) != 0) {
+                    self.ended(s);
+                    return;
+                }
+                let more = s.credit(p.length());
+                if (more > 0) {
+                    self.frame(F_WINDOW, 0, id, u32(more));
+                }
+            },
+            None => {
+                return;
+            },
+        }
+    }
+
+    safe modifier func ended(s: Http2Stream): void {
+        let stream = s;
+        stream.complete();
+        if (stream.unsent() > 0) {
+            # The answer is there before the whole question was sent.
+            self.frame(F_RESET, 0, stream.id, u32(E_NONE));
+        }
+        self.streams.remove(stream.id);
+    }
+
+    safe modifier func onHeaders(flags: int, id: int, p: list[int]): void {
+        let part = self.unpadded(flags, p);
+        if (id == 0 or id % 2 == 0 or id >= self.nextId or part.length() == 0) {
+            self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        let from_ = if ((flags & 32) != 0) { part[0] + 5 } else { part[0] };
+        if (from_ > part[1]) {
+            self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        self.block = p.slice(from_, part[1]);
+        self.blockStream = id;
+        self.blockEnds = (flags & 1) != 0;
+        self.blockPart((flags & 4) != 0);
+    }
+
+    safe modifier func blockPart(last: bool): void {
+        if (self.block.length() > MAX_BLOCK) {
+            self.fail(E_CALM, "The head of the answer is too long.");
+            return;
+        }
+        if (not last) {
+            return;
+        }
+        let id = self.blockStream;
+        self.blockStream = 0;
+        # Also for a stream that is gone: the table must stay in step.
+        match self.decoder.decode(self.block) {
+            Some(headers) => {
+                self.block = [];
+                match self.streams.get(id) {
+                    Some(s) => {
+                        if (s.headDone) {
+                            # Trailers, which must end the stream. They are not kept.
+                            if (not self.blockEnds) {
+                                self.resetStream(s, E_PROTOCOL, "The server broke the rules of HTTP/2.");
+                                return;
+                            }
+                        } else if (not s.setHead(headers)) {
+                            self.resetStream(s, E_PROTOCOL, "The head of the answer is not valid.");
+                            return;
+                        }
+                        if (self.blockEnds) {
+                            self.ended(s);
+                        }
+                    },
+                    None => {
+                        return;
+                    },
+                }
+            },
+            None => {
+                self.fail(E_COMPRESSION, "The head of the answer cannot be read.");
+            },
+        }
+    }
+
+    safe modifier func onReset(id: int, p: list[int]): void {
+        if (id == 0 or id >= self.nextId or p.length() != 4) {
+            self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        let code = number(p, 0);
+        match self.streams.get(id) {
+            Some(s) => {
+                if (code == 7) {
+                    s.markRefused();
+                }
+                s.finish("The server broke off the answer (error " + code.to_string() + ").");
+                self.streams.remove(id);
+            },
+            None => {
+                return;
+            },
+        }
+    }
+
+    safe modifier func onSettings(flags: int, stream: int, p: list[int]): void {
+        if (stream != 0 or p.length() % 6 != 0 or ((flags & 1) != 0 and p.length() > 0)) {
+            self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        if ((flags & 1) != 0) {
+            return;
+        }
+        self.gotSettings = true;
+        var at = 0;
+        while (at < p.length()) {
+            let id = p[at] * 256 + p[at + 1];
+            let v = number(p, at + 2);
+            at = at + 6;
+            if (id == 3) {
+                self.peerStreams = v;
+            } else if (id == 4) {
+                if (v > MAX_WINDOW) {
+                    self.fail(E_FLOW, "The server broke the rules of HTTP/2.");
+                    return;
+                }
+                for (s in self.streams.keys()) {
+                    self.streams[s].widen(v - self.peerWindow);
+                }
+                self.peerWindow = v;
+            } else if (id == 5) {
+                if (v < MAX_FRAME or v > 16777215) {
+                    self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+                    return;
+                }
+                self.peerFrame = v;
+            }
+        }
+        self.frame(F_SETTINGS, 1, 0, []);
+        self.pump();
+    }
+
+    safe modifier func onGoAway(p: list[int]): void {
+        if (p.length() < 8) {
+            self.fail(E_SIZE, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        self.closing = true;
+        let last = number(p, 0) % 2147483648;
+        for (id in self.streams.keys()) {
+            if (id > last) {
+                let s = self.streams[id];
+                s.markRefused();
+                s.finish("The server ended the connection.");
+                self.streams.remove(id);
+            }
+        }
+    }
+
+    safe modifier func onWindow(id: int, p: list[int]): void {
+        let n = if (p.length() == 4) { number(p, 0) % 2147483648 } else { 0 };
+        if (n == 0) {
+            self.fail(E_PROTOCOL, "The server broke the rules of HTTP/2.");
+            return;
+        }
+        if (id == 0) {
+            self.window = self.window + n;
+            if (self.window > MAX_WINDOW) {
+                self.fail(E_FLOW, "The server broke the rules of HTTP/2.");
+                return;
+            }
+        } else {
+            match self.streams.get(id) {
+                Some(s) => {
+                    if (not s.widen(n)) {
+                        self.resetStream(s, E_FLOW, "The server broke the rules of HTTP/2.");
+                        return;
+                    }
+                },
+                None => {
+                    return;
+                },
+            }
+        }
+        self.pump();
+    }
+}
+
+func number(b: list[int], at: int): int {
+    return b[at] * 16777216 + b[at + 1] * 65536 + b[at + 2] * 256 + b[at + 3];
+}

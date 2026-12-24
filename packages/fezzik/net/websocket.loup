@@ -1,0 +1,240 @@
+@mode(host.dual)
+
+# WebSocket (RFC 6455) without I/O: the opening request and its check, and frames.
+
+from fezzik.net.types import (Header, Request, Response, headerOf, sameName, splitList);
+from fezzik.tls.wire import (utf8Bytes);
+from fezzik.url.base64 import (encodeBase64);
+
+pub const WS_CONTINUATION: int = 0;
+pub const WS_TEXT: int = 1;
+pub const WS_BINARY: int = 2;
+pub const WS_CLOSE: int = 8;
+pub const WS_PING: int = 9;
+pub const WS_PONG: int = 10;
+
+## The opening request. `key` is 16 random bytes.
+pub func openingRequest(url: string, origin: string, protocols: list[string], key: list[int]): Request {
+    var headers: list[Header] = [
+        Header(name = "Connection", value = "Upgrade"),
+        Header(name = "Upgrade", value = "websocket"),
+        Header(name = "Sec-WebSocket-Version", value = "13"),
+        Header(name = "Sec-WebSocket-Key", value = encodeBase64(bytesFromInts(key))),
+    ];
+    if (origin != "") {
+        headers.push(Header(name = "Origin", value = origin));
+    }
+    if (protocols.length() > 0) {
+        headers.push(Header(name = "Sec-WebSocket-Protocol", value = protocols.join(", ")));
+    }
+    return Request(url = url, headers = headers, mode = "websocket", origin = origin, cache = "no-store", redirect = "error");
+}
+
+## Checks the answer to `openingRequest`: "" or what is wrong. `sha1` is the hash that the protocol needs; loup.crypto has none yet, so the
+## caller brings it.
+pub func openingProblem(response: Response, key: list[int], protocols: list[string], sha1: func(list[int]): list[int]): string {
+    if (response.status != 101) {
+        return "The server did not open a WebSocket (status " + response.status.to_string() + ").";
+    }
+    let upgrade = headerOf(response.headers, "upgrade") ?? "";
+    var connection = false;
+    for (t in splitList(headerOf(response.headers, "connection") ?? "")) {
+        connection = connection or sameName(t, "upgrade");
+    }
+    if (not sameName(upgrade, "websocket") or not connection) {
+        return "The server did not switch to WebSocket.";
+    }
+    let text = encodeBase64(bytesFromInts(key)) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    if ((headerOf(response.headers, "sec-websocket-accept") ?? "") != encodeBase64(bytesFromInts(sha1(utf8Bytes(text))))) {
+        return "The server's answer does not belong to this request.";
+    }
+    match headerOf(response.headers, "sec-websocket-protocol") {
+        Some(p) => {
+            if (not protocols.contains(p)) {
+                return "The server chose a protocol that was not offered.";
+            }
+        },
+        None => {
+            if (protocols.length() > 0) {
+                return "The server chose none of the protocols.";
+            }
+        },
+    }
+    if (headerOf(response.headers, "sec-websocket-extensions").is_some()) {
+        return "The server chose an extension that was not offered.";
+    }
+    return "";
+}
+
+## A frame from the client. `mask` is four random bytes, new ones for every frame.
+pub func writeFrame(opcode: int, payload: bytes, mask: list[int]): bytes {
+    let n = payload.length();
+    var out: list[int] = [128 + opcode];
+    if (n < 126) {
+        out.push(128 + n);
+    } else if (n < 65536) {
+        out = out + [128 + 126, n / 256, n % 256];
+    } else {
+        out.push(128 + 127);
+        var shift = 56;
+        while (shift >= 0) {
+            out.push((n >> shift) & 255);
+            shift = shift - 8;
+        }
+    }
+    out = out + mask;
+    var i = 0;
+    for (x in payload.toList()) {
+        out.push(x ^ mask[i % 4]);
+        i = i + 1;
+    }
+    return bytesFromInts(out);
+}
+
+## The payload of a close frame; a code of 0 gives an empty one.
+pub func closePayload(code: int, reason: string): bytes {
+    if (code == 0) {
+        return b"";
+    }
+    return bytesFromInts([code / 256, code % 256] + utf8Bytes(reason));
+}
+
+pub struct WsMessage {
+    ## WS_TEXT, WS_BINARY, WS_CLOSE, WS_PING (answer it with a pong of the same data) or WS_PONG.
+    pub let opcode: int;
+    pub let data: bytes;
+    ## Of a close: 1005 when it says none.
+    pub let code: int = 0;
+    pub let text: string = "";
+}
+
+pub class WebSocketParser {
+    let maxMessage: int;
+    var input: list[int];
+    var parts: list[int];
+    var opcode: int;
+    var closed: bool;
+    ## 0, or the close code to answer with when the server broke the rules.
+    pub var failure: int;
+
+    pub func constructor(maxMessage: int) {
+        self.maxMessage = maxMessage;
+        self.input = [];
+        self.parts = [];
+        self.opcode = 0;
+        self.closed = false;
+        self.failure = 0;
+    }
+
+    ## Takes bytes from the server, cut anywhere; answers the messages that they complete.
+    pub safe modifier func feed(data: bytes): list[WsMessage] {
+        var out: list[WsMessage] = [];
+        for (x in data.toList()) {
+            self.input.push(x);
+        }
+        var at = 0;
+        while (self.failure == 0 and not self.closed) {
+            let have = self.input.length() - at;
+            if (have < 2) {
+                break;
+            }
+            let first = self.input[at];
+            let opcode = first & 15;
+            var size = self.input[at + 1];
+            var head = 2;
+            # Reserved bits need an extension, and a server does not mask.
+            if ((first & 112) != 0 or size >= 128 or (opcode > 2 and opcode < 8) or opcode > 10) {
+                self.failure = 1002;
+                break;
+            }
+            if (opcode >= 8 and (size > 125 or first < 128)) {
+                self.failure = 1002;
+                break;
+            }
+            if (size >= 126) {
+                let wide = if (size == 126) { 2 } else { 8 };
+                if (have < 2 + wide) {
+                    break;
+                }
+                size = 0;
+                var i = 0;
+                while (i < wide and size <= self.maxMessage) {
+                    size = size * 256 + self.input[at + 2 + i];
+                    i = i + 1;
+                }
+                head = 2 + wide;
+            }
+            if (size > self.maxMessage or (opcode < 8 and self.parts.length() + size > self.maxMessage)) {
+                self.failure = 1009;
+                break;
+            }
+            if (have < head + size) {
+                break;
+            }
+            let payload = self.input.slice(at + head, at + head + size);
+            at = at + head + size;
+            if (opcode >= 8) {
+                match self.control(opcode, payload) {
+                    Some(m) => {
+                        out.push(m);
+                    },
+                    None => {
+                        break;
+                    },
+                }
+                continue;
+            }
+            if ((opcode == 0) != (self.opcode != 0)) {
+                self.failure = 1002;
+                break;
+            }
+            if (opcode != 0) {
+                self.opcode = opcode;
+            }
+            for (x in payload) {
+                self.parts.push(x);
+            }
+            if (first >= 128) {
+                let whole = bytesFromInts(self.parts);
+                var text = "";
+                if (self.opcode == WS_TEXT) {
+                    try {
+                        text = whole.decode();
+                    } catch (Exception as e) {
+                        self.failure = 1007;
+                        break;
+                    }
+                }
+                out.push(WsMessage(opcode = self.opcode, data = whole, text = text));
+                self.parts = [];
+                self.opcode = 0;
+            }
+        }
+        self.input = self.input.slice(at, self.input.length());
+        return out;
+    }
+
+    safe modifier func control(opcode: int, payload: list[int]): Option[WsMessage] {
+        if (opcode != WS_CLOSE) {
+            return Some(WsMessage(opcode = opcode, data = bytesFromInts(payload)));
+        }
+        if (payload.length() == 0) {
+            self.closed = true;
+            return Some(WsMessage(opcode = opcode, data = b"", code = 1005));
+        }
+        let code = if (payload.length() == 1) { 0 } else { payload[0] * 256 + payload[1] };
+        let known = (code >= 1000 and code <= 1014 and code != 1004 and code != 1005 and code != 1006) or (code >= 3000 and code <= 4999);
+        if (not known) {
+            self.failure = 1002;
+            return None;
+        }
+        try {
+            let reason = bytesFromInts(payload.slice(2, payload.length())).decode();
+            self.closed = true;
+            return Some(WsMessage(opcode = opcode, data = bytesFromInts(payload), code = code, text = reason));
+        } catch (Exception as e) {
+            self.failure = 1007;
+            return None;
+        }
+    }
+}
