@@ -10,8 +10,9 @@ def read(name):
         return f.read()
 
 def quoted(data):
-    """A bytes literal: characters as they are where the data is UTF-8, else \\xHH."""
-    out = []
+    """An expression for the bytes: a text, for a native build turns a large bytes literal into one store per byte. What a text cannot
+    hold or show stands in it as a blank, and in the list after it as place, byte, place, byte."""
+    out, patches = [], []
     i = 0
     while i < len(data):
         for n in (1, 2, 3, 4):
@@ -22,7 +23,8 @@ def quoted(data):
             if len(c) == 1 and len(data[i:i + n]) == n:
                 break
         else:
-            out.append("\\x%02x" % data[i])
+            out.append(" ")
+            patches += [i, data[i]]
             i += 1
             continue
         if c in '"\\':
@@ -32,11 +34,13 @@ def quoted(data):
         elif c == "\t":
             out.append("\\t")
         elif not c.isprintable():
-            out += ["\\x%02x" % b for b in data[i:i + n]]
+            for k in range(n):
+                out.append(" ")
+                patches += [i + k, data[i + k]]
         else:
             out.append(c)
         i += n
-    return 'b"' + "".join(out) + '"'
+    return 'bytesOfText("%s", %s)' % ("".join(out), patches)
 
 body = read("dictionary_inc.h")
 words = bytes(int(x) for x in re.findall(r"\d+", body[body.index("{"):]))
@@ -68,6 +72,22 @@ out = ["""@mode(host.dual)
 
 # Made by tooling/gen_brotli_data.py from google/brotli 1.2.1 (c/common), the data of RFC 7932's appendices.
 # Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors; MIT licence, see README.md.
+
+func bytesOfText(text: string, patches: list[int]): bytes {
+    var out: list[int] = [];
+    let n = text.byteLength();
+    var i = 0;
+    while (i < n) {
+        out.push(text.byteAt(i));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < patches.len()) {
+        out[patches[i]] = patches[i + 1];
+        i = i + 2;
+    }
+    return bytesFromInts(out);
+}
 
 ## The dictionary's words of one length (4 .. 24), one after the other.
 pub func brotliWords(length: int): bytes {

@@ -31,7 +31,7 @@ the limit of `nesting` crashed such a build with 64 MB and ran with 128 MB; that
 frames and was not measured: give the thread that calls `runScript` 128 MB, or lower `nesting`.
 
 Test: `tools/check` runs `tests/cases.loup` on Stage0's interpreter (5 to 10 minutes, nearly all of it compiling Loup's compiler), `tools/check test`
-the test file, `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
+the same from the test file (Stage0's test runner cannot run Loup's compiler itself: "unsupported instruction: FfiBoundaryCheck"), `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
 code generator. It runs the 31 scripts of the cases in 2.3 s of processor time, compiling included, with 274 MB at most.
 
 ## Wanted in Loup (paths under loup/source/runtime/compiler)

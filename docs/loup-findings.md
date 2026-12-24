@@ -16,6 +16,11 @@ filed there.
 - `self` captured in some closures is None at run time; `let me = self` first.
 - Native builds reject `is_empty()` in many places; `length() == 0` works.
 - `loup.ui` on macOS and Windows: one window, no IME, no native file dialogs, no sleep when idle.
+- A native build turns a bytes or list literal into one store per element, which clang then takes minutes over (122 KB: 220 s).
+- `list.reverse()` does not build natively for lists of numbers either.
+- "May write" facts are merged by method name over the whole program, so a method can break narrowing in unrelated code.
+- Natively missing: `.map` on a list literal, slices of `bytes`.
+- Loup's permissions leave `execShell`, `exit` and the environment open to a script under `--deny-all`; only `fezzik.guest`'s own guard blocks them.
 
 ## Freed memory in native builds
 

@@ -75,8 +75,17 @@ Never copy from GPL or LGPL code. Name any other source, with its licence, in th
 
 ## Tests
 
-Few, for now: one `tests/<name>_test.lpscr` per package with the cases that show that the main path works. What must hold always is that
-the code type-checks. The large suites (WPT, test262) come when the parts stand together.
+What ships is compiled, so compile where possible (maintainer, 2026-12-24): a package is finished when it builds and passes natively.
+
+    tools/native_test.py <package> [name part]    # the check that counts: the tests as one native program
+    tools/t <package>                             # the interpreter: for a quick look, and to tell whose fault a failure is
+
+What works on the interpreter and not natively is a fault of the compiler or of ours. Write it down in `docs/loup-findings.md` and go
+round it. Never put a large bytes literal or list in the source: a native build turns it into one store per element. Use a text and
+decode it at run time.
+
+Few tests, for now: one `tests/<name>_test.lpscr` per package with the cases that show that the main path works. The large suites (WPT,
+test262) come when the parts stand together.
 
 ## Each package's README.md
 
