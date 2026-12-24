@@ -175,3 +175,7 @@ loup#3889; AES not constant-time loup#3479; interface answers that leak loup#216
 No issue found: `f(g(x)?)`; `f(p.field)` out of a Result; `list.push(self.f)` with an inherited struct field; `[*f(x), y]` beside a function of the
 same name; two types of one name. Nearest to the last: loup#3200, loup#3317, loup#4091 (same cause, a type found by its bare name; other effects).
 All five fail with both compilers of the pinned commit, but for the last, which fails with Loup's own only.
+
+Filed on 2026-12-24 after the user's go-ahead: loup#4116 `f(g(x)?)` with an enum payload (new since 1.36.1), loup#4117 a struct field that an
+inherited method replaces, loup#4118 `[*f(x), y]` in a recursive `f`, loup#4138 two types of one name. Not filed: `f(p.field)` out of a Result, which
+the 1.36.2 branch (lead/train2b 17c8742d) already runs right with both compilers.
