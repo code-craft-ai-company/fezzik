@@ -74,6 +74,15 @@ A call after `*` in a list, `[*f(x), y]`, takes its element type from any functi
 `list[string]` in another module a native program of either compiler crashes. Name it first: `let a = f(x); [*a, y]`. Shown by
 `docs/loup-findings/spread_call_same_name.txt` (three modules); expected 12237 and 7.
 
+**`let x = self.f;` does not count the object when `f` is an inherited field** that holds a class object or an `Option` of one, with both compilers
+(valgrind). The same for `var x = …`, for `Some(self.f)`, for an element of an inherited list or dict (`self.list[i]`, `self.dict[k]`), and for
+`let x = o.f;` from outside. When `f` gets a new object while `x` is in use, by an inherited method, by one of the class's own or by a plain
+assignment, `x` is freed memory; the output can still look right. Strings, structs, enums and whole lists are counted, and so are fields that the
+class itself declares. Clean: a method of the class that declares `f` (`pub func now(): T { return self.f; }`), and handing the field straight on
+(`self.g = self.f`, `[self.f]`, `E.V(l = self.f)`, `f(self.f)`). `docs/loup-findings/inherited_object_field.lphc`. So a struct that becomes a class can
+break a subclass elsewhere: `tools/soak/borrowed` lists the places. Beside loup#4117, where the field holds a struct and is pushed onto a list: there a
+`let` first is right, here the `let` is the fault. loup#2432 is near by title.
+
 ## Leaks in native builds, and the shapes that are clean
 
 Found with the tests and a page loader of net, tls and compress; each measured under valgrind with both compilers, which agree. Fifty loads of
@@ -99,6 +108,18 @@ one page of 110 KB over https in one process, none from the cache, own compiler,
 - `match d.decode(p) { Ok(b0) => { var b = b0; … } … }` loses the object; `Ok(b) => { … }` is clean. `let b = d.decode(p).unwrap();` in a loop
   loses it too.
 - `return Ok(self.run(p));` loses the object when `run` is abstract; `let f = self.run(p); return Ok(f);` is clean.
+
+From the page engine (`tools/soak`), by small programs. The issue numbers are the nearest by title; their programs were not compared.
+
+- `f() == g()` on two new class objects loses both, with both compilers. `let a = f(); a == b` is clean.
+- `match (call()) { "a" => … }` on a string answer loses the string, both compilers. Name it first.
+- `return if (c) { out } else { [] };`, and `if (c) { return out; } return [];`, lose the local list `out` when it is not the answer, both compilers.
+  Empty it and return it.
+- Structs are lost out of an `if` or `match` used as a value (loup#2595), out of an enum's payload that a `match` arm returns, by `list.pop()`, by
+  `l[i] = v`, and by a slice of a list of structs (loup#3526). The same with objects of a `final class` is clean. (Own compiler.)
+- `let (a, b) = Maker(x).sizes(n);` loses what a method of an object without a name answers, when that is a tuple, struct, list or Option (near
+  loup#4073). `let m = Maker(x); let (a, b) = m.sizes(n);` is clean. (Own compiler.)
+- `let l = call().list;` loses the object that was answered, and its lists. Name the object first. (Own compiler.)
 
 ## More from net, tls, dom, svg and wasm
 

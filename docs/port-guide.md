@@ -67,6 +67,28 @@ Other data about nodes stands in lists or dicts of your own, by node number.
 - No stubs that pretend: what is missing is left out, answers an error, or is ignored as the standard says for unknown input, and
   is listed under "Not yet" in the package's `README.md`.
 
+## Memory
+
+Loup's native compilers lose memory in some shapes of code, and what a frame loses it loses sixty times a second. In code that runs for each event,
+frame or page, write the right-hand column. The full list is in `docs/loup-findings.md`.
+
+| Leaks | Does not leak |
+|---|---|
+| a small `struct` in lists, enum payloads, `if` and `match` values (loup#2595, loup#3526) | a `final class` with `pub let` fields; `operator ==` through `Equatable` |
+| `f(l.slice(a, b))` | `let s = l.slice(a, b); f(s)` |
+| `let (a, b) = Maker(x).sizes(n)` (near loup#4073) | `let m = Maker(x); let (a, b) = m.sizes(n)` |
+| `let l = call().list` | `let o = call(); let l = o.list` |
+| `match (word()) { "a" => … }` on a string | `let w = word(); match (w) { … }` |
+| `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
+| `f() == g()` on new objects | `let a = f(); a == b` |
+| a struct, list, tuple or enum answered through an interface (loup#2161, loup#1477) | an object of a final class |
+
+**Never trade a leak for freed memory.** `let x = self.f;`, where `f` is inherited and holds an object, is not counted: give the class that declares `f` a
+method that returns it. `tools/soak/borrowed` finds such places. Then measure:
+
+    tools/soak/run [OPERATION...]        # what each time leaves behind
+    tools/soak/sites OPERATION...        # which functions lost it, and invalid reads and writes (valgrind)
+
 ## Porting
 
 The reference is Ladybird at `be551dafe5b107d170a363701b37449495578306`, checked out at `/home/user/ladybirdbrowser/ladybird` in the
