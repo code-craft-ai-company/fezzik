@@ -1,0 +1,165 @@
+@mode(host.native)
+
+# TCP of Linux and macOS by the system's calls, for native programs: with time limits, and able to tell whether data is there, which
+# `runtime.net()` cannot.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.compress.held import (Held);
+from fezzik.net.connect import (Connection, Connector);
+from fezzik.sandbox.memory import (freeBlock, get32, get64, get8, getSigned32, newBlock, newCText, put32, put64, put8);
+
+@symbol("getaddrinfo") extern native "c" func c_getaddrinfo(host: int, service: int, hints: int, out: int): int32;
+@symbol("freeaddrinfo") extern native "c" func c_freeaddrinfo(list_: int): void;
+@symbol("socket") extern native "c" func c_socket(family: int32, type_: int32, protocol: int32): int32;
+@symbol("setsockopt") extern native "c" func c_setsockopt(fd: int32, level: int32, name: int32, value: int, size: uint32): int32;
+@symbol("connect") extern native "c" func c_connect(fd: int32, address: int, size: uint32): int32;
+@symbol("send") extern native "c" func c_send(fd: int32, data: int, size: int, flags: int32): int;
+@symbol("recv") extern native "c" func c_recv(fd: int32, data: int, size: int, flags: int32): int;
+@symbol("poll") extern native "c" func c_poll(fds: int, n: uint64, ms: int32): int32;
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+
+const CHUNK: int = 65536;
+const MOST_ADDRESSES: int = 8;
+## Seconds until a server that does not answer the call counts as gone. macOS uses its own limit, 75 seconds.
+const CONNECT_SECONDS: int = 20;
+const SEND_SECONDS: int = 60;
+## The longest silence of a server that owes an answer, ms.
+const SILENCE: int = 120000;
+
+final class Descriptor {
+    pub var fd: int;
+    pub func constructor(fd: int) { self.fd = fd; }
+}
+
+class PosixConnection implements Connection {
+    let held: Descriptor;
+    let isMac: bool;
+
+    pub func constructor(fd: int, isMac: bool) {
+        self.held = Descriptor(fd);
+        self.isMac = isMac;
+    }
+
+    # Whether there is something to read, or the end, within `ms`.
+    func waits(ms: int): bool {
+        if (self.held.fd < 0) { return true; }
+        let p = newBlock(8);
+        put32(p, self.held.fd);
+        # POLLIN
+        put32(p + 4, 1);
+        let n = c_poll(p, 1 as uint64, ms as int32) as int;
+        freeBlock(p);
+        return n > 0;
+    }
+
+    pub func ready(): int { return if (self.waits(0)) { 1 } else { 0 }; }
+    pub func descriptor(): int { return self.held.fd; }
+
+    pub func receive(): Held {
+        if (self.held.fd < 0) { throw IoError("The connection is closed."); }
+        # A signal can end a wait early, so it is done in pieces.
+        var left = SILENCE;
+        while (!self.waits(1000)) {
+            left = left - 1000;
+            if (left <= 0) { throw IoError("The server has stopped answering."); }
+        }
+        let room = newBlock(CHUNK);
+        let n = c_recv(self.held.fd as int32, room, CHUNK, 0 as int32);
+        var out: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { out.push(get8(room + i)); }
+        freeBlock(room);
+        if (n < 0) { throw IoError("The server broke the connection."); }
+        return Held(copiedBytes(out));
+    }
+
+    pub func send(data: bytes): void {
+        if (self.held.fd < 0) { throw IoError("The connection is closed."); }
+        let n = data.length();
+        if (n == 0) { return; }
+        let room = newBlock(n);
+        for (var i = 0; i < n; i = i + 1) { put8(room + i, data[i] as int); }
+        var at = 0;
+        while (at < n) {
+            # MSG_NOSIGNAL; macOS has SO_NOSIGPIPE instead.
+            let k = c_send(self.held.fd as int32, room + at, n - at, (if (self.isMac) { 0 } else { 16384 }) as int32);
+            if (k <= 0) { break; }
+            at = at + k;
+        }
+        freeBlock(room);
+        if (at < n) { throw IoError("The connection takes no more data."); }
+    }
+
+    pub func close(): void {
+        let f = self.held.fd;
+        if (f >= 0) {
+            let h = self.held;
+            safe { h.fd = -1; }
+            c_close(f as int32);
+        }
+    }
+}
+
+func setNumber(fd: int, level: int, name: int, value: int): void {
+    let p = newBlock(16);
+    put32(p, value);
+    c_setsockopt(fd as int32, level as int32, name as int32, p, 4 as uint32);
+    freeBlock(p);
+}
+
+func setSeconds(fd: int, level: int, name: int, seconds: int): void {
+    let p = newBlock(16);
+    put64(p, seconds);
+    put64(p + 8, 0);
+    c_setsockopt(fd as int32, level as int32, name as int32, p, 16 as uint32);
+    freeBlock(p);
+}
+
+pub class PosixConnector implements Connector {
+    pub func constructor() { }
+
+    pub func tells(): bool { return true; }
+
+    pub func connect(host: string, port: int): Connection {
+        let name = newCText(host);
+        let service = newCText(port.to_string());
+        # struct addrinfo: 48 bytes, all 0 but SOCK_STREAM.
+        let hints = newBlock(48);
+        put32(hints + 8, 1);
+        let out = newBlock(8);
+        let bad = c_getaddrinfo(name, service, hints, out) as int;
+        let first = get64(out);
+        freeBlock(name);
+        freeBlock(service);
+        freeBlock(hints);
+        freeBlock(out);
+        if (bad != 0 or first == 0) { throw IoError("no server of this name was found"); }
+        var at = first;
+        var fd = -1;
+        var mac = false;
+        for (k in 0..MOST_ADDRESSES) {
+            if (at == 0) { break; }
+            # macOS has the name (none here) before the address, Linux after it.
+            let here = get64(at + 24);
+            mac = here == 0;
+            let address = if (mac) { get64(at + 32) } else { here };
+            let s = c_socket(getSigned32(at + 4) as int32, getSigned32(at + 8) as int32, getSigned32(at + 12) as int32) as int;
+            if (s >= 0) {
+                let level = if (mac) { 65535 } else { 1 };
+                # SO_SNDTIMEO, of the call too; TCP_NODELAY; SO_NOSIGPIPE
+                setSeconds(s, level, if (mac) { 4101 } else { 21 }, CONNECT_SECONDS);
+                setNumber(s, 6, 1, 1);
+                if (mac) { setNumber(s, level, 4130, 1); }
+                if (c_connect(s as int32, address, get32(at + 16) as uint32) as int == 0) {
+                    setSeconds(s, level, if (mac) { 4101 } else { 21 }, SEND_SECONDS);
+                    fd = s;
+                    break;
+                }
+                c_close(s as int32);
+            }
+            at = get64(at + 40);
+        }
+        c_freeaddrinfo(first);
+        if (fd < 0) { throw IoError("the server does not answer"); }
+        return PosixConnection(fd, mac);
+    }
+}

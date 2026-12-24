@@ -1,0 +1,250 @@
+@mode(host.native)
+
+# The real engine, without JavaScript, in this process and in a sandboxed one: the same page has to give the same picture. Then the times.
+# Run: PROGRAM page.html, a page that is taller than the window and has a text field at 80, 98. It starts itself again for each page process.
+
+from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, PageOptions, RequestDecision);
+from fezzik.engine.engine import (Engine);
+from fezzik.engine.host_embedder import (HostEmbedder);
+from fezzik.engine.zone_posix import (systemZone);
+from fezzik.files.linux import (LinuxFileCalls);
+from fezzik.font.disk_posix import (PosixFontDisk);
+from fezzik.font.host_fonts import (HostFonts, fontDirectories);
+from fezzik.net.host_posix import (SystemEntropy);
+from fezzik.paint.surface import (Surface);
+from fezzik.process.fetching import (DirectFetcher);
+from fezzik.process.linux import (LinuxProcesses);
+from fezzik.process.local import (LocalEngine);
+from fezzik.process.page_role import (runPageProcess);
+from fezzik.process.port import (EmbeddedPage, EngineMaker, PageEngine);
+from fezzik.process.remote import (RemoteEngine, RemoteSettings);
+from fezzik.process.system import (ROLE_PAGE);
+from fezzik.shell.view import (MOUSE_DOWN, MOUSE_UP, MouseInput, PxRect, WheelInput);
+from fezzik.sandbox.memory import (freeBlock, newBlock, put64);
+from system.time import (monotonicNs);
+
+@symbol("nanosleep") extern native "c" func c_nanosleep(time: int, left: int): int32;
+
+const WIDTH: int = 1280;
+const HEIGHT: int = 720;
+const START: string = "https://real.example/";
+const NEXT: string = "https://other.example/";
+
+func rest(ms: int): void {
+    let time = newBlock(16);
+    put64(time + 8, ms * 1000000);
+    c_nanosleep(time, 0);
+    freeBlock(time);
+}
+
+func nowUs(): int { return monotonicNs() / 1000; }
+
+class RealMaker implements EngineMaker {
+    pub func constructor() {}
+    pub func make(embedder: Embedder): PageEngine { return LocalEngine(Engine(embedder)); }
+}
+
+class RealEmbedder : HostEmbedder {
+    let text: bytes;
+    pub func constructor(text: bytes) {
+        super(SystemEntropy(), PosixFontDisk(LinuxFileCalls()), systemZone(), None);
+        self.text = text;
+    }
+    # A clock that stands: a caret or an animation would make two pictures differ.
+    pub override func now(): float { return 1.7e12; }
+    pub override func onRequest(request: OutgoingRequest): RequestDecision {
+        if (request.url != START and request.url != NEXT) { return RequestDecision.Refuse("There is no such page."); }
+        let body = self.text;
+        return RequestDecision.AnswerWith(Answer(200, [("Content-Type", "text/html; charset=utf-8")], body));
+    }
+}
+
+# A page in a window without a window.
+class Shown {
+    pub let page: EmbeddedPage;
+    pub let surface: Surface;
+    let remote: RemoteEngine?;
+
+    pub func constructor(page: EmbeddedPage, remote: RemoteEngine?) {
+        self.page = page;
+        self.remote = remote;
+        self.surface = Surface(WIDTH, HEIGHT);
+        safe {
+            page.view().resize(WIDTH, HEIGHT, 64);
+            page.view().focus(true);
+        }
+    }
+    pub safe func turn(ms: int): list[PxRect] {
+        match (self.remote) {
+            Some(e) => {
+                e.wait(ms);
+                e.pump();
+            }
+            None => {}
+        }
+        let next = self.page.view().tick(nowUs() / 1000);
+        let changed = self.page.view().paint(edits: self.surface, []);
+        if (self.remote == None and changed.length() == 0) { rest(1); }
+        return changed;
+    }
+    ## Until nothing has changed for `ms`.
+    pub safe func settle(ms: int): bool {
+        let begun = nowUs();
+        var last = begun;
+        while (nowUs() - last < ms * 1000 or self.page.isLoading() or !self.page.hasContent()) {
+            if (nowUs() - begun > 60000000) { return false; }
+            let changed = self.turn(5);
+            if (changed.length() > 0) { last = nowUs(); }
+        }
+        return true;
+    }
+    ## Microseconds until the picture changes; -1: it does not.
+    pub safe func change(): int {
+        let begun = nowUs();
+        while (nowUs() - begun < 5000000) {
+            let changed = self.turn(5);
+            if (changed.length() > 0) { return nowUs() - begun; }
+        }
+        return -1;
+    }
+}
+
+func differing(a: Surface, b: Surface): int {
+    var n = 0;
+    for (i in 0..WIDTH * HEIGHT) { if (a.bitmap.pixels[i] != b.bitmap.pixels[i]) { n = n + 1; } }
+    return n;
+}
+
+func inked(a: Surface): int {
+    var n = 0;
+    let first = a.bitmap.pixels[0];
+    for (i in 0..WIDTH * HEIGHT) { if (a.bitmap.pixels[i] != first) { n = n + 1; } }
+    return n;
+}
+
+func middle(all: list[int]): string {
+    var sorted = all;
+    sorted.sort(func(a: int, b: int): int { return a - b; });
+    return i"{$ sorted[sorted.length() / 2] $} us (worst {$ sorted[sorted.length() - 1] $})";
+}
+
+func placeOf(r: PxRect?): string {
+    return match r {
+        Some(p) => i"{$ p.x $},{$ p.y $} {$ p.w $}x{$ p.h $}",
+        None => "nowhere",
+    };
+}
+
+class Tally {
+    pub var failed: int;
+    pub func constructor() { self.failed = 0; }
+    pub safe modifier func check(holds: bool, what: string): void {
+        println((if (holds) { "  ok    " } else { "  FAIL  " }) + what);
+        if (!holds) { self.failed = self.failed + 1; }
+    }
+}
+
+safe func scrolls(s: Shown): list[int] {
+    var out: list[int] = [];
+    for (i in 0..20) {
+        s.page.view().wheel(WheelInput(x = 600, y = 300, dx = 0, dy = if (i % 2 == 0) { 40 } else { -40 }));
+        out.push(s.change());
+        let quiet = s.settle(60);
+    }
+    return out;
+}
+
+safe func click(s: Shown, x: int, y: int): void {
+    s.page.view().mouse(MouseInput(kind = MOUSE_DOWN, x = x, y = y));
+    s.page.view().mouse(MouseInput(kind = MOUSE_UP, x = x, y = y));
+}
+
+safe func types(s: Shown): list[int] {
+    var out: list[int] = [];
+    for (i in 0..20) {
+        s.page.view().text("x");
+        out.push(s.change());
+        let quiet = s.settle(60);
+    }
+    return out;
+}
+
+safe func compare(path: string): int {
+    let t = Tally();
+    let embedder = RealEmbedder(readBytes(path));
+    let settings = RemoteSettings();
+    settings.spare = false;
+    let fonts = HostFonts(PosixFontDisk(LinuxFileCalls()), fontDirectories());
+    let many = RemoteEngine(LinuxProcesses(true), embedder, fonts, DirectFetcher(), settings);
+    let one = LocalEngine(Engine(embedder));
+    let far = Shown(many.newPage(PageOptions()), Some(many));
+    let near = Shown(one.newPage(PageOptions()), None);
+
+    var begun = nowUs();
+    near.page.navigate(START);
+    t.check(near.settle(300), "one process: loaded");
+    println(i"        after {$ (nowUs() - begun) / 1000 - 300 $} ms");
+    begun = nowUs();
+    far.page.navigate(START);
+    t.check(far.settle(300), "sandboxed: loaded");
+    println(i"        after {$ (nowUs() - begun) / 1000 - 300 $} ms, with the start of its process");
+    let tab = many.page(far.page.number())!;
+    t.check(tab.title() == near.page.title() and tab.title() != "", "the same title: " + tab.title());
+    t.check(inked(near.surface) > 1000, i"there is something in the picture: {$ inked(near.surface) $} pixels");
+    t.check(differing(near.surface, far.surface) == 0, i"the first picture: {$ differing(near.surface, far.surface) $} pixels differ");
+
+    println("        scroll to picture: one process " + middle(scrolls(near)));
+    println("        scroll to picture: sandboxed   " + middle(scrolls(far)));
+    near.page.view().wheel(WheelInput(x = 600, y = 300, dx = 0, dy = 120));
+    far.page.view().wheel(WheelInput(x = 600, y = 300, dx = 0, dy = 120));
+    let a = near.settle(300);
+    let b = far.settle(300);
+    t.check(a and b and differing(near.surface, far.surface) == 0, i"after scrolling: {$ differing(near.surface, far.surface) $} pixels differ");
+    near.page.view().wheel(WheelInput(x = 600, y = 300, dx = 0, dy = -120));
+    far.page.view().wheel(WheelInput(x = 600, y = 300, dx = 0, dy = -120));
+    let c = near.settle(300);
+    let d = far.settle(300);
+
+    click(near, 80, 98);
+    click(far, 80, 98);
+    let e = near.settle(700);
+    let f = far.settle(700);
+    println("        key to picture: one process " + middle(types(near)));
+    println("        key to picture: sandboxed   " + middle(types(far)));
+    let i = near.settle(700);
+    let j = far.settle(700);
+    let here = placeOf(near.page.view().caret());
+    let there = placeOf(far.page.view().caret());
+    t.check(here != "nowhere" and here == there, "the caret stands in the field: " + here + ", sandboxed: " + there);
+    t.check(differing(near.surface, far.surface) == 0, i"after typing: {$ differing(near.surface, far.surface) $} pixels differ");
+
+    for (p in many.running()) { println(i"        its process holds {$ p.helper.memory() / 1048576 $} MB"); }
+    let before = many.running().length();
+    for (p in many.running()) { p.helper.kill(); }
+    let g = far.settle(300);
+    t.check(before == 1 and far.page.hasContent() and differing(near.surface, far.surface) > 0, "a killed process: its tab shows the error page");
+    far.page.reload();
+    let h = far.settle(300);
+    t.check(h and tab.title() == near.page.title(), "reload brings the page back");
+    far.page.close();
+    let end_ = nowUs() + 5000000;
+    while (many.running().length() > 0 and nowUs() < end_) {
+        many.wait(10);
+        many.pump();
+    }
+    t.check(many.running().length() == 0, "closed: no process is left, and its memory is given back");
+    many.close();
+    one.close();
+    println(t.failed.to_string() + " failed");
+    return t.failed;
+}
+
+func main(): int {
+    let arguments = runtime.args();
+    if (arguments.contains(ROLE_PAGE)) { return runPageProcess(LinuxProcesses(true), RealMaker(), arguments); }
+    if (arguments.length() == 0) {
+        println("Name an HTML file.");
+        return 2;
+    }
+    safe { return compare(arguments[arguments.length() - 1]); }
+}

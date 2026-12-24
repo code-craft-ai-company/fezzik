@@ -6,21 +6,28 @@ from debug.assert import (expect);
 from fezzik.engine.embed import (PageOptions);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.net.fetch import (NetworkSession);
-from fezzik.process.fetching import (DirectFetcher);
+from fezzik.process.fetching import (DirectFetcher, Fetcher);
+from fezzik.net.connect import (ProxySettings);
+from fezzik.net.host_posix import (SystemEntropy);
+from fezzik.net.types import (QuietObserver, Request);
+from fezzik.process.network_pool import (NetSettings, PoolFetcher);
+from fezzik.process.network_role import (runNetworkProcess);
 from fezzik.process.linux import (LinuxProcesses);
 from fezzik.process.page_role import (runPageProcess);
 from fezzik.process.page_services import (closedSession);
 from fezzik.process.remote import (RemoteEngine, RemoteSettings);
-from fezzik.process.system import (ROLE_PAGE);
+from fezzik.process.system import (ROLE_NETWORK, ROLE_PAGE, Watcher);
 from fezzik.storage.backend import (MemoryBackend);
 from fezzik.url.url import (parseUrl);
 from fezzik.shell.view import (KeyInput, MOUSE_DOWN, MouseInput, WheelInput);
 from .browser_side import (NoFonts, WebEmbedder, Window, clockMs, until);
 from .stand_in import (TinyMaker);
+from .tiny_server import (TinyConnector);
 
 func test_page_role() {
     let arguments = runtime.args();
     if (arguments.contains(ROLE_PAGE)) { exit(runPageProcess(LinuxProcesses(true), TinyMaker(), arguments)); }
+    if (arguments.contains(ROLE_NETWORK)) { exit(runNetworkProcess(LinuxProcesses(true), TinyConnector(), SystemEntropy(), arguments)); }
 }
 
 const RED: int = 16711680;
@@ -32,7 +39,9 @@ class Setup {
     pub let engine: RemoteEngine;
     pub let store: MemoryBackend;
     pub let session: NetworkSession;
-    pub func constructor(most: int, spare: bool) {
+    pub let fetcher: Fetcher;
+    pub func constructor(most: int, spare: bool, fetcher: Fetcher = DirectFetcher(), hosts: list[string] = []) {
+        self.fetcher = fetcher;
         self.session = closedSession();
         self.store = MemoryBackend();
         self.web = WebEmbedder(self.session, self.store);
@@ -40,9 +49,11 @@ class Setup {
         safe {
             s.most = most;
             s.spare = spare;
+            s.hosts = hosts;
+            s.hostHint = "Allow %s.";
             for (u in ["https://a.example/", "https://a.example/2", "https://b.example/", "https://sub.a.example/"]) { self.web.put(u, "page " + u); }
         }
-        self.engine = RemoteEngine(LinuxProcesses(true), self.web, NoFonts(), DirectFetcher(), s);
+        self.engine = RemoteEngine(LinuxProcesses(true), self.web, NoFonts(), fetcher, s);
     }
     pub safe func window(url: string): Window {
         let w = Window(self.engine, self.engine.open(PageOptions()), 60, 40);
@@ -68,7 +79,10 @@ safe func test_first_page() {
     let used2 = w.page.view().key(KeyInput(down = true, key = "y", code = "KeyY"));
     w.page.view().text("y");
     expect(w.run("typed") == "y", "first page 6");
-    expect(w.run("zone") == "120 Europe/Berlin" and w.run("random") == "5000", "first page 7");
+    expect(w.run("zone") == "120 Europe/Berlin", "zone");
+    expect(w.run("random") == "5000", "random");
+    expect(w.run("write p/%/o/https%3A%2F%2Fa.example/%/db") == "true", "own storage");
+    expect(s.store.read("p/%/o/https%3A%2F%2Fa.example/%/db").unwrap() == b"stolen", "own storage, read");
     s.engine.close();
     expect(s.engine.running().length() == 0, "first page 8");
 }
@@ -104,7 +118,7 @@ safe func test_death() {
     let other = s.window("https://b.example/");
     expect(w.shows(5, 30, RED) and other.shows(5, 30, BLUE), "death 1");
     w.page.processes()[0].helper.kill();
-    expect(until(s.engine, 5000, func(): bool { return s.web.notes.contains("failed https://a.example/: The page's process has ended."); }), "death 2");
+    expect(until(s.engine, 5000, func(): bool { return s.web.notes.contains("failed https://a.example/: The page's process has ended."); }), "death 2: " + s.web.notes.join(" | "));
     # The error page, which the stand-in shows red as well; it is there when its own process says so.
     expect(until(s.engine, 5000, func(): bool { return !w.page.isLoading(); }) and w.page.url() == "https://a.example/", "death 3");
     w.run("link https://reload.invalid/ null");
@@ -138,14 +152,22 @@ safe func test_hostile() {
     w.run("ask https://b.example");
     expect(s.web.notes.contains("ask https://a.example Really?"), "hostile 11");
     expect(w.run("put https://a.example mine") == "true", "hostile 12");
-    # What no honest process does ends it, and it alone.
-    for (act in ["get https://b.example", "read p/%/o/https%3A%2F%2Fb.example/%/db", "write p/%/o/https%3A%2F%2Fb.example/%/db", "read p/%/cookies2"]) {
+    # What no honest process does ends it, and it alone, for the reason that is told.
+    let acts = [("get https://b.example", "asked for the storage of https://b.example"), ("read p/%/o/https%3A%2F%2Fb.example/%/db", "read the storage of another site"),
+        ("write p/%/o/https%3A%2F%2Fb.example/%/db", "wrote to the storage of another site"), ("read p/%/cookies2", "read the storage of another site"),
+        ("read p/%/o/https%3A%2F%2Fa.example/%/../../db", "read the storage of another site")];
+    for ((act, why) in acts) {
         let bad = s.window("https://a.example/");
-        expect(bad.shows(5, 30, RED), "hostile 13");
-        expect(bad.run(act).startsWith("error"), "hostile 14");
+        expect(bad.shows(5, 30, RED), act + ": no page");
+        let helper = bad.page.processes()[0].helper;
+        s.web.forget();
+        let said = bad.run(act);
+        expect(said.startsWith("error"), act + ": it got " + said);
+        expect(s.web.notes.join("|").contains(why), act + ": " + s.web.notes.join("|"));
+        expect(helper.ending() != None, act + ": it lives");
         bad.page.close();
     }
-    expect(s.store.read("p/%/o/https%3A%2F%2Fb.example/%/db")! == b"bank", "hostile 15");
+    expect(s.store.read("p/%/o/https%3A%2F%2Fb.example/%/db").unwrap() == b"bank", "hostile 15");
     expect(good.run("get https://b.example") == "money" and w.run("get https://a.example") == "mine", "hostile 16");
     s.engine.close();
 }
@@ -181,6 +203,113 @@ safe func test_limit_and_memory() {
     b.page.close();
     expect(until(s.engine, 5000, func(): bool { return helper.ending() != None; }) and s.engine.running().length() == 1, "limit and memory 5");
     s.engine.close();
+}
+
+safe func test_network_process() {
+    let pool = PoolFetcher(LinuxProcesses(true), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 2);
+    let s = Setup(8, false, pool, ["a.example", "b.example"]);
+    s.web.open();
+    let w = s.window("http://a.example/set");
+    expect(w.shows(5, 30, RED), "network 1: " + s.web.notes.join("|"));
+    expect(w.run("text") == "a.example/set cookie=none", "network 2: " + w.run("text"));
+    # The jar is the browser's; a script does not see what is HttpOnly, and a server sets nothing for another site.
+    expect(w.run("cookies http://a.example/") == "seen=1", "network 3");
+    expect(s.session.cookies.export().length() == 2, "network 4");
+    w.page.navigate("http://a.example/again");
+    expect(until(s.engine, 5000, func(): bool { return w.page.historyLength() == 2; }) and w.run("text") == "a.example/again cookie=seen=1; secret=2", "network 5: " + w.run("text"));
+    # A redirect to another site: neither the cookies nor the page's process go along.
+    w.run("link http://a.example/to-b http://a.example");
+    expect(w.shows(5, 30, BLUE) and w.page.processes()[0].site() == "http://b.example", "network 6");
+    expect(w.run("text") == "b.example/ cookie=none" and s.session.cookies.export().length() == 3, "network 7: " + w.run("text"));
+    # A server that does not answer, and Stop.
+    w.page.navigate("http://b.example/slow");
+    expect(until(s.engine, 2000, func(): bool { return s.fetcher.isBusy(); }), "network 8");
+    s.web.forget();
+    w.page.stop();
+    expect(until(s.engine, 5000, func(): bool { return !s.fetcher.isBusy(); }) and w.run("text") == "b.example/ cookie=none", "network 9");
+    # A network process that dies in the middle.
+    w.page.navigate("http://b.example/slow");
+    expect(until(s.engine, 2000, func(): bool { return s.fetcher.isBusy(); }), "network 10");
+    let all = s.fetcher.helpers();
+    for (h in all) { h.kill(); }
+    expect(until(s.engine, 5000, func(): bool { return s.web.notes.join("|").contains("The network process has ended."); }), "network 11");
+    expect(w.run("text") == "b.example/ cookie=none", "network 12");
+    s.engine.close();
+}
+
+# An event loop's list of descriptors, without the loop.
+class ListWatcher implements Watcher {
+    pub var watched: dict[int, fn(): void];
+    pub func constructor() { self.watched = {}; }
+    pub safe modifier func watch(descriptor: int, ready: fn(): void): bool {
+        self.watched[descriptor] = ready;
+        return true;
+    }
+    pub safe modifier func unwatch(descriptor: int): void { self.watched.remove(descriptor); }
+}
+
+safe func test_watcher() {
+    let s = Setup(8, false);
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "watcher 1");
+    let list = ListWatcher();
+    s.engine.setWatcher(list);
+    expect(list.watched.length() == 1, "watcher 2");
+    let other = s.window("https://b.example/");
+    expect(other.shows(5, 30, BLUE) and list.watched.length() == 2, "watcher 3");
+    # What is ready is enough: nobody calls `pump`.
+    w.page.view().mouse(MouseInput(kind = MOUSE_DOWN, x = 5, y = 5));
+    let end_ = clockMs() + 5000;
+    while (w.pixel(5, 30) != GREEN and clockMs() < end_) {
+        s.engine.wait(10);
+        let ready = list.watched.values();
+        for (f in ready) { f(); }
+    }
+    expect(w.pixel(5, 30) == GREEN, "watcher 4");
+    expect(w.page.view().tick(1000) >= 1500, "watcher 5");
+    other.page.processes()[0].helper.kill();
+    s.engine.close();
+    expect(list.watched.length() == 0, "watcher 6");
+}
+
+# A page that wants hosts which the user has not allowed. The server of the network process answers for every host, so only a refusal keeps
+# "c.example/" out of what the page gets.
+safe func test_hostile_and_hosts() {
+    let pool = PoolFetcher(LinuxProcesses(true), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 1);
+    let s = Setup(8, false, pool, ["a.example"]);
+    s.web.open();
+    let why = "c.example is not on the list of hosts that may be asked. Allow c.example.";
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "hosts 1: " + s.web.notes.join("|"));
+    expect(w.run("fetch http://a.example/x http://a.example") == "200 a.example/x cookie=none", "hosts 2");
+    let direct = w.run("fetch http://c.example/ http://a.example");
+    expect(direct == "0 " + why, "hosts 3: " + direct);
+    let sent = w.run("fetch http://a.example/to-c http://a.example");
+    expect(sent == "0 " + why, "hosts 4: " + sent);
+    expect(s.web.seen.contains("http://a.example > http://c.example/"), "hosts 5");
+    # The socket: the page has no line of its own, a request in its place is held against the list, and ws: is no address for a request.
+    let socket = w.run("socket http://c.example/ http://a.example").split("|");
+    expect(socket[0].startsWith("refused") and socket[1] == "0 " + why, "hosts 6: " + socket.join("|"));
+    expect(w.run("socket ws://c.example/ http://a.example").split("|")[1] == "0 This address is not on the web.", "hosts 7");
+    expect(w.run("connect 127.0.0.1").startsWith("refused"), "hosts 8: " + w.run("connect 127.0.0.1"));
+    # The user adds the host, and takes it back; the network process that runs hears of both.
+    s.engine.setHosts(["a.example", "c.example"], "Allow %s.");
+    let now = w.run("fetch http://c.example/icon http://c.example");
+    expect(now.startsWith("200"), "hosts 9: " + now);
+    s.engine.setHosts([], "");
+    let none = w.run("fetch http://a.example/x http://a.example");
+    expect(none == "0 a.example is not on the list of hosts that may be asked.", "hosts 10: " + none);
+    s.engine.close();
+
+    # The same with the embedder's own session, which came without a list.
+    let d = Setup(8, false);
+    d.web.open();
+    let v = d.window("https://a.example/");
+    expect(v.shows(5, 30, RED), "hosts 11");
+    let own = v.run("fetch http://c.example/ https://a.example");
+    expect(own.contains("c.example is not on the list"), "hosts 12: " + own);
+    expect(d.session.fetch(Request(url = "http://c.example/"), QuietObserver()).error.contains("is not on the list"), "hosts 13");
+    d.engine.close();
 }
 
 safe func test_delays() {

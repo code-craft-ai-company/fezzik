@@ -8,9 +8,10 @@ Messages between Fezzik's processes, and pictures and bytes in memory that two o
 
 | Connection | Host | Guest | Messages |
 |---|---|---|---|
-| `Page` | the browser | the process of a site's pages | `ToPage`, `FromPage`: what `fezzik.engine.embed` and `Page` offer |
-| `Network` | the network process | a page process | `FromNetwork`, `ToNetwork`: requests, bodies in pieces, cancel, cookies |
-| `Service` | the browser | the network process | `ToService`, `FromService`: which process has which site; requests that the embedder may change |
+| `Site` | the browser | the process of a site's pages (`SiteHost`, `SiteGuest`) | `ToPage`, `FromPage`: what `fezzik.engine.embed` and a page offer |
+| `Worker` | the browser | a network process | `ToWorker`, `FromWorker`: one request at a time, with its cookies; each redirect is asked for |
+
+A sandboxed process cannot make shared memory. Its bytes come in parts of up to 1 MB (`IpcPart`, `AnswerPart`) before the message that names their `length`.
 
 `fezzik.ipc.messages` — for each connection X the classes `XHost(transport)` and `XGuest(transport)`:
 

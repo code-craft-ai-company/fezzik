@@ -20,15 +20,18 @@ from fezzik.dom.syntax import (asciiLower, numberText, pointOfUnit);
 from fezzik.dom.view import (Box, Place);
 from fezzik.encoding.decode import (decodeText);
 from fezzik.engine.content import (Content);
-from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_PROMPT, Embedder, PERMISSION_CLIPBOARD_READ);
+from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_PROMPT, LOG_ERROR, Embedder, PERMISSION_CLIPBOARD_READ);
 from fezzik.engine.frame import (Frame, HISTORY_PUSH, HISTORY_REPLACE, Navigation);
 from fezzik.engine.loading import (originOfUrl, randomOf);
 from fezzik.engine.pictures import (PICTURE_READY, PICTURE_WAITING);
 from fezzik.engine.scripting import (Callback, ErrorReport, HostFunction, PictureState, ReplyCallback, ResponseCallback, ScriptHost, ScriptRequest,
-    ScriptResponse, ScriptSource, ScriptWorld, StorageArea, VIEWPORT);
+    ScriptResponse, ScriptSocket, ScriptSource, ScriptWorld, SocketListener, StorageArea, StreamListener, VIEWPORT);
+from fezzik.engine.streams import (PageParts, PageSocket, PartsOpener, SocketOpener);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.net.cors import (scriptView);
+from fezzik.net.fetch import (LiveBody, NetworkSession);
 from fezzik.net.policy import (isForbiddenHeader, isReferrerPolicy);
+from fezzik.net.socket import (WebSocketLine);
 from fezzik.net.types import (Header, QuietObserver, Response, headerOf, isError);
 from fezzik.style.computed_text import (computedText);
 from fezzik.url.url import (Url, hostOf, parseUrl);
@@ -82,6 +85,39 @@ class FetchTask implements Callback {
     }
 }
 
+class PartsOfPage implements PartsOpener {
+    let host: FrameHost;
+    let request: ScriptRequest;
+    pub func constructor(host: FrameHost, request: ScriptRequest) {
+        self.host = host;
+        self.request = request;
+    }
+    pub safe func open(): (ScriptResponse, Option[LiveBody]) {
+        let session = self.host.session();
+        let answer = self.host.answerTo(self.request, true);
+        let live = session.takeLive();
+        if (answer.kind != "error") { return (answer, live); }
+        match (live) {
+            Some(l) => { l.close(); }
+            None => {}
+        }
+        return (answer, None);
+    }
+}
+
+class SocketOfPage implements SocketOpener {
+    let host: FrameHost;
+    let url: string;
+    let protocols: list[string];
+    pub func constructor(host: FrameHost, url: string, protocols: list[string]) {
+        self.host = host;
+        self.url = url;
+        self.protocols = protocols;
+    }
+    pub safe func open(): Result[WebSocketLine, string] { return self.host.openLine(self.url, self.protocols); }
+    pub func failed(why: string): void { self.host.complain("The web socket to " + self.url + " did not open: " + why); }
+}
+
 class InvokeTask implements Callback {
     let host: FrameHost;
     let channel: string;
@@ -106,6 +142,7 @@ pub class FrameHost implements ScriptHost {
     let content: Content;
     var fetches: int;
     var cancelled: dict[int, bool];
+    var parts: dict[int, PageParts];
 
     pub func constructor(services: PageServices, frame: Frame, content: Content) {
         self.services = services;
@@ -113,6 +150,7 @@ pub class FrameHost implements ScriptHost {
         self.content = content;
         self.fetches = 0;
         self.cancelled = {};
+        self.parts = {};
     }
 
     pub func contentNumber(): int { return self.content.number; }
@@ -360,10 +398,73 @@ pub class FrameHost implements ScriptHost {
         self.content.tasks.queueTask(FetchTask(self, self.fetches, request, done));
         return self.fetches;
     }
-    pub safe modifier func cancelFetch(number: int): void { self.cancelled[number] = true; }
+    pub safe modifier func cancelFetch(number: int): void {
+        self.cancelled[number] = true;
+        match (self.parts.get(number)) {
+            Some(p) => { p.drop(); }
+            None => {}
+        }
+        self.parts.remove(number);
+    }
+
+    pub func session(): NetworkSession { return self.frame_.partition().session; }
+
+    pub func offersSockets(): bool { return self.frame_.partition().session.offersStreams(); }
+    pub func offersParts(): bool { return self.offersSockets(); }
+
+    pub safe modifier func fetchParts(request: ScriptRequest, listener: StreamListener): int {
+        if (!self.offersParts()) { return -1; }
+        self.fetches = self.fetches + 1;
+        let p = PageParts(self.content.tasks, PartsOfPage(self, request), listener);
+        var left: dict[int, PageParts] = {};
+        for (n in self.parts.keys()) {
+            match (self.parts.get(n)) {
+                Some(old) => { if (!old.isOver()) { left[n] = old; } }
+                None => {}
+            }
+        }
+        left[self.fetches] = p;
+        self.parts = left;
+        self.content.keepStream(p);
+        self.content.tasks.queueTask(p);
+        return self.fetches;
+    }
+
+    pub safe modifier func openSocket(url: string, protocols: list[string], listener: SocketListener): ScriptSocket? {
+        if (!self.offersSockets()) { return None; }
+        let s = PageSocket(self.content.tasks, SocketOfPage(self, url, protocols), listener);
+        self.content.keepStream(s);
+        self.content.tasks.queueTask(s);
+        return Some(s);
+    }
+
+    pub safe func openLine(address: string, protocols: list[string]): Result[WebSocketLine, string] {
+        match (self.content.resolve(address)) {
+            Some(u) => {
+                # A page may write http: here too.
+                let at = if (u.scheme == "http") { "ws" + u.href().slice(4) } else if (u.scheme == "https") { "wss" + u.href().slice(5) } else { u.href() };
+                match (parseUrl(at, None)) {
+                    Some(url) => {
+                        if (url.scheme != "ws" and url.scheme != "wss") { return Err("The address is not one of a web socket."); }
+                        return self.frame_.partition().openSocket(url, protocols, self.services.number(), self.content.policy);
+                    }
+                    None => { return Err("The address is not valid."); }
+                }
+            }
+            None => { return Err("The address is not valid."); }
+        }
+    }
+
+    ## Tells the console why a script's request came to nothing.
+    pub func complain(text: string): void {
+        self.services.embedder().onConsole(self.services.number(), LOG_ERROR, text, self.content.policy.url.href(), 0, 0);
+    }
     pub func isCancelled(number: int): bool { return self.cancelled.containsKey(number); }
 
-    pub safe modifier func fetchNow(request: ScriptRequest): ScriptResponse {
+    pub safe modifier func fetchNow(request: ScriptRequest): ScriptResponse { return self.answerTo(request, false); }
+
+    ## With `inParts` the answer may come without its body, which then is the session's `takeLive`.
+    pub safe modifier func answerTo(request: ScriptRequest, inParts: bool): ScriptResponse {
         let c = self.content;
         match (c.resolve(request.url)) {
             Some(url) => {
@@ -376,6 +477,10 @@ pub class FrameHost implements ScriptHost {
                 r.credentials = request.credentials;
                 r.cache = request.cache;
                 r.redirect = request.redirect;
+                if (inParts) {
+                    r.inParts = true;
+                    r.cache = "no-store";
+                }
                 if (url.scheme != "file" and url.scheme != "data") { r.mode = if (request.mode == "no-cors") { "no-cors" } else { "cors" }; }
                 if (isReferrerPolicy(request.referrerPolicy)) { r.referrerPolicy = request.referrerPolicy; }
                 for ((name, value) in request.headers) { if (!isForbiddenHeader(name)) { r.headers.push(Header(name = name, value = value)); } }

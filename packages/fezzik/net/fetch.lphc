@@ -12,13 +12,17 @@ from fezzik.net.cache import (CacheAnswer, HttpCache, MemoryStorage);
 from fezzik.net.connect import (Channel, Connector, ProxySettings, openChannel, proxyFor, proxyHeaders);
 from fezzik.net.cookies import (CookieContext, CookieJar);
 from fezzik.net.cors import (corsCheck, needsPreflight, preflightAllows, preflightRequest, preflightSeconds, unsafeHeaders);
+from fezzik.net.hosts import (HostList);
 from fezzik.net.hsts import (HstsStore);
 from fezzik.net.http1 import (Http1Parser, writeRequest);
 from fezzik.net.http2 import (Http2Client, Http2Stream);
 from fezzik.net.policy import (blockedAnswer, plainAddress, isBlockedPort, isReferrerPolicy, mixedContent, refererFor);
+from fezzik.net.sha1 import (sha1);
 from fezzik.net.sites import (originOf, sameSite, siteOf);
+from fezzik.net.socket import (WebSocketLine);
 from fezzik.net.types import (Header, InterceptAction, LoadObserver, Request, RequestInterceptor, Response, hasHeader, headerOf, headerValues, latinBytes,
     networkError, splitList, withHeader, withoutHeader);
+from fezzik.net.websocket import (openingProblem);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.tls.client import (TlsSession);
 from fezzik.tls.host import (Clock, Entropy);
@@ -112,6 +116,53 @@ final class Exchange {
     pub let stale: bool = false;
 }
 
+## The rest of an answer whose head is there.
+pub class LiveBody {
+    let channel: Channel;
+    let parser: Http1Parser;
+    ## "" or why the rest does not come.
+    pub var error: string;
+
+    pub func constructor(channel: Channel, parser: Http1Parser) {
+        self.channel = channel;
+        self.parser = parser;
+        self.error = "";
+    }
+
+    ## What has come since the last call; never waits, but where the system cannot tell.
+    pub safe modifier func take(): Held {
+        if (not self.parser.done()) {
+            let came = if (self.channel.canTell()) { self.channel.receiveReady() } else { Some(self.channel.receive()) };
+            match came {
+                Some(h) => {
+                    let data = h.data;
+                    if (data.length() > 0) {
+                        self.parser.feedBytes(data);
+                    } else if (self.channel.error != "") {
+                        self.error = self.channel.error;
+                    } else {
+                        self.parser.endOfStream();
+                    }
+                },
+                None => {},
+            }
+        }
+        if (self.parser.error != "") {
+            self.error = self.parser.error;
+        }
+        let part = self.parser.takeBody();
+        return Held(copiedBytes(part));
+    }
+
+    pub func done(): bool {
+        return self.error != "" or self.parser.done();
+    }
+
+    pub safe func close(): void {
+        self.channel.close();
+    }
+}
+
 pub class NetworkSession {
     let connector: Connector;
     let trust: TrustStore;
@@ -127,6 +178,8 @@ pub class NetworkSession {
     var tickets: dict[string, TlsSession];
     # Until when a preflight's answer holds.
     var preflights: dict[string, int];
+    var live: Option[LiveBody];
+    var hosts: Option[HostList];
 
     pub func constructor(connector: Connector, trust: TrustStore, clock: Clock, entropy: Entropy) {
         self.connector = connector;
@@ -142,6 +195,26 @@ pub class NetworkSession {
         self.idle = [];
         self.tickets = {};
         self.preflights = {};
+        self.live = None;
+        self.hosts = None;
+    }
+
+    ## From now on nothing is asked of a host that `hosts` does not allow, nor taken from the cache for it.
+    pub safe modifier func setHosts(hosts: HostList): void {
+        self.closeIdle();
+        self.hosts = Some(hosts);
+    }
+
+    # Why a host may not be asked, or "".
+    func refused(url: Url): string {
+        match self.hosts {
+            Some(h) => {
+                return if (h.allows(url)) { "" } else { h.refusal(url) };
+            },
+            None => {
+                return "";
+            },
+        }
     }
 
     pub safe modifier func setProxy(settings: ProxySettings): void {
@@ -316,6 +389,10 @@ pub class NetworkSession {
         if (url.port >= 0 and isBlockedPort(url.port)) {
             return networkError("Port " + url.port.to_string() + " belongs to another kind of service.");
         }
+        let refusal = self.refused(url);
+        if (refusal != "") {
+            return networkError(refusal);
+        }
         if (crossed and request.mode == "same-origin") {
             return networkError("This request may only go to the page's own server.");
         }
@@ -390,7 +467,8 @@ pub class NetworkSession {
         if (not hasHeader(headers, "accept-language") and self.languages != "") {
             headers.push(Header(name = "Accept-Language", value = self.languages));
         }
-        headers = withHeader(headers, "Accept-Encoding", "gzip, deflate, br, zstd");
+        # Parts are not decoded.
+        headers = withHeader(headers, "Accept-Encoding", if (request.inParts) { "identity" } else { "gzip, deflate, br, zstd" });
         if (request.cache == "no-cache" and not hasHeader(headers, "cache-control")) {
             headers.push(Header(name = "Cache-Control", value = "max-age=0"));
         } else if (request.cache == "reload" and not hasHeader(headers, "cache-control")) {
@@ -456,7 +534,9 @@ pub class NetworkSession {
             },
             CacheAnswer.Check(entry, headers) => {
                 var ask = wire;
-                ask.headers = wire.headers + headers;
+                ask.headers = [];
+                for (h in wire.headers) { ask.headers.push(Header(name = h.name, value = h.value)); }
+                for (h in headers) { ask.headers.push(Header(name = h.name, value = h.value)); }
                 let answer = self.exchange(ask, url, withCookies, observer);
                 if (answer.kind == "error") {
                     return answer;
@@ -482,6 +562,93 @@ pub class NetworkSession {
         }
     }
 
+    ## The body of the last answer to an observer that takes parts; None when all of it is in the answer, or there was an error.
+    pub safe modifier func takeLive(): Option[LiveBody] {
+        let l = self.live;
+        self.live = None;
+        return l;
+    }
+
+    ## Whether `openSocket` and requests `inParts` work without stopping everything else: not on every system.
+    pub func offersStreams(): bool {
+        return self.connector.tells();
+    }
+
+    ## Opens a WebSocket for `request` (of `openingRequest`, with an address of http or https): its line, or why there is none.
+    pub safe modifier func openSocket(request: Request, protocols: list[string], key: list[int]): Result[WebSocketLine, string] {
+        let now = self.clock.unixMillis();
+        let parsed = parseUrl(request.url, None);
+        if (parsed == None) {
+            return Err("The address is not valid.");
+        }
+        let url = parsed!;
+        if (url.scheme == "http" and self.hsts.covers(hostOf(url), now)) {
+            url.scheme = "https";
+            if (url.port == 80) {
+                url.port = -1;
+            }
+        }
+        if (url.port >= 0 and isBlockedPort(url.port)) {
+            return Err("Port " + url.port.to_string() + " belongs to another kind of service.");
+        }
+        let refusal = self.refused(url);
+        if (refusal != "") {
+            return Err(refusal);
+        }
+        # `dress` takes away what a script may not set; the opening's own headers come after it.
+        var plain = request;
+        plain.headers = [];
+        var headers = self.dress(plain, url, false, true, now);
+        headers = withoutHeader(headers, "accept");
+        for (h in request.headers) {
+            headers.push(Header(name = h.name, value = h.value));
+        }
+        match openChannel(self.connector, self.proxy, hostOf(url), url.effectivePort(), url.scheme == "https", ["http/1.1"], self.trust,
+                          self.clock, self.entropy, None) {
+            Ok(channel) => {
+                if (not channel.canTell()) {
+                    channel.close();
+                    return Err("WebSockets do not work on this system yet.");
+                }
+                var all: list[Header] = [Header(name = "Host", value = hostHeader(url))];
+                for (h in headers) {
+                    all.push(Header(name = h.name, value = h.value));
+                }
+                let target = if (channel.toProxy) { plainAddress(url) } else { pathOf(url) };
+                let message = writeRequest("GET", target, all, b"");
+                let sent = channel.send(bytesFromInts(message));
+                let parser = Http1Parser("GET", 65536);
+                while (not parser.done()) {
+                    let came = channel.receive();
+                    let data = came.data;
+                    if (data.length() == 0) {
+                        parser.endOfStream();
+                    } else {
+                        parser.feedBytes(data);
+                    }
+                }
+                if (channel.error != "" or parser.error != "") {
+                    channel.close();
+                    return Err(if (channel.error != "") { channel.error } else { parser.error });
+                }
+                let answer = Response(status = parser.status, statusText = parser.statusText, headers = parser.headers);
+                self.learn(request, url, answer, true);
+                let why = openingProblem(answer, key, protocols, sha1);
+                if (why != "") {
+                    channel.close();
+                    return Err(why);
+                }
+                let line = WebSocketLine(channel, self.entropy, headerOf(answer.headers, "sec-websocket-protocol") ?? "");
+                let rest = parser.rest();
+                line.take(copiedBytes(rest));
+                return Ok(line);
+            },
+            Err(why) => {
+                return Err(why);
+            },
+        }
+    }
+
     # Over the network, with the content decoded.
     safe modifier func exchange(wire: Request, url: Url, withCookies: bool, observer: LoadObserver): Response {
         if (not observer.progress(0, -1)) {
@@ -496,10 +663,12 @@ pub class NetworkSession {
         # An old connection may turn out to be closed. Only what may be sent twice goes over one.
         while (tries < 3) {
             tries = tries + 1;
-            let old = if (repeatable and tries < 3) { self.reuse(key) } else { None };
+            let parts = wire.inParts;
+            let old = if (repeatable and tries < 3 and not parts) { self.reuse(key) } else { None };
             var current = old;
             if (old == None) {
-                match openChannel(self.connector, self.proxy, hostOf(url), url.effectivePort(), url.scheme == "https", ["h2", "http/1.1"],
+                match openChannel(self.connector, self.proxy, hostOf(url), url.effectivePort(), url.scheme == "https",
+                                  if (parts) { ["http/1.1"] } else { ["h2", "http/1.1"] },
                                   self.trust, self.clock, self.entropy, self.tickets.get(key)) {
                     Ok(channel) => {
                         # A ticket is used once, so that nobody can link the connections.
@@ -604,6 +773,12 @@ pub class NetworkSession {
             } else {
                 any = true;
                 parser.feedBytes(data);
+                if (parser.headDone() and not parser.done() and wire.inParts and
+                    not [301, 302, 303, 307, 308].contains(parser.status)) {
+                    self.live = Some(LiveBody(channel, parser));
+                    return Exchange(response = Response(status = parser.status, statusText = parser.statusText, headers = parser.headers,
+                        protocol = "http/1.1"));
+                }
                 if (parser.headDone() and not observer.progress(parser.body.length(), parser.length)) {
                     channel.close();
                     return Exchange(response = networkError("The loading was cancelled."));

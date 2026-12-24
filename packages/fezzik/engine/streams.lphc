@@ -1,0 +1,186 @@
+@mode(host.native)
+
+# What stays open between a document and a server: web sockets, and answers that come in parts. Both are looked at by a timer of the
+# document, so nothing here runs while an alert is open or after the document has gone.
+
+from fezzik.engine.scripting import (Callback, ScriptResponse, ScriptSocket, SocketListener, StreamListener);
+from fezzik.engine.tasks import (Tasks);
+from fezzik.net.fetch import (LiveBody);
+from fezzik.net.socket import (WebSocketLine);
+from fezzik.net.websocket import (WS_TEXT);
+
+# How often a server is looked at: soon after something came, later when it is quiet, ms.
+const SOON: float = 4.0;
+const QUIET: float = 25.0;
+
+## Something open that ends with its document.
+pub interface OpenStream {
+    ## Ends it without a word to its listener.
+    func drop(): void;
+    func isOver(): bool;
+}
+
+pub interface SocketOpener {
+    ## The line, or why there is none.
+    func open(): Result[WebSocketLine, string];
+    func failed(why: string): void;
+}
+
+pub class PageSocket implements ScriptSocket, Callback, OpenStream {
+    let tasks: Tasks;
+    let opener: SocketOpener;
+    let listener: SocketListener;
+    var line: Option[WebSocketLine];
+    # close() before it was open.
+    var early: bool;
+    var told: bool;
+
+    pub func constructor(tasks: Tasks, opener: SocketOpener, listener: SocketListener) {
+        self.tasks = tasks;
+        self.opener = opener;
+        self.listener = listener;
+        self.line = None;
+        self.early = false;
+        self.told = false;
+    }
+
+    pub safe modifier func send(data: bytes, isText: bool): void {
+        match (self.line) {
+            Some(l) => { l.send(data, isText); }
+            None => {}
+        }
+    }
+
+    pub safe modifier func close(code: int, reason: string): void {
+        match (self.line) {
+            Some(l) => { l.close(code, reason); }
+            None => { self.early = true; }
+        }
+    }
+
+    pub func buffered(): int { return 0; }
+    pub func isOver(): bool { return self.told; }
+
+    pub safe modifier func drop(): void {
+        self.told = true;
+        match (self.line) {
+            Some(l) => { l.drop(1001); }
+            None => {}
+        }
+    }
+
+    safe modifier func finish(code: int, reason: string, clean: bool): void {
+        if (self.told) { return; }
+        self.told = true;
+        self.listener.closed(code, reason, clean);
+    }
+
+    pub safe modifier func call(time: float): void {
+        if (self.told) { return; }
+        match (self.line) {
+            Some(l) => {
+                let came = l.poll();
+                for (m in came) {
+                    # A listener may have closed the document.
+                    if (self.told) { return; }
+                    self.listener.message(m.data, m.opcode == WS_TEXT);
+                }
+                if (l.over) {
+                    self.finish(l.code, l.reason, l.clean);
+                    return;
+                }
+                let next = self.tasks.setTimer(time, if (came.length() > 0) { SOON } else { QUIET }, false, self);
+            }
+            None => {
+                if (self.early) {
+                    self.finish(1006, "", false);
+                    return;
+                }
+                match (self.opener.open()) {
+                    Ok(l) => {
+                        self.line = Some(l);
+                        self.listener.opened(l.protocol);
+                        if (!self.told) { let next = self.tasks.setTimer(time, SOON, false, self); }
+                    }
+                    Err(why) => {
+                        self.opener.failed(why);
+                        self.finish(1006, "", false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub interface PartsOpener {
+    ## The answer, with an empty body or a whole one, and the rest of the body where it is still to come.
+    func open(): (ScriptResponse, Option[LiveBody]);
+}
+
+pub class PageParts implements Callback, OpenStream {
+    let tasks: Tasks;
+    let opener: PartsOpener;
+    let listener: StreamListener;
+    var live: Option[LiveBody];
+    var begun: bool;
+    var told: bool;
+
+    pub func constructor(tasks: Tasks, opener: PartsOpener, listener: StreamListener) {
+        self.tasks = tasks;
+        self.opener = opener;
+        self.listener = listener;
+        self.live = None;
+        self.begun = false;
+        self.told = false;
+    }
+
+    pub func isOver(): bool { return self.told; }
+
+    pub safe modifier func drop(): void {
+        self.told = true;
+        match (self.live) {
+            Some(l) => { l.close(); }
+            None => {}
+        }
+        self.live = None;
+    }
+
+    pub safe modifier func call(time: float): void {
+        if (self.told) { return; }
+        if (!self.begun) {
+            self.begun = true;
+            let o = self.opener;
+            let (whole, live) = o.open();
+            self.live = live;
+            if (whole.kind == "error") {
+                self.told = true;
+                self.listener.ended(if (whole.error == "") { "The server did not answer." } else { whole.error });
+                return;
+            }
+            self.listener.answered(ScriptResponse(whole.status, whole.statusText, whole.url, whole.kind, whole.redirected, whole.headers, b"", ""));
+            if (self.told) { return; }
+            if (whole.body.length() > 0) { self.listener.data(whole.body); }
+            if (self.told) { return; }
+        }
+        match (self.live) {
+            Some(l) => {
+                let part = l.take();
+                let data = part.data;
+                if (data.length() > 0) { self.listener.data(data); }
+                if (self.told) { return; }
+                if (l.done()) {
+                    self.told = true;
+                    self.live = None;
+                    l.close();
+                    self.listener.ended(l.error);
+                    return;
+                }
+                let next = self.tasks.setTimer(time, if (data.length() > 0) { SOON } else { QUIET }, false, self);
+            }
+            None => {
+                self.told = true;
+                self.listener.ended("");
+            }
+        }
+    }
+}

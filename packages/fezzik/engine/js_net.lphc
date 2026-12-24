@@ -5,14 +5,14 @@
 from fezzik.dom.syntax import (asciiLower, asciiUpper, sameNoCase);
 from fezzik.encoding.decode import (decodeText, decodeWithoutBom, encodingFromLabel);
 from fezzik.engine.js_data import (JsData, hexText, intsOf, parameterOf, sortedTexts, utf8);
-from fezzik.engine.js_data_types import (BlobData, BodyData, FormValue, Xhr);
+from fezzik.engine.js_data_types import (Arriving, BlobData, BodyData, FormValue, Xhr);
 from fezzik.engine.js_events import (HostCallback);
 from fezzik.engine.js_tables import (IF_AbortSignal, IF_Blob, IF_Document, IF_Event, IF_File, IF_FormData, IF_Headers, IF_Request, IF_Response,
     IF_URLSearchParams, IF_XMLHttpRequest, IF_XMLHttpRequestUpload, SLOT_Request_cache, SLOT_Request_credentials, SLOT_Request_headers,
     SLOT_Request_integrity, SLOT_Request_keepalive, SLOT_Request_method, SLOT_Request_mode, SLOT_Request_redirect, SLOT_Request_referrer,
     SLOT_Request_referrerPolicy, SLOT_Request_signal, SLOT_Request_url, SLOT_Response_headers, SLOT_Response_ok, SLOT_Response_redirected,
     SLOT_Response_status, SLOT_Response_statusText, SLOT_Response_type, SLOT_Response_url);
-from fezzik.engine.scripting import (ResponseCallback, ScriptHost, ScriptRequest, ScriptResponse);
+from fezzik.engine.scripting import (ResponseCallback, ScriptHost, ScriptRequest, ScriptResponse, StreamListener);
 from fezzik.js.engine import (JsLimits);
 from fezzik.js.objects import (D1, D4);
 from fezzik.js.value import (JsThrow, NULL, UNDEF, intOf, isNullish, isObj, ofBool, ofInt);
@@ -28,6 +28,29 @@ class FetchCallback implements ResponseCallback {
     pub func call(response: ScriptResponse): void {
         let f = self.f;
         f(response);
+    }
+}
+
+pub class PartCalls implements StreamListener {
+    let onAnswered: fn(ScriptResponse): void;
+    let onData: fn(bytes): void;
+    let onEnded: fn(string): void;
+    pub func constructor(onAnswered: fn(ScriptResponse): void, onData: fn(bytes): void, onEnded: fn(string): void) {
+        self.onAnswered = onAnswered;
+        self.onData = onData;
+        self.onEnded = onEnded;
+    }
+    pub func answered(head: ScriptResponse): void {
+        let f = self.onAnswered;
+        f(head);
+    }
+    pub func data(part: bytes): void {
+        let f = self.onData;
+        f(part);
+    }
+    pub func ended(error: string): void {
+        let f = self.onEnded;
+        f(error);
     }
 }
 
@@ -150,9 +173,71 @@ pub abstract class JsNet : JsData {
         if (!b.exists) { return NULL; }
         let known = self.hidden(o, "stream");
         if (known != UNDEF) { return known; }
+        if (!b.used and (b.arriving.is_some() or self.hidden(o, "fault") != UNDEF)) { return self.feedStream(o, b); }
         let made = if (b.used) { self.streamCall("spent", []) } else { self.streamCall("of", [self.uint8Array(b.data)]) };
         self.setHidden(o, "stream", made);
         return made;
+    }
+    # The stream of a body that is still coming, or that broke off.
+    safe func feedStream(o: int, b: BodyData): int {
+        let w = self;
+        let feed = self.streamCall("feed", [self.loupFunction("", 0, func(a: int, n: int): int {
+            match (b.arriving) {
+                Some(d) => {
+                    w.host.cancelFetch(d.request);
+                    w.endBody(o, UNDEF);
+                }
+                None => {}
+            }
+            return UNDEF;
+        })]);
+        let s = self.vm.get(feed, self.vm.key("stream"));
+        self.setHidden(o, "stream", s);
+        match (b.arriving) {
+            Some(d) => {
+                self.setHidden(o, "feed", feed);
+                for (part in d.parts) { self.callNamed(feed, "push", [self.uint8Array(part)]); }
+                d.parts = [];
+            }
+            None => { self.callNamed(feed, "fail", [self.hidden(o, "fault")]); }
+        }
+        return s;
+    }
+    # The body has come, or it breaks off with `fault`.
+    safe func endBody(o: int, fault: int): void {
+        let b = self.body(o);
+        match (b.arriving) {
+            Some(d) => {
+                d.over = true;
+                b.arriving = None;
+                self.letGo(o);
+                if (fault != UNDEF) { self.setHidden(o, "fault", fault); }
+                let feed = self.hidden(o, "feed");
+                if (feed == UNDEF) { b.data = joinedBytes(d.parts); } else if (fault == UNDEF) { self.callNamed(feed, "close", []); } else { self.callNamed(feed, "fail", [fault]); }
+                let all = d.wake;
+                d.wake = [];
+                for (f in all) { f(); }
+            }
+            None => {}
+        }
+    }
+    # The body as `how` says, once it has all come.
+    safe func whenWhole(o: int, d: Arriving, how: int): int {
+        let w = self;
+        let p = self.vm.newPromise();
+        let kept = self.vm.arrayOf([p, o]);
+        self.hold(kept);
+        let arriving = d;
+        arriving.wake.push(func(): void {
+            w.letGo(kept);
+            w.vm.resolvePromise(p, w.promised(func(): int { return w.wholeBody(o, how); }));
+        });
+        return p;
+    }
+    safe func wholeBody(o: int, how: int): int {
+        let fault = self.hidden(o, "fault");
+        if (fault != UNDEF) { self.vm.throwValue(fault); }
+        return self.bodyAs(o, self.body(o).data, how);
     }
     ## 0: can be read, 1: was read, 2: is locked.
     pub override safe func bodyUse(o: int): int {
@@ -169,6 +254,7 @@ pub abstract class JsNet : JsData {
         if (b.exists) { b.use(); }
     }
     safe func copyBody(o: int, made: int): void {
+        if (self.body(o).arriving.is_some() or self.hidden(o, "fault") != UNDEF) { self.bodyStream(o); }
         let s = self.hidden(o, "stream");
         if (s == UNDEF) { return; }
         let both = self.vm.elementsOf(self.streamCall("tee", [s]));
@@ -191,7 +277,12 @@ pub abstract class JsNet : JsData {
             let b = w.body(o);
             if (b.exists) { b.use(); }
             let s = w.hidden(o, "stream");
-            if (s == UNDEF) { return w.bodyAs(o, b.data, how); }
+            if (s == UNDEF) {
+                match (b.arriving) {
+                    Some(d) => { return w.whenWhole(o, d, how); }
+                    None => { return w.wholeBody(o, how); }
+                }
+            }
             return w.callNamed(w.streamCall("drain", [s]), "then", [w.loupFunction("", 1, func(a: int, n: int): int { return w.bodyAs(o, w.bytesIn(w.vm.st[a]) ?? b"", how); })]);
         });
     }
@@ -444,11 +535,15 @@ pub abstract class JsNet : JsData {
     safe func startFetch(p: int, request: int, signal: int, kept: int, data: bytes): void {
         let w = self;
         let state = Xhr();
-        state.request = self.host.fetch(ScriptRequest(url = self.slotText(request, SLOT_Request_url), method = self.slotText(request, SLOT_Request_method),
+        let asked = ScriptRequest(url = self.slotText(request, SLOT_Request_url), method = self.slotText(request, SLOT_Request_method),
             headers = self.headersIn(self.slot(request, SLOT_Request_headers)), body = data, mode = self.slotText(request, SLOT_Request_mode),
             credentials = self.slotText(request, SLOT_Request_credentials), cache = self.slotText(request, SLOT_Request_cache),
-            redirect = self.slotText(request, SLOT_Request_redirect), referrerPolicy = self.slotText(request, SLOT_Request_referrerPolicy)),
-            FetchCallback(func(r: ScriptResponse): void {
+            redirect = self.slotText(request, SLOT_Request_redirect), referrerPolicy = self.slotText(request, SLOT_Request_referrerPolicy));
+        if (self.inParts(asked)) {
+            self.startParts(p, asked, signal, kept);
+            return;
+        }
+        state.request = self.host.fetch(asked, FetchCallback(func(r: ScriptResponse): void {
                 w.enter(func(): int {
                     if (state.sent) { return UNDEF; }
                     state.sent = true;
@@ -460,12 +555,74 @@ pub abstract class JsNet : JsData {
                     w.vm.resolvePromise(p, w.answered(r));
                     return UNDEF;
                 });
-            }));
+        }));
         self.onAbort(signal, func(): void {
             if (state.sent) { return; }
             state.sent = true;
             w.letGo(kept);
             w.host.cancelFetch(state.request);
+            w.vm.rejectPromise(p, w.abortReason(signal));
+        }, p);
+    }
+    # Whether the body is handed on while it comes: this way knows no cache, so it is for what the cache does not keep and for event streams.
+    safe func inParts(r: ScriptRequest): bool {
+        if (!self.host.offersParts() or !(r.url.startsWith("http:") or r.url.startsWith("https:"))) { return false; }
+        return !["GET", "HEAD"].contains(r.method) or r.cache == "no-store" or (joinedHeader(r.headers, "accept") ?? "").contains("text/event-stream");
+    }
+    safe func startParts(p: int, asked: ScriptRequest, signal: int, kept: int): void {
+        let w = self;
+        let d = Arriving();
+        d.request = self.host.fetchParts(asked, PartCalls(func(r: ScriptResponse): void {
+            w.enter(func(): int {
+                if (d.over or d.object != 0) { return UNDEF; }
+                w.letGo(kept);
+                if (r.kind == "error") {
+                    d.over = true;
+                    w.host.cancelFetch(d.request);
+                    w.vm.rejectPromise(p, w.typeError("Failed to fetch"));
+                    return UNDEF;
+                }
+                let o = w.answered(r);
+                d.object = o;
+                if (w.body(o).exists) {
+                    w.body(o).arriving = Some(d);
+                    w.hold(o);
+                } else {
+                    d.over = true;
+                    w.host.cancelFetch(d.request);
+                }
+                w.vm.resolvePromise(p, o);
+                return UNDEF;
+            });
+        }, func(part: bytes): void {
+            w.enter(func(): int {
+                if (d.over or d.object == 0) { return UNDEF; }
+                let feed = w.hidden(d.object, "feed");
+                if (feed == UNDEF) { d.parts.push(part); } else { w.callNamed(feed, "push", [w.uint8Array(part)]); }
+                return UNDEF;
+            });
+        }, func(error: string): void {
+            w.enter(func(): int {
+                if (d.over) { return UNDEF; }
+                if (d.object != 0) {
+                    w.endBody(d.object, if (error == "") { UNDEF } else { w.typeError("network error") });
+                    return UNDEF;
+                }
+                d.over = true;
+                w.letGo(kept);
+                w.vm.rejectPromise(p, w.typeError("Failed to fetch"));
+                return UNDEF;
+            });
+        }));
+        self.onAbort(signal, func(): void {
+            if (d.over) { return; }
+            w.host.cancelFetch(d.request);
+            if (d.object != 0) {
+                w.endBody(d.object, w.abortReason(signal));
+                return;
+            }
+            d.over = true;
+            w.letGo(kept);
             w.vm.rejectPromise(p, w.abortReason(signal));
         }, p);
     }
@@ -794,7 +951,7 @@ safe func option_(w: JsNet, o: int, name: string): int {
 }
 
 # The values of a header, joined as HTTP does it.
-func joinedHeader(all: list[(string, string)], name: string): string? {
+pub func joinedHeader(all: list[(string, string)], name: string): string? {
     var out: list[string] = [];
     for ((k, v) in all) { if (sameNoCase(k, name)) { out.push(v); } }
     return if (out.length() == 0) { None } else { Some(out.join(", ")) };
@@ -827,4 +984,11 @@ func dispositionPart(value: string, name: string): string? {
     if (end < 0) { return None; }
     let raw = decodeWithoutBom(bytesFromInts(latinBytes(rest.substring(0, end))), "utf-8");
     return Some(raw.replace("%22", "\"").replace("%0D%0A", "\r\n"));
+}
+
+func joinedBytes(parts: list[bytes]): bytes {
+    if (parts.length() == 1) { return parts[0]; }
+    var out: list[int] = [];
+    for (p in parts) { for (b in p) { out.push(b as int); } }
+    return bytesFromInts(out);
 }

@@ -16,13 +16,14 @@ from fezzik.sandbox.profile import (pageProfile);
 from fezzik.shell.view import (KeyInput, MouseInput, PageView, PxRect, WheelInput, pxRect);
 from fezzik.url.url import (parseUrl);
 from system.time import (monotonicNs);
-from .convert import (LABEL, LONG_TEXT, WHOLE_TEXT, choicesIn, cutText, optionsOut, placeIn, takeShared);
+from .allowed import (HostRules);
+from .convert import (LABEL, LONG_TEXT, WHOLE_TEXT, choicesIn, cutText, optionsOut, placeIn);
 from .fetching import (Fetcher);
 from .home import (FontHome, PartitionHome);
 from .port import (EmbeddedPage, PageEngine);
 from .site_process import (ProcessOwner, SiteProcess, pageIn);
 from .sites import (FILE_SITE, processSite);
-from .system import (ProcessSystem, ROLE_PAGE, StartedHelper);
+from .system import (ProcessSystem, ROLE_PAGE, StartedHelper, Watcher);
 
 const CANVASES: int = 3;
 const MOST_PENDING: int = 256;
@@ -33,6 +34,8 @@ const MINUTE: int = 60000;
 ## A page asks for a look this often while something goes on, and else.
 const BUSY_MS: int = 8;
 const IDLE_MS: int = 50;
+## With an event loop that wakes for the processes: only the watch over hanging ones is left.
+const WATCHED_MS: int = 1000;
 const ACTIVE_MS: int = 1000;
 const SAVE_MS: int = 5000;
 
@@ -43,6 +46,9 @@ pub class RemoteSettings {
     pub var most: int = 12;
     ## Whether a process waits ready for the next site.
     pub var spare: bool = true;
+    ## The hosts that may be asked, as `HostList.add` takes them: none, unless they are named. And what follows a refusal.
+    pub var hosts: list[string] = [];
+    pub var hostHint: string = "";
 }
 
 class HostCanvas {
@@ -69,7 +75,9 @@ class TabGuest {
     ## The answer that brought it here; its first request gets it.
     pub var held: Response?;
     pub var loading: bool;
-    pub var everLoaded: bool;
+    ## Told before it was shown.
+    pub var title: string;
+    pub var cursor: string;
     var canvases: list[HostCanvas];
     pub var front: HostCanvas?;
     ## Why the page before it died; "" when it did not. This one shows that.
@@ -86,7 +94,8 @@ class TabGuest {
         self.at = 0;
         self.held = None;
         self.loading = true;
-        self.everLoaded = false;
+        self.title = "";
+        self.cursor = "default";
         self.canvases = [];
         self.front = None;
     }
@@ -94,8 +103,9 @@ class TabGuest {
     pub safe modifier func setHeld(r: Response?): void { self.held = r; }
     pub safe modifier func setLoading(on: bool): void {
         self.loading = on;
-        if (on) { self.everLoaded = true; }
     }
+    pub safe modifier func setTitle(title: string): void { self.title = title; }
+    pub safe modifier func setCursor(cursor: string): void { self.cursor = cursor; }
     pub safe modifier func place(low: int, at: int, count: int): void {
         self.low = low;
         self.at = at;
@@ -423,9 +433,11 @@ pub class RemotePage implements EmbeddedPage, PageView {
         }
         self.guest = Some(g);
         self.next = None;
-        self.title_ = "";
+        self.title_ = g.title;
         self.caret_ = None;
-        self.cursor_ = "default";
+        self.cursor_ = g.cursor;
+        self.engine.embedder().onTitle(self.number_, g.title);
+        self.engine.embedder().onCursor(self.number_, g.cursor);
     }
 
     pub safe modifier func framed(process: SiteProcess, m: FrameReady): void {
@@ -438,9 +450,11 @@ pub class RemotePage implements EmbeddedPage, PageView {
                 let changed = m.changed;
                 if (first or self.pending.length() + changed.length() > MOST_PENDING) {
                     self.pending = [pxRect(0, 0, self.width, self.height)];
+                    self.engine.embedder().onNeedsPaint(self.number_);
                     return;
                 }
                 for (r in changed) { self.pending.push(pxRect(r.x, r.y, r.w, r.h)); }
+                self.engine.embedder().onNeedsPaint(self.number_);
             }
             None => {}
         }
@@ -463,11 +477,25 @@ pub class RemotePage implements EmbeddedPage, PageView {
     }
 
     pub safe modifier func titled(process: SiteProcess, title: string): void {
+        match (self.guestOf(process)) {
+            Some(found) => {
+                let g = found;
+                g.setTitle(title);
+            }
+            None => {}
+        }
         if (!self.isShown(process)) { return; }
         self.title_ = title;
         self.engine.embedder().onTitle(self.number_, title);
     }
     pub safe modifier func pointed(process: SiteProcess, cursor: string): void {
+        match (self.guestOf(process)) {
+            Some(found) => {
+                let g = found;
+                g.setCursor(cursor);
+            }
+            None => {}
+        }
         if (!self.isShown(process)) { return; }
         self.cursor_ = cursor;
         self.engine.embedder().onCursor(self.number_, cursor);
@@ -563,6 +591,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
     }
 
     pub safe modifier func stop(): void {
+        for (p in self.processes()) { p.stopLoads(self.number_); }
         if (self.guest != None) { self.dropNext(); }
         self.tell(ToPage.Stop(Stop(page = self.number_)));
         self.engine.embedder().onLoading(self.number_, false);
@@ -777,6 +806,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
     pub safe modifier func tick(now: int): int {
         self.engine.pump();
         if (self.closed) { return -1; }
+        if (self.engine.isWatched() and !self.engine.isFetching()) { return now + WATCHED_MS; }
         return now + (if (self.isLoading() or nowMs() - self.active < ACTIVE_MS) { BUSY_MS } else { IDLE_MS });
     }
     pub override func cursor(): string { return self.cursor_; }
@@ -814,6 +844,10 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
     var pumping: bool;
     var saved: int;
     var isClosing: bool;
+    var rules: HostRules;
+    var watcher: Watcher?;
+    # The watched descriptor of each process, by its serial number.
+    var watched: dict[int, int];
 
     ## `fonts`: the machine's, `HostFonts` most often. `embedder` is the one that an engine in this process would have.
     pub func constructor(system: ProcessSystem, embedder: Embedder, fonts: FontProvider, fetcher: Fetcher, settings: RemoteSettings) {
@@ -835,12 +869,60 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         self.pumping = false;
         self.saved = nowMs();
         self.isClosing = false;
+        let hosts = settings.hosts;
+        self.rules = HostRules(hosts, settings.hostHint);
+        safe { fetcher.setHosts(self.rules); }
+        self.watcher = None;
+        self.watched = {};
     }
 
     pub func embedder(): Embedder { return self.embedder_; }
+    ## Puts another list of hosts in place of the one before, for what is asked from now on and for the redirects of what is on its way.
+    pub safe modifier func setHosts(hosts: list[string], hint: string): void {
+        self.rules = HostRules(hosts, hint);
+        for (h in self.homes.values()) { h.setHosts(self.rules); }
+        self.fetcher_.setHosts(self.rules);
+    }
+    pub func hostFault(url: string): string { return self.rules.fault(url); }
     pub func fonts(): FontHome { return self.fonts_; }
     pub func memory(): MemorySource { return self.memory_; }
     pub func fetcher(): Fetcher { return self.fetcher_; }
+    ## The network processes are not watched.
+    pub func isFetching(): bool { return self.fetcher_.isBusy(); }
+
+    ## From now on the loop tells when a process has something, and pages ask for a tick only for what they need by the clock.
+    pub safe modifier func setWatcher(watcher: Watcher): void {
+        self.watcher = Some(watcher);
+        let all = self.processes;
+        for (p in all) { self.take(p); }
+    }
+    pub func isWatched(): bool { return self.watcher != None; }
+    safe modifier func take(process: SiteProcess): void {
+        let me = self;
+        let fd = process.helper.descriptor();
+        match (self.watcher) {
+            Some(w) => {
+                if (fd < 0) { return; }
+                # The number of a connection that has closed by itself can be given out again before that process is seen to have ended.
+                for (serial in self.watched.keys()) { if (self.watched[serial] == fd) { w.unwatch(fd); } }
+                if (w.watch(fd, func(): void { safe { me.pump(); } })) { self.watched[process.serial] = fd; }
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func ending(process: SiteProcess): void {
+        match (self.watched.get(process.serial)) {
+            Some(fd) => {
+                self.watched.remove(process.serial);
+                for (other in self.watched.values()) { if (other == fd) { return; } }
+                match (self.watcher) {
+                    Some(w) => { w.unwatch(fd); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
 
     # ---------------------------------------------------------------- PageEngine
 
@@ -899,6 +981,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
     ## Waits until a process has something, at most `ms`: for a program without a window.
     pub func wait(ms: int): void {
         var all: list[StartedHelper] = [];
+        for (h in self.fetcher_.helpers()) { all.push(h); }
         for (p in self.processes) { all.push(p.helper); }
         self.system.waitAny(all, ms);
     }
@@ -941,6 +1024,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
             Some(s) => {
                 s.setHome(home);
                 self.processes.push(s);
+                self.take(s);
                 return Ok(s);
             }
             None => {}
@@ -949,6 +1033,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
             Ok(s) => {
                 s.setHome(home);
                 self.processes.push(s);
+                self.take(s);
                 return Ok(s);
             }
             Err(e) => { return Err(e); }
@@ -960,7 +1045,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
             Some(h) => { return h; }
             None => {}
         }
-        let h = PartitionHome(partition, self.embedder_);
+        let h = PartitionHome(partition, self.embedder_, self.rules);
         self.homes[partition] = h;
         return h;
     }
@@ -1006,7 +1091,8 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
                 return;
             }
             FromPage.KeepDownload(q) => {
-                let data = takeShared(Some(q.data));
+                if (!process.hasBody(q.length)) { return; }
+                let data = process.takeBody();
                 var yes = false;
                 match (self.downloads.get(q.number)) {
                     Some(d) => {

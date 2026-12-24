@@ -39,9 +39,13 @@ A load waits until its answer is there; the observer sees the progress and can c
         fetch(request: Request, observer: LoadObserver): Response
         pub let cookies: CookieJar; cache: HttpCache; hsts: HstsStore
         setProxy(ProxySettings); setUserAgent(string); setLanguages(string); closeIdle()
+        setHosts(HostList)                       only these hosts from now on (`fezzik.net.hosts`); without it, all
+        offersStreams(): bool                    whether the next two work on this system: Linux and macOS, native
+        openSocket(request, protocols, key): Result[WebSocketLine, string]       `fezzik.net.socket`: send, close, poll (never waits), over
+        takeLive(): Option[LiveBody]             after a request with `inParts` and `cache` "no-store": the rest of its body, by `take()`
 
     interface Connector { func connect(host: string, port: int): Connection; }       `fezzik.net.connect`; IoError on failure
-    interface Connection { receive(): Held; send(data: bytes): void; close(): void }
+    interface Connection { receive(): Held; send(data: bytes): void; close(): void; ready(): int; descriptor(): int }
 
 `systemSession(): NetworkSession`, with the machine's sockets, clock, entropy, root certificates and proxy variables, comes from
 `fezzik.net.host_session` for interpreted programs, `fezzik.net.host_posix` for native ones on Linux and macOS, and `fezzik.net.host_windows`
@@ -58,6 +62,7 @@ differs, the rest is `fezzik.net.host_machine`.
 - `csp`: `parseCsp`, `policiesOf(headers)`, class `CspPolicy`: `allowsUrl`, `allowsInline`, `allowsEval`. The session does not ask it: the engine
   has the policies, and an interceptor sees every hop.
 - `policy`: referrers, blocked ports, mixed content, nosniff, Cross-Origin-Resource-Policy, `isForbiddenHeader` (for headers from scripts).
+- `sockets_posix`: `PosixConnector`, TCP by the system's calls. `sha1`: for WebSockets only.
 - `websocket`: `openingRequest`, `openingProblem` (its check), `writeFrame`, class `WebSocketParser`.
 - `connect`: `ProxySettings`, `openChannel` (socket, CONNECT tunnel, TLS), class `Channel`.
 - `host_sockets`: class `HostConnector`. `host_trust`: `systemTrust(): Result[TrustStore, string]`.
@@ -67,9 +72,8 @@ the authority. Certificates and host names are always checked.
 
 ## Not yet
 
-- WebSocket connections: SHA-1, which `Sec-WebSocket-Accept` needs, is not in `loup.crypto`, so `openingProblem` takes it from its caller and the
-  session opens none.
-- Several loads at once, bodies as streams, timeouts, cancelling before the first byte (the host's sockets only wait).
+- Several loads at once, cancelling before the first byte. Time limits, WebSockets and bodies in parts need `sockets_posix` (Linux, macOS): the
+  host's own sockets, which Windows and interpreted programs have, only wait. A body in parts goes over HTTP/1.1 and must not be compressed.
 - The root certificates of macOS and Windows (they need FFI), https:// and SOCKS proxies, server sent pushes, HTTP/3, DNS of its own.
 - Asking for a user name and password (401, 407): only those in the URL are sent. A public list of HSTS hosts.
 - CSP reports, `sandbox`, integrity metadata, partial content in the cache, the cache on a disk (an embedder can bring a `CacheStorage`).

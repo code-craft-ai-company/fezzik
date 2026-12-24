@@ -1,0 +1,435 @@
+@mode(host.native)
+
+# The network processes, as the browser process sees them. The jar, and the promises of https, are here; a network process gets the cookies
+# of the address that it asks, and what it says of cookies counts for that address alone.
+
+from fezzik.ipc.messages import (AllowHosts, AskHop, CancelFetch, Fetch, Fetched, FromWorker, HopVerdict, IpcCookie, ToWorker, WorkerHost, WorkerSetup);
+from fezzik.ipc.transport import (MemorySource);
+from fezzik.net.connect import (ProxySettings);
+from fezzik.net.cookies import (Cookie);
+from fezzik.net.host_machine import (HostClock);
+from fezzik.net.types import (InterceptAction, Request, Response, headerValues);
+from fezzik.sandbox.profile import (networkProfile);
+from fezzik.url.suffix import (publicSuffix);
+from fezzik.url.url import (hostOf, parseUrl);
+from system.time import (monotonicNs);
+from .allowed import (HostRules);
+from .convert import (LABEL, closeShared, cookieIn, cookieOut, cutText, headersIn, headersOut, shareOut);
+from .fetching import (Fetcher);
+from .home import (PartitionHome);
+from .site_load import (SiteLoad);
+from .system import (ProcessSystem, ROLE_NETWORK, StartedHelper);
+
+const MOST_COOKIES: int = 1000;
+const MOST_BYTES: int = 536870912;
+## After so many requests, or so long without one, a process ends and its memory with it.
+const MOST_REQUESTS: int = 200;
+const IDLE_MS: int = 60000;
+## A request that was given up has to end in this time.
+const CANCEL_MS: int = 3000;
+
+func nowMs(): int { return monotonicNs() / 1000000; }
+
+pub struct NetSettings {
+    pub let userAgent: string;
+    pub let languages: string;
+    pub let proxy: ProxySettings;
+    ## Root certificates in PEM besides those of the system.
+    pub let certificates: string = "";
+}
+
+func hostOfUrl(url: string): string {
+    return match parseUrl(url, None) {
+        Some(u) => hostOf(u),
+        None => "",
+    };
+}
+
+func belongs(host: string, domain: string): bool { return host == domain or host.endsWith("." + domain); }
+
+class NetProcess {
+    pub let serial: int;
+    pub let helper: StartedHelper;
+    pub let host: WorkerHost;
+    pub let partition: PartitionHome;
+    pub var load: SiteLoad?;
+    pub var number: int;
+    pub var requests: int;
+    pub var idleSince: int;
+    pub var lastHost: string;
+    # Where its request is now: cookies that it brings are of this host.
+    var at: string;
+    var body: list[int];
+    ## The request was given up then; -1: it was not.
+    pub var cancelled: int;
+
+    pub func constructor(serial: int, helper: StartedHelper, partition: PartitionHome) {
+        self.serial = serial;
+        self.helper = helper;
+        self.host = WorkerHost(helper.channel());
+        self.partition = partition;
+        self.load = None;
+        self.number = 0;
+        self.requests = 0;
+        self.idleSince = nowMs();
+        self.lastHost = "";
+        self.at = "";
+        self.body = [];
+        self.cancelled = -1;
+    }
+
+    func cookiesFor(r: Request): list[IpcCookie] {
+        var out: list[IpcCookie] = [];
+        if (r.credentials == "omit") { return out; }
+        let host = hostOfUrl(r.url);
+        for (c in self.partition.jar().export()) {
+            if (belongs(host, c.domain) and out.length() < MOST_COOKIES and c.name.byteLength() + c.value.byteLength() <= 8192 and c.path.byteLength() <= 8192) { out.push(cookieOut(c)); }
+        }
+        return out;
+    }
+
+    # Https for hosts that have promised it.
+    func secured(r: Request): Request {
+        if (!r.url.startsWith("http://")) { return r; }
+        match (self.partition.session) {
+            Some(s) => {
+                match (parseUrl(r.url, None)) {
+                    Some(u) => {
+                        if (!s.hsts.covers(hostOf(u), HostClock().unixMillis())) { return r; }
+                        safe {
+                            u.scheme = "https";
+                            if (u.port == 80 or u.port == 443) { u.port = -1; }
+                        }
+                        var next = r;
+                        next.url = u.href();
+                        return next;
+                    }
+                    None => { return r; }
+                }
+            }
+            None => { return r; }
+        }
+    }
+
+    pub safe modifier func send(load: SiteLoad, asked: Request, number: int, memory: MemorySource): bool {
+        let r = self.secured(asked);
+        self.load = Some(load);
+        self.number = number;
+        self.requests = self.requests + 1;
+        self.cancelled = -1;
+        self.body = [];
+        self.at = hostOfUrl(r.url);
+        self.lastHost = self.at;
+        let body = shareOut(memory, r.body);
+        let sent = self.host.tell(ToWorker.Fetch(Fetch(number = number, method = r.method, url = r.url, headers = headersOut(r.headers), body = body, mode = r.mode,
+            credentials = r.credentials, cache = r.cache, redirect = r.redirect, destination = r.destination, origin = r.origin, topLevelUrl = r.topLevelUrl, referrer = r.referrer,
+            referrerPolicy = r.referrerPolicy, topNavigation = r.topNavigation, cookies = self.cookiesFor(r)))).is_ok();
+        closeShared(body);
+        return sent;
+    }
+
+    pub safe modifier func allow(rules: HostRules): void {
+        let entries = rules.entries;
+        # One that does not get the new list must not go on with the old one.
+        if (self.host.tell(ToWorker.AllowHosts(AllowHosts(hosts = entries, hint = cutText(rules.hint, LABEL)))).is_err()) { self.host.close(); }
+    }
+
+    # What the server at `at` has set. A process that was taken over could name any domain; only that host's own count.
+    safe modifier func learn(cookies: list[IpcCookie], gone: list[IpcCookie]): void {
+        let now = HostClock().unixMillis();
+        let jar = self.partition.jar();
+        var all: list[Cookie] = [];
+        for (c in cookies) { if (self.isOwn(c)) { all.push(cookieIn(c, now)); } }
+        for (c in gone) {
+            if (self.isOwn(c)) {
+                var old = cookieIn(c, now);
+                old.persistent = true;
+                old.expires = 1;
+                all.push(old);
+            }
+        }
+        jar.restore(all, now);
+    }
+    func isOwn(c: IpcCookie): bool {
+        if (c.hostOnly) { return c.domain == self.at; }
+        return belongs(self.at, c.domain) and (c.domain == self.at or (publicSuffix(c.domain) ?? "") != c.domain);
+    }
+
+    ## The server sends the request on. The page's policy is asked first, which may take a while.
+    safe modifier func hop(id: int, m: AskHop): void {
+        self.learn(m.cookies, m.gone);
+        let me = self;
+        match (self.load) {
+            Some(l) => {
+                let given = m.headers;
+                var next = l.request;
+                next.method = m.method;
+                next.url = m.url;
+                next.headers = headersIn(given);
+                l.lookAt(next, func(what: InterceptAction): void { safe { me.verdict(id, l, what); } });
+            }
+            None => { self.refuse(id, "Stopped."); }
+        }
+    }
+    safe modifier func refuse(id: int, why: string): void {
+        self.host.answer(id, ToWorker.HopVerdict(HopVerdict(yes = false, reason = cutText(why, LABEL), credentials = "omit", method = "GET", url = "", headers = [], cookies = [])));
+    }
+    safe modifier func verdict(id: int, load: SiteLoad, what: InterceptAction): void {
+        match (what) {
+            InterceptAction.Change(asked) => {
+                let r = self.secured(asked);
+                self.at = hostOfUrl(r.url);
+                self.host.answer(id, ToWorker.HopVerdict(HopVerdict(yes = true, reason = "", credentials = r.credentials, method = r.method, url = r.url, headers = headersOut(r.headers),
+                    cookies = self.cookiesFor(r))));
+            }
+            InterceptAction.Refuse(why) => { self.refuse(id, why); }
+            InterceptAction.Answer(a) => {
+                # The embedder answers by itself: this process's part is over.
+                self.load = None;
+                self.refuse(id, "Answered.");
+                load.done(a);
+            }
+            InterceptAction.Proceed => { self.refuse(id, "Refused."); }
+        }
+    }
+
+    safe modifier func fetched(m: Fetched): void {
+        let whole = self.body;
+        self.body = [];
+        let load = self.load;
+        self.load = None;
+        self.idleSince = nowMs();
+        self.cancelled = -1;
+        if (m.length != whole.length()) {
+            self.host.close();
+            match (load) {
+                Some(l) => { l.fail("The network process failed."); }
+                None => {}
+            }
+            return;
+        }
+        self.learn(m.cookies, m.gone);
+        let given = m.headers;
+        let headers = headersIn(given);
+        if (m.url.startsWith("https:") and hostOfUrl(m.url) == self.at) {
+            match (self.partition.session) {
+                Some(s) => { for (v in headerValues(headers, "strict-transport-security")) { s.hsts.note(self.at, v, HostClock().unixMillis()); } }
+                None => {}
+            }
+        }
+        match (load) {
+            Some(l) => {
+                l.done(Response(status = m.status, statusText = m.statusText, url = m.url, headers = headers, body = bytesFromInts(whole), kind = m.kind, error = m.error,
+                    redirected = m.redirected, fromCache = m.fromCache, protocol = m.protocol));
+            }
+            None => {}
+        }
+    }
+
+    ## Handles what has come. False: the process is of no more use.
+    pub safe modifier func pump(): bool {
+        while (self.host.ended() == "") {
+            match (self.host.receive()) {
+                Some(got) => {
+                    match (got.message) {
+                        FromWorker.AnswerPart(p) => {
+                            let data = p.data;
+                            if (self.body.length() + data.len() > MOST_BYTES) {
+                                self.host.close();
+                                break;
+                            }
+                            for (b in data) { self.body.push(b as int); }
+                        }
+                        FromWorker.AskHop(m) => { self.hop(got.id, m); }
+                        FromWorker.Fetched(m) => { self.fetched(m); }
+                    }
+                }
+                None => { break; }
+            }
+        }
+        if (self.host.ended() == "") { let some = self.host.wait(0); }
+        let isLate = self.cancelled >= 0 and nowMs() - self.cancelled > CANCEL_MS;
+        return self.host.ended() == "" and self.helper.ending() == None and !isLate;
+    }
+
+    pub safe modifier func cancel(): void {
+        self.load = None;
+        self.cancelled = nowMs();
+        self.host.tell(ToWorker.CancelFetch(CancelFetch(number = self.number)));
+    }
+    pub func isBusy(): bool { return self.load != None or self.cancelled >= 0; }
+    pub func isWorn(): bool { return !self.isBusy() and (self.requests >= MOST_REQUESTS or nowMs() - self.idleSince > IDLE_MS); }
+
+    pub safe modifier func end(): void {
+        let left = self.load;
+        self.load = None;
+        self.host.close();
+        self.helper.kill();
+        match (left) {
+            Some(l) => { l.fail("The network process has ended."); }
+            None => {}
+        }
+    }
+}
+
+class Waiting {
+    pub let load: SiteLoad;
+    pub let home: PartitionHome;
+    pub let request: Request;
+    pub func constructor(load: SiteLoad, home: PartitionHome, request: Request) {
+        self.load = load;
+        self.home = home;
+        self.request = request;
+    }
+}
+
+## Requests in processes of their own, so many at once.
+pub class PoolFetcher implements Fetcher {
+    let system: ProcessSystem;
+    let settings: NetSettings;
+    let most: int;
+    var processes: list[NetProcess];
+    var queue: list[Waiting];
+    var last: int;
+    var opened: int;
+    var rules: HostRules;
+
+    pub func constructor(system: ProcessSystem, settings: NetSettings, most: int) {
+        self.system = system;
+        self.settings = settings;
+        self.most = if (most < 1) { 1 } else { most };
+        self.processes = [];
+        self.queue = [];
+        self.last = 0;
+        self.opened = 0;
+        self.rules = HostRules([], "");
+    }
+
+    pub safe modifier func start(load: SiteLoad, home: PartitionHome): void {
+        let l = load;
+        match (l.look(l.request, "")) {
+            InterceptAction.Refuse(why) => { l.fail(why); }
+            InterceptAction.Answer(a) => {
+                let answer = a;
+                if (answer.url == "") { answer.url = l.request.url; }
+                l.done(answer);
+            }
+            InterceptAction.Change(r) => {
+                self.queue.push(Waiting(l, home, r));
+                self.next();
+            }
+            InterceptAction.Proceed => {}
+        }
+    }
+
+    # Gives what waits to processes that are free: best one that has talked to the host before.
+    safe modifier func next(): void {
+        var left: list[Waiting] = [];
+        let all = self.queue;
+        self.queue = [];
+        for (w in all) { if (!self.give(w)) { left.push(w); } }
+        for (w in self.queue) { left.push(w); }
+        self.queue = left;
+    }
+
+    safe modifier func give(w: Waiting): bool {
+        let host = hostOfUrl(w.request.url);
+        var found: NetProcess? = None;
+        for (p in self.processes) {
+            if (!p.isBusy() and p.partition.name == w.home.name and (found == None or p.lastHost == host)) { found = Some(p); }
+        }
+        if (found == None) {
+            if (self.processes.length() >= self.most) {
+                # One of another partition that has nothing to do makes room.
+                for (p in self.processes) { if (!p.isBusy()) { found = Some(p); } }
+                match (found) {
+                    Some(p) => { self.drop(p); }
+                    None => { return false; }
+                }
+            }
+            match (self.open(w.home)) {
+                Ok(p) => { found = Some(p); }
+                Err(e) => {
+                    let l = w.load;
+                    l.fail(e);
+                    return true;
+                }
+            }
+        }
+        self.last = if (self.last >= 2147483647) { 1 } else { self.last + 1 };
+        let p = found!;
+        if (!p.send(w.load, w.request, self.last, self.system.memory())) {
+            self.drop(p);
+        }
+        return true;
+    }
+
+    safe modifier func open(home: PartitionHome): Result[NetProcess, string] {
+        match (self.system.start(ROLE_NETWORK, networkProfile(self.system.resolverFiles(), []))) {
+            Ok(h) => {
+                self.opened = self.opened + 1;
+                let p = NetProcess(self.opened, h, home);
+                let s = self.settings;
+                var pem: list[int] = [];
+                for (i in 0..s.certificates.byteLength()) { pem.push(s.certificates.byteAt(i)); }
+                let certificates = shareOut(self.system.memory(), bytesFromInts(pem));
+                var direct: list[string] = [];
+                for (d in s.proxy.direct) { if (direct.length() < 1000) { direct.push(d); } }
+                p.host.tell(ToWorker.WorkerSetup(WorkerSetup(userAgent = s.userAgent, languages = s.languages, certificates = certificates, httpProxy = s.proxy.http,
+                    httpsProxy = s.proxy.https, direct = direct)));
+                closeShared(certificates);
+                p.allow(self.rules);
+                self.processes.push(p);
+                return Ok(p);
+            }
+            Err(e) => { return Err("No network process could be started: " + e); }
+        }
+    }
+
+    safe modifier func drop(process: NetProcess): void {
+        var left: list[NetProcess] = [];
+        for (p in self.processes) { if (p.serial != process.serial) { left.push(p); } }
+        self.processes = left;
+        let gone = process;
+        gone.end();
+    }
+
+    pub safe modifier func setHosts(rules: HostRules): void {
+        self.rules = rules;
+        for (p in self.processes) { p.allow(rules); }
+    }
+
+    pub safe modifier func forget(load: SiteLoad): void {
+        var left: list[Waiting] = [];
+        for (w in self.queue) { if (!w.load.isSame(load)) { left.push(w); } }
+        self.queue = left;
+        for (p in self.processes) {
+            match (p.load) {
+                Some(l) => { if (l.isSame(load)) { p.cancel(); } }
+                None => {}
+            }
+        }
+    }
+
+    pub safe modifier func pump(): void {
+        let all = self.processes;
+        for (p in all) { if (!p.pump() or p.isWorn()) { self.drop(p); } }
+        if (self.queue.length() > 0) { self.next(); }
+    }
+    pub func isBusy(): bool {
+        if (self.queue.length() > 0) { return true; }
+        for (p in self.processes) { if (p.isBusy()) { return true; } }
+        return false;
+    }
+    pub func helpers(): list[StartedHelper] {
+        var out: list[StartedHelper] = [];
+        for (p in self.processes) { out.push(p.helper); }
+        return out;
+    }
+    pub safe modifier func close(): void {
+        let all = self.processes;
+        self.processes = [];
+        self.queue = [];
+        for (p in all) { p.end(); }
+    }
+}

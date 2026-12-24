@@ -1,0 +1,103 @@
+@mode(host.native)
+
+# Fezzik's processes on macOS.
+
+from fezzik.ipc.macos import (MacMemorySource, closeDescriptor, macTransport, socketPair);
+from fezzik.ipc.posix import (PosixTransport);
+from fezzik.ipc.transport import (MemorySource, Transport);
+from fezzik.sandbox.macos import (enterSandbox);
+from fezzik.sandbox.memory import (freeBlock, get64, newBlock, put16, put32);
+from fezzik.sandbox.process_macos import (CHANNEL_DESCRIPTOR, endHelper, helperEnd, startSelf);
+from fezzik.sandbox.profile import (SandboxProfile);
+from .system import (ProcessSystem, StartedHelper);
+
+@symbol("poll") extern native "c" func c_poll(fds: int, n: uint32, ms: int32): int32;
+
+@symbol("proc_pid_rusage") extern native "c" func c_proc_pid_rusage(pid: int32, flavor: int32, out: int): int32;
+
+pub class MacHelper implements StartedHelper {
+    pub let pid: int;
+    let transport: PosixTransport;
+    var ended: int?;
+
+    pub func constructor(pid: int, transport: PosixTransport) {
+        self.pid = pid;
+        self.transport = transport;
+        self.ended = None;
+    }
+
+    pub safe modifier func ending(): int? {
+        # Once told, the number may be another process's.
+        if (self.ended == None) { self.ended = helperEnd(self.pid, false); }
+        return self.ended;
+    }
+
+    pub safe modifier func kill(): void {
+        if (self.ending() != None) { return; }
+        endHelper(self.pid);
+        self.ended = helperEnd(self.pid, true);
+    }
+
+    pub safe modifier func memory(): int {
+        if (self.ending() != None) { return -1; }
+        # struct rusage_info_v0: the footprint, which Activity Monitor shows, at 72 of 96 bytes.
+        let block = newBlock(96);
+        let good = (c_proc_pid_rusage(self.pid as int32, 0 as int32, block) as int) == 0;
+        let n = if (good) { get64(block + 72) } else { -1 };
+        freeBlock(block);
+        return n;
+    }
+
+    pub func channel(): Transport { return self.transport; }
+    pub func descriptor(): int { return self.transport.descriptor(); }
+}
+
+pub class MacProcesses implements ProcessSystem {
+    let keepOutput: bool;
+
+    ## `keepOutput`: helpers write where this process does. For tests alone.
+    pub func constructor(keepOutput: bool) { self.keepOutput = keepOutput; }
+
+    pub func start(role: string, profile: SandboxProfile): Result[StartedHelper, string] {
+        match (socketPair()) {
+            Ok((mine, others)) => {
+                let started = startSelf([role], others, self.keepOutput);
+                closeDescriptor(others);
+                match (started) {
+                    Ok(pid) => { return Ok(MacHelper(pid, macTransport(mine))); }
+                    Err(e) => {
+                        closeDescriptor(mine);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => { return Err(e); }
+        }
+    }
+
+    pub func memory(): MemorySource { return MacMemorySource(); }
+    pub func enter(profile: SandboxProfile): Result[void, string] { return enterSandbox(profile); }
+    pub func parent(arguments: list[string]): Transport { return macTransport(CHANNEL_DESCRIPTOR); }
+
+    pub func waitAny(helpers: list[StartedHelper], ms: int): void {
+        let n = helpers.length();
+        let block = newBlock(8 * n + 8);
+        var k = 0;
+        for (h in helpers) {
+            match (h as? MacHelper) {
+                Some(l) => {
+                    put32(block + 8 * k, l.descriptor());
+                    put16(block + 8 * k + 4, 1);
+                    k = k + 1;
+                }
+                None => {}
+            }
+        }
+        c_poll(block, k as uint32, ms as int32);
+        freeBlock(block);
+    }
+
+    pub func resolverFiles(): list[string] {
+        return ["/etc/resolv.conf", "/etc/hosts", "/etc/services", "/private/var/run/resolv.conf"];
+    }
+}

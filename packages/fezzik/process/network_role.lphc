@@ -1,0 +1,246 @@
+@mode(host.native)
+
+# A network process: carries out one request at a time for the browser process. It has sockets and no files, and of the cookies only those that
+# the request at hand needs.
+
+from fezzik.ipc.messages import (AllowHosts, AskHop, AnswerPart, Fetch, Fetched, FromWorker, IpcCookie, ToWorker, ToWorkerArrival, WorkerGuest, WorkerSetup);
+from fezzik.net.connect import (Connector, ProxySettings);
+from fezzik.net.cookies import (Cookie, CookieJar);
+from fezzik.net.fetch import (Hooks, NetworkSession);
+from fezzik.net.host_machine import (HostClock);
+from fezzik.net.host_trust import (systemTrust);
+from fezzik.net.hosts import (HostList);
+from fezzik.net.types import (InterceptAction, LoadObserver, Request, RequestInterceptor, Response, networkError);
+from fezzik.sandbox.profile import (networkProfile);
+from fezzik.tls.certs import (TrustStore);
+from fezzik.tls.host import (Entropy);
+from .convert import (LABEL, cookieIn, cookieOut, cutText, headersIn, headersOut, takeShared);
+from .system import (ProcessSystem);
+
+const PART: int = 1048576;
+const MOST_COOKIES: int = 1000;
+
+func keyOf(c: IpcCookie): string { return c.domain + "\n" + c.path + "\n" + c.name + "\n" + c.hostOnly.to_string(); }
+
+# The jar during one request, against what the browser process knows of it.
+class LentCookies {
+    let jar: CookieJar;
+    var known: dict[string, IpcCookie];
+
+    pub func constructor(jar: CookieJar) {
+        self.jar = jar;
+        self.known = {};
+    }
+    pub safe modifier func take(cookies: list[IpcCookie], now: int): void {
+        let jar = self.jar;
+        var all: list[Cookie] = [];
+        self.known = {};
+        for (c in cookies) {
+            all.push(cookieIn(c, now));
+            self.known[keyOf(c)] = c;
+        }
+        jar.clear("");
+        jar.restore(all, now);
+    }
+    ## What is new or changed, and what is gone; after that the browser knows it.
+    pub safe modifier func news(): (list[IpcCookie], list[IpcCookie]) {
+        var changed: list[IpcCookie] = [];
+        var gone: list[IpcCookie] = [];
+        var now: dict[string, IpcCookie] = {};
+        for (c in self.jar.export()) {
+            let o = cookieOut(c);
+            let key = keyOf(o);
+            now[key] = o;
+            var isSame = false;
+            match (self.known.get(key)) {
+                Some(k) => {
+                    isSame = k.value == o.value and k.secure == o.secure and k.httpOnly == o.httpOnly and k.sameSite == o.sameSite and k.persistent == o.persistent
+                        and k.expires == o.expires;
+                }
+                None => {}
+            }
+            if (!isSame and changed.length() < MOST_COOKIES) { changed.push(o); }
+        }
+        for (key in self.known.keys()) { if (!now.containsKey(key) and gone.length() < MOST_COOKIES) { gone.push(self.known[key]); } }
+        self.known = now;
+        return (changed, gone);
+    }
+}
+
+# Asks the browser process about every hop but the first, and hears when it wants no more.
+class WorkerLoad implements RequestInterceptor, LoadObserver {
+    let guest: WorkerGuest;
+    let number: int;
+    let cookies: LentCookies;
+    let session: NetworkSession;
+    var isOver: bool;
+
+    pub func constructor(guest: WorkerGuest, number: int, cookies: LentCookies, session: NetworkSession) {
+        self.guest = guest;
+        self.number = number;
+        self.cookies = cookies;
+        self.session = session;
+        self.isOver = false;
+    }
+
+    pub safe modifier func intercept(asked: Request): InterceptAction {
+        let c = self.cookies;
+        let (changed, gone) = c.news();
+        match (self.guest.askNow(FromWorker.AskHop(AskHop(number = self.number, method = asked.method, url = asked.url, headers = headersOut(asked.headers), cookies = changed,
+                gone = gone)), -1)) {
+            Ok(m) => {
+                match (m) {
+                    ToWorker.HopVerdict(v) => {
+                        if (!v.yes) { return InterceptAction.Refuse(reason = v.reason); }
+                        let given = v.cookies;
+                        let headers = v.headers;
+                        c.take(given, HostClock().unixMillis());
+                        var next = asked;
+                        next.method = v.method;
+                        next.url = v.url;
+                        next.headers = headersIn(headers);
+                        next.credentials = v.credentials;
+                        return InterceptAction.Change(request = next);
+                    }
+                    _ => { return InterceptAction.Refuse(reason = "Refused."); }
+                }
+            }
+            Err(e) => {
+                exit(0);
+                return InterceptAction.Refuse(reason = e);
+            }
+        }
+    }
+    pub func received(request: Request, response: Response): Response { return response; }
+
+    # During a request the browser says only that it is over, or that the list of hosts is another.
+    pub safe modifier func progress(received: int, total: int): bool {
+        match (self.guest.receive()) {
+            Some(got) => {
+                match (got.message) {
+                    ToWorker.AllowHosts(m) => { allow(self.session, m); }
+                    _ => { self.isOver = true; }
+                }
+            }
+            None => { if (self.guest.ended() != "") { exit(0); } }
+        }
+        return !self.isOver;
+    }
+}
+
+func pieceOf(data: bytes, from_: int, to: int): bytes {
+    var out: list[int] = [];
+    for (i in from_..to) { out.push(data[i] as int); }
+    return bytesFromInts(out);
+}
+
+class NetworkRole {
+    let guest: WorkerGuest;
+    let session: NetworkSession;
+    let cookies: LentCookies;
+
+    pub func constructor(guest: WorkerGuest, session: NetworkSession) {
+        self.guest = guest;
+        self.session = session;
+        self.cookies = LentCookies(session.cookies);
+    }
+
+    pub safe modifier func fetch(f: Fetch): void {
+        let given = f.cookies;
+        let lent = self.cookies;
+        lent.take(given, HostClock().unixMillis());
+        let headers = f.headers;
+        let body = f.body;
+        let request = Request(method = f.method, url = f.url, headers = headersIn(headers), body = takeShared(body), mode = f.mode, credentials = f.credentials, cache = f.cache,
+            redirect = f.redirect, destination = f.destination, origin = f.origin, topLevelUrl = f.topLevelUrl, referrer = f.referrer, referrerPolicy = f.referrerPolicy,
+            topNavigation = f.topNavigation);
+        let load = WorkerLoad(self.guest, f.number, lent, self.session);
+        self.tell(f.number, self.answerTo(request, load));
+    }
+
+    safe modifier func answerTo(request: Request, load: WorkerLoad): Response {
+        try {
+            return self.session.fetchThrough(request, load, Hooks(Some(load)));
+        } catch (Exception as e) {
+            return networkError("The request failed: " + e.message);
+        }
+    }
+
+    safe modifier func tell(number: int, r: Response): void {
+        let n = r.body.len();
+        var at = 0;
+        while (at < n) {
+            let end_ = if (at + PART < n) { at + PART } else { n };
+            if (self.guest.tell(FromWorker.AnswerPart(AnswerPart(data = pieceOf(r.body, at, end_)))).is_err()) { exit(0); }
+            at = end_;
+        }
+        let lent = self.cookies;
+        let (changed, gone) = lent.news();
+        let m = Fetched(number = number, status = r.status, statusText = cutText(r.statusText, LABEL), url = r.url, headers = headersOut(r.headers), kind = r.kind,
+            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, length = n, cookies = changed, gone = gone);
+        # An answer that cannot be sent as it is would leave the browser waiting; without this process it goes on.
+        if (self.guest.tell(FromWorker.Fetched(m)).is_err()) { exit(4); }
+    }
+}
+
+safe func allow(session: NetworkSession, m: AllowHosts): void {
+    let s = session;
+    let list_ = HostList(m.hint);
+    let hosts = m.hosts;
+    for (h in hosts) { let good = list_.add(h); }
+    s.setHosts(list_);
+}
+
+safe func setUp(session: NetworkSession, trust: TrustStore, m: WorkerSetup): void {
+    let s = session;
+    let t = trust;
+    s.setUserAgent(m.userAgent);
+    s.setLanguages(m.languages);
+    let direct = m.direct;
+    s.setProxy(ProxySettings(http = m.httpProxy, https = m.httpsProxy, direct = direct));
+    match (m.certificates) {
+        Some(c) => {
+            let text = c.all().decode();
+            c.close();
+            let n = t.addPem(text);
+        }
+        None => {}
+    }
+}
+
+## The whole life of a network process; it ends with the browser's connection. Answers the exit code.
+pub safe func runNetworkProcess(system: ProcessSystem, connector: Connector, entropy: Entropy, arguments: list[string]): int {
+    # The system's certificates are read before the files are gone; nothing from outside has reached this process yet.
+    let trust = match systemTrust() {
+        Ok(t) => t,
+        Err(e) => TrustStore(),
+    };
+    match (system.enter(networkProfile(system.resolverFiles(), []))) {
+        Ok(v) => {}
+        Err(e) => {
+            println(e);
+            return 3;
+        }
+    }
+    let guest = WorkerGuest(system.parent(arguments));
+    let session = NetworkSession(connector, trust, HostClock(), entropy);
+    session.setHosts(HostList(""));
+    let role = NetworkRole(guest, session);
+    while (true) {
+        match (guest.receive()) {
+            Some(got) => {
+                match (got.message) {
+                    ToWorker.WorkerSetup(m) => { setUp(session, trust, m); }
+                    ToWorker.AllowHosts(m) => { allow(session, m); }
+                    ToWorker.Fetch(m) => { role.fetch(m); }
+                    _ => {}
+                }
+            }
+            None => {
+                if (guest.ended() != "") { return 0; }
+                let some = guest.wait(-1);
+            }
+        }
+    }
+    return 0;
+}

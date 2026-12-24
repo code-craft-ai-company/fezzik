@@ -1,0 +1,403 @@
+@mode(host.native)
+
+# WebSocket and EventSource, for a document whose host offers them. Where it does not, the page does not see the classes.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.dom.syntax import (asciiLower);
+from fezzik.encoding.decode import (decodeText, decodeWithoutBom);
+from fezzik.engine.js_crypto import (JsCrypto);
+from fezzik.engine.js_data import (utf8);
+from fezzik.engine.js_data_types import (BlobData);
+from fezzik.engine.js_events import (HostCallback);
+from fezzik.engine.js_net import (PartCalls, joinedHeader);
+from fezzik.engine.js_tables import (IF_Blob, IF_CloseEvent, IF_Event, IF_EventSource, IF_MessageEvent, IF_WebSocket, SLOT_CloseEvent_code,
+    SLOT_CloseEvent_reason, SLOT_CloseEvent_wasClean, SLOT_MessageEvent_data, SLOT_MessageEvent_lastEventId, SLOT_MessageEvent_origin,
+    SLOT_MessageEvent_ports);
+from fezzik.engine.scripting import (ScriptHost, ScriptRequest, ScriptResponse, ScriptSocket, SocketListener);
+from fezzik.js.engine import (JsLimits);
+from fezzik.js.objects import (D1);
+from fezzik.js.value import (UNDEF, isObj, ofBool, ofInt);
+from fezzik.net.types import (isToken, trimHttp);
+from fezzik.url.url import (parseUrl);
+
+const RECONNECT_MS: float = 3000.0;
+
+class SocketState {
+    pub let url: string;
+    pub var line: ScriptSocket? = None;
+    pub var state: int = 0;
+    pub var protocol: string = "";
+    pub var blobs: bool = true;
+    ## Bytes that `send` was given after the socket began to close, which never leave.
+    pub var lost: int = 0;
+    pub func constructor(url: string) { self.url = url; }
+}
+
+class SocketCalls implements SocketListener {
+    let onOpened: fn(string): void;
+    let onMessage: fn(bytes, bool): void;
+    let onClosed: fn(int, string, bool): void;
+    pub func constructor(onOpened: fn(string): void, onMessage: fn(bytes, bool): void, onClosed: fn(int, string, bool): void) {
+        self.onOpened = onOpened;
+        self.onMessage = onMessage;
+        self.onClosed = onClosed;
+    }
+    pub func opened(protocol: string): void {
+        let f = self.onOpened;
+        f(protocol);
+    }
+    pub func message(data: bytes, isText: bool): void {
+        let f = self.onMessage;
+        f(data, isText);
+    }
+    pub func closed(code: int, reason: string, clean: bool): void {
+        let f = self.onClosed;
+        f(code, reason, clean);
+    }
+}
+
+class SourceState {
+    pub let url: string;
+    pub let withCredentials: bool;
+    pub var state: int = 0;
+    ## Of `fetchParts`.
+    pub var request: int = -1;
+    pub var timer: int = 0;
+    pub var wait: float = RECONNECT_MS;
+    pub var lastId: string = "";
+    ## Where the answer came from, after redirects.
+    pub var origin: string = "";
+    pub var reader: EventLines = EventLines();
+    pub func constructor(url: string, withCredentials: bool) {
+        self.url = url;
+        self.withCredentials = withCredentials;
+    }
+}
+
+pub struct StreamEvent {
+    pub let kind: string;
+    pub let data: string;
+    pub let id: string;
+}
+
+## The events in a text/event-stream, which comes in parts.
+pub class EventLines {
+    var rest: list[int] = [];
+    var first: bool = true;
+    # The last part ended with CR, so that LF at the start of the next one belongs to it.
+    var afterReturn: bool = false;
+    var kind: string = "";
+    var data: list[string] = [];
+    pub var id: string = "";
+    ## What the stream asks for between two connections, -1 for nothing.
+    pub var retry: int = -1;
+    pub func constructor() {}
+
+    pub modifier func add(part: bytes): list[StreamEvent] {
+        var out: list[StreamEvent] = [];
+        for (b in part) {
+            let c = b as int;
+            if (self.afterReturn) {
+                self.afterReturn = false;
+                if (c == 10) { continue; }
+            }
+            if (c != 10 and c != 13) {
+                self.rest.push(c);
+                continue;
+            }
+            self.afterReturn = c == 13;
+            let raw = copiedBytes(self.rest);
+            self.rest = [];
+            var line = decodeText(raw, "utf-8");
+            if (self.first and line.startsWith("\u{FEFF}")) { line = line.substring(3, line.byteLength()); }
+            self.first = false;
+            if (line == "") {
+                if (self.data.length() > 0) { out.push(StreamEvent(kind = if (self.kind == "") { "message" } else { self.kind }, data = self.data.join("\n"), id = self.id)); }
+                self.kind = "";
+                self.data = [];
+            } else { self.field(line); }
+        }
+        return out;
+    }
+    modifier func field(line: string): void {
+        let colon = line.indexOf(":");
+        if (colon == 0) { return; }
+        let name = if (colon < 0) { line } else { line.substring(0, colon) };
+        var value = if (colon < 0) { "" } else { line.substring(colon + 1, line.byteLength()) };
+        if (value.startsWith(" ")) { value = value.substring(1, value.byteLength()); }
+        match (name) {
+            "event" => { self.kind = value; }
+            "data" => { self.data.push(value); }
+            "id" => { if (!value.contains("\0")) { self.id = value; } }
+            "retry" => {
+                if (value == "" or value.byteLength() > 12) { return; }
+                var n = 0;
+                for (c in utf8(value)) {
+                    let d = (c as int) - 48;
+                    if (d < 0 or d > 9) { return; }
+                    n = n * 10 + d;
+                }
+                self.retry = n;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub abstract class JsSockets : JsCrypto {
+    var socketStates: dict[int, SocketState] = {};
+    var sourceStates: dict[int, SourceState] = {};
+
+    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }
+
+    ## Takes away the classes that this host does not offer.
+    pub safe func hideSockets(): void {
+        let vm = self.vm;
+        var gone = false;
+        if (!self.host.offersSockets()) { gone = vm.deleteOwn(self.window, vm.key("WebSocket")); }
+        if (!self.host.offersParts()) { gone = vm.deleteOwn(self.window, vm.key("EventSource")); }
+    }
+
+    # Sends an event without data to an object.
+    safe func tellPlain(o: int, kind: string): void { self.dispatchObject(self.vm.word(o, D1), self.newEvent(IF_Event, kind, false, false)); }
+
+    # ---------------------------------------------------------------- WebSocket
+
+    safe func socket(o: int): SocketState { return self.socketStates[self.vm.word(o, D1)]; }
+
+    pub override safe func WebSocket_new(url: string, protocols: int): int {
+        let vm = self.vm;
+        var address = "";
+        match (self.urlFrom(url)) {
+            Some(u) => {
+                let href = u.href();
+                address = if (u.scheme == "http") { "ws" + href.slice(4) } else if (u.scheme == "https") { "wss" + href.slice(5) } else { href };
+                if (!address.startsWith("ws:") and !address.startsWith("wss:")) { self.fail("SyntaxError", "The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '" + u.scheme + "' is not allowed."); }
+                if (href.contains("#")) { self.fail("SyntaxError", "The URL contains a fragment identifier. Fragment identifiers are not allowed in WebSocket URLs."); }
+            }
+            None => { self.fail("SyntaxError", "The URL '" + url + "' is invalid."); }
+        }
+        var names: list[string] = [];
+        if (isObj(protocols)) {
+            let items = vm.listOf(protocols);
+            for (x in items) { names.push(vm.toText(x)); }
+        } else if (protocols != UNDEF) { names.push(vm.toText(protocols)); }
+        for ((i, n) in names.enumerate()) {
+            if (!isToken(n)) { self.fail("SyntaxError", "The subprotocol '" + n + "' is invalid."); }
+            if (names.indexOf(n) != i) { self.fail("SyntaxError", "The subprotocol '" + n + "' is duplicated."); }
+        }
+        let o = self.newTargetObject(IF_WebSocket);
+        let s = SocketState(address);
+        let m = self;
+        safe { m.socketStates[vm.word(o, D1)] = s; }
+        self.hold(o);
+        let line = self.host.openSocket(address, names, SocketCalls(func(protocol: string): void {
+            m.enter(func(): int {
+                if (s.state == 0) {
+                    s.state = 1;
+                    s.protocol = protocol;
+                    m.tellPlain(o, "open");
+                }
+                return UNDEF;
+            });
+        }, func(data: bytes, isText: bool): void {
+            m.enter(func(): int {
+                if (s.state == 1) { m.socketMessage(o, s, data, isText); }
+                return UNDEF;
+            });
+        }, func(code: int, reason: string, clean: bool): void {
+            m.enter(func(): int {
+                m.letGo(o);
+                if (s.state == 3) { return UNDEF; }
+                s.state = 3;
+                if (!clean) { m.tellPlain(o, "error"); }
+                let e = m.newEvent(IF_CloseEvent, "close", false, false);
+                m.setSlot(e, SLOT_CloseEvent_wasClean, ofBool(clean));
+                m.setSlot(e, SLOT_CloseEvent_code, ofInt(code));
+                m.setSlotText(e, SLOT_CloseEvent_reason, reason);
+                m.dispatchObject(m.vm.word(o, D1), e);
+                return UNDEF;
+            });
+        }));
+        if (line.is_none()) {
+            self.letGo(o);
+            self.fail("NotSupportedError", "Web sockets are not there.");
+        }
+        s.line = line;
+        return o;
+    }
+    safe func socketMessage(o: int, s: SocketState, data: bytes, isText: bool): void {
+        let vm = self.vm;
+        let e = self.newEvent(IF_MessageEvent, "message", false, false);
+        self.setSlot(e, SLOT_MessageEvent_data, if (isText) { vm.str(decodeWithoutBom(data, "utf-8")) } else if (s.blobs) { self.blobObject(IF_Blob, BlobData(data, "", "", 0.0)) } else { self.bufferOf(data) });
+        self.setSlotText(e, SLOT_MessageEvent_origin, originOfAddress(s.url));
+        self.setSlot(e, SLOT_MessageEvent_ports, vm.newArray(0));
+        self.dispatchObject(vm.word(o, D1), e);
+    }
+
+    pub override safe func WebSocket_url(t: int, o: int): string { return self.socket(o).url; }
+    pub override safe func WebSocket_readyState(t: int, o: int): int { return self.socket(o).state; }
+    pub override safe func WebSocket_protocol(t: int, o: int): string { return self.socket(o).protocol; }
+    pub override safe func WebSocket_bufferedAmount(t: int, o: int): int {
+        let s = self.socket(o);
+        let waiting = match (s.line) {
+            Some(l) => l.buffered(),
+            None => 0
+        };
+        return waiting + s.lost;
+    }
+    pub override safe func WebSocket_binaryType(t: int, o: int): string { return if (self.socket(o).blobs) { "blob" } else { "arraybuffer" }; }
+    pub override safe func WebSocket_set_binaryType(t: int, o: int, v: string): void {
+        let s = self.socket(o);
+        if (v == "blob") { s.blobs = true; } else if (v == "arraybuffer") { s.blobs = false; }
+    }
+    pub override safe func WebSocket_send(t: int, o: int, data: int): void {
+        let s = self.socket(o);
+        if (s.state == 0) { self.fail("InvalidStateError", "Still in CONNECTING state."); }
+        var isText = false;
+        var out = b"";
+        if (self.isA(data, IF_Blob)) { out = self.blobBytes(data); } else {
+            match (self.bytesIn(data)) {
+                Some(b) => { out = b; }
+                None => {
+                    isText = true;
+                    out = utf8(self.vm.toText(data));
+                }
+            }
+        }
+        if (s.state != 1) {
+            s.lost = s.lost + out.length();
+            return;
+        }
+        match (s.line) {
+            Some(l) => { l.send(out, isText); }
+            None => {}
+        }
+    }
+    pub override safe func WebSocket_close(t: int, o: int, code: int, reason: int): void {
+        let s = self.socket(o);
+        var number = 1005;
+        if (code != UNDEF) {
+            let asked = self.vm.toFloat(code);
+            number = if (asked >= 0.0 and asked <= 65535.0) { asked as int } else { 0 };
+            if (number != 1000 and (number < 3000 or number > 4999)) {
+                self.fail("InvalidAccessError", "The close code must be either 1000, or between 3000 and 4999. " + self.vm.toText(code) + " is neither.");
+            }
+        }
+        let words = if (reason == UNDEF) { "" } else { self.vm.toText(reason) };
+        if (words.byteLength() > 123) { self.fail("SyntaxError", "The close reason must not be greater than 123 UTF-8 bytes."); }
+        if (s.state >= 2) { return; }
+        s.state = 2;
+        match (s.line) {
+            Some(l) => { l.close(if (number == 1005 and words != "") { 1000 } else { number }, words); }
+            None => {}
+        }
+    }
+
+    # ---------------------------------------------------------------- EventSource
+
+    safe func source(o: int): SourceState { return self.sourceStates[self.vm.word(o, D1)]; }
+
+    pub override safe func EventSource_new(url: string, init: int): int {
+        var address = "";
+        match (self.urlFrom(url)) {
+            Some(u) => { address = u.href(); }
+            None => { self.fail("SyntaxError", "Cannot open an EventSource to '" + url + "'. The URL is invalid."); }
+        }
+        let o = self.newTargetObject(IF_EventSource);
+        let s = SourceState(address, self.optionBool(init, "withCredentials"));
+        let m = self;
+        safe { m.sourceStates[self.vm.word(o, D1)] = s; }
+        self.hold(o);
+        self.connectSource(o);
+        return o;
+    }
+    safe func connectSource(o: int): void {
+        let w = self;
+        let s = self.source(o);
+        var headers = [("accept", "text/event-stream")];
+        if (s.lastId != "") { headers.push(("last-event-id", s.lastId)); }
+        s.reader = EventLines();
+        s.reader.id = s.lastId;
+        s.request = self.host.fetchParts(ScriptRequest(url = s.url, headers = headers, credentials = if (s.withCredentials) { "include" } else { "same-origin" }, cache = "no-store"),
+            PartCalls(func(r: ScriptResponse): void {
+                w.enter(func(): int {
+                    if (s.state == 2) { return UNDEF; }
+                    let type_ = asciiLower(joinedHeader(r.headers, "content-type") ?? "").split(";")[0];
+                    if (r.kind == "error" or r.status != 200 or trimHttp(type_) != "text/event-stream") {
+                        w.host.cancelFetch(s.request);
+                        w.endSource(o);
+                        w.tellPlain(o, "error");
+                        return UNDEF;
+                    }
+                    s.state = 1;
+                    s.origin = originOfAddress(r.url);
+                    w.tellPlain(o, "open");
+                    return UNDEF;
+                });
+            }, func(part: bytes): void {
+                w.enter(func(): int {
+                    if (s.state != 1) { return UNDEF; }
+                    let all = s.reader.add(part);
+                    if (s.reader.retry >= 0) { s.wait = s.reader.retry as float; }
+                    for (x in all) {
+                        s.lastId = x.id;
+                        if (s.state == 2) { return UNDEF; }
+                        let e = w.newEvent(IF_MessageEvent, x.kind, false, false);
+                        w.setSlotText(e, SLOT_MessageEvent_data, x.data);
+                        w.setSlotText(e, SLOT_MessageEvent_origin, s.origin);
+                        w.setSlotText(e, SLOT_MessageEvent_lastEventId, x.id);
+                        w.setSlot(e, SLOT_MessageEvent_ports, w.vm.newArray(0));
+                        w.dispatchObject(w.vm.word(o, D1), e);
+                    }
+                    s.lastId = s.reader.id;
+                    return UNDEF;
+                });
+            }, func(error: string): void {
+                w.enter(func(): int {
+                    if (s.state == 2) { return UNDEF; }
+                    s.state = 0;
+                    s.request = -1;
+                    s.timer = w.host.setTimer(s.wait, false, HostCallback(func(time: float): void {
+                        w.enter(func(): int {
+                            s.timer = 0;
+                            if (s.state == 0) { w.connectSource(o); }
+                            return UNDEF;
+                        });
+                    }));
+                    w.tellPlain(o, "error");
+                    return UNDEF;
+                });
+            }));
+    }
+    safe func endSource(o: int): void {
+        let s = self.source(o);
+        if (s.state == 2) { return; }
+        s.state = 2;
+        self.letGo(o);
+    }
+    pub override safe func EventSource_url(t: int, o: int): string { return self.source(o).url; }
+    pub override safe func EventSource_withCredentials(t: int, o: int): bool { return self.source(o).withCredentials; }
+    pub override safe func EventSource_readyState(t: int, o: int): int { return self.source(o).state; }
+    pub override safe func EventSource_close(t: int, o: int): void {
+        let s = self.source(o);
+        if (s.request >= 0) { self.host.cancelFetch(s.request); }
+        if (s.timer != 0) { self.host.clearTimer(s.timer); }
+        self.endSource(o);
+    }
+
+    pub override safe func releaseData(i: int, t: int): void {
+        let m = self;
+        safe {
+            if (i == IF_WebSocket) { m.socketStates.remove(t); } else if (i == IF_EventSource) { m.sourceStates.remove(t); }
+        }
+        super.releaseData(i, t);
+    }
+}
+
+func originOfAddress(url: string): string {
+    return match (parseUrl(url, None)) {
+        Some(u) => u.origin(),
+        None => ""
+    };
+}
