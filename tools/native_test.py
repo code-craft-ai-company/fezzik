@@ -6,7 +6,8 @@ program whose main calls every test_* function (those whose name holds the name 
 1: a test failed; 2: the program did not build, or it died.
 
 The compiler is $LOUP, else the bootstrap compiler. With --own it is Loup's own `loup` ($LOUP_OWN, else ../loup-toolchain/bin/loup),
-the one that Fezzik ships with: it alone lowers sockets. A package must pass with both.
+the one that Fezzik ships with: it alone lowers sockets. A package must pass with both. --libos is --own on Loup's own system layer
+(Linux), which alone lowers runtime.entropy() and io.fs handles: engine and app need it.
 """
 import os
 import pathlib
@@ -19,16 +20,18 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def main():
-    words = [a for a in sys.argv[1:] if a != "--own"]
+    words = [a for a in sys.argv[1:] if not a.startswith("--")]
+    libos = "--libos" in sys.argv
+    own = libos or "--own" in sys.argv
     pkg = words[0]
     part = words[1] if len(words) > 1 else ""
     loup = pathlib.Path(os.environ.get("LOUP_DIR", ROOT.parent / "loup"))
     compiler = os.environ.get("LOUP", str(loup / "target/release/loup-bootstrap"))
-    if "--own" in sys.argv:
+    if own:
         compiler = os.environ.get("LOUP_OWN", str(ROOT.parent / "loup-toolchain/bin/loup"))
     bootstrap = pathlib.Path(compiler).name.startswith("loup-bootstrap")
     tests = ROOT / "packages/fezzik" / pkg / "tests"
-    work = ROOT / "build" / ("own" if "--own" in sys.argv else "native") / pkg
+    work = ROOT / "build" / ("libos" if libos else "own" if own else "native") / pkg
     src = work / "src"
     shutil.rmtree(src, ignore_errors=True)
     src.mkdir(parents=True)
@@ -67,7 +70,7 @@ def main():
     if bootstrap:
         command = [compiler, "build", "--target", "native", "--backend", "llvm", "-o", str(exe)]
     else:
-        command = [compiler, "build", ".", "-o", str(exe)]
+        command = [compiler, "build", ".", "-o", str(exe)] + (["--runtime", "libos"] if libos else [])
         env["PATH"] = str(pathlib.Path(compiler).parent) + os.pathsep + env["PATH"]
     built = subprocess.run(command, cwd=work, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")

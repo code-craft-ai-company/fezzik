@@ -83,6 +83,7 @@ What ships is compiled, so compile where possible (maintainer, 2026-12-24): a pa
 
     tools/native_test.py <package> [name part]    # the check that counts: the tests as one native program
     tools/native_test.py --own <package>          # the same with Loup's own compiler, which Fezzik ships with
+    tools/native_test.py --libos <package>        # the same on Loup's own system layer; engine and app need it (Linux)
     tools/t <package>                             # the interpreter: for a quick look, and to tell whose fault a failure is
 
 Native traps that valgrind alone shows are at the end of `docs/loup-findings.md`: read them.
