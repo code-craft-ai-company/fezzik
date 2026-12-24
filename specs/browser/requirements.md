@@ -1,4 +1,4 @@
-# Requirements Document: Fezzik (`loup.browser`)
+# Requirements Document: Fezzik
 
 **Status:** Draft 1, 2026-12-24. Specified / unimplemented. **Product name:** Fezzik (decision BR-3); "the browser" below.
 
@@ -28,7 +28,7 @@ differ, the standard decides, and the difference is written in the subsystem's `
 |---|---|---|
 | BR-1 | The browser's dependencies are ported too, not linked | maintainer, 2026-12-24 |
 | BR-2 | The platforms are Linux, macOS and Windows | maintainer, 2026-12-24 |
-| BR-3 | The product is named **Fezzik** and its command is `fezzik`; packages keep the descriptive name `loup.browser`. Trademarks, domains and package names are not checked yet (br.6) | name: maintainer, 2026-12-24; the rest proposed |
+| BR-3 | The product is named **Fezzik** and its command is `fezzik`. Trademarks, domains and package names are not checked yet (br.6) | name: maintainer, 2026-12-24; the rest proposed |
 | BR-4 | Ladybird is the port reference, at a pinned commit | proposed |
 | BR-5 | "Everything" stops at the operating system: its libraries and GPU drivers are called, not ported | proposed |
 | BR-6 | JavaScript and DOM objects live in a traced heap of the engine's own (design §5) | proposed, after the prototype |
@@ -37,6 +37,10 @@ differ, the standard decides, and the difference is written in the subsystem's `
 | BR-9 | TLS 1.3 only, as the engine of `loup:specs/loup-crypto-packages-v0_1.md` §16 is; sites that offer only TLS 1.2 do not load | proposed; may need revisiting for real sites |
 | BR-10 | Fezzik has its own repository, `code-craft-ai-company/fezzik` | maintainer, 2026-12-24 |
 | BR-11 | What lives in which repository: design §2.1 | proposed |
+| BR-12 | The engine is also the base of a later application platform like Electron (Requirement 10) | maintainer, 2026-12-24 |
+| BR-15 | Loup is a page language beside JavaScript, run natively by the engine (Requirement 11); the later application platform has it too | maintainer, 2026-12-24 |
+| BR-13 | Packages here are named `fezzik.*`: Loup reserves `loup.*` for its own (`E_PACKAGE_RESERVED_NAME`) | 2026-12-24 |
+| BR-14 | Testing stays light until the port is far along; Requirement 9's suites come after | maintainer, 2026-12-24 |
 
 ## Glossary
 
@@ -156,6 +160,38 @@ toolchain cover the whole stack.
 3. Every parser and decoder of outside input SHALL have a fuzz target with a checked-in corpus.
 4. Performance budgets SHALL be set from the first measurement of each phase, and not before. After that a regression
    past the budget SHALL fail the gate.
+
+### Requirement 10 — A base for desktop applications
+
+**User Story:** As the maker of a later platform like Electron, I want to embed the engine, so that desktop applications can be made of
+web pages.
+
+#### Acceptance Criteria
+1. The engine SHALL be a library, `fezzik.engine`, AND the browser SHALL use nothing of the engine that the library does not offer.
+2. The engine SHALL hold no global state: several engines and many pages SHALL work side by side in one process.
+3. The engine SHALL reach files, network, clock, randomness and windows only through interfaces that the embedder gives it.
+4. The embedder SHALL be able to serve URL schemes of its own, and to see, change, answer or refuse every request.
+5. The embedder SHALL be able to run a script before a page's scripts, in a world of its own that the page cannot reach into, and to
+   offer chosen objects from it to the page.
+6. Messages SHALL go both ways between the embedder and a page as structured clones, AND SHALL say which page and origin sent them.
+7. Permission questions, dialogs, new windows, navigation and downloads SHALL be asked of the embedder, AND SHALL be refused when
+   it does not answer.
+8. A page SHALL have no host access unless its embedder gave it, page by page.
+
+### Requirement 11 — Loup in the page
+
+**User Story:** As a Loup programmer, I want to write a page's code in Loup, so that I need no JavaScript and no Wasm runtime to load.
+
+#### Acceptance Criteria
+1. WHEN a page holds `<script type="text/loup">`, inline or with `src`, THEN the engine SHALL run it itself, as `@mode(web.scripted)`, in
+   document order with the other scripts.
+2. The modules `web.dom`, `web.storage`, `web.js`, `web.components` and `ui.web` SHALL work as they do on Loup's browser runtime
+   (`loup:source/testsites/`), so that a page written for that runtime runs unchanged.
+3. JavaScript and Loup SHALL see one DOM: a change or an event of one is seen by the other, AND a node is the same node to both.
+4. Loup code in a page SHALL have the page's rights and no more: no `runtime` file system, network, process or environment.
+5. The embedder of Requirement 10 SHALL be able to grant such rights to its own pages, by the names of Loup's permissions, page by page.
+6. WHEN a Loup script does not parse, does not check or throws THEN the error SHALL go to the page's console with file, line and column,
+   AND the page SHALL go on.
 
 ## Not included in the first version
 

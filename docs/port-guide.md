@@ -1,0 +1,83 @@
+# Port guide
+
+For everyone, person or agent, who writes code here. The plan is `specs/browser/`. Loup's rules are in the Loup checkout:
+`skills/loup-programmer/SKILL.md` and its `references/` (read sections 3 and 6 before the first line of code), and
+`source/packages/loup/html/` is a model of the style.
+
+## What we build, and for whom
+
+Two things stand on this code: the browser **Fezzik**, and later **a platform for desktop applications made of web pages, like
+Electron**. So the engine is a library that other programs embed, and the browser is its first user. That gives rules:
+
+1. **No state of its own.** No module-level `var`. What lasts lives in an object that the caller holds. Two engines, with
+   different settings, work in one process.
+2. **No host access by itself.** A package never opens a file, a socket or a window, reads a clock or draws a random number.
+   It takes an interface (`FontSource`, a `Loader`, a `Clock`) from its caller. Only `fezzik.net`'s and `fezzik.font`'s
+   modules named `host_*` and the application touch `runtime`.
+3. **An embedder can step in** where Electron lets it: custom URL schemes, looking at and changing requests, scripts that run
+   before the page's, objects handed from the host to the page, messages both ways, permission questions, dialogs, new windows,
+   downloads. Leave a seam there; never decide it deep inside.
+4. **No language is special.** Pages run JavaScript and, natively, Loup (`<script type="text/loup">`). So `dom` knows no script language: it
+   works on node numbers and plain values, and calls listeners through an interface. `fezzik.js` knows nothing of the DOM. The bindings of each
+   language stand in `engine`, on top of both.
+5. **Untrusted input.** Pages are hostile. No input may crash, hang or exhaust memory: bound every loop, depth and allocation, and
+   answer an error or the standard's recovery.
+
+## Layout of the repository
+
+`packages/fezzik/<name>/` is the package `fezzik.<name>`. (Names under `loup.` are reserved for Loup's own packages.) Imports use the full
+name: `from fezzik.base.units import (LU);`. The roots are `packages/` here and `source/packages/` of Loup, by `LOUPPATH`.
+`app/` is the browser.
+
+| Package | Contents |
+|---|---|
+| `base` | the shared types: layout units, colours, paths, bitmaps, glyph runs, the display list, `ComputedStyle` |
+| `encoding`, `url` | the Encoding and URL standards |
+| `compress`, `codec` | inflate, Brotli, Zstandard; images |
+| `css` | tokens, parsing, selectors, media queries, style sheets |
+| `style` | properties, values, the cascade, the browser's own style sheet; makes `ComputedStyle` |
+| `font` | font files, matching, shaping, web fonts |
+| `layout` | boxes, lines, flex, grid, tables; makes the display list |
+| `paint` | the rasteriser; turns a display list into pixels |
+| `js` | JavaScript |
+| `tls`, `net` | TLS 1.3 client; HTTP, cookies, cache |
+| `dom` | mutation, events, ranges, forms, observers; no script language in it |
+| `engine` | the embedder's interface (engine, page, loader, bridge), the JavaScript bindings and the Loup bindings |
+
+`base` is shared by all. Only the lead changes it; ask for a change in your report, or work around it.
+
+## The document
+
+The DOM tree is `loup.html.tree`'s `HtmlTree`: nodes are numbers and their fields stand in parallel lists. Packages take `(tree, node)`.
+Other data about nodes stands in lists or dicts of your own, by node number.
+
+## Code
+
+- `@mode(host.dual)` first in every module, so that it runs on the interpreter and builds natively. Loup source only: no C, no FFI.
+- Layout lengths are whole numbers, 64 to the px (`fezzik.base.units`). No result may depend on the platform.
+- Speed matters: prefer parallel `list[int]`, `bytes` and integer constants to many small objects; collect parts in a list and join
+  them; no quadratic loops over input. A list, dict or struct is a VALUE: assigning it or passing it on may copy. Keep big ones in a class
+  and mutate them in place through `modifier` methods.
+- One statement per line. A comment says what the code cannot; no change history.
+- No stubs that pretend: what is missing is left out, answers an error, or is ignored as the standard says for unknown input, and
+  is listed under "Not yet" in the package's `README.md`.
+
+## Porting
+
+The reference is Ladybird at `be551dafe5b107d170a363701b37449495578306`, checked out at `/home/user/ladybirdbrowser/ladybird` in the
+build container. Port from its Rust where there is Rust. Port the algorithm, not the text: leave out its FFI, its GC plumbing, its reference counting and its
+IPC. The standards decide where it differs. A file that follows a file of the reference starts, after `@mode`, with
+
+    # Ported from Ladybird (Libraries/LibURL/Rust/src/parser.rs), Copyright (c) 2018-present, the Ladybird developers.
+    # BSD-2-Clause; see LICENSES/ladybird.txt.
+
+Never copy from GPL or LGPL code. Name any other source, with its licence, in the package's `README.md`.
+
+## Tests
+
+Few, for now: one `tests/<name>_test.lpscr` per package with the cases that show that the main path works. What must hold always is that
+the code type-checks. The large suites (WPT, test262) come when the parts stand together.
+
+## Each package's README.md
+
+What it does, its public functions with one line each, "Not yet", and the sources. Under a page.

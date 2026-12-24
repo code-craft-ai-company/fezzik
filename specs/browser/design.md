@@ -1,4 +1,4 @@
-# Design Document: Fezzik (`loup.browser`)
+# Design Document: Fezzik
 
 ## 1. What was checked, and what was not
 
@@ -19,18 +19,17 @@ A package may import from its own layer and those below it, never from above.
 
 | Layer | Contents | Packages |
 |---|---|---|
-| 8 Application | windows, tabs, address bar, history, bookmarks, downloads, settings, developer tools | `loup.browser.app` |
-| 7 Processes | launch, messages, shared memory, sandbox, permission broker | `loup.ipc`, `loup.sandbox`, `loup.browser.process` |
-| 6 Web engine | DOM, events, style, layout, painting, forms, fetch, storage, workers, canvas, bindings | `loup.css`, `loup.browser.engine` |
-| 5 Script | traced heap, JavaScript, regular expressions, WebAssembly | `loup.gcheap`, `loup.js`, `loup.wasm` |
-| 4 Graphics and text | paths, gradients, filters, compositing, shaping, font matching | `loup.gfx`, `loup.ui.paint`, `loup.ui.text`, `loup.shaping` |
-| 3 Media | images, audio, video, containers | `loup.codec.<format>` |
-| 2 Network and data | TLS, HTTP, DNS, cookies, cache, compression, database | `loup.crypto`, `net.http`, `loup.net.client`, `loup.compress`, loup-sqlite |
-| 1 Foundation | Unicode and locale data, encodings, URLs, numbers, event loop, threads, SIMD | stdlib, `loup.unicode`, `loup.encoding`, `loup.url` |
+| 8 Application | windows, tabs, address bar, history, bookmarks, downloads, settings, developer tools | `fezzik.app` |
+| 7 Processes | launch, messages, shared memory, sandbox, permission broker | `fezzik.ipc`, `fezzik.sandbox`, `fezzik.process` |
+| 6 Web engine | DOM, events, style, layout, painting, forms, fetch, storage, workers, canvas, bindings | `fezzik.css`, `fezzik.engine` |
+| 5 Script | traced heap, JavaScript, regular expressions, WebAssembly | `fezzik.js`, `fezzik.js`, `fezzik.wasm` |
+| 4 Graphics and text | paths, gradients, filters, compositing, shaping, font matching | `loup.gfx`, `loup.ui.paint`, `loup.ui.text`, `fezzik.font` |
+| 3 Media | images, audio, video, containers | `fezzik.codec.<format>` |
+| 2 Network and data | TLS, HTTP, DNS, cookies, cache, compression, database | `loup.crypto`, `net.http`, `fezzik.net`, `fezzik.compress`, loup-sqlite |
+| 1 Foundation | Unicode and locale data, encodings, URLs, numbers, event loop, threads, SIMD | stdlib, `fezzik.unicode`, `fezzik.encoding`, `fezzik.url` |
 | 0 Operating system | not ported (BR-5) | |
 
-New package names are proposals. The general ones sit outside `loup.browser` because other programs will want them.
-Engine modules are `@mode(host.dual)`, so that `loup test` runs them on the interpreter. Modules that need `native.simd`
+`docs/port-guide.md` has the packages as they are and the rules of the code. Engine modules are `@mode(host.dual)`, so that `loup test` runs them on the interpreter. Modules that need `native.simd`
 or raw memory are `host.native`, each beside a plain version that is its oracle.
 
 ### 2.1 Which repository
@@ -54,22 +53,22 @@ standard. **Generate** = tables from published data. **OS** = call the operating
 
 | Reference | Plan | Into |
 |---|---|---|
-| LibWeb, LibWebCommon | Port, except its HTML parser | `loup.browser.engine`, `loup.css` |
+| LibWeb, LibWebCommon | Port, except its HTML parser | `fezzik.engine`, `fezzik.css` |
 | LibWeb's HTML parser | Extend | `loup.html` (html.5 encoding, html.6 selectors, incremental input, scripting) |
 | LibXML | Extend | `loup.xml` |
-| LibJS, LibRegex | Port, without the JIT | `loup.js` |
-| LibGC, LibAllocator | Write, after the prototype (§5) | `loup.gcheap` |
-| LibWasm | Extend or port: compare first with `loup:source/packages/wasm` (it has a decoder and an interpreter) | `loup.wasm` |
+| LibJS, LibRegex | Port, without the JIT | `fezzik.js` |
+| LibGC, LibAllocator | Write, after the prototype (§5) | `fezzik.js` |
+| LibWasm | Extend or port: compare first with `loup:source/packages/wasm` (it has a decoder and an interpreter) | `fezzik.wasm` |
 | LibGfx, LibCompositing | Extend | `loup.gfx`, `loup.ui.paint` |
-| LibImageDecoders | Port | `loup.codec.*` |
-| LibMedia, LibMediaCodecs, LibAudio | Port containers and playback; output through the UI's audio hosts | `loup.codec.*`, `loup.browser.engine` |
-| LibTextCodec, LibURL, LibUnicode | Port | `loup.encoding`, `loup.url`, `loup.unicode` |
+| LibImageDecoders | Port | `fezzik.codec.*` |
+| LibMedia, LibMediaCodecs, LibAudio | Port containers and playback; output through the UI's audio hosts | `fezzik.codec.*`, `fezzik.engine` |
+| LibTextCodec, LibURL, LibUnicode | Port | `fezzik.encoding`, `fezzik.url`, `fezzik.unicode` |
 | LibCrypto | Extend | `loup.crypto` |
-| LibHTTP, LibRequests, LibFetch, LibWebSocket, LibDNS | Port cache and fetch logic; protocols per §3.3 | `loup.net.client` |
-| LibCompress | Port or write | `loup.compress` |
-| LibDatabase | Port, over loup-sqlite | `loup.browser.process` |
-| LibIPC, LibSandbox | Write; the reference's policies are the guide | `loup.ipc`, `loup.sandbox` |
-| LibWebView, LibDevTools, LibSyntax, LibDiff | Port | `loup.browser.app` |
+| LibHTTP, LibRequests, LibFetch, LibWebSocket, LibDNS | Port cache and fetch logic; protocols per §3.3 | `fezzik.net` |
+| LibCompress | Port or write | `fezzik.compress` |
+| LibDatabase | Port, over loup-sqlite | `fezzik.process` |
+| LibIPC, LibSandbox | Write; the reference's policies are the guide | `fezzik.ipc`, `fezzik.sandbox` |
+| LibWebView, LibDevTools, LibSyntax, LibDiff | Port | `fezzik.app` |
 | LibCore, LibThreading, LibFileSystem, LibMain, AK | Drop: the stdlib | |
 | LibCamera, LibScreenCapture, LibWebRTC, LibGamepad, LibWakeLock | Not in the first version | |
 
@@ -85,7 +84,7 @@ standard. **Generate** = tables from published data. **OS** = call the operating
 | openssl | Extend `loup.crypto` | §3.3 |
 | curl, nghttp2 | Write | §3.3 |
 | HTTP/3 (through curl) | Write QUIC and HTTP/3 | Phase 6. Datagram sockets exist in the runtime (loup#3132) |
-| brotli, zlib, zstd | Port decoders | An inflate exists in `loup.ui.paint`; move it to `loup.compress` |
+| brotli, zlib, zstd | Port decoders | An inflate exists in `loup.ui.paint`; move it to `fezzik.compress` |
 | libpsl | Generate | The public suffix list |
 | libjpeg-turbo, libwebp, libpng, wuffs | Port decoders | PNG exists in `loup.ui.paint` |
 | libavif, dav1d, libyuv | Port | The AV1 decoder is the largest single codec |
@@ -158,7 +157,7 @@ do not go in the traced heap.
 | Font discovery | configuration files | CoreText | DirectWrite | no |
 | Root certificates | the distribution's bundle | Keychain | certificate store | not checked |
 | Socket readiness | epoll | kqueue | IOCP | async TCP exists; per-platform state not checked |
-| Message transport | Unix sockets | Unix sockets | named pipes | no `loup.ipc` |
+| Message transport | Unix sockets | Unix sockets | named pipes | no `fezzik.ipc` |
 | Shared memory across processes | memfd | POSIX shared memory | sections | not checked |
 | Sandbox | namespaces, seccomp, Landlock | Seatbelt | restricted tokens, job objects, AppContainer | no |
 | Video decoding | VA-API | VideoToolbox | Media Foundation | no; optional |
@@ -185,6 +184,18 @@ do not go in the traced heap.
 This is the reference's shape with fewer kinds of process. Until phase 5 the same modules run in one process
 over an in-memory transport, so message handling is tested from the start. Messages are declared once, and their encoders and
 validators are generated. Large data (pixels, bodies) goes through shared memory that the receiver copies or maps read-only.
+
+## 7a. Two page languages
+
+Loup's self-hosted interpreter (`loup:source/runtime/compiler/interp`) has a host layer for the web, `host_web.loup`, behind the modules
+`web.dom`, `web.storage`, `web.js`, `web.components` and `ui.web`. The engine embeds that interpreter as a library and gives it a host over
+`fezzik.dom`, where the Wasm runtime has one over the browser's JavaScript.
+
+What has to be true in Loup for that, each to be checked and then asked for as an issue there: the interpreter can be imported as a
+package, several of them can live in one process, the host layer can be given instead of built in, and a run can be stopped at a limit
+of time or memory.
+
+JavaScript and Loup meet at `fezzik.dom`, which works on node numbers and knows neither. Values cross between them as `web.js` defines.
 
 ## 8. Testing
 

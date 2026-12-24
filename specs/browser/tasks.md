@@ -24,11 +24,11 @@ Each phase ends with something that runs. A phase's rows become a feature folder
 
 Can start before br.1 is settled: nothing here uses the traced heap.
 
-- [ ] br.10 `loup.encoding` and `loup.url`. Gate: WPT `encoding`, `url` data.
+- [ ] br.10 `fezzik.encoding` and `fezzik.url`. Gate: WPT `encoding`, `url` data.
 - [ ] br.11 `loup.html`: encoding sniffing (html.5) and selectors (html.6).
-- [ ] br.12 `loup.css`: tokenizer, parser, values, selectors, cascade. Gate: WPT `css/css-syntax`, `css/selectors`,
+- [ ] br.12 `fezzik.css`: tokenizer, parser, values, selectors, cascade. Gate: WPT `css/css-syntax`, `css/selectors`,
   `css/css-cascade`.
-- [ ] br.13 `loup.shaping` and the font formats (CFF, WOFF2, variable, colour). Gate: HarfBuzz's own shaping tests.
+- [ ] br.13 `fezzik.font` and the font formats (CFF, WOFF2, variable, colour). Gate: HarfBuzz's own shaping tests.
 - [ ] br.14 Font discovery and fallback on all three.
 - [ ] br.15 Layout: block and inline, then float and positioned, then flex, grid and table. Gate: the matching WPT areas.
 - [ ] br.16 Painting: borders, backgrounds, gradients, clips, opacity, transforms, stacking.
@@ -52,11 +52,11 @@ Waits on the web server program's TLS, HTTP/2, gzip and DNS rows (design §3.3).
 
 ## Phase 3 — JavaScript (Requirement 5.1, 5.3, 5.4)
 
-- [ ] br.30 `loup.gcheap` from br.1's result.
+- [ ] br.30 `fezzik.js`'s heap from br.1's result.
 - [ ] br.31 Parser and bytecode compiler. Gate: test262 syntax cases.
 - [ ] br.32 Interpreter and core built-ins. Gate: test262 pass list.
 - [ ] br.33 Regular expressions, Promises, generators, modules, typed arrays, Proxy.
-- [ ] br.34 `Intl` and `Temporal`, on `loup.unicode`.
+- [ ] br.34 `Intl` and `Temporal`, on Unicode tables.
 - [ ] br.35 Time and memory limits; a debugger interface.
 
 ## Phase 4 — Interactive pages (Requirement 5.2, 7.3)
@@ -72,9 +72,9 @@ Waits on the web server program's TLS, HTTP/2, gzip and DNS rows (design §3.3).
 
 ## Phase 5 — Safe to use (Requirement 6, 7)
 
-- [ ] br.50 `loup.ipc`: declared messages, generated validators, shared memory. Gate: a fuzz target for every message.
+- [ ] br.50 `fezzik.ipc`: declared messages, generated validators, shared memory. Gate: a fuzz target for every message.
 - [ ] br.51 The process split of design §7.
-- [ ] br.52 `loup.sandbox` on all three. Gate: a hostile renderer program that tries files, sockets, processes and devices,
+- [ ] br.52 `fezzik.sandbox` on all three. Gate: a hostile renderer program that tries files, sockets, processes and devices,
   and fails at each.
 - [ ] br.53 The application: tabs, address bar, history, bookmarks, downloads, permissions, settings.
 - [ ] br.54 The accessibility tree on all three.
