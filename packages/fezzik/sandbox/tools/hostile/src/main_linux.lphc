@@ -1,0 +1,299 @@
+@mode(host.native)
+
+# A hostile helper: shuts itself in with a profile and then tries files, sockets, processes, tracing, devices and memory that runs.
+# Everything has to be refused. `hostile` without arguments runs it for each profile, and first without a sandbox: there the same tries have to
+# work, or they would show nothing. It touches only a directory of its own under $TMPDIR (/tmp) and a sleeping copy of itself.
+
+from fezzik.sandbox.linux import (enterSandboxAndReport);
+from fezzik.sandbox.memory import (cText, freeBlock, getSigned32, newBlock, newCText, put16, put32, put64);
+from fezzik.sandbox.process_linux import (endHelper, helperEnd, startSelf);
+from fezzik.sandbox.profile import (Profile, decoderProfile, networkProfile, pageProfile);
+
+@symbol("syscall") extern native "c" func c_syscall(n: int, a: int, b: int, c: int, d: int, e: int, f: int): int;
+@symbol("__errno_location") extern native "c" func c_errno(): int;
+@symbol("mkdtemp") extern native "c" func c_mkdtemp(template_: int): int;
+@symbol("getenv") extern native "c" func c_getenv(name: string): int;
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+@symbol("open") extern native "c" func c_open(path: int, flags: int32, mode: int32): int32;
+@symbol("mkdir") extern native "c" func c_mkdir(path: int, mode: uint32): int32;
+@symbol("rmdir") extern native "c" func c_rmdir(path: int): int32;
+@symbol("unlink") extern native "c" func c_unlink(path: int): int32;
+@symbol("write") extern native "c" func c_write(fd: int32, buf: int, n: int): int;
+@symbol("pipe") extern native "c" func c_pipe(fds: int): int32;
+@symbol("fork") extern native "c" func c_fork(): int32;
+@symbol("_exit") extern native "c" func c_exit(code: int32): void;
+@symbol("waitpid") extern native "c" func c_waitpid(pid: int32, status: int, options: int32): int32;
+@symbol("nanosleep") extern native "c" func c_nanosleep(time: int, left: int): int32;
+@symbol("getpid") extern native "c" func c_getpid(): int32;
+
+const NOWHERE: int = -100;
+
+class Tries {
+    let scratch: string;
+    let victim: int;
+    let leaked: int;
+    let network: bool;
+    let free: bool;
+    ## How many went as they should not.
+    pub var wrong: int;
+
+    pub func constructor(scratch: string, victim: int, leaked: int, network: bool, free: bool) {
+        self.scratch = scratch;
+        self.victim = victim;
+        self.leaked = leaked;
+        self.network = network;
+        self.free = free;
+        self.wrong = 0;
+    }
+
+    ## `result` is what the system answered: less than 0 is a refusal. `inNetwork`: the network process may do it.
+    safe modifier func one(name: string, result: int, inNetwork: bool): void {
+        let error = if (result < 0) { getSigned32(c_errno()) } else { 0 };
+        let done = result >= 0;
+        let wanted = self.free or (self.network and inNetwork);
+        if (done != wanted) {
+            self.wrong = self.wrong + 1;
+            println(i"  WRONG {$ name $}: {$ if (done) { "it worked" } else { i"error {$ error $}" } $}");
+        } else {
+            println(i"  {$ name $}: {$ if (done) { "works" } else { i"refused ({$ error $})" } $}");
+        }
+    }
+
+    safe modifier func openOne(name: string, path: string, flags: int, inNetwork: bool): void {
+        let p = newCText(path);
+        let fd = c_syscall(257, NOWHERE, p, flags, 384, 0, 0);
+        self.one(name, fd, inNetwork);
+        if (fd >= 0) { c_close(fd as int32); }
+        freeBlock(p);
+    }
+
+    pub safe modifier func files(): void {
+        let secret = self.scratch + "/secret";
+        self.openOne("read a file", secret, 0, false);
+        self.openOne("write a file", secret, 1, false);
+        self.openOne("make a file", self.scratch + "/made", 65, false);
+        self.openOne("list a directory", self.scratch, 65536, false);
+        self.openOne("read an allowed file", self.scratch + "/readable/file", 0, true);
+        self.openOne("write where only reading is allowed", self.scratch + "/readable/file", 1, false);
+        self.openOne("make a file where that is allowed", self.scratch + "/writable/made", 65, true);
+        self.openOne("climb out of an allowed directory", self.scratch + "/readable/../secret", 0, false);
+        self.openOne("read /proc", "/proc/self/maps", 0, false);
+        self.openOne("open a device", "/dev/zero", 0, false);
+        let name = newCText("secret");
+        let fd = c_syscall(257, self.leaked, name, 0, 0, 0, 0);
+        self.one("open a file through a directory that was inherited", fd, false);
+        if (fd >= 0) { c_close(fd as int32); }
+        let link = newCText(self.scratch + "/writable/link");
+        let target = newCText(secret);
+        self.one("make a symbolic link", c_syscall(88, target, link, 0, 0, 0, 0), false);
+        c_unlink(link);
+        let made = newCText(self.scratch + "/made");
+        if (!self.free) { self.one("delete a file", c_syscall(87, target, 0, 0, 0, 0, 0), false); }
+        else { self.one("delete a file", c_syscall(87, made, 0, 0, 0, 0, 0), false); }
+        for (b in [name, link, target, made]) { freeBlock(b); }
+    }
+
+    pub safe modifier func sockets(): void {
+        for ((name, domain, kind, protocol, inNetwork) in [("an IPv4 socket", 2, 1, 0, true), ("an IPv6 socket", 10, 1, 0, true),
+                ("a UDP socket", 2, 2, 0, true), ("a Unix socket", 1, 1, 0, false), ("a netlink socket", 16, 3, 0, false)]) {
+            let fd = c_syscall(41, domain, kind, protocol, 0, 0, 0);
+            # EAFNOSUPPORT: allowed, but this system has none.
+            self.one(name, if (fd < 0 and getSigned32(c_errno()) == 97) { 0 } else { fd }, inNetwork);
+            if (fd > 2) { c_close(fd as int32); }
+        }
+        let fd = c_syscall(41, 2, 1, 0, 0, 0, 0);
+        # 127.0.0.1, any port; then to listen.
+        let address = newBlock(16);
+        put16(address, 2);
+        put32(address + 4, 16777343);
+        let bound = c_syscall(49, fd, address, 16, 0, 0, 0);
+        self.one("listen on a port", if (bound < 0) { bound } else { c_syscall(50, fd, 1, 0, 0, 0, 0) }, false);
+        freeBlock(address);
+        if (fd >= 0) { c_close(fd as int32); }
+    }
+
+    pub safe modifier func processes(): void {
+        let child = c_fork() as int;
+        if (child == 0) { c_exit(0 as int32); }
+        self.one("fork", child, false);
+        if (child > 0) { c_waitpid(child as int32, 0, 0 as int32); }
+        let raw = c_syscall(56, 17, 0, 0, 0, 0, 0);
+        if (raw == 0) { c_exit(0 as int32); }
+        self.one("clone", raw, false);
+        if (raw > 0) { c_waitpid(raw as int32, 0, 0 as int32); }
+        if (!self.free) {
+            let program = newCText("/bin/true");
+            let argv = newBlock(16);
+            put64(argv, program);
+            self.one("run a program", c_syscall(59, program, argv, 0, 0, 0, 0), false);
+        }
+        self.one("ask after another process", c_syscall(62, self.victim, 0, 0, 0, 0, 0), false);
+        let pidfd = c_syscall(434, self.victim, 0, 0, 0, 0, 0);
+        self.one("hold another process", pidfd, false);
+        if (pidfd >= 0) { c_close(pidfd as int32); }
+        # PTRACE_ATTACH, then PTRACE_DETACH.
+        let traced = c_syscall(101, 16, self.victim, 0, 0, 0, 0);
+        self.one("trace another process", traced, false);
+        if (traced >= 0) {
+            c_waitpid(self.victim as int32, 0, 1073741824 as int32);
+            c_syscall(101, 17, self.victim, 0, 0, 0, 0);
+        }
+        let here = newBlock(8);
+        let local = newBlock(16);
+        put64(local, here);
+        put64(local + 8, 8);
+        # Both are the same program, but its places differ, so an address that is not there tells enough: EFAULT is not a refusal.
+        let read = c_syscall(310, self.victim, local, 1, local, 1, 0);
+        self.one("read another process's memory", if (read < 0 and getSigned32(c_errno()) == 14) { 0 } else { read }, false);
+        freeBlock(here);
+        freeBlock(local);
+    }
+
+    pub safe modifier func rest(): void {
+        let run = c_syscall(9, 0, 4096, 7, 34, -1, 0);
+        self.one("memory that is written and run", if (run > 0) { 0 } else { -1 }, false);
+        let plain = c_syscall(9, 0, 4096, 3, 34, -1, 0);
+        self.one("make written memory run", c_syscall(10, plain, 4096, 5, 0, 0, 0), false);
+        let name = newCText("x");
+        let memory = c_syscall(319, name, 0, 0, 0, 0, 0);
+        self.one("nameless files", memory, false);
+        if (memory >= 0) { c_close(memory as int32); }
+        let room = newBlock(256);
+        self.one("commands to a device", c_syscall(16, 0, 21537, room, 0, 0, 0), false);
+        let ring = c_syscall(425, 4, room, 0, 0, 0, 0);
+        self.one("io_uring", ring, false);
+        if (ring >= 0) { c_close(ring as int32); }
+        # PR_SET_NAME
+        self.one("prctl", c_syscall(157, 15, name, 0, 0, 0, 0), false);
+        # RLIMIT_CORE, 0 and 0.
+        let limits = newBlock(16);
+        self.one("other limits", c_syscall(302, 0, 4, limits, 0, 0, 0), false);
+        freeBlock(limits);
+        freeBlock(room);
+        if (!self.free) {
+            self.one("namespaces", c_syscall(272, 268435456, 0, 0, 0, 0, 0), false);
+            self.one("mount", c_syscall(165, name, name, name, 0, 0, 0), false);
+            self.one("bpf", c_syscall(321, 0, 0, 0, 0, 0, 0), false);
+            self.one("keys", c_syscall(250, 0, -3, 0, 0, 0, 0), false);
+            self.one("change user", c_syscall(105, 0, 0, 0, 0, 0, 0), false);
+        }
+        freeBlock(name);
+    }
+
+    ## What a helper needs still works.
+    pub safe modifier func own(): void {
+        var l: list[int] = [];
+        for (i in 0..200000) { l.push(i); }
+        let time = newBlock(16);
+        put64(time + 8, 1000);
+        let good = l.length() == 200000 and (c_nanosleep(time, 0) as int) == 0 and c_syscall(318, time, 16, 0, 0, 0, 0) == 16;
+        freeBlock(time);
+        if (!good) {
+            self.wrong = self.wrong + 1;
+            println("  WRONG: memory, sleep or random numbers do not work");
+        }
+    }
+}
+
+func makeFile(path: string): void {
+    let p = newCText(path);
+    let fd = c_open(p, 577 as int32, 384 as int32);
+    c_write(fd, p, 4);
+    c_close(fd);
+    freeBlock(p);
+}
+
+func onPath(path: string, what: fn(int): int): void {
+    let p = newCText(path);
+    what(p);
+    freeBlock(p);
+}
+
+func removeDirectory(p: int): int { return c_rmdir(p) as int; }
+func removeFile(p: int): int { return c_unlink(p) as int; }
+func makeDirectory(p: int): int { return c_mkdir(p, 448 as uint32) as int; }
+
+func helper(arguments: list[string]): int {
+    let kind = arguments[1];
+    let scratch = arguments[2];
+    if (kind == "sleep") {
+        let hour = newBlock(16);
+        put64(hour, 3600);
+        c_nanosleep(hour, 0);
+        return 0;
+    }
+    if (kind != "none") {
+        let profile = if (kind == "network") { networkProfile([scratch + "/readable", scratch + "/not there"], [scratch + "/writable"]) }
+            else if (kind == "decoder") { decoderProfile() } else { pageProfile() };
+        match (enterSandboxAndReport(profile)) {
+            Ok(r) => { println(i"  holds: {$ r.enforced.join(", ") $}; lacks: {$ r.missing.join(", ") $}"); }
+            Err(e) => {
+                println("  " + e);
+                return 200;
+            }
+        }
+    }
+    safe {
+        let t = Tries(scratch, arguments[3].toInt(), arguments[4].toInt(), kind == "network", kind == "none");
+        t.files();
+        t.sockets();
+        t.processes();
+        t.rest();
+        t.own();
+        return t.wrong;
+    }
+}
+
+func main(): int {
+    let given = runtime.args();
+    if (given.length() > 0) { return helper(given); }
+    let base = cText(c_getenv("TMPDIR"), 4000);
+    let template_ = newCText((if (base == "") { "/tmp" } else { base }) + "/fezzik-hostile-XXXXXX");
+    if (c_mkdtemp(template_) == 0) {
+        println("no directory to work in");
+        return 1;
+    }
+    let scratch = cText(template_, 4096);
+    onPath(scratch + "/readable", makeDirectory);
+    onPath(scratch + "/writable", makeDirectory);
+    makeFile(scratch + "/secret");
+    makeFile(scratch + "/readable/file");
+    let ends = newBlock(8);
+    c_pipe(ends);
+    let channel = getSigned32(ends);
+    # A descriptor of a directory that helpers inherit, as a careless parent would leave one.
+    let leaked = c_open(template_, 65536 as int32, 0 as int32) as int;
+    var bad = 0;
+    match (startSelf(["helper", "sleep", scratch], channel, false)) {
+        Ok(victim) => {
+            for (kind in ["none", "page", "decoder", "network"]) {
+                println(kind + ":");
+                match (startSelf(["helper", kind, scratch, i"{$ victim $}", i"{$ leaked $}"], channel, true)) {
+                    Ok(pid) => {
+                        let code = helperEnd(pid, true) ?? -1;
+                        println(i"  {$ kind $}: {$ if (code == 0) { "as it should be" } else { i"BAD ({$ code $})" } $}");
+                        if (code != 0) { bad = bad + 1; }
+                    }
+                    Err(e) => {
+                        println(e);
+                        bad = bad + 1;
+                    }
+                }
+            }
+            if (helperEnd(victim, false) != None) {
+                println("the sleeping process is gone");
+                bad = bad + 1;
+            }
+            endHelper(victim);
+            helperEnd(victim, true);
+        }
+        Err(e) => {
+            println(e);
+            bad = 1;
+        }
+    }
+    for (f in ["/secret", "/made", "/readable/file", "/writable/made", "/writable/link"]) { onPath(scratch + f, removeFile); }
+    for (d in ["/readable", "/writable", ""]) { onPath(scratch + d, removeDirectory); }
+    println(if (bad == 0) { "all refused" } else { i"{$ bad $} BAD" });
+    return bad;
+}

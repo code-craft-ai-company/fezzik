@@ -1,0 +1,172 @@
+@mode(host.native)
+
+# A browser and a page process in a sandbox, with the real messages: the page asks for a permission, paints into a shared picture, and answers a
+# question of the browser's. Then a page process that lies: its connection ends, and the browser goes on. Ends with 0 when all went as it should.
+
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.ipc.linux import (LinuxMemorySource, linuxTransport, closeDescriptor, socketPair);
+from fezzik.ipc.messages import (AskPermission, Canvas, Close, Create, Decision, Evaluate, Evaluated, FontData, FromPage, Navigate, Options, PERMISSION_CAMERA, PageGuest,
+    PageHost, Paint, PaintReady, Rect, SCRIPT_LOUP, Title, ToPage, encodeFromPage);
+from fezzik.ipc.shared import (SharedPicture, newPicture, shareBytes);
+from fezzik.ipc.transport import (Packet);
+from fezzik.sandbox.linux import (enterSandboxAndReport);
+from fezzik.sandbox.process_linux import (CHANNEL_DESCRIPTOR, endHelper, helperEnd, startSelf);
+from fezzik.sandbox.profile import (pageProfile);
+from system.time import (monotonicNs);
+
+const WIDTH: int = 1280;
+const HEIGHT: int = 720;
+
+func pixelAt(x: int, y: int): int { return 4278190080 + (x * 255 // WIDTH) * 65536 + (y * 255 // HEIGHT) * 256 + 128; }
+
+func blank(): Bitmap {
+    var pixels: list[uint32] = [];
+    for (i in 0..WIDTH * HEIGHT) { pixels.push(0 as uint32); }
+    return Bitmap(WIDTH, HEIGHT, true, pixels);
+}
+
+## The page process.
+safe func page(): int {
+    match (enterSandboxAndReport(pageProfile())) {
+        Ok(r) => { println(i"page: in its sandbox: {$ r.enforced.join(", ") $}; lacking: {$ r.missing.join(", ") $}"); }
+        Err(e) => {
+            println("page: " + e);
+            return 2;
+        }
+    }
+    let browser = PageGuest(linuxTransport(CHANNEL_DESCRIPTOR));
+    let own = blank();
+    for (y in 0..HEIGHT) { for (x in 0..WIDTH) { own.pixels[y * WIDTH + x] = pixelAt(x, y) as uint32; } }
+    var canvas: SharedPicture? = None;
+    while (browser.wait(-1)) {
+        match (browser.receive()) {
+            Some(got) => {
+                match (got.message) {
+                    ToPage.Navigate(m) => {
+                        browser.tell(FromPage.Title(Title(page = m.page, title = "Title of " + m.url))).unwrap();
+                        match (browser.askNow(FromPage.AskPermission(AskPermission(page = m.page, origin = "https://a.example", permission = PERMISSION_CAMERA)), -1)) {
+                            Ok(answer) => { println("page: the browser has answered"); }
+                            Err(e) => { return 3; }
+                        }
+                    }
+                    ToPage.Canvas(m) => { canvas = Some(m.picture); }
+                    ToPage.Paint(m) => {
+                        match (canvas) {
+                            Some(c) => {
+                                c.put(own, 0, 0, WIDTH, HEIGHT);
+                                browser.answer(got.id, FromPage.PaintReady(PaintReady(changed = [Rect(x = 0, y = 0, w = WIDTH, h = HEIGHT)]))).unwrap();
+                            }
+                            None => { return 4; }
+                        }
+                    }
+                    ToPage.Evaluate(m) => { browser.answer(got.id, FromPage.Evaluated(Evaluated(ok = true, value = m.text + " = 2"))).unwrap(); }
+                    ToPage.Close(m) => { return 0; }
+                    _ => {}
+                }
+            }
+            None => { if (browser.ended() != "") { return 5; } }
+        }
+    }
+    return 6;
+}
+
+## A page process that a hostile page has taken over.
+safe func liar(): int {
+    match (enterSandboxAndReport(pageProfile())) {
+        Ok(r) => {}
+        Err(e) => { return 2; }
+    }
+    let t = linuxTransport(CHANNEL_DESCRIPTOR);
+    let right = encodeFromPage(FromPage.Title(Title(page = 1, title = "x"))).unwrap();
+    t.send(right).unwrap();
+    # A text that is longer than its message.
+    t.send(Packet(right.kind, 0, false, b"\x00\x00\x00\x00\xff\x00\x00\x00x", [])).unwrap();
+    while (t.wait(-1)) { match (t.receive()) { Ok(p) => {} Err(e) => { return 0; } } }
+    return 0;
+}
+
+safe func start(kind: string): Result[(PageHost, int), string] {
+    let (mine, others) = socketPair()?;
+    let pid = startSelf([kind], others, true)?;
+    closeDescriptor(others);
+    return Ok((PageHost(linuxTransport(mine)), pid));
+}
+
+safe func browser(): Result[string, string] {
+    let source = LinuxMemorySource();
+    let (page, pid) = start("page")?;
+    let picture = newPicture(source, WIDTH, HEIGHT)?;
+    page.tell(ToPage.Navigate(Navigate(page = 1, url = "https://a.example/")))?;
+    page.tell(ToPage.Canvas(Canvas(page = 1, picture = picture)))?;
+    let begun = monotonicNs();
+    var frames = 0;
+    page.ask(ToPage.Paint(Paint(page = 1, dirty = [])))?;
+    let seen = blank();
+    var steps: list[string] = [];
+    while (page.ended() == "" and steps.length() < 4) {
+        if (!page.wait(10000)) { return Err("the page process says nothing"); }
+        match (page.receive()) {
+            Some(got) => {
+                match (got.message) {
+                    FromPage.Title(m) => { steps.push(m.title); }
+                    FromPage.AskPermission(m) => {
+                        steps.push("asked");
+                        page.answer(got.id, ToPage.Decision(Decision(yes = false)))?;
+                    }
+                    FromPage.PaintReady(m) => {
+                        for (r in m.changed) { if (!picture.take(edits: seen, r.x, r.y, r.w, r.h)) { return Err("a rectangle outside the picture"); } }
+                        frames = frames + 1;
+                        if (frames < 20) {
+                            page.ask(ToPage.Paint(Paint(page = 1, dirty = [])))?;
+                        } else {
+                            println(i"browser: {$ frames $} pictures of {$ WIDTH $} x {$ HEIGHT $} in {$ (monotonicNs() - begun) // 1000000 $} ms");
+                            for (y in 0..HEIGHT) { for (x in 0..WIDTH) { if ((seen.pixels[y * WIDTH + x] as int) != pixelAt(x, y)) { return Err(i"pixel {$ x $}, {$ y $} is wrong"); } } }
+                            steps.push("painted");
+                            page.ask(ToPage.Evaluate(Evaluate(page = 1, language = SCRIPT_LOUP, text = "1 + 1")))?;
+                        }
+                    }
+                    FromPage.Evaluated(m) => { steps.push(m.value); }
+                    _ => { return Err("another message"); }
+                }
+            }
+            None => {}
+        }
+    }
+    println("browser: " + steps.join("; "));
+    if (steps != ["Title of https://a.example/", "asked", "painted", "1 + 1 = 2"]) { return Err("the page process ended: " + page.ended()); }
+    # Memory that may still be written is not sent as bytes to read, and what is frozen is.
+    let font = shareBytes(source, b"a font")?;
+    if (page.answer(99, ToPage.FontData(FontData(file = Some(font)))).is_ok()) { return Err("an answer to nothing was sent"); }
+    page.tell(ToPage.Close(Close(page = 1)))?;
+    let code = helperEnd(pid, true) ?? -1;
+    if (code != 0) { return Err(i"the page process ended with {$ code $}"); }
+
+    let (other, liar) = start("liar")?;
+    var titles = 0;
+    while (other.ended() == "") {
+        if (!other.wait(10000)) { return Err("the lying process says nothing"); }
+        if (other.receive() != None) { titles = titles + 1; }
+    }
+    println("browser: the lying process was cut off: " + other.ended());
+    endHelper(liar);
+    let end = helperEnd(liar, true);
+    if (titles != 1) { return Err("its right message did not come"); }
+    return Ok("all as it should be");
+}
+
+func main(): int {
+    let given = runtime.args();
+    safe {
+        if (given.length() > 0) { return if (given[0] == "page") { page() } else { liar() }; }
+        match (browser()) {
+            Ok(text) => {
+                println(text);
+                return 0;
+            }
+            Err(e) => {
+                println("BAD: " + e);
+                return 1;
+            }
+        }
+    }
+}

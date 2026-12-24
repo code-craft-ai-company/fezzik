@@ -1,0 +1,233 @@
+@mode(host.native)
+
+# The sandbox on Linux: a system call filter, Landlock, namespaces of its own, no capabilities. `enterSandbox` shuts the process that calls it in, for good.
+
+from fezzik.sandbox.filter_linux import (ARCH_AARCH64, ARCH_X86_64, filterFor);
+from fezzik.sandbox.memory import (cText, freeBlock, get32, getSigned32, newBlock, newCText, put16, put32, put64, put8);
+from fezzik.sandbox.profile import (PROFILE_NETWORK, Profile, SandboxReport, profileFault);
+
+# `syscall` for what the C library has no function for, or not in every version.
+@symbol("syscall") extern native "c" func c_syscall(n: int, a: int, b: int, c: int, d: int, e: int, f: int): int;
+@symbol("prctl") extern native "c" func c_prctl(what: int32, a: int, b: int, c: int, d: int): int32;
+@symbol("unshare") extern native "c" func c_unshare(flags: int32): int32;
+@symbol("uname") extern native "c" func c_uname(out: int): int32;
+@symbol("getpid") extern native "c" func c_getpid(): int32;
+@symbol("setrlimit") extern native "c" func c_setrlimit(which: int32, limits: int): int32;
+@symbol("openat") extern native "c" func c_openat(dir: int32, path: int, flags: int32): int32;
+@symbol("stat") extern native "c" func c_stat(path: int, out: int): int32;
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+@symbol("socket") extern native "c" func c_socket(domain: int32, kind: int32, protocol: int32): int32;
+@symbol("__errno_location") extern native "c" func c_errno(): int;
+
+const PR_SET_PDEATHSIG: int = 1;
+const PR_SET_DUMPABLE: int = 4;
+const PR_CAPBSET_DROP: int = 24;
+const PR_SET_NO_NEW_PRIVS: int = 38;
+const PR_GET_NO_NEW_PRIVS: int = 39;
+const PR_CAP_AMBIENT: int = 47;
+
+const CLONE_THREAD_SIGHAND_VM: int = 65536 + 2048 + 256;
+# User, mount, network, IPC, UTS and cgroup namespaces.
+const CLONE_NEW_ALL: int = 268435456 + 131072 + 1073741824 + 134217728 + 67108864 + 33554432;
+
+const SYS_CLOSE_RANGE: int = 436;
+const SYS_LANDLOCK_CREATE: int = 444;
+const SYS_LANDLOCK_ADD: int = 445;
+const SYS_LANDLOCK_RESTRICT: int = 446;
+
+const O_RDONLY_CLOEXEC: int = 524288;
+const O_PATH_CLOEXEC: int = 2097152 + 524288;
+
+# Landlock's rights over files, by the version that brought them: 13, then REFER, TRUNCATE and IOCTL_DEV.
+const FILE_ALL_V1: int = 8191;
+const FILE_READ: int = 4;
+const FILE_READ_DIR: int = 8;
+# WRITE_FILE, READ_FILE, TRUNCATE: what a rule for a file itself may hold.
+const FILE_OF_FILE: int = 2 + 4 + 16384;
+# WRITE_FILE, READ_FILE, READ_DIR, REMOVE_DIR, REMOVE_FILE, MAKE_DIR, MAKE_REG, REFER, TRUNCATE.
+const FILE_WRITE: int = 2 + 4 + 8 + 16 + 32 + 128 + 256 + 8192 + 16384;
+
+func errno(): int { return getSigned32(c_errno()); }
+
+func failed(what: string): string { return i"No sandbox: {$ what $} failed with error {$ errno() $}."; }
+
+## Shuts this process in. Err: it is not safely shut in, perhaps partly, and it has to end without having touched anything of a page's.
+##
+## To be called first thing, before the process starts a thread and before it reads what others wrote. It closes every descriptor
+## but 0 to 3: 3 is the channel to the browser. The process ends when the one that started it does.
+pub func enterSandbox(profile: Profile): Result[void, string] {
+    match (enterSandboxAndReport(profile)) {
+        Ok(r) => { return Ok(); }
+        Err(e) => { return Err(e); }
+    }
+}
+
+## The same, and tells what holds the process now.
+pub func enterSandboxAndReport(profile: Profile): Result[SandboxReport, string] {
+    let fault = profileFault(profile);
+    if (fault != "") { return Err(fault); }
+    let arch = architecture();
+    if (arch == 0) { return Err("No sandbox: Fezzik has a system call filter for x86-64 and arm64 only."); }
+    # Landlock and capabilities are each thread's own, so there must be one thread.
+    if (!isSingleThread(arch)) { return Err("No sandbox: the process has started threads already, or does not tell."); }
+    if (c_syscall(SYS_CLOSE_RANGE, 4, 4294967295, 0, 0, 0, 0) != 0) { return Err(failed("closing the inherited descriptors")); }
+    c_prctl(PR_SET_PDEATHSIG as int32, 9, 0, 0, 0);
+    # No other process of this user may look into this one, and it leaves no memory image behind.
+    if ((c_prctl(PR_SET_DUMPABLE as int32, 0, 0, 0, 0) as int) != 0) { return Err(failed("refusing to be traced")); }
+    noCoreFile();
+    if ((c_prctl(PR_SET_NO_NEW_PRIVS as int32, 1, 0, 0, 0) as int) != 0 or (c_prctl(PR_GET_NO_NEW_PRIVS as int32, 0, 0, 0, 0) as int) != 1) {
+        return Err(failed("giving up new privileges"));
+    }
+    var enforced = ["no new privileges"];
+    var missing: list[string] = [];
+    if (profile.kind != PROFILE_NETWORK) {
+        if ((c_unshare(CLONE_NEW_ALL as int32) as int) == 0) {
+            enforced.push("namespaces");
+        } else {
+            missing.push(i"namespaces (error {$ errno() $})");
+        }
+    }
+    if (!dropCapabilities(arch)) { return Err(failed("giving up capabilities")); }
+    enforced.push("no capabilities");
+    match (restrictFiles(profile)) {
+        Ok(version) => {
+            if (version > 0) {
+                enforced.push(i"Landlock {$ version $}");
+            } else if (profile.kind == PROFILE_NETWORK) {
+                # Here the filter lets files be opened, so nothing else would hold.
+                return Err("No sandbox: this system has no Landlock, which the network process needs.");
+            } else {
+                missing.push("Landlock");
+            }
+        }
+        Err(e) => { return Err(e); }
+    }
+    if (!installFilter(filterFor(profile.kind, arch, c_getpid() as int))) { return Err(failed("the system call filter")); }
+    enforced.push("system call filter");
+    let leak = tryOut();
+    if (leak != "") { return Err("No sandbox: it is in place and yet " + leak); }
+    return Ok(SandboxReport(enforced = enforced, missing = missing));
+}
+
+# Unsharing what threads share does nothing for one thread, and fails with EINVAL for several. Where a container refuses the call altogether,
+# the links of /proc/self/task tell: two, and one for each thread.
+func isSingleThread(arch: int): bool {
+    if ((c_unshare(CLONE_THREAD_SIGHAND_VM as int32) as int) == 0) { return true; }
+    if (errno() == 22) { return false; }
+    let about = newBlock(256);
+    let path = newCText("/proc/self/task");
+    let known = (c_stat(path, about) as int) == 0;
+    let links = get32(about + (if (arch == ARCH_X86_64) { 16 } else { 20 }));
+    freeBlock(path);
+    freeBlock(about);
+    return known and links == 3;
+}
+
+func architecture(): int {
+    let names = newBlock(400);
+    var machine = "";
+    if ((c_uname(names) as int) == 0) { machine = cText(names + 4 * 65, 65); }
+    freeBlock(names);
+    if (machine == "x86_64") { return ARCH_X86_64; }
+    if (machine == "aarch64") { return ARCH_AARCH64; }
+    return 0;
+}
+
+func noCoreFile(): void {
+    let limits = newBlock(16);
+    c_setrlimit(4 as int32, limits);
+    freeBlock(limits);
+}
+
+func dropCapabilities(arch: int): bool {
+    c_prctl(PR_CAP_AMBIENT as int32, 4, 0, 0, 0);
+    # Each fails when the process has no right to it, and then it has nothing to give up either.
+    for (c in 0..64) { c_prctl(PR_CAPBSET_DROP as int32, c, 0, 0, 0); }
+    let header = newBlock(8);
+    let none = newBlock(24);
+    put32(header, 537396514);
+    let ok = c_syscall(if (arch == ARCH_X86_64) { 126 } else { 91 }, header, none, 0, 0, 0, 0) == 0;
+    freeBlock(header);
+    freeBlock(none);
+    return ok;
+}
+
+## Landlock's version, 0 when the system has none.
+func restrictFiles(profile: Profile): Result[int, string] {
+    let version = c_syscall(SYS_LANDLOCK_CREATE, 0, 0, 1, 0, 0, 0);
+    if (version <= 0) { return Ok(0); }
+    var rights = FILE_ALL_V1;
+    if (version >= 2) { rights = rights + 8192; }
+    if (version >= 3) { rights = rights + 16384; }
+    if (version >= 5) { rights = rights + 32768; }
+    let attributes = newBlock(24);
+    put64(attributes, rights);
+    # TCP: to listen, and for all but the network process to connect.
+    put64(attributes + 8, if (profile.kind == PROFILE_NETWORK) { 1 } else { 3 });
+    # Abstract sockets of others, and signals to them.
+    put64(attributes + 16, 3);
+    let size = if (version < 4) { 8 } else if (version < 6) { 16 } else { 24 };
+    let rules = c_syscall(SYS_LANDLOCK_CREATE, attributes, size, 0, 0, 0, 0);
+    freeBlock(attributes);
+    if (rules < 0) { return Err(failed("Landlock")); }
+    var fault = "";
+    for (p in profile.readPaths) { if (fault == "") { fault = allowPath(rules, p, (FILE_READ + FILE_READ_DIR) & rights); } }
+    for (p in profile.writePaths) { if (fault == "") { fault = allowPath(rules, p, FILE_WRITE & rights); } }
+    if (fault == "" and c_syscall(SYS_LANDLOCK_RESTRICT, rules, 0, 0, 0, 0, 0) != 0) { fault = failed("Landlock"); }
+    c_close(rules as int32);
+    return if (fault == "") { Ok(version) } else { Err(fault) };
+}
+
+func allowPath(rules: int, path: string, rights: int): string {
+    let name = newCText(path);
+    var held = rights;
+    # O_DIRECTORY: a file takes fewer rights than a directory.
+    var fd = c_openat((-100) as int32, name, (O_PATH_CLOEXEC + directoryFlag()) as int32) as int;
+    if (fd < 0) {
+        held = rights & FILE_OF_FILE;
+        fd = c_openat((-100) as int32, name, O_PATH_CLOEXEC as int32) as int;
+    }
+    freeBlock(name);
+    # What is not there needs no rule.
+    if (fd < 0) { return ""; }
+    let rule = newBlock(16);
+    put64(rule, held);
+    put32(rule + 8, fd);
+    let done = c_syscall(SYS_LANDLOCK_ADD, rules, 1, rule, 0, 0, 0);
+    let fault = if (done == 0) { "" } else { failed("Landlock for " + path) };
+    freeBlock(rule);
+    c_close(fd as int32);
+    return fault;
+}
+
+func directoryFlag(): int { return if (architecture() == ARCH_AARCH64) { 16384 } else { 65536 }; }
+
+func installFilter(words: list[int]): bool {
+    let n = words.length() // 4;
+    let code = newBlock(n * 8);
+    for (i in 0..n) {
+        put16(code + 8 * i, words[4 * i]);
+        put8(code + 8 * i + 2, words[4 * i + 1]);
+        put8(code + 8 * i + 3, words[4 * i + 2]);
+        put32(code + 8 * i + 4, words[4 * i + 3]);
+    }
+    let program = newBlock(16);
+    put16(program, n);
+    put64(program + 8, code);
+    # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
+    let ok = (c_prctl(22 as int32, 2, program, 0, 0) as int) == 0;
+    freeBlock(program);
+    freeBlock(code);
+    return ok;
+}
+
+# Tries what no profile allows; "" when each was refused.
+func tryOut(): string {
+    let root = newCText("/");
+    let file = c_openat((-100) as int32, root, O_RDONLY_CLOEXEC as int32) as int;
+    freeBlock(root);
+    if (file >= 0) { return "a directory opens."; }
+    if ((c_socket(1 as int32, 1 as int32, 0 as int32) as int) >= 0) { return "a socket opens."; }
+    if (c_syscall(435, 0, 0, 0, 0, 0, 0) >= 0 or errno() != 38) { return "a process may be started."; }
+    return "";
+}

@@ -1,0 +1,67 @@
+# fezzik.ipc
+
+Messages between Fezzik's processes, and pictures and bytes in memory that two of them see. The same code runs with both ends in one process. Needs
+`fezzik.base` and, between processes, `fezzik.sandbox`.
+
+`messages.txt` declares every message, with the bounds of every field. `tools/gen_messages.py` makes `messages.loup` (and `tests/samples.loup`) from it;
+`--check` tells whether they are stale. To add a message: write it there, run the script.
+
+| Connection | Host | Guest | Messages |
+|---|---|---|---|
+| `Page` | the browser | the process of a site's pages | `ToPage`, `FromPage`: what `fezzik.engine.embed` and `Page` offer |
+| `Network` | the network process | a page process | `FromNetwork`, `ToNetwork`: requests, bodies in pieces, cancel, cookies |
+| `Service` | the browser | the network process | `ToService`, `FromService`: which process has which site; requests that the embedder may change |
+
+`fezzik.ipc.messages` — for each connection X the classes `XHost(transport)` and `XGuest(transport)`:
+
+- `tell(message)`, `ask(message): Result[int, string]` (the id), `answer(id, message)`. Err: this message has a value out of bounds, or the connection has ended.
+- `receive(): Arrival?` with `id` and `message`; never waits. `wait(ms): bool`. `ended(): string`, "" while it lasts. `close()`.
+- `XGuest.askNow(message, ms)` waits for the answer; what else comes lies by. The host has no such call: a hostile guest could hold it up.
+
+**A wrong message ends its connection, never the browser.** Each length, number, enum, flag, text (UTF-8), handle and the end of the message is checked; so is that
+an answer was asked for, once, by that id. Too long a message is refused at its head. The owner sees `ended()` and ends the helper.
+What a *right* message says is still a claim: that the page belongs to that process, that the origin is of its site. The browser checks that.
+
+`fezzik.ipc.shared` — `newPicture(source, width, height)`: `SharedPicture` with `put` and `take` of a rectangle of a `Bitmap`; `shareBytes(source, data)`: `SharedBytes`,
+which nobody can change any more. Whoever has one closes it. `take` copies, and makes pixels opaque, so nothing that the other side does meanwhile matters.
+
+`fezzik.ipc.transport` — the interfaces: `Transport`, `SharedMemory`, `MemorySource`, `Handle`. Their implementations:
+
+- `local`: `localPair()`, `LocalMemorySource()`. `LocalTransport.whileWaiting(pump)` names who works while this end waits.
+- `linux`: `socketPair()`, `linuxTransport(descriptor)`, `linuxPair()`, `LinuxMemorySource()`; `macos`: `socketPair()`, `macTransport`, `MacMemorySource`; over `posix`.
+  `PosixTransport.descriptor()` is for an event loop.
+- `windows`: `pipePair()`, `WindowsTransport(pipe, peer process)`, `WindowsMemorySource()`.
+
+## Checked
+
+`tests/`: each message there and back, cut at every byte, lengthened, and changed at every byte in three ways; the order of asks and answers; the stream. The same over
+real sockets and memfd in a native build on Linux, clean under valgrind. `tools/demo`: a browser, a sandboxed page process, 20 shared pictures of 1280 × 720 there
+and back in about 0.2 s without LTO; and a page process that lies and is cut off. **macOS (arm64) and Windows have never run**: they type-check.
+
+## What a native Loup program can do today
+
+`extern native "c" func` calls any C function of a linked library, on all three systems, from Loup source alone; `Volatile[uint8]` … at an address reads and writes
+the system's structures; `addressOf` gives callbacks. So all of this works without C: starting itself again with chosen descriptors (`posix_spawn`,
+`CreateProcessW`), sockets that carry descriptors, shared memory, `prctl`, seccomp, Landlock, `unshare`, `sandbox_init`, AppContainers.
+`asm` and the freestanding libOS were not needed.
+
+To ask of Loup (each has a way around here):
+
+1. **A list or bytes field is freed twice** in a native build when `f(p.field)` is the last use of a `p` that came out of a `Result` or an enum:
+   `match (make()) { Ok(p) => { let n = count(p.items); return n; } … }`. Ours: `let items = p.items; count(items)`. **It matters to users of this package**:
+   name a message's list or bytes field before passing it on.
+2. A bulk copy between an address and a `list[uint32]` or `bytes`; a loop over each pixel or byte does it now.
+3. Variadic C functions: on arm64 macOS their arguments go on the stack, so `fcntl` and `shm_open` are declared with six numbers too many.
+4. A destructor that costs nothing where there is none: descriptors and mappings are closed by hand.
+5. `extern native` asks for no permission in the manifest. Loup code of a page must never be built natively into a program; interpreted it has no such calls.
+
+## Not yet
+
+- The engine and the app do not use this yet (br.51). `fezzik.engine.embed` asks some things in calls that answer at once; `askNow` is for those.
+- A page process whose socket is full keeps up to 64 MB, then the connection ends; there is no message for "slower" but `Consumed` of the network.
+- Bridge messages and page texts are bounded to 8 MB (the bridge in the engine allows 64 MB).
+- Windows: waiting on several connections; `wait` looks every millisecond.
+
+## Sources
+
+Our own design. Ladybird's `Libraries/LibIPC` and the `.ipc` files in `Services/` (BSD-2-Clause) were read for what has to be sent; no code was taken over.

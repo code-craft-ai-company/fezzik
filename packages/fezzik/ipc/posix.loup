@@ -1,0 +1,449 @@
+@mode(host.native)
+
+# Connections and shared memory between processes by the calls that Linux and macOS share: Unix stream sockets that carry descriptors, and
+# mapped memory. Where the two differ, a `PosixSystem` knows.
+
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.sandbox.memory import (freeBlock, get32, get64, get8, getSigned32, newBlock, put16, put32, put64, put8);
+from .transport import (Handle, Packet, SharedMemory, Transport, closeAll, isInside);
+from .wire import (Framer, frame);
+
+@symbol("sendmsg") extern native "c" func c_sendmsg(fd: int32, message: int, flags: int32): int;
+@symbol("recvmsg") extern native "c" func c_recvmsg(fd: int32, message: int, flags: int32): int;
+@symbol("poll") extern native "c" func c_poll(fds: int, n: uint64, ms: int32): int32;
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+@symbol("mmap") extern native "c" func c_mmap(at: int, size: int, access: int32, flags: int32, fd: int32, from_: int): int;
+@symbol("munmap") extern native "c" func c_munmap(at: int, size: int): int32;
+@symbol("clock_gettime") extern native "c" func c_clock(which: int32, out: int): int32;
+
+const EINTR: int = 4;
+const CHUNK: int = 65536;
+# What lies here because the other end does not read: beyond it, it is taken for dead.
+const MOST_KEPT: int = 67108864;
+const MOST_LOOSE: int = 64;
+const CONTROL: int = 512;
+
+pub interface PosixSystem {
+    ## The layouts of msghdr and cmsghdr, and the numbers beside them, are macOS's.
+    func isMac(): bool;
+    func errno(): int;
+    ## A second descriptor for the same thing, that no started program inherits; -1 when there is none.
+    func copy(fd: int): int;
+    ## The size of memory that nobody can make smaller, and when `frozen` nobody can write; -1 for anything else.
+    func fixedSize(fd: int, frozen: bool): int;
+    ## Makes the memory of a descriptor such that nobody can write it; answers the descriptor to use from here on, or -1.
+    func freeze(fd: int): int;
+    ## The memory that this was made for is closed.
+    func released(): void { return; }
+}
+
+func milliseconds(room: int, mac: bool): int {
+    # CLOCK_MONOTONIC
+    c_clock((if (mac) { 6 } else { 1 }) as int32, room);
+    return get64(room) * 1000 + get64(room + 8) // 1000000;
+}
+
+func another(system: PosixSystem, fd: int): Result[Handle, string] {
+    let copy = system.copy(fd);
+    if (copy < 0) { return Err(i"a descriptor cannot be copied: error {$ system.errno() $}"); }
+    return Ok(PosixHandle(system, copy));
+}
+
+pub class PosixHandle implements Handle {
+    let system: PosixSystem;
+    var fd: int;
+    ## Owns `fd` from here on.
+    pub func constructor(system: PosixSystem, fd: int) {
+        self.system = system;
+        self.fd = fd;
+    }
+
+    safe modifier func give(): int {
+        let f = self.fd;
+        self.fd = -1;
+        return f;
+    }
+
+    pub safe modifier func memory(frozen: bool): Result[SharedMemory, string] {
+        let f = self.give();
+        if (f < 0) { return Err("a handle is used up"); }
+        # Memory that shrinks under its reader would end the process.
+        let size = self.system.fixedSize(f, frozen);
+        if (size < 1) {
+            c_close(f as int32);
+            return Err("a handle is no memory of a fixed size" + (if (frozen) { " that nobody writes" } else { "" }));
+        }
+        return mapped(self.system, f, size, frozen);
+    }
+
+    pub safe modifier func channel(): Result[Transport, string] {
+        let f = self.give();
+        if (f < 0) { return Err("a handle is used up"); }
+        return Ok(PosixTransport(self.system, f));
+    }
+
+    pub func descriptor(): int { return self.fd; }
+    pub safe modifier func close(): void {
+        let f = self.give();
+        if (f >= 0) { c_close(f as int32); }
+    }
+}
+
+## Maps memory; owns `fd` from here on.
+pub func mapped(system: PosixSystem, fd: int, size: int, frozen: bool): Result[SharedMemory, string] {
+    if (size > 0) {
+        let at = c_mmap(0, size, (if (frozen) { 1 } else { 3 }) as int32, 1 as int32, fd as int32, 0);
+        if (at > 0) { return Ok(PosixMemory(system, fd, at, size, frozen)); }
+    }
+    let e = system.errno();
+    c_close(fd as int32);
+    return Err(i"shared memory cannot be mapped: error {$ e $}");
+}
+
+class PosixMemory implements SharedMemory {
+    let system: PosixSystem;
+    var fd: int;
+    var base: int;
+    let bytes_: int;
+    var frozen: bool;
+
+    pub func constructor(system: PosixSystem, fd: int, base: int, size: int, frozen: bool) {
+        self.system = system;
+        self.fd = fd;
+        self.base = base;
+        self.bytes_ = size;
+        self.frozen = frozen;
+    }
+
+    pub func size(): int { return self.bytes_; }
+
+    pub func store(at: int, data: bytes): bool {
+        let n = data.len();
+        if (self.base == 0 or self.frozen or at < 0 or n > self.bytes_ - at) { return false; }
+        let to = self.base + at;
+        var i = 0;
+        while (i < n) {
+            put8(to + i, data[i] as int);
+            i = i + 1;
+        }
+        return true;
+    }
+
+    pub func load(at: int, count: int): bytes {
+        if (self.base == 0 or at < 0 or count < 0 or count > self.bytes_ - at) { return b""; }
+        let from_ = self.base + at;
+        var out: list[int] = [];
+        var i = 0;
+        while (i < count) {
+            out.push(get8(from_ + i));
+            i = i + 1;
+        }
+        let b = bytesFromInts(out);
+        return b;
+    }
+
+    func holds(b: Bitmap, x: int, y: int, w: int, h: int): bool {
+        return self.base != 0 and isInside(b.width, b.height, x, y, w, h) and b.width * b.height * 4 <= self.bytes_;
+    }
+
+    pub func putRect(from_: Bitmap, x: int, y: int, w: int, h: int): bool {
+        if (self.frozen or !self.holds(from_, x, y, w, h)) { return false; }
+        for (row in y..y + h) {
+            var i = row * from_.width + x;
+            let end = i + w;
+            while (i < end) {
+                put32(self.base + 4 * i, from_.pixels[i] as int);
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    pub safe func takeRect(edits to: Bitmap, x: int, y: int, w: int, h: int): bool {
+        if (!self.holds(to, x, y, w, h)) { return false; }
+        for (row in y..y + h) {
+            var i = row * to.width + x;
+            let end = i + w;
+            while (i < end) {
+                to.pixels[i] = (get32(self.base + 4 * i) | 4278190080) as uint32;
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    ## The system allows it only when no mapping can write, so this one is replaced.
+    pub safe modifier func freeze(): Result[void, string] {
+        if (self.frozen) { return Ok(); }
+        if (self.base == 0) { return Err("shared memory is closed"); }
+        c_munmap(self.base, self.bytes_);
+        self.base = 0;
+        let f = self.system.freeze(self.fd);
+        if (f < 0) { return Err(i"shared memory cannot be frozen: error {$ self.system.errno() $}"); }
+        self.fd = f;
+        let at = c_mmap(0, self.bytes_, 1 as int32, 1 as int32, self.fd as int32, 0);
+        if (at <= 0) { return Err(i"shared memory cannot be mapped: error {$ self.system.errno() $}"); }
+        self.base = at;
+        self.frozen = true;
+        return Ok();
+    }
+
+    pub func handle(): Result[Handle, string] { return if (self.fd < 0) { Err("shared memory is closed") } else { another(self.system, self.fd) }; }
+
+    pub safe modifier func close(): void {
+        if (self.base != 0) { c_munmap(self.base, self.bytes_); }
+        if (self.fd >= 0) { c_close(self.fd as int32); }
+        self.base = 0;
+        self.fd = -1;
+        self.system.released();
+    }
+}
+
+# A packet on its way out: its bytes, how many are gone, and the descriptors that go with the first of them.
+class Leaving {
+    pub let data: list[int];
+    pub let handles: list[Handle];
+    pub var at: int;
+    pub func constructor(data: list[int], handles: list[Handle]) {
+        self.data = data;
+        self.handles = handles;
+        self.at = 0;
+    }
+    pub safe modifier func gone(n: int): void { self.at = self.at + n; }
+}
+
+pub class PosixTransport implements Transport {
+    let system: PosixSystem;
+    let mac: bool;
+    var fd: int;
+    let framer: Framer;
+    var leaving: list[Leaving];
+    var first: int;
+    var kept: int;
+    # Descriptors that came and belong to packets that are not whole yet.
+    var loose: list[int];
+    # A chunk, a msghdr, an iovec, a control buffer and room for small things: one block.
+    var room: int;
+
+    ## `fd` is a connected stream socket, and the transport's from here on.
+    pub func constructor(system: PosixSystem, fd: int) {
+        self.system = system;
+        self.mac = system.isMac();
+        self.fd = fd;
+        self.framer = Framer();
+        self.leaving = [];
+        self.first = 0;
+        self.kept = 0;
+        self.loose = [];
+        self.room = newBlock(CHUNK + 56 + 16 + CONTROL + 32);
+    }
+
+    ## For an event loop: when it can be read, `receive` has something to say. -1 after the end.
+    pub func descriptor(): int { return self.fd; }
+
+    pub safe modifier func expect(limits: list[int]): void { self.framer.expect(limits); }
+
+    pub safe modifier func send(p: Packet): Result[void, string] {
+        if (self.fd < 0) {
+            closeAll(p.handles);
+            return Err("the connection is closed");
+        }
+        for (h in p.handles) {
+            if (h.descriptor() < 0) {
+                closeAll(p.handles);
+                return Err("a handle exists in one process only");
+            }
+        }
+        let data = frame(p);
+        self.kept = self.kept + data.length();
+        self.leaving.push(Leaving(data, p.handles));
+        let fault = self.flush();
+        if (fault != "") { return Err(fault); }
+        return if (self.kept > MOST_KEPT) { Err("the other end does not read") } else { Ok() };
+    }
+
+    # Fills the msghdr for `n` bytes of the chunk.
+    func message(n: int, control: int): int {
+        let m = self.room + CHUNK;
+        let v = m + 56;
+        put64(v, self.room);
+        put64(v + 8, n);
+        put64(m, 0);
+        put64(m + 8, 0);
+        put64(m + 16, v);
+        put64(m + 24, 1);
+        put64(m + 32, if (control == 0) { 0 } else { v + 16 });
+        # macOS has 32 bits for the length and the flags behind it.
+        put64(m + 40, control);
+        if (!self.mac) { put64(m + 48, 0); }
+        return m;
+    }
+
+    # Sends what the socket takes now; "" or what is wrong.
+    safe modifier func flush(): string {
+        while (self.first < self.leaving.length()) {
+            let one = self.leaving[self.first];
+            let start = one.at;
+            let left = one.data.length() - start;
+            let n = if (left > CHUNK) { CHUNK } else { left };
+            var i = 0;
+            while (i < n) {
+                put8(self.room + i, one.data[start + i]);
+                i = i + 1;
+            }
+            var control = 0;
+            let many = one.handles.length();
+            if (start == 0 and many > 0) {
+                control = self.enclose(one.handles);
+            }
+            # MSG_DONTWAIT; MSG_NOSIGNAL on Linux: macOS has an option of the socket for it.
+            let sent = c_sendmsg(self.fd as int32, self.message(n, control), (if (self.mac) { 128 } else { 16448 }) as int32);
+            if (sent < 0) {
+                let e = self.system.errno();
+                if (e == EINTR) { continue; }
+                return if (e == (if (self.mac) { 35 } else { 11 })) { "" } else { i"the other end is gone (error {$ e $})" };
+            }
+            if (start == 0) { closeAll(one.handles); }
+            one.gone(sent);
+            self.kept = self.kept - sent;
+            if (one.at == one.data.length()) {
+                self.first = self.first + 1;
+                if (self.first == self.leaving.length()) {
+                    self.leaving = [];
+                    self.first = 0;
+                }
+            }
+        }
+        return "";
+    }
+
+    pub safe modifier func receive(): Result[Packet?, string] {
+        if (self.fd < 0) { return Err("the connection is closed"); }
+        while (true) {
+            match (self.framer.next()) {
+                Ok(found) => {
+                    match (found) {
+                        Some((p, many)) => {
+                            if (many > self.loose.length()) { return Err("a packet has fewer handles than it says"); }
+                            var handles: list[Handle] = [];
+                            for (k in 0..many) { handles.push(PosixHandle(self.system, self.loose[k])); }
+                            let rest = self.loose[many:self.loose.length()];
+                            self.loose = rest;
+                            # Named first: a field at the last use of what came out of a Result would be freed twice in a native build.
+                            let body = p.body;
+                            return Ok(Some(Packet(p.kind, p.id, p.isAnswer, body, handles)));
+                        }
+                        None => {}
+                    }
+                }
+                Err(e) => { return Err(e); }
+            }
+            let m = self.message(CHUNK, CONTROL);
+            # MSG_DONTWAIT; MSG_CMSG_CLOEXEC on Linux.
+            let n = c_recvmsg(self.fd as int32, m, (if (self.mac) { 128 } else { 1073741888 }) as int32);
+            if (n < 0) {
+                let e = self.system.errno();
+                if (e == EINTR) { continue; }
+                return if (e == (if (self.mac) { 35 } else { 11 })) { Ok(None) } else { Err(i"the connection failed: error {$ e $}") };
+            }
+            if (n == 0) { return Err("the other end is gone"); }
+            self.collect(get32(m + 40));
+            # MSG_CTRUNC: descriptors were lost.
+            if ((get32(m + (if (self.mac) { 44 } else { 48 })) & (if (self.mac) { 32 } else { 8 })) != 0 or self.loose.length() > MOST_LOOSE) { return Err("too many handles came"); }
+            var i = 0;
+            while (i < n) {
+                self.framer.push(get8(self.room + i));
+                i = i + 1;
+            }
+        }
+        return Ok(None);
+    }
+
+    # A cmsghdr: the length (4 bytes on macOS, else 8), SOL_SOCKET, SCM_RIGHTS, the descriptors. Answers the bytes that it takes.
+    func enclose(handles: list[Handle]): int {
+        let c = self.room + CHUNK + 72;
+        let head = if (self.mac) { 12 } else { 16 };
+        let many = handles.length();
+        let length = head + 4 * many;
+        let whole = (length + 7) // 8 * 8;
+        put64(c + whole - 8, 0);
+        if (self.mac) { put32(c, length); } else { put64(c, length); }
+        put32(c + head - 8, if (self.mac) { 65535 } else { 1 });
+        put32(c + head - 4, 1);
+        var k = 0;
+        while (k < many) {
+            put32(c + head + 4 * k, handles[k].descriptor());
+            k = k + 1;
+        }
+        return if (self.mac) { length } else { whole };
+    }
+
+    # Takes the descriptors out of the control buffer.
+    safe modifier func collect(length: int): void {
+        let c = self.room + CHUNK + 72;
+        let head = if (self.mac) { 12 } else { 16 };
+        let unit = if (self.mac) { 4 } else { 8 };
+        var p = 0;
+        while (p + head <= length) {
+            let len = get32(c + p);
+            if (len < head or len > length - p) { return; }
+            if (get32(c + p + head - 8) == (if (self.mac) { 65535 } else { 1 }) and get32(c + p + head - 4) == 1) {
+                var k = head;
+                while (k + 4 <= len) {
+                    self.loose.push(getSigned32(c + p + k));
+                    k = k + 4;
+                }
+            }
+            p = p + (len + unit - 1) // unit * unit;
+        }
+    }
+
+    pub safe modifier func wait(ms: int): bool {
+        # What came with the packet before needs no waiting for.
+        if (self.fd < 0 or self.framer.isReady()) { return true; }
+        let small = self.room + CHUNK + 72 + CONTROL;
+        let end = milliseconds(small, self.mac) + ms;
+        while (true) {
+            let left = if (ms < 0) { -1 } else { end - milliseconds(small, self.mac) };
+            put32(small + 16, self.fd);
+            put16(small + 20, if (self.leaving.length() > self.first) { 5 } else { 1 });
+            put16(small + 22, 0);
+            let n = c_poll(small + 16, 1 as uint64, (if (ms >= 0 and left < 0) { 0 } else if (left > 2147483647) { 2147483647 } else { left }) as int32) as int;
+            if (n > 0) {
+                let came = get32(small + 20) >> 16;
+                if ((came & 4) != 0 and self.flush() != "") { return true; }
+                if ((came & 57) != 0) { return true; }
+            } else if (n < 0 and self.system.errno() != EINTR) { return true; }
+            if (ms >= 0 and milliseconds(small, self.mac) >= end) { return false; }
+        }
+        return false;
+    }
+
+    ## Moves: a copy that stayed here would keep the others from seeing that this end is gone.
+    pub safe modifier func handle(): Result[Handle, string] {
+        if (self.fd < 0) { return Err("the connection is closed"); }
+        if (self.first < self.leaving.length() or self.loose.length() > 0) { return Err("the connection is in use"); }
+        let f = self.fd;
+        self.fd = -1;
+        freeBlock(self.room);
+        self.room = 0;
+        return Ok(PosixHandle(self.system, f));
+    }
+
+    pub safe modifier func close(): void {
+        if (self.fd < 0) { return; }
+        c_close(self.fd as int32);
+        self.fd = -1;
+        for (f in self.loose) { c_close(f as int32); }
+        self.loose = [];
+        while (self.first < self.leaving.length()) {
+            let one = self.leaving[self.first];
+            if (one.at == 0) { closeAll(one.handles); }
+            self.first = self.first + 1;
+        }
+        self.leaving = [];
+        self.first = 0;
+        freeBlock(self.room);
+        self.room = 0;
+    }
+}

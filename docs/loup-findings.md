@@ -48,3 +48,6 @@ Also met natively: `list + [classObject]` crashed; `==` on enums that hold `byte
 - A method named `finalize` counts as a destructor: the class becomes slow natively, and an error may be raised at exit. Use another name.
 - Any use of `self` in a comprehension, range or element, loses it. An element that captures outer float locals fails natively with
   `E_OWN_UNKNOWN_TYPE`. Use a loop.
+
+A list or bytes field is freed twice when `f(p.field)` is the last use of a `p` that came out of a `Result` or an enum (found by the author of
+`fezzik.ipc`): `match (make()) { Ok(p) => { let n = count(p.items); return n; } … }`. Name the field first: `let items = p.items;`.

@@ -1,0 +1,118 @@
+@mode(host.native)
+
+# UNVERIFIED: type-checked only; it has never run on a Mac.
+#
+# Connections and shared memory between processes on macOS, arm64: Unix sockets and POSIX shared memory, whose size the system lets be set once.
+# There is no way to ask whether somebody else may still write a piece of memory. So bytes to read (`shared` in messages.txt) go only from the side
+# with more rights to the other, never back; that is how messages.txt has it.
+
+from fezzik.sandbox.memory import (freeBlock, get64, getSigned32, newBlock, newCText, put32);
+from .posix import (PosixSystem, PosixTransport, mapped);
+from .transport import (MemorySource, SharedMemory);
+
+@symbol("socketpair") extern native "c" func c_socketpair(domain: int32, kind: int32, protocol: int32, out: int): int32;
+@symbol("setsockopt") extern native "c" func c_setsockopt(fd: int32, level: int32, name: int32, value: int, size: uint32): int32;
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+@symbol("ftruncate") extern native "c" func c_ftruncate(fd: int32, size: int): int32;
+@symbol("fstat") extern native "c" func c_fstat(fd: int32, out: int): int32;
+@symbol("shm_unlink") extern native "c" func c_shm_unlink(name: int): int32;
+@symbol("arc4random") extern native "c" func c_random(): uint32;
+@symbol("__error") extern native "c" func c_errno(): int;
+# These two are variadic, and arm64 macOS passes what `...` stands for on the stack: the six or five numbers between fill the registers.
+@symbol("shm_open") extern native "c" func c_shm_open(name: int, flags: int, r2: int, r3: int, r4: int, r5: int, r6: int, r7: int, mode: int): int32;
+@symbol("fcntl") extern native "c" func c_fcntl(fd: int, what: int, r2: int, r3: int, r4: int, r5: int, r6: int, r7: int, value: int): int32;
+
+const F_GETFL: int = 3;
+const F_DUPFD_CLOEXEC: int = 67;
+
+func lastError(): int { return getSigned32(c_errno()); }
+
+class MacSystem implements PosixSystem {
+    pub func constructor() {}
+    pub func isMac(): bool { return true; }
+    pub func errno(): int { return lastError(); }
+    pub func copy(fd: int): int { return c_fcntl(fd, F_DUPFD_CLOEXEC, 0, 0, 0, 0, 0, 0, 3) as int; }
+
+    pub func fixedSize(fd: int, frozen: bool): int {
+        # O_ACCMODE: 0 is reading only.
+        if (frozen and ((c_fcntl(fd, F_GETFL, 0, 0, 0, 0, 0, 0, 0) as int) & 3) != 0) { return -1; }
+        let about = newBlock(256);
+        let ok = (c_fstat(fd as int32, about) as int) == 0;
+        # st_mode, st_size. A regular file could be cut short; shared memory has no such type.
+        let kind = (getSigned32(about + 4) & 61440);
+        let size = get64(about + 96);
+        freeBlock(about);
+        return if (ok and kind != 32768) { size } else { -1 };
+    }
+
+    # Memory that came from elsewhere.
+    pub func freeze(fd: int): int { return -1; }
+}
+
+# Memory whose writing descriptor can be given up for one that only reads.
+class MacMemorySystem implements PosixSystem {
+    let common: MacSystem;
+    var reading: int;
+    pub func constructor(reading: int) {
+        self.common = MacSystem();
+        self.reading = reading;
+    }
+    pub func isMac(): bool { return true; }
+    pub func errno(): int { return lastError(); }
+    pub func copy(fd: int): int { return self.common.copy(fd); }
+    pub func fixedSize(fd: int, frozen: bool): int { return self.common.fixedSize(fd, frozen); }
+    pub safe modifier func freeze(fd: int): int {
+        let r = self.reading;
+        self.reading = -1;
+        if (r >= 0) { c_close(fd as int32); }
+        return r;
+    }
+    pub safe modifier func released(): void {
+        closeDescriptor(self.reading);
+        self.reading = -1;
+    }
+}
+
+pub class MacMemorySource implements MemorySource {
+    pub func constructor() {}
+
+    pub func make(size: int): Result[SharedMemory, string] {
+        if (size < 1 or size > 4294967296) { return Err("shared memory cannot have this size"); }
+        let name = newCText(i"/fezzik.{$ c_random() as int $}.{$ c_random() as int $}");
+        # O_RDWR, O_CREAT, O_EXCL; then the same to read only, and the name goes at once.
+        let fd = c_shm_open(name, 2 + 512 + 2048, 0, 0, 0, 0, 0, 0, 384) as int;
+        var reading = -1;
+        if (fd >= 0) {
+            reading = c_shm_open(name, 0, 0, 0, 0, 0, 0, 0, 0) as int;
+            c_shm_unlink(name);
+        }
+        freeBlock(name);
+        if (fd < 0 or reading < 0 or (c_ftruncate(fd as int32, size) as int) != 0) {
+            let e = lastError();
+            closeDescriptor(fd);
+            closeDescriptor(reading);
+            return Err(i"no shared memory: error {$ e $}");
+        }
+        return mapped(MacMemorySystem(reading), fd, size, false);
+    }
+}
+
+pub func macTransport(fd: int): PosixTransport {
+    # SO_NOSIGPIPE: a write to an end that is gone answers an error, and does not end the process.
+    let one = newBlock(8);
+    put32(one, 1);
+    c_setsockopt(fd as int32, 65535 as int32, 4130 as int32, one, 4 as uint32);
+    freeBlock(one);
+    return PosixTransport(MacSystem(), fd);
+}
+
+pub func socketPair(): Result[(int, int), string] {
+    let out = newBlock(8);
+    let ok = (c_socketpair(1 as int32, 1 as int32, 0 as int32, out) as int) == 0;
+    let a = getSigned32(out);
+    let b = getSigned32(out + 4);
+    freeBlock(out);
+    return if (ok) { Ok((a, b)) } else { Err(i"no connection can be made: error {$ lastError() $}") };
+}
+
+pub func closeDescriptor(fd: int): void { if (fd >= 0) { c_close(fd as int32); } }

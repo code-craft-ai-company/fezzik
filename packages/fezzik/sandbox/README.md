@@ -1,0 +1,58 @@
+# fezzik.sandbox
+
+Shuts a helper process in, so that a hostile page that takes it over reaches nothing. Loup source only; needs no other package.
+
+`fezzik.sandbox.profile` — `pageProfile()`, `decoderProfile()`, `networkProfile(readPaths, writePaths)`.
+
+| Profile | May |
+|---|---|
+| page | use its memory, clocks, random numbers, and the channel it was started with; it can receive descriptors |
+| decoder | the same, and it receives no descriptors through a message |
+| network | also: internet sockets (never to listen), and the files that the profile names |
+
+`fezzik.sandbox.linux`, `.macos`, `.windows`
+
+- `enterSandbox(profile): Result[void, string]` — for the process that calls it, for good. **Err means: not safe, end.** It comes first in `main`: before any
+  thread, before anything that others wrote is read. On Linux it closes every descriptor but 0 to 3.
+- `enterSandboxAndReport(profile): Result[SandboxReport, string]` — the same; `enforced` and `missing` (second walls that this system lacks) in words.
+
+`fezzik.sandbox.process_linux`, `.process_macos`
+
+- `startSelf(arguments, channel, keepOutput): Result[int, string]` — starts this program again; `channel` becomes its descriptor 3
+  (`CHANNEL_DESCRIPTOR`). It gets no environment and, unless `keepOutput`, no output: a terminal can be read through its output descriptor.
+- `helperEnd(pid, wait): int?`, `endHelper(pid)`.
+
+On Windows `startSandboxed(profile, arguments, channel): Result[Helper, string]` starts and shuts in at once; `channelOf(arguments)`, `helperEnd`, `endHelper`,
+`closeHelper`.
+
+`fezzik.sandbox.memory` — memory by address, for the packages that call the system.
+
+## What holds a process
+
+| | Always, or Err | Where the system has it |
+|---|---|---|
+| Linux, x86-64 and arm64 | no new privileges; no capabilities; a system call filter that names what is allowed; not traceable; no core file; for the network process Landlock | namespaces of its own (page, decoder); Landlock (page, decoder) |
+| macOS | Seatbelt, nothing allowed by default | |
+| Windows | AppContainer without capabilities; a job of one process; no child processes | no new code; strict handle checks |
+
+**Checked:** Linux x86-64, kernel 6.18, as root with and without capabilities. `tools/hostile` tries 38 things in each profile: files, sockets, processes, tracing,
+devices, memory that runs. It first does those that are harmless without a sandbox, to show that they work there. The refusals of the system
+were tried too, with `strace` faults: without Landlock, filter, capabilities call or closed descriptors the answer is an error, as it should be.
+arm64: the filter's rules by `tests/`, not on a machine. **macOS and Windows have never run**: they type-check.
+
+    cd tools/hostile && loup-bootstrap build --target native -o hostile && ./hostile
+
+## Not yet
+
+- Threads in a helper. The filter refuses them.
+- Linux: what files are called and how large they are can still be seen by the network process (Landlock does not hide it). Host names resolve
+  by DNS over the network only: no local resolver over a Unix socket.
+- macOS: a helper does not end with its parent, only with its channel.
+- Windows: files for the network process; keeping helpers from the window system (they are the same program, which links user32); a browser that itself
+  runs in a job may be refused the desktop limits, and then no helper starts. The program has to be where AppContainers may read it.
+- A GPU profile.
+
+## Sources
+
+Written from the documentation of the systems. What each profile needs, and what to look out for, was compared with Ladybird's `Libraries/LibSandbox`
+(BSD-2-Clause); no code was taken over.

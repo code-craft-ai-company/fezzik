@@ -1,0 +1,206 @@
+@mode(host.dual)
+
+# One end of a connection: asks and their answers, and the end of it when the other side breaks the rules.
+
+from .transport import (Packet, Transport, closeAll);
+
+## How many asks may wait for an answer in either direction, and how many messages may lie by while an ask waits.
+const MOST_OPEN: int = 1024;
+const MOST_LAID_BY: int = 16384;
+
+## The messages of a direction, by their number; 0 is none.
+pub struct Direction {
+    pub let names: list[string];
+    ## The longest body.
+    pub let limits: list[int];
+    ## The number of the answer in the other direction, 0 for a message that asks nothing.
+    pub let asks: list[int];
+    ## Whether it is an answer.
+    pub let answers: list[bool];
+}
+
+pub class Endpoint {
+    let transport: Transport;
+    let outgoing: Direction;
+    let incoming: Direction;
+    let mayWait: bool;
+    var lastId: int;
+    # The asks of this side by id, and the kind of answer that each needs; and those of the other side.
+    var open: dict[int, int];
+    var owed: dict[int, int];
+    var laidBy: list[Packet];
+    var laidAt: int;
+    ## Why the connection has ended; "" while it lasts.
+    pub var ended: string;
+
+    pub func constructor(transport: Transport, outgoing: Direction, incoming: Direction, mayWait: bool) {
+        self.transport = transport;
+        self.outgoing = outgoing;
+        self.incoming = incoming;
+        self.mayWait = mayWait;
+        self.lastId = 0;
+        self.open = {};
+        self.owed = {};
+        self.laidBy = [];
+        self.laidAt = 0;
+        self.ended = "";
+        transport.expect(incoming.limits);
+    }
+
+    pub safe modifier func end(why: string): void {
+        if (self.ended != "") { return; }
+        self.ended = if (why == "") { "closed" } else { why };
+        self.open = {};
+        self.owed = {};
+        while (self.laidAt < self.laidBy.length()) {
+            closeAll(self.laidBy[self.laidAt].handles);
+            self.laidAt = self.laidAt + 1;
+        }
+        self.laidBy = [];
+        self.laidAt = 0;
+        self.transport.close();
+    }
+
+    safe modifier func give(p: Packet): Result[void, string] {
+        if (self.ended != "") {
+            closeAll(p.handles);
+            return Err(self.ended);
+        }
+        match (self.transport.send(p)) {
+            Ok(v) => { return Ok(); }
+            Err(e) => {
+                self.end(e);
+                return Err(e);
+            }
+        }
+    }
+
+    ## Sends a message that is no ask and no answer.
+    pub safe modifier func tell(p: Packet): Result[void, string] {
+        if (self.outgoing.asks[p.kind] != 0 or self.outgoing.answers[p.kind]) {
+            closeAll(p.handles);
+            return Err(self.outgoing.names[p.kind] + " cannot be told: it is an ask or an answer.");
+        }
+        return self.give(p);
+    }
+
+    ## Sends an ask; the answer comes from `receive` with the same id.
+    pub safe modifier func ask(p: Packet): Result[int, string] {
+        let wanted = self.outgoing.asks[p.kind];
+        if (wanted == 0 or self.open.length() >= MOST_OPEN) {
+            closeAll(p.handles);
+            return Err(self.outgoing.names[p.kind] + (if (wanted == 0) { " is no ask." } else { ": too many asks wait for an answer." }));
+        }
+        self.lastId = if (self.lastId == 2147483647) { 1 } else { self.lastId + 1 };
+        let id = self.lastId;
+        let numbered = Packet(p.kind, id, false, p.body, p.handles);
+        match (self.give(numbered)) {
+            Ok(v) => {
+                self.open[id] = wanted;
+                return Ok(id);
+            }
+            Err(e) => { return Err(e); }
+        }
+    }
+
+    ## Answers the other side's ask `id`.
+    pub safe modifier func answer(id: int, p: Packet): Result[void, string] {
+        if ((self.owed.get(id) ?? 0) != p.kind) {
+            closeAll(p.handles);
+            return Err(if (self.ended != "") { self.ended } else { self.outgoing.names[p.kind] + i" does not answer ask {$ id $}." });
+        }
+        self.owed.remove(id);
+        let numbered = Packet(p.kind, id, true, p.body, p.handles);
+        return self.give(numbered);
+    }
+
+    ## The next packet, or None: there is none now, or the connection has `ended`.
+    pub safe modifier func receive(): Packet? {
+        if (self.laidAt < self.laidBy.length()) {
+            let p = self.laidBy[self.laidAt];
+            self.laidAt = self.laidAt + 1;
+            if (self.laidAt == self.laidBy.length()) {
+                self.laidBy = [];
+                self.laidAt = 0;
+            }
+            return Some(p);
+        }
+        return self.fresh();
+    }
+
+    safe modifier func fresh(): Packet? {
+        if (self.ended != "") { return None; }
+        match (self.transport.receive()) {
+            Ok(found) => {
+                match (found) {
+                    Some(p) => {
+                        let why = self.check(p);
+                        if (why == "") { return Some(p); }
+                        let handles = p.handles;
+                        closeAll(handles);
+                        self.end(why);
+                        return None;
+                    }
+                    None => { return None; }
+                }
+            }
+            Err(e) => {
+                self.end(e);
+                return None;
+            }
+        }
+    }
+
+    # Whether a packet may come now.
+    safe modifier func check(p: Packet): string {
+        if (p.kind < 1 or p.kind >= self.incoming.limits.length()) { return i"there is no message {$ p.kind $}"; }
+        let name = self.incoming.names[p.kind];
+        if (p.body.len() > self.incoming.limits[p.kind]) { return name + " is too long"; }
+        if (self.incoming.answers[p.kind] != p.isAnswer) { return name + (if (p.isAnswer) { " is no answer" } else { " answers nothing" }); }
+        if (p.isAnswer) {
+            if ((self.open.get(p.id) ?? 0) != p.kind) { return name + " answers what was not asked"; }
+            self.open.remove(p.id);
+            return "";
+        }
+        let answer = self.incoming.asks[p.kind];
+        if (answer == 0) { return if (p.id == 0) { "" } else { name + " asks nothing and has an id" }; }
+        if (p.id == 0 or self.owed.containsKey(p.id)) { return name + " has no id of its own"; }
+        if (self.owed.length() >= MOST_OPEN) { return "too many asks wait for an answer"; }
+        self.owed[p.id] = answer;
+        return "";
+    }
+
+    ## Sends an ask and waits for its answer, at most `ms`, -1 for ever. What else comes meanwhile is laid by for `receive`. For the guest only: the
+    ## host would let a hostile process hold it up. When no answer comes in time the connection ends.
+    pub safe modifier func askAndWait(p: Packet, ms: int): Result[Packet, string] {
+        if (!self.mayWait) {
+            closeAll(p.handles);
+            return Err("This end does not wait.");
+        }
+        match (self.ask(p)) {
+            Ok(id) => {
+                while (true) {
+                    match (self.fresh()) {
+                        Some(one) => {
+                            if (one.isAnswer and one.id == id) { return Ok(one); }
+                            self.laidBy.push(one);
+                            if (self.laidBy.length() - self.laidAt > MOST_LAID_BY) { self.end("too many messages came during an ask"); }
+                        }
+                        None => {
+                            if (self.ended == "" and !self.transport.wait(ms)) { self.end("no answer came to " + self.outgoing.names[p.kind]); }
+                        }
+                    }
+                    if (self.ended != "") { return Err(self.ended); }
+                }
+            }
+            Err(e) => { return Err(e); }
+        }
+        return Err("unreachable");
+    }
+
+    ## Waits until something comes, at most `ms`, -1 for ever; it also sends what the other end did not take at once.
+    pub safe modifier func wait(ms: int): bool {
+        if (self.laidAt < self.laidBy.length() or self.ended != "") { return true; }
+        return self.transport.wait(ms);
+    }
+}

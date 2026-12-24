@@ -1,0 +1,223 @@
+@mode(host.native)
+
+# UNVERIFIED: type-checked only; it has never run on Windows.
+#
+# The sandbox on Windows. The system decides what a process may do when it is made, so `startSandboxed` in the browser builds the sandbox: an
+# AppContainer without capabilities (no files of the user's, no network, no other processes; the network process gets the one for outgoing
+# connections), in a job that holds one process and ends with the browser, forbidden to make others. `enterSandbox` in the helper adds what a process can give up itself
+# and asks the system whether all of it is there. An AppContainer's token is a restricted one, so `CreateRestrictedToken` adds nothing here.
+#
+# The program has to be where AppContainers may read it, as "Program Files" is; elsewhere a helper does not start, and that is an error.
+
+from fezzik.sandbox.memory import (freeBlock, get32, get64, newBlock, newWideText, put32, put64);
+from fezzik.sandbox.profile import (PROFILE_NETWORK, Profile, SandboxReport, profileFault, profileName);
+
+extern native "kernel32" func GetLastError(): uint32;
+extern native "kernel32" func GetCurrentProcess(): int;
+extern native "kernel32" func CloseHandle(h: int): int32;
+extern native "kernel32" func GetModuleFileNameW(module: int, out: int, size: uint32): uint32;
+extern native "kernel32" func CreateJobObjectW(security: int, name: int): int;
+extern native "kernel32" func SetInformationJobObject(job: int, kind: int32, data: int, size: uint32): int32;
+extern native "kernel32" func IsProcessInJob(process: int, job: int, out: int): int32;
+extern native "kernel32" func InitializeProcThreadAttributeList(list_: int, count: uint32, flags: uint32, size: int): int32;
+extern native "kernel32" func UpdateProcThreadAttribute(list_: int, flags: uint32, which: int, value: int, size: int, old: int, oldSize: int): int32;
+extern native "kernel32" func DeleteProcThreadAttributeList(list_: int): void;
+extern native "kernel32" func CreateProcessW(name: int, line: int, a: int, b: int, inherit: int32, flags: uint32, environment: int, directory: int, startup: int,
+    out: int): int32;
+extern native "kernel32" func SetHandleInformation(h: int, mask: uint32, flags: uint32): int32;
+extern native "kernel32" func SetProcessMitigationPolicy(which: int32, data: int, size: int): int32;
+extern native "kernel32" func GetProcessMitigationPolicy(process: int, which: int32, data: int, size: int): int32;
+extern native "kernel32" func WaitForSingleObject(h: int, ms: uint32): uint32;
+extern native "kernel32" func GetExitCodeProcess(process: int, out: int): int32;
+extern native "kernel32" func TerminateProcess(process: int, code: uint32): int32;
+extern native "advapi32" func OpenProcessToken(process: int, access: uint32, out: int): int32;
+extern native "advapi32" func GetTokenInformation(token: int, which: int32, out: int, size: uint32, used: int): int32;
+extern native "advapi32" func CreateWellKnownSid(which: int32, domain: int, out: int, size: int): int32;
+extern native "advapi32" func FreeSid(sid: int): int;
+extern native "userenv" func CreateAppContainerProfile(name: int, shown: int, about: int, capabilities: int, count: uint32, out: int): int32;
+extern native "userenv" func DeriveAppContainerSidFromAppContainerName(name: int, out: int): int32;
+
+const ATTRIBUTE_HANDLES: int = 131074;
+const ATTRIBUTE_CAPABILITIES: int = 131081;
+const ATTRIBUTE_JOBS: int = 131085;
+const ATTRIBUTE_NO_CHILDREN: int = 131086;
+
+const POLICY_DYNAMIC_CODE: int = 2;
+const POLICY_STRICT_HANDLES: int = 3;
+const POLICY_CHILDREN: int = 13;
+
+const TOKEN_CAPABILITIES: int = 30;
+const TOKEN_IS_APP_CONTAINER: int = 29;
+
+func failed(what: string): string { return i"No sandbox: {$ what $} failed with error {$ GetLastError() as int $}."; }
+
+## A helper: its process, and the job, which ends it when it is closed. Both belong to whoever started it, until `closeHelper`.
+pub struct Helper {
+    pub let process: int;
+    pub let job: int;
+}
+
+## Starts this program again, shut in by a profile. The helper gets one handle of this process, `channel`, and nothing else; its number stands behind the
+## arguments and `channelOf` finds it there.
+pub func startSandboxed(profile: Profile, arguments: list[string], channel: int): Result[Helper, string] {
+    let fault = profileFault(profile);
+    if (fault != "") { return Err(fault); }
+    if (profile.readPaths.length() + profile.writePaths.length() > 0) {
+        return Err("No sandbox: on Windows a network process cannot be given files yet.");
+    }
+    var line = "fezzik";
+    for (a in arguments) {
+        if (a == "" or a.contains("\"") or a.contains(" ") or a.contains("\\") or a.contains("\t")) { return Err("An argument for a helper has a sign that is not allowed there."); }
+        line = line + " " + a;
+    }
+    line = line + i" --channel={$ channel $}";
+
+    let room = newBlock(2048);
+    let sidOut = room;
+    let capability = room + 16;
+    let sidRoom = room + 32;
+    let sidSize = room + 112;
+    let security = room + 128;
+    let jobs = room + 160;
+    let handles = room + 168;
+    let noChildren = room + 176;
+    let listSize = room + 184;
+    let limits = room + 192;
+    let startup = room + 384;
+    let made = room + 512;
+    let list_ = room + 1024;
+
+    let name = newWideText("Fezzik." + profileName(profile.kind));
+    var why = "";
+    # HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): it is there from the last time.
+    let answer = CreateAppContainerProfile(name, name, name, 0, 0 as uint32, sidOut) as int;
+    if (answer != 0 and DeriveAppContainerSidFromAppContainerName(name, sidOut) as int != 0) { why = i"No sandbox: no AppContainer, error {$ answer $}."; }
+    freeBlock(name);
+
+    if (why == "" and profile.kind == PROFILE_NETWORK) {
+        put32(sidSize, 80);
+        # WinCapabilityInternetClientSid; SE_GROUP_ENABLED
+        if (CreateWellKnownSid(85 as int32, 0, sidRoom, sidSize) as int == 0) { why = failed("the capability for the internet"); }
+        put64(capability, sidRoom);
+        put32(capability + 8, 4);
+    }
+    put64(security, get64(sidOut));
+    put64(security + 8, if (profile.kind == PROFILE_NETWORK) { capability } else { 0 });
+    put32(security + 16, if (profile.kind == PROFILE_NETWORK) { 1 } else { 0 });
+
+    let job = CreateJobObjectW(0, 0);
+    # One process, that ends with the job and without a dialog when it crashes.
+    put32(limits + 16, 8 + 1024 + 8192);
+    put32(limits + 40, 1);
+    if (why == "" and (job == 0 or SetInformationJobObject(job, 9 as int32, limits, 144 as uint32) as int == 0)) { why = failed("the job"); }
+    # No clipboard, no windows of others, no settings, no log-out.
+    put32(limits, 255);
+    if (why == "" and SetInformationJobObject(job, 4 as int32, limits, 4 as uint32) as int == 0) { why = failed("the job's limits on the desktop"); }
+    put64(jobs, job);
+    put64(handles, channel);
+    put32(noChildren, 1);
+
+    put64(listSize, 1024);
+    var listed = false;
+    if (why == "") {
+        listed = InitializeProcThreadAttributeList(list_, 4 as uint32, 0 as uint32, listSize) as int != 0;
+        if (!listed or UpdateProcThreadAttribute(list_, 0 as uint32, ATTRIBUTE_CAPABILITIES, security, 24, 0, 0) as int == 0
+                or UpdateProcThreadAttribute(list_, 0 as uint32, ATTRIBUTE_HANDLES, handles, 8, 0, 0) as int == 0
+                or UpdateProcThreadAttribute(list_, 0 as uint32, ATTRIBUTE_JOBS, jobs, 8, 0, 0) as int == 0
+                or UpdateProcThreadAttribute(list_, 0 as uint32, ATTRIBUTE_NO_CHILDREN, noChildren, 4, 0, 0) as int == 0) { why = failed("the attributes"); }
+    }
+    if (why == "") {
+        let path = newBlock(65536);
+        GetModuleFileNameW(0, path, 32767 as uint32);
+        let wide = newWideText(line);
+        # STARTUPINFOEXW; no standard handles.
+        put32(startup, 112);
+        put32(startup + 60, 256);
+        put64(startup + 104, list_);
+        SetHandleInformation(channel, 1 as uint32, 1 as uint32);
+        # EXTENDED_STARTUPINFO_PRESENT, CREATE_NO_WINDOW
+        if (CreateProcessW(path, wide, 0, 0, 1 as int32, 134742016 as uint32, 0, 0, startup, made) as int == 0) { why = failed("starting a process"); }
+        SetHandleInformation(channel, 1 as uint32, 0 as uint32);
+        freeBlock(wide);
+        freeBlock(path);
+    }
+    if (listed) { DeleteProcThreadAttributeList(list_); }
+    if (get64(sidOut) != 0) { FreeSid(get64(sidOut)); }
+    let process = get64(made);
+    if (get64(made + 8) != 0) { CloseHandle(get64(made + 8)); }
+    freeBlock(room);
+    if (why != "") {
+        if (job != 0) { CloseHandle(job); }
+        return Err(why);
+    }
+    return Ok(Helper(process = process, job = job));
+}
+
+## The handle that `startSandboxed` gave a helper; -1 when its arguments name none.
+pub func channelOf(arguments: list[string]): int {
+    for (a in arguments) { if (a.startsWith("--channel=")) { return a.substring(10, a.length()).toInt(); } }
+    return -1;
+}
+
+## Gives up what a process can give up itself, and makes sure that `startSandboxed` built the rest. Without it the answer is an error.
+pub func enterSandbox(profile: Profile): Result[void, string] {
+    match (enterSandboxAndReport(profile)) {
+        Ok(r) => { return Ok(); }
+        Err(e) => { return Err(e); }
+    }
+}
+
+pub func enterSandboxAndReport(profile: Profile): Result[SandboxReport, string] {
+    let fault = profileFault(profile);
+    if (fault != "") { return Err(fault); }
+    if (profile.readPaths.length() + profile.writePaths.length() > 0) { return Err("No sandbox: on Windows a network process cannot be given files yet."); }
+    let self_ = GetCurrentProcess();
+    let room = newBlock(4096);
+    var why = "";
+    # TOKEN_QUERY
+    if (OpenProcessToken(self_, 8 as uint32, room) as int == 0) {
+        why = failed("asking for the token");
+    } else {
+        let token = get64(room);
+        if (GetTokenInformation(token, TOKEN_IS_APP_CONTAINER as int32, room + 8, 4 as uint32, room + 16) as int == 0 or get32(room + 8) != 1) {
+            why = "No sandbox: this process is in no AppContainer.";
+        } else if (GetTokenInformation(token, TOKEN_CAPABILITIES as int32, room + 32, 4000 as uint32, room + 16) as int == 0
+                or get32(room + 32) != (if (profile.kind == PROFILE_NETWORK) { 1 } else { 0 })) {
+            why = "No sandbox: this process has other capabilities than its profile.";
+        }
+        CloseHandle(token);
+    }
+    if (why == "" and (IsProcessInJob(self_, 0, room + 8) as int == 0 or get32(room + 8) == 0)) { why = "No sandbox: this process is in no job."; }
+    if (why == "" and (GetProcessMitigationPolicy(self_, POLICY_CHILDREN as int32, room + 8, 4) as int == 0 or (get32(room + 8) & 1) == 0)) {
+        why = "No sandbox: this process may start others.";
+    }
+    var enforced = ["AppContainer", "job", "no child processes"];
+    var missing: list[string] = [];
+    if (why == "") {
+        put32(room + 8, 1);
+        if (SetProcessMitigationPolicy(POLICY_DYNAMIC_CODE as int32, room + 8, 4) as int != 0) { enforced.push("no new code"); } else { missing.push("no new code"); }
+        put32(room + 8, 3);
+        if (SetProcessMitigationPolicy(POLICY_STRICT_HANDLES as int32, room + 8, 4) as int != 0) { enforced.push("strict handles"); } else { missing.push("strict handles"); }
+    }
+    freeBlock(room);
+    if (why != "") { return Err(why); }
+    return Ok(SandboxReport(enforced = enforced, missing = missing));
+}
+
+## How a helper ended; None while it runs.
+pub func helperEnd(h: Helper, wait: bool): int? {
+    if (WaitForSingleObject(h.process, (if (wait) { 4294967295 } else { 0 }) as uint32) as int != 0) { return None; }
+    let out = newBlock(8);
+    let ok = GetExitCodeProcess(h.process, out) as int != 0;
+    let code = get32(out);
+    freeBlock(out);
+    return Some(if (ok) { code } else { -1 });
+}
+
+pub func endHelper(h: Helper): void { TerminateProcess(h.process, 1 as uint32); }
+
+## Gives the handles back. A helper that still runs ends.
+pub func closeHelper(h: Helper): void {
+    CloseHandle(h.process);
+    CloseHandle(h.job);
+}

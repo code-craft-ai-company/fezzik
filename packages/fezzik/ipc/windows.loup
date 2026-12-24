@@ -1,0 +1,384 @@
+@mode(host.native)
+
+# UNVERIFIED: type-checked only; it has never run on Windows.
+#
+# Connections and shared memory between processes on Windows: a pipe that never waits, and sections. A handle is a number of one process only.
+# Here the browser moves them: it may duplicate handles into its helper and out of it, and the helper, which may not, just names its own. So every
+# connection that carries handles has the browser at one end, as the connections in messages.txt do.
+
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.sandbox.memory import (freeBlock, get32, get64, get8, newBlock, newWideText, put32, put8);
+from .transport import (Handle, MemorySource, Packet, SharedMemory, Transport, closeAll, isInside);
+from .wire import (Framer, frame);
+
+extern native "kernel32" func GetLastError(): uint32;
+extern native "kernel32" func GetCurrentProcess(): int;
+extern native "kernel32" func GetCurrentProcessId(): uint32;
+extern native "kernel32" func QueryPerformanceCounter(out: int): int32;
+extern native "kernel32" func GetTickCount64(): int;
+extern native "kernel32" func Sleep(ms: uint32): void;
+extern native "kernel32" func CloseHandle(h: int): int32;
+extern native "kernel32" func DuplicateHandle(from_: int, h: int, to: int, out: int, access: uint32, inherit: int32, options: uint32): int32;
+extern native "kernel32" func CreateNamedPipeW(name: int, open: uint32, mode: uint32, most: uint32, out: uint32, in_: uint32, ms: uint32, security: int): int;
+extern native "kernel32" func CreateFileW(name: int, access: uint32, share: uint32, security: int, how: uint32, flags: uint32, template_: int): int;
+extern native "kernel32" func SetNamedPipeHandleState(h: int, mode: int, count: int, ms: int): int32;
+extern native "kernel32" func ReadFile(h: int, out: int, n: uint32, done: int, overlapped: int): int32;
+extern native "kernel32" func WriteFile(h: int, data: int, n: uint32, done: int, overlapped: int): int32;
+extern native "kernel32" func PeekNamedPipe(h: int, out: int, n: uint32, read: int, there: int, left: int): int32;
+extern native "kernel32" func CreateFileMappingW(file: int, security: int, access: uint32, high: uint32, low: uint32, name: int): int;
+extern native "kernel32" func MapViewOfFile(section: int, access: uint32, high: uint32, low: uint32, size: int): int;
+extern native "kernel32" func UnmapViewOfFile(at: int): int32;
+extern native "kernel32" func VirtualQuery(at: int, out: int, size: int): int;
+
+const FILE_MAP_WRITE: int = 2;
+const FILE_MAP_READ: int = 4;
+const CHUNK: int = 65536;
+const MOST_KEPT: int = 67108864;
+
+func lastError(): int { return GetLastError() as int; }
+
+# A second handle in this process, for all that the first can do, or for `access` only.
+func another(h: int, access: int): int {
+    let out = newBlock(8);
+    let me = GetCurrentProcess();
+    # DUPLICATE_SAME_ACCESS
+    let ok = DuplicateHandle(me, h, me, out, access as uint32, 0 as int32, (if (access == 0) { 2 } else { 0 }) as uint32) as int != 0;
+    let copy = get64(out);
+    freeBlock(out);
+    return if (ok) { copy } else { 0 };
+}
+
+pub class WindowsHandle implements Handle {
+    var h: int;
+    pub func constructor(h: int) { self.h = h; }
+    safe modifier func give(): int {
+        let v = self.h;
+        self.h = 0;
+        return v;
+    }
+    ## A section keeps its size. As on macOS nothing tells whether somebody else may write it: see `shared` in messages.txt.
+    pub safe modifier func memory(frozen: bool): Result[SharedMemory, string] {
+        let v = self.give();
+        if (v == 0) { return Err("a handle is used up"); }
+        return mapped(v, frozen);
+    }
+    ## A transport to a process that takes no handles from here and gives none.
+    pub safe modifier func channel(): Result[Transport, string] {
+        let v = self.give();
+        return if (v == 0) { Err("a handle is used up") } else { Ok(WindowsTransport(v, 0)) };
+    }
+    pub func descriptor(): int { return if (self.h == 0) { -1 } else { self.h }; }
+    pub safe modifier func close(): void {
+        let v = self.give();
+        if (v != 0) { CloseHandle(v); }
+    }
+}
+
+# Owns `h` from here on.
+func mapped(h: int, frozen: bool): Result[SharedMemory, string] {
+    let at = MapViewOfFile(h, (if (frozen) { FILE_MAP_READ } else { FILE_MAP_READ + FILE_MAP_WRITE }) as uint32, 0 as uint32, 0 as uint32, 0);
+    if (at == 0) {
+        let e = lastError();
+        CloseHandle(h);
+        return Err(i"shared memory cannot be mapped: error {$ e $}");
+    }
+    let about = newBlock(48);
+    let size = if (VirtualQuery(at, about, 48) == 0) { 0 } else { get64(about + 24) };
+    freeBlock(about);
+    return Ok(WindowsMemory(h, at, size, frozen));
+}
+
+class WindowsMemory implements SharedMemory {
+    var h: int;
+    var base: int;
+    let bytes_: int;
+    var frozen: bool;
+
+    pub func constructor(h: int, base: int, size: int, frozen: bool) {
+        self.h = h;
+        self.base = base;
+        self.bytes_ = size;
+        self.frozen = frozen;
+    }
+
+    ## Whole pages: at least what was asked for.
+    pub func size(): int { return self.bytes_; }
+
+    pub func store(at: int, data: bytes): bool {
+        let n = data.len();
+        if (self.base == 0 or self.frozen or at < 0 or n > self.bytes_ - at) { return false; }
+        let to = self.base + at;
+        for (i in 0..n) { put8(to + i, data[i] as int); }
+        return true;
+    }
+
+    pub func load(at: int, count: int): bytes {
+        if (self.base == 0 or at < 0 or count < 0 or count > self.bytes_ - at) { return b""; }
+        let from_ = self.base + at;
+        var out: list[int] = [];
+        for (i in 0..count) { out.push(get8(from_ + i)); }
+        let b = bytesFromInts(out);
+        return b;
+    }
+
+    func holds(b: Bitmap, x: int, y: int, w: int, h: int): bool {
+        return self.base != 0 and isInside(b.width, b.height, x, y, w, h) and b.width * b.height * 4 <= self.bytes_;
+    }
+
+    pub func putRect(from_: Bitmap, x: int, y: int, w: int, h: int): bool {
+        if (self.frozen or !self.holds(from_, x, y, w, h)) { return false; }
+        for (row in y..y + h) {
+            var i = row * from_.width + x;
+            let end = i + w;
+            while (i < end) {
+                put32(self.base + 4 * i, from_.pixels[i] as int);
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    pub safe func takeRect(edits to: Bitmap, x: int, y: int, w: int, h: int): bool {
+        if (!self.holds(to, x, y, w, h)) { return false; }
+        for (row in y..y + h) {
+            var i = row * to.width + x;
+            let end = i + w;
+            while (i < end) {
+                to.pixels[i] = (get32(self.base + 4 * i) | 4278190080) as uint32;
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    pub safe modifier func freeze(): Result[void, string] {
+        if (self.frozen) { return Ok(); }
+        let reading = if (self.h == 0) { 0 } else { another(self.h, FILE_MAP_READ) };
+        if (reading == 0) { return Err(i"shared memory cannot be frozen: error {$ lastError() $}"); }
+        UnmapViewOfFile(self.base);
+        CloseHandle(self.h);
+        self.h = reading;
+        self.base = MapViewOfFile(reading, FILE_MAP_READ as uint32, 0 as uint32, 0 as uint32, 0);
+        self.frozen = true;
+        return if (self.base == 0) { Err(i"shared memory cannot be mapped: error {$ lastError() $}") } else { Ok() };
+    }
+
+    pub func handle(): Result[Handle, string] {
+        let copy = if (self.h == 0) { 0 } else { another(self.h, 0) };
+        return if (copy == 0) { Err("shared memory is closed") } else { Ok(WindowsHandle(copy)) };
+    }
+
+    pub safe modifier func close(): void {
+        if (self.base != 0) { UnmapViewOfFile(self.base); }
+        if (self.h != 0) { CloseHandle(self.h); }
+        self.base = 0;
+        self.h = 0;
+    }
+}
+
+pub class WindowsMemorySource implements MemorySource {
+    pub func constructor() {}
+    pub func make(size: int): Result[SharedMemory, string] {
+        if (size < 1 or size > 4294967296) { return Err("shared memory cannot have this size"); }
+        # INVALID_HANDLE_VALUE, PAGE_READWRITE
+        let h = CreateFileMappingW(-1, 0, 4 as uint32, (size >> 32) as uint32, (size & 4294967295) as uint32, 0);
+        return if (h == 0) { Err(i"no shared memory: error {$ lastError() $}") } else { mapped(h, false) };
+    }
+}
+
+class Leaving {
+    pub let data: list[int];
+    pub var at: int;
+    pub func constructor(data: list[int]) {
+        self.data = data;
+        self.at = 0;
+    }
+    pub safe modifier func gone(n: int): void { self.at = self.at + n; }
+}
+
+pub class WindowsTransport implements Transport {
+    var pipe: int;
+    # The process at the other end, for its handles; 0 in the helper.
+    let peer: int;
+    let framer: Framer;
+    var leaving: list[Leaving];
+    var first: int;
+    var kept: int;
+    var room: int;
+
+    ## Owns `pipe`, not `peer`.
+    pub func constructor(pipe: int, peer: int) {
+        self.pipe = pipe;
+        self.peer = peer;
+        self.framer = Framer(8);
+        self.leaving = [];
+        self.first = 0;
+        self.kept = 0;
+        self.room = newBlock(CHUNK + 16);
+        # PIPE_NOWAIT
+        put32(self.room, 1);
+        SetNamedPipeHandleState(pipe, self.room, 0, 0);
+    }
+
+    pub safe modifier func expect(limits: list[int]): void { self.framer.expect(limits); }
+
+    pub safe modifier func send(p: Packet): Result[void, string] {
+        if (self.pipe == 0) {
+            closeAll(p.handles);
+            return Err("the connection is closed");
+        }
+        var numbers: list[int] = [];
+        for (h in p.handles) {
+            if (h.descriptor() < 0) {
+                closeAll(p.handles);
+                return Err("a handle exists in one process only");
+            }
+        }
+        for (h in p.handles) {
+            var v = h.descriptor();
+            if (self.peer != 0) {
+                # DUPLICATE_SAME_ACCESS
+                if (DuplicateHandle(GetCurrentProcess(), v, self.peer, self.room, 0 as uint32, 0 as int32, 2 as uint32) as int == 0) { v = 0; } else { v = get64(self.room); }
+                h.close();
+            }
+            # In a helper the handle stays open: the browser takes it away.
+            for (k in 0..8) { numbers.push((v >> (8 * k)) & 255); }
+        }
+        let n = p.body.len() + numbers.length();
+        var data = frame(p);
+        for (k in 0..4) { data[k] = (n >> (8 * k)) & 255; }
+        for (b in numbers) { data.push(b); }
+        self.kept = self.kept + data.length();
+        self.leaving.push(Leaving(data));
+        let fault = self.flush();
+        if (fault != "") { return Err(fault); }
+        return if (self.kept > MOST_KEPT) { Err("the other end does not read") } else { Ok() };
+    }
+
+    safe modifier func flush(): string {
+        while (self.first < self.leaving.length()) {
+            let one = self.leaving[self.first];
+            let start = one.at;
+            let left = one.data.length() - start;
+            let n = if (left > CHUNK) { CHUNK } else { left };
+            for (i in 0..n) { put8(self.room + i, one.data[start + i]); }
+            if (WriteFile(self.pipe, self.room, n as uint32, self.room + CHUNK, 0) as int == 0) { return i"the other end is gone (error {$ lastError() $})"; }
+            let sent = get32(self.room + CHUNK);
+            if (sent == 0) { return ""; }
+            one.gone(sent);
+            self.kept = self.kept - sent;
+            if (one.at == one.data.length()) {
+                self.first = self.first + 1;
+                if (self.first == self.leaving.length()) {
+                    self.leaving = [];
+                    self.first = 0;
+                }
+            }
+        }
+        return "";
+    }
+
+    pub safe modifier func receive(): Result[Packet?, string] {
+        if (self.pipe == 0) { return Err("the connection is closed"); }
+        while (true) {
+            match (self.framer.next()) {
+                Ok(found) => {
+                    match (found) {
+                        Some((p, many)) => { return self.whole(p, many); }
+                        None => {}
+                    }
+                }
+                Err(e) => { return Err(e); }
+            }
+            if (ReadFile(self.pipe, self.room, CHUNK as uint32, self.room + CHUNK, 0) as int == 0) {
+                let e = lastError();
+                # ERROR_NO_DATA
+                return if (e == 232) { Ok(None) } else { Err(i"the other end is gone (error {$ e $})") };
+            }
+            let n = get32(self.room + CHUNK);
+            if (n == 0) { return Ok(None); }
+            for (i in 0..n) { self.framer.push(get8(self.room + i)); }
+        }
+        return Ok(None);
+    }
+
+    # The packet with its handles, whose numbers stand at the end of the body.
+    safe modifier func whole(p: Packet, many: int): Result[Packet?, string] {
+        let n = p.body.len() - 8 * many;
+        var handles: list[Handle] = [];
+        for (k in 0..many) {
+            var v = 0;
+            var large = false;
+            for (i in 0..8) {
+                let b = p.body[n + 8 * k + i] as int;
+                if (i < 4) { v = v | (b << (8 * i)); } else if (b != 0) { large = true; }
+            }
+            # Negative ones stand for a process or a thread itself.
+            if (v == 0 or large) {
+                closeAll(handles);
+                return Err("a handle has no right number");
+            }
+            if (self.peer != 0) {
+                # DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS
+                if (DuplicateHandle(self.peer, v, GetCurrentProcess(), self.room, 0 as uint32, 0 as int32, 3 as uint32) as int == 0) {
+                    closeAll(handles);
+                    return Err("a handle has no right number");
+                }
+                v = get64(self.room);
+            }
+            handles.push(WindowsHandle(v));
+        }
+        let body = p.body[0:n];
+        return Ok(Some(Packet(p.kind, p.id, p.isAnswer, body, handles)));
+    }
+
+    ## Looks every millisecond: a pipe that never waits has nothing to wait for.
+    pub safe modifier func wait(ms: int): bool {
+        if (self.pipe == 0 or self.framer.isReady()) { return true; }
+        let end = GetTickCount64() + ms;
+        while (true) {
+            if (self.flush() != "") { return true; }
+            if (PeekNamedPipe(self.pipe, 0, 0 as uint32, 0, self.room + CHUNK, 0) as int == 0 or get32(self.room + CHUNK) > 0) { return true; }
+            if (ms >= 0 and GetTickCount64() >= end) { return false; }
+            Sleep(1 as uint32);
+        }
+        return false;
+    }
+
+    ## Moves, as on the other systems.
+    pub safe modifier func handle(): Result[Handle, string] {
+        if (self.pipe == 0 or self.first < self.leaving.length()) { return Err("the connection is in use or closed"); }
+        let h = self.pipe;
+        self.pipe = 0;
+        freeBlock(self.room);
+        self.room = 0;
+        return Ok(WindowsHandle(h));
+    }
+
+    pub safe modifier func close(): void {
+        if (self.pipe == 0) { return; }
+        CloseHandle(self.pipe);
+        self.pipe = 0;
+        self.leaving = [];
+        self.first = 0;
+        freeBlock(self.room);
+        self.room = 0;
+    }
+}
+
+## Two connected ends of a pipe: the first for this process, the second for `startSandboxed` and then to be closed here.
+pub func pipePair(): Result[(int, int), string] {
+    let count = newBlock(8);
+    QueryPerformanceCounter(count);
+    let name = newWideText(i"\\\\.\\pipe\\fezzik.{$ GetCurrentProcessId() as int $}.{$ get64(count) $}");
+    freeBlock(count);
+    # PIPE_ACCESS_DUPLEX, FILE_FLAG_FIRST_PIPE_INSTANCE: nobody else has the name. PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS; one instance.
+    let a = CreateNamedPipeW(name, 524291 as uint32, 9 as uint32, 1 as uint32, 1048576 as uint32, 1048576 as uint32, 0 as uint32, 0);
+    # GENERIC_READ, GENERIC_WRITE; OPEN_EXISTING
+    let b = if (a == -1) { -1 } else { CreateFileW(name, 3221225472 as uint32, 0 as uint32, 0, 3 as uint32, 0 as uint32, 0) };
+    let e = lastError();
+    freeBlock(name);
+    if (a != -1 and b != -1) { return Ok((a, b)); }
+    if (a != -1) { CloseHandle(a); }
+    return Err(i"no connection can be made: error {$ e $}");
+}
