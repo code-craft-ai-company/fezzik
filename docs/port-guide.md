@@ -63,6 +63,8 @@ Other data about nodes stands in lists or dicts of your own, by node number.
 - Speed matters: prefer parallel `list[int]`, `bytes` and integer constants to many small objects; collect parts in a list and join
   them; no quadratic loops over input. A list, dict or struct is a VALUE: assigning it or passing it on may copy. Keep big ones in a class
   and mutate them in place through `modifier` methods.
+- A `finalize` does its work itself, or calls only methods whose names no other class of the program has: with a common name such as `release` the
+  compiler counts references around calls everywhere, and JavaScript ran four to six times slower (`docs/loup-findings.md`).
 - One statement per line. A comment says what the code cannot; no change history.
 - No stubs that pretend: what is missing is left out, answers an error, or is ignored as the standard says for unknown input, and
   is listed under "Not yet" in the package's `README.md`.
@@ -70,7 +72,7 @@ Other data about nodes stands in lists or dicts of your own, by node number.
 ## Memory
 
 Loup's native compilers lose memory in some shapes of code, and what a frame loses it loses sixty times a second. In code that runs for each event,
-frame or page, write the right-hand column. The full list is in `docs/loup-findings.md`.
+frame or page, write the right-hand column. The full list, `docs/loup-findings.md`, is not kept in this repository.
 
 | Leaks | Does not leak |
 |---|---|

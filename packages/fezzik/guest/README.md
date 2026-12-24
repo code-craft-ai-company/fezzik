@@ -34,22 +34,6 @@ Test: `tools/check` runs `tests/cases.lphc` on Stage0's interpreter (5 to 10 min
 the same from the test file (Stage0's test runner cannot run Loup's compiler itself: "unsupported instruction: FfiBoundaryCheck"), `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
 code generator. It runs the 31 scripts of the cases in 2.3 s of processor time, compiling included, with 274 MB at most.
 
-## Wanted in Loup (paths under loup/source/runtime/compiler)
-
-- A web host, permissions and builtin names for each interpreter: `interp/interp.lphc:107`, `:26617`, `:26611` are module variables.
-- Permission checks for `execShell`, `execReplace`, `exit`, `readLine`, `executablePath` (`interp.lphc:11077-11131`) and the environment
-  (`:18277-18300`). Until then nothing but `guard` keeps a page from them.
-- Limits set by the embedder: time, steps, call depth, memory. There is only a step count for each call (`:8071`, `:8369`, `:8437`, `:16647`);
-  endless recursion overflows the native stack. A string that doubles itself is bounded by nothing, here neither.
-- Freeing a session: `web_sessions_g` (`:26094`) only grows; this package holds its interpreters itself. Callbacks are never freed (`:19015`).
-- After a failed callback `web_invoke_callback` (`:26122`) leaves the error set, which a script that is running then takes for its own.
-- `println`, `print`, `printErr` and `runtime.ui().stdout` to a sink of the embedder's (`:11048-11136`, `:18438`).
-- `compile_source_program` for an entry that keeps its statements (`pipeline/whole_program.loup:1732`, `:3282`), and modules from memory.
-- A nesting limit in the parser and the checker: without `wrap`'s own count, a text of many brackets overflows the native stack.
-- `exc_frame_names` (`interp.lphc:18128`) steps through the trace by two; its records are triples.
-- Stage0: what a call may write is summed up by method NAME over the program (`loup-compiler/src/typecheck/enum_narrow.rs:2360`). A method called
-  `enter` or `call` here broke narrowing in `typecheck/expr_checker.loup:13206`. So some names here are longer than they need to be.
-
 ## Not yet
 
 - `await` at the top level of a script. `runtime.compile`, `runtime.debug`. `runtime.ui().stdout` with the grant `ui` writes to the process.
