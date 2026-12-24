@@ -1,0 +1,336 @@
+@mode(host.dual)
+
+# Draws a scene into a bitmap: for what a display list cannot say.
+
+from core.math import (floor);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.glyphs import (FontSource);
+from fezzik.base.path import (Matrix, Path, identity, multiply);
+from fezzik.paint.blend import (OP_DESTINATION_IN, OP_OVER);
+from fezzik.paint.device import (Device);
+from fezzik.paint.scale import (scaled);
+from fezzik.paint.shader import (inverse);
+from fezzik.paint.surface import (Surface, premultiply);
+from fezzik.paint.text import (GlyphCache);
+from fezzik.svg.filter import (filterReach, runFilter);
+from fezzik.svg.geometry import (Box, boxThrough, growBox, isEmptyBox, meetBoxes, rectanglePath);
+from fezzik.svg.scene import (FILL_COLOR, FILL_LINEAR, FILL_RADIAL, Fill, NODE_GLYPHS, NODE_IMAGE, NODE_PATH, SceneClip, SceneFilter,
+    SceneNode);
+
+## More px than this are never drawn at once.
+pub const MOST_PX: int = 16000000;
+## What the steps of one filter may write in all.
+const MOST_FILTER_PX: int = 160000000;
+## Effects deeper in each other than this are left out.
+const DEEPEST: int = 24;
+
+const WHITE: int = 4294967295;
+
+pub class SceneRaster {
+    let device: Device = Device(Surface(0, 0));
+    let glyphs: GlyphCache;
+    let scale: float;
+    let toDevice: Matrix;
+    var depth: int = 0;
+
+    pub func constructor(glyphs: GlyphCache, scale: float) {
+        self.glyphs = glyphs;
+        self.scale = scale;
+        self.toDevice = Matrix(a = scale, b = 0.0, c = 0.0, d = scale, e = 0.0, f = 0.0);
+    }
+
+    ## The w x h device px from (left, top) on, premultiplied.
+    pub safe modifier func draw(nodes: list[SceneNode], left: int, top: int, w: int, h: int, depth: int): Bitmap {
+        let surface = Surface(w, h);
+        self.depth = depth;
+        self.device.start(shares: surface, left, top);
+        self.nodes(nodes);
+        return surface.bitmap;
+    }
+
+    safe modifier func nodes(nodes: list[SceneNode]): void {
+        for (n in nodes) {
+            let b = n.bounds;
+            if (isEmptyBox(b) or not self.device.touches(low(b.x0 * self.scale) - 1, low(b.y0 * self.scale) - 1, low(b.x1 * self.scale) + 2,
+                    low(b.y1 * self.scale) + 2)) {
+                continue;
+            }
+            match (n.kind) {
+                NODE_PATH => { self.path(n.path, n.evenOdd, n.fill); }
+                NODE_GLYPHS => {
+                    match (n.run) {
+                        Some(run) => {
+                            self.device.useColor(premultiply(n.fill.color));
+                            self.glyphs.draw(edits: self.device, run, 0.0, 0.0, multiply(self.toDevice, n.matrix));
+                        }
+                        None => {}
+                    }
+                }
+                NODE_IMAGE => { self.image(n); }
+                _ => { self.group(n); }
+            }
+        }
+    }
+
+    ## Makes a fill the device's paint; false when it paints nothing.
+    safe modifier func useFill(fill: Fill): bool {
+        let d = self.device;
+        if (fill.kind == FILL_COLOR) {
+            d.useColor(premultiply(fill.color));
+            return ((fill.color >> 24) & 255) != 0;
+        }
+        let alpha = low(fill.opacity * 255.0 + 0.5);
+        var m = self.toDevice;
+        if (fill.kind != FILL_LINEAR) {
+            m = multiply(m, fill.matrix);
+        }
+        match (inverse(m)) {
+            None => { return false; }
+            Some(back) => {
+                if (fill.kind == FILL_LINEAR) {
+                    d.shader.stops(fill.stops, fill.repeating, alpha);
+                    d.shader.linear(back, fill.x0, fill.y0, fill.x1, fill.y1, 0.0, 0.0);
+                } else if (fill.kind == FILL_RADIAL) {
+                    d.shader.stops(fill.stops, fill.repeating, alpha);
+                    if (fill.x0 == fill.x1 and fill.y0 == fill.y1 and fill.r0 == 0.0) {
+                        d.shader.radial(back, fill.x1, fill.y1, fill.r1, fill.r1, 0.0, 0.0);
+                    } else {
+                        d.shader.circles(back, fill.x0, fill.y0, fill.r0, fill.x1, fill.y1, fill.r1);
+                    }
+                } else {
+                    match (fill.tile) {
+                        Some(tile) => { d.shader.image(tile, back, true, fill.tileW, fill.tileH, alpha); }
+                        None => { return false; }
+                    }
+                }
+            }
+        }
+        d.useShader();
+        return true;
+    }
+
+    safe modifier func path(path: Path, evenOdd: bool, fill: Fill): void {
+        if (self.useFill(fill)) {
+            self.device.fillPath(path, self.toDevice, evenOdd);
+        }
+    }
+
+    safe modifier func image(n: SceneNode): void {
+        match (n.picture) {
+            None => {}
+            Some(picture) => {
+                let m = multiply(self.toDevice, n.matrix);
+                let shown = boxThrough(m, n.place);
+                let s = n.source;
+                let p = n.place;
+                let sw = s.x1 - s.x0;
+                let sh = s.y1 - s.y0;
+                if (not (sw > 0.0 and sh > 0.0 and p.x1 > p.x0 and p.y1 > p.y0)) {
+                    return;
+                }
+                # Made smaller first where it comes out smaller, so that no pixel is skipped.
+                var from_ = picture;
+                var x = s.x0;
+                var y = s.y0;
+                var kx = sw / (p.x1 - p.x0);
+                var ky = sh / (p.y1 - p.y0);
+                let w = low(shown.x1 - shown.x0 + 0.99);
+                let h = low(shown.y1 - shown.y0 + 0.99);
+                if (w > 0 and h > 0 and w * h <= MOST_PX and (sw > (w as float) * 1.01 or sh > (h as float) * 1.01)) {
+                    from_ = scaled(picture, s.x0, s.y0, sw, sh, w, h, 0, 0, w, h, n.pixelated);
+                    x = 0.0;
+                    y = 0.0;
+                    kx = (w as float) / (p.x1 - p.x0);
+                    ky = (h as float) / (p.y1 - p.y0);
+                }
+                match (inverse(m)) {
+                    Some(back) => {
+                        let toPicture = Matrix(a = kx, b = 0.0, c = 0.0, d = ky, e = x - p.x0 * kx, f = y - p.y0 * ky);
+                        self.device.shader.image(from_, multiply(toPicture, back), not n.pixelated, 0.0, 0.0, 255);
+                        self.device.useShader();
+                        self.device.fillPath(rectanglePath(p), m, false);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    ## Clips to what can be one path; true when the clip needs `cut` over a layer as well.
+    safe modifier func clip(c: SceneClip): bool {
+        if (c.parts.length() == 1 and c.parts[0].clips.length() == 0) {
+            self.device.clipPath(c.parts[0].path, self.toDevice, c.parts[0].evenOdd, false);
+            return false;
+        }
+        var around = Box();
+        for (p in c.parts) {
+            let b = boxThrough(self.toDevice, boxOfPath(p.path));
+            around = if (isEmptyBox(around)) { b } else { Box(x0 = lesser(around.x0, b.x0), y0 = lesser(around.y0, b.y0), x1 = -lesser(-around.x1, -b.x1),
+                y1 = -lesser(-around.y1, -b.y1)) };
+        }
+        if (isEmptyBox(around)) {
+            self.device.clipRect(0, 0, 0, 0);
+            return false;
+        }
+        self.device.clipRect(low(around.x0), low(around.y0), low(around.x1) + 1, low(around.y1) + 1);
+        return true;
+    }
+
+    ## Draws the shape of a clip in white.
+    safe modifier func clipShape(c: SceneClip, depth: int): void {
+        for (p in c.parts) {
+            self.device.saveClip();
+            if (depth < DEEPEST) {
+                for (inner in p.clips) {
+                    if (self.clip(inner)) {
+                        # A union inside: a layer of its own, cut by it.
+                        self.device.pushLayer(255, OP_OVER);
+                        self.fillWhite(p.path, p.evenOdd);
+                        self.cut(inner, depth + 1);
+                        self.device.popLayer();
+                        self.device.clipRect(0, 0, 0, 0);
+                    }
+                }
+            }
+            self.fillWhite(p.path, p.evenOdd);
+            self.device.restoreClip();
+        }
+    }
+
+    safe modifier func fillWhite(path: Path, evenOdd: bool): void {
+        self.device.useColor(WHITE);
+        self.device.fillPath(path, self.toDevice, evenOdd);
+    }
+
+    ## Takes away from the open layer what the clip does not let through.
+    safe modifier func cut(c: SceneClip, depth: int): void {
+        self.device.pushLayer(255, OP_DESTINATION_IN);
+        self.clipShape(c, depth);
+        self.device.popLayer();
+    }
+
+    safe modifier func group(n: SceneNode): void {
+        if (not (n.opacity > 0.0)) {
+            return;
+        }
+        let d = self.device;
+        self.depth = self.depth + 1;
+        d.saveClip();
+        var cuts: list[SceneClip] = [];
+        for (c in n.clips) {
+            if (self.clip(c)) {
+                cuts.push(c);
+            }
+        }
+        match (n.mask) {
+            Some(m) => { d.clipPath(m.region, self.toDevice, false, false); }
+            None => {}
+        }
+        let alpha = low(n.opacity * 255.0 + 0.5);
+        let layered = (alpha < 255 or n.blendMode != 0 or cuts.length() > 0 or n.mask != None or blends(n.children)) and self.depth < DEEPEST;
+        if (not d.isEmpty()) {
+            if (layered) {
+                d.pushLayer(if (alpha > 255) { 255 } else { alpha }, n.blendMode);
+            }
+            match (n.filter) {
+                Some(f) => { self.filtered(n, f); }
+                None => { self.nodes(n.children); }
+            }
+            if (layered) {
+                for (c in cuts) {
+                    self.cut(c, 0);
+                }
+                match (n.mask) {
+                    Some(m) => {
+                        d.pushLayer(255, OP_DESTINATION_IN);
+                        self.nodes(m.nodes);
+                        if (m.luminance) {
+                            let s = d.target;
+                            toLuminance(edits: s.bitmap);
+                        }
+                        d.popLayer();
+                    }
+                    None => {}
+                }
+                d.popLayer();
+            }
+        }
+        d.restoreClip();
+        self.depth = self.depth - 1;
+    }
+
+    ## The group's own picture is drawn apart, with what lies around the clip as far as the filter reaches.
+    safe modifier func filtered(n: SceneNode, f: SceneFilter): void {
+        let d = self.device;
+        let more = filterReach(f.steps) * self.scale + 1.0;
+        let seen = growBox(Box(x0 = d.x0 as float, y0 = d.y0 as float, x1 = d.x1 as float, y1 = d.y1 as float), more, more);
+        let area = meetBoxes(seen, boxThrough(self.toDevice, f.region));
+        if (isEmptyBox(area) or self.depth >= DEEPEST) {
+            return;
+        }
+        let x0 = low(area.x0);
+        let y0 = low(area.y0);
+        let w = low(area.x1 + 0.999) - x0;
+        let h = low(area.y1 + 0.999) - y0;
+        if (w <= 0 or h <= 0 or w * h > MOST_PX or w * h * (f.steps.length() + 1) > MOST_FILTER_PX) {
+            return;
+        }
+        let picture = SceneRaster(self.glyphs, self.scale).draw(n.children, x0, y0, w, h, self.depth);
+        let result = runFilter(f.steps, picture, self.scale, x0, y0);
+        d.shader.pixels(result, x0, y0, 255);
+        d.useShader();
+        d.fillRect(x0, y0, x0 + w, y0 + h);
+    }
+}
+
+## Does something blend with what lies below it in the same group?
+pub func blends(nodes: list[SceneNode]): bool {
+    for (n in nodes) {
+        if (n.blendMode != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func lesser(a: float, b: float): float { return if (a < b) { a } else { b }; }
+
+func low(v: float): int {
+    if (v > 1.0e9) {
+        return 1000000000;
+    }
+    return if (v > -1.0e9) { floor(v) as int } else { -1000000000 };
+}
+
+# The box around all points: enough for a clip.
+func boxOfPath(p: Path): Box {
+    var x0 = 1.0e30;
+    var y0 = 1.0e30;
+    var x1 = -1.0e30;
+    var y1 = -1.0e30;
+    var i = 0;
+    while (i < p.points.length()) {
+        let x = p.points[i];
+        let y = p.points[i + 1];
+        x0 = lesser(x0, x);
+        y0 = lesser(y0, y);
+        x1 = -lesser(-x1, -x);
+        y1 = -lesser(-y1, -y);
+        i = i + 2;
+    }
+    return Box(x0 = x0, y0 = y0, x1 = x1, y1 = y1);
+}
+
+## The luminance of each pixel as its opacity.
+safe func toLuminance(edits b: Bitmap): void {
+    var i = 0;
+    let n = b.pixels.length();
+    while (i < n) {
+        let p = b.pixels[i] as int;
+        if (p != 0) {
+            let l = (((p >> 16) & 255) * 13933 + ((p >> 8) & 255) * 46871 + (p & 255) * 4732 + 32768) >> 16;
+            b.pixels[i] = ((l << 24) | (l << 16) | (l << 8) | l) as uint32;
+        }
+        i = i + 1;
+    }
+}
