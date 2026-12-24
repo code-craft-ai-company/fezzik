@@ -44,7 +44,10 @@ minute by themselves. A network process has no files; what it says of cookies co
 
 `tools/native_test.py --own process`: a small stand-in engine (`tests/stand_in.lphc`) in real sandboxed processes on Linux: load, click, scroll, sites and
 history, a killed one, a hostile one, dialogs, the limit, memory, the network process, the watcher, the list of hosts.
-`tools/real`: `fezzik.engine` in one process and in a sandboxed one, pixel by pixel, with times. Its build needs about 8 GB: `tools/big_build`.
+`tools/real`: `fezzik.engine` without JavaScript, in this process and in a sandboxed one. The pictures are equal pixel by pixel when the page is loaded, scrolled
+and typed into. Build it through `tools/big_build` with `loup-bootstrap build --target native --backend llvm`; run it with `page.html`. **One check fails**:
+`Page.caret()` of the engine answers None in a form field, sandboxed or not.
+A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies of each pixel, one by one, until Loup has a bulk copy (loup#2291).
 
 ## Not yet
 
