@@ -1,0 +1,728 @@
+@mode(host.dual)
+
+# The Encoding standard's labels and decoders, and HTML's way to find a page's encoding.
+# The prescan is ported from Ladybird (Libraries/LibWeb/Rust/src/encoding_detection.rs), Copyright (c) 2026-present, the
+# Ladybird developers. BSD-2-Clause; see LICENSES/ladybird.txt.
+
+from fezzik.encoding.pack import (packed3, pushUtf8);
+from fezzik.encoding.labels_data import (encodingLabels);
+from fezzik.encoding.single_byte_data import (singleByteIndex);
+from fezzik.encoding.gbk_data import (gbkIndex, gb18030Ranges);
+from fezzik.encoding.big5_data import (big5Index);
+from fezzik.encoding.jis_data import (jis0208Index, jis0212Index);
+from fezzik.encoding.euckr_data import (eucKrIndex);
+
+const REPLACEMENT: int = 0xFFFD;
+# How far into a page its declaration is looked for.
+const PRESCAN: int = 1024;
+
+func isSpace(c: int): bool { return c == 32 or c == 9 or c == 10 or c == 12 or c == 13; }
+
+## The encoding that a label names, by the standard's name in lower case; None for an unknown label.
+pub func encodingFromLabel(label: string): string? {
+    var start = 0;
+    var end = label.byteLength();
+    while (start < end and isSpace(label.byteAt(start) as int)) { start = start + 1; }
+    while (end > start and isSpace(label.byteAt(end - 1) as int)) { end = end - 1; }
+    if (start == end or end - start > 40) { return None; }
+    var key: list[int] = [32];
+    for (var i = start; i < end; i = i + 1) {
+        let c = label.byteAt(i) as int;
+        if (c <= 32 or c > 126) { return None; }
+        key.push(if (c >= 65 and c <= 90) { c + 32 } else { c });
+    }
+    key.push(32);
+    let wanted = bytesFromInts(key).toString();
+    for ((name, labels) in encodingLabels()) {
+        if (labels.contains(wanted)) { return Some(name); }
+    }
+    return None;
+}
+
+## The encoding to write in (of forms and URLs) for a page in `encoding`.
+pub func outputEncoding(encoding: string): string {
+    if (encoding == "replacement" or encoding == "utf-16le" or encoding == "utf-16be") { return "utf-8"; }
+    return encoding;
+}
+
+# ---------------------------------------------------------------- finding the encoding
+
+func at(d: bytes, i: int): int {
+    if (i < 0 or i >= d.length()) { return -1; }
+    return d[i] as int;
+}
+
+# Whether `word`, which is in lower case, stands at `i` in any case.
+func hasWord(d: bytes, i: int, word: string): bool {
+    for (var k = 0; k < word.byteLength(); k = k + 1) {
+        let c = at(d, i + k);
+        let l = if (c >= 65 and c <= 90) { c + 32 } else { c };
+        if (l != (word.byteAt(k) as int)) { return false; }
+    }
+    return true;
+}
+
+## The encoding that a byte order mark at the start tells; "" without one.
+pub func encodingFromBom(data: bytes): string {
+    let a = at(data, 0);
+    let b = at(data, 1);
+    if (a == 0xEF and b == 0xBB and at(data, 2) == 0xBF) { return "utf-8"; }
+    if (a == 0xFE and b == 0xFF) { return "utf-16be"; }
+    if (a == 0xFF and b == 0xFE) { return "utf-16le"; }
+    return "";
+}
+
+## The encoding of the page or text `data`: from its byte order mark, the transport's charset, its declaration in
+## `<meta>` or `<?xml`, else windows-1252.
+pub func sniffEncoding(data: bytes, transportLabel: string?): string {
+    let bom = encodingFromBom(data);
+    if (bom != "") { return bom; }
+    match (transportLabel) {
+        Some(label) => {
+            match (encodingFromLabel(label)) {
+                Some(e) => { return e; }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return prescanEncoding(data) ?? "windows-1252";
+}
+
+## The encoding that a page declares in its first 1024 bytes.
+pub func prescanEncoding(data: bytes): string? {
+    let d = data.slice(0, PRESCAN);
+    if (hasWord(d, 0, "<\0?\0x\0")) { return Some("utf-16le"); }
+    if (hasWord(d, 0, "\0<\0?\0x")) { return Some("utf-16be"); }
+    let n = d.length();
+    var i = 0;
+    while (i < n) {
+        if (at(d, i) != 60) {
+            i = i + 1;
+            continue;
+        }
+        if (hasWord(d, i, "<!--")) {
+            i = i + 2;
+            while (i < n and !hasWord(d, i, "-->")) { i = i + 1; }
+            i = i + 3;
+            continue;
+        }
+        let after = at(d, i + 5);
+        if (hasWord(d, i, "<meta") and (isSpace(after) or after == 47)) {
+            let (found, end) = metaEncoding(d, i + 5);
+            if (found != "") { return Some(found); }
+            i = end;
+            continue;
+        }
+        let next = at(d, i + 1);
+        let letter = if (next == 47) { at(d, i + 2) } else { next };
+        if ((letter >= 65 and letter <= 90) or (letter >= 97 and letter <= 122)) {
+            while (i < n and at(d, i) != 62 and !isSpace(at(d, i))) { i = i + 1; }
+            while (i < n) {
+                let a = readAttribute(d, i);
+                i = a.end;
+                if (a.name == "") { break; }
+            }
+            i = i + 1;
+            continue;
+        }
+        if (next == 33 or next == 47 or next == 63) {
+            while (i < n and at(d, i) != 62) { i = i + 1; }
+        }
+        i = i + 1;
+    }
+    return xmlEncoding(data.slice(0, PRESCAN));
+}
+
+struct Attribute {
+    let name: string;
+    let value: string;
+    let end: int;
+}
+
+func cutLower(d: bytes, start: int, end: int): string {
+    var out: list[int] = [];
+    for (var i = start; i < end; i = i + 1) {
+        let c = d[i] as int;
+        out.push(if (c >= 65 and c <= 90) { c + 32 } else { c });
+    }
+    return bytesFromInts(out).toString();
+}
+
+# "Get an attribute"; its name is "" when there is none.
+func readAttribute(d: bytes, from_: int): Attribute {
+    let n = d.length();
+    var i = from_;
+    while (i < n and (isSpace(at(d, i)) or at(d, i) == 47)) { i = i + 1; }
+    if (i >= n or at(d, i) == 62) { return Attribute(name = "", value = "", end = i); }
+    let start = i;
+    while (i < n) {
+        let c = at(d, i);
+        if ((c == 61 and i > start) or isSpace(c) or c == 47 or c == 62) { break; }
+        i = i + 1;
+    }
+    let name = cutLower(d, start, i);
+    while (i < n and isSpace(at(d, i))) { i = i + 1; }
+    if (at(d, i) != 61) { return Attribute(name = name, value = "", end = i); }
+    i = i + 1;
+    while (i < n and isSpace(at(d, i))) { i = i + 1; }
+    let q = at(d, i);
+    if (q == 34 or q == 39) {
+        i = i + 1;
+        let from2 = i;
+        while (i < n and at(d, i) != q) { i = i + 1; }
+        # A value that the first bytes cut off is none.
+        if (i >= n) { return Attribute(name = "", value = "", end = n); }
+        return Attribute(name = name, value = cutLower(d, from2, i), end = i + 1);
+    }
+    let from3 = i;
+    while (i < n and !isSpace(at(d, i)) and at(d, i) != 62) { i = i + 1; }
+    return Attribute(name = name, value = cutLower(d, from3, i), end = i);
+}
+
+# The encoding of the `<meta` whose attributes start at `from_` ("" for none), and where to go on.
+func metaEncoding(d: bytes, from_: int): (string, int) {
+    var seen: list[string] = [];
+    var gotPragma = false;
+    # -1 is null, 0 false, 1 true.
+    var needPragma = -1;
+    var charset = "";
+    var i = from_;
+    while (true) {
+        let a = readAttribute(d, i);
+        i = a.end;
+        if (a.name == "") { break; }
+        if (seen.contains(a.name)) { continue; }
+        seen.push(a.name);
+        if (a.name == "http-equiv") {
+            if (a.value == "content-type") { gotPragma = true; }
+        } else if (a.name == "content") {
+            if (charset == "") {
+                charset = encodingFromMetaContent(a.value) ?? "";
+                if (charset != "") { needPragma = 1; }
+            }
+        } else if (a.name == "charset") {
+            charset = encodingFromLabel(a.value) ?? "";
+            needPragma = 0;
+        }
+    }
+    if (needPragma == -1 or (needPragma == 1 and !gotPragma) or charset == "") { return ("", i + 1); }
+    return (declared(charset), i + 1);
+}
+
+# What a declaration in ASCII letters can mean.
+func declared(encoding: string): string {
+    if (encoding == "utf-16le" or encoding == "utf-16be") { return "utf-8"; }
+    if (encoding == "x-user-defined") { return "windows-1252"; }
+    return encoding;
+}
+
+## The encoding in the `content` of a `<meta http-equiv=content-type>`.
+pub func encodingFromMetaContent(content: string): string? {
+    let s = content.toLowerCase();
+    let n = s.byteLength();
+    var i = 0;
+    while (i + 7 <= n) {
+        var k = 0;
+        while (k < 7 and s.byteAt(i + k) == "charset".byteAt(k)) { k = k + 1; }
+        if (k < 7) {
+            i = i + 1;
+            continue;
+        }
+        i = i + 7;
+        while (i < n and isSpace(s.byteAt(i) as int)) { i = i + 1; }
+        if (i >= n or (s.byteAt(i) as int) != 61) { continue; }
+        i = i + 1;
+        while (i < n and isSpace(s.byteAt(i) as int)) { i = i + 1; }
+        if (i >= n) { return None; }
+        var label: list[int] = [];
+        let q = s.byteAt(i) as int;
+        if (q == 34 or q == 39) {
+            i = i + 1;
+            while (i < n and (s.byteAt(i) as int) != q) {
+                label.push(s.byteAt(i) as int);
+                i = i + 1;
+            }
+            if (i >= n) { return None; }
+        } else {
+            while (i < n and !isSpace(s.byteAt(i) as int) and (s.byteAt(i) as int) != 59) {
+                label.push(s.byteAt(i) as int);
+                i = i + 1;
+            }
+        }
+        return encodingFromLabel(bytesFromInts(label).toString());
+    }
+    return None;
+}
+
+# "Get an XML encoding".
+func xmlEncoding(d: bytes): string? {
+    if (!hasWord(d, 0, "<?xml")) { return None; }
+    var end = 0;
+    while (end < d.length() and at(d, end) != 62) { end = end + 1; }
+    if (end == d.length()) { return None; }
+    var i = 5;
+    while (i < end and !hasWord(d, i, "encoding")) { i = i + 1; }
+    if (i >= end) { return None; }
+    i = i + 8;
+    while (i < end and at(d, i) <= 32) { i = i + 1; }
+    if (at(d, i) != 61) { return None; }
+    i = i + 1;
+    while (i < end and at(d, i) <= 32) { i = i + 1; }
+    let q = at(d, i);
+    if (q != 34 and q != 39) { return None; }
+    let start = i + 1;
+    i = start;
+    while (i < end and at(d, i) != q) {
+        if (at(d, i) <= 32) { return None; }
+        i = i + 1;
+    }
+    if (i >= end) { return None; }
+    match (encodingFromLabel(cutLower(d, start, i))) {
+        Some(e) => { return Some(declared(e)); }
+        None => { return None; }
+    }
+}
+
+# ---------------------------------------------------------------- decoding
+
+## Decodes `data`, whose encoding is `encoding` (a name of `encodingFromLabel`) unless a byte order mark tells another.
+## The mark goes; bad input becomes U+FFFD. An unknown name counts as windows-1252.
+pub func decodeText(data: bytes, encoding: string): string {
+    let bom = encodingFromBom(data);
+    if (bom == "") { return decodeWithoutBom(data, encoding); }
+    return decodeWithoutBom(data.slice(if (bom == "utf-8") { 3 } else { 2 }), bom);
+}
+
+## Decodes `data` in just this encoding; a byte order mark stays as U+FEFF.
+pub func decodeWithoutBom(data: bytes, encoding: string): string {
+    if (encoding == "utf-8") { return data.toString(); }
+    var out: list[int] = [];
+    decodeInto(data, encoding, edits: out);
+    return bytesFromInts(out).toString();
+}
+
+## Like decodeWithoutBom, but None if any of the input is bad (the standard's error mode "fatal").
+pub func decodeStrict(data: bytes, encoding: string): string? {
+    if (encoding == "utf-8") {
+        if (!isUtf8(data)) { return None; }
+        return Some(data.toString());
+    }
+    var out: list[int] = [];
+    if (decodeInto(data, encoding, edits: out) > 0) { return None; }
+    return Some(bytesFromInts(out).toString());
+}
+
+## Whether `data` is well-formed UTF-8.
+pub func isUtf8(data: bytes): bool {
+    let n = data.length();
+    var i = 0;
+    while (i < n) {
+        let c = data[i] as int;
+        if (c < 0x80) {
+            i = i + 1;
+            continue;
+        }
+        if (c < 0xC2 or c > 0xF4) { return false; }
+        let more = if (c < 0xE0) { 1 } else if (c < 0xF0) { 2 } else { 3 };
+        if (i + more >= n) { return false; }
+        let d = data[i + 1] as int;
+        let low = if (c == 0xE0) { 0xA0 } else if (c == 0xF0) { 0x90 } else { 0x80 };
+        let high = if (c == 0xED) { 0x9F } else if (c == 0xF4) { 0x8F } else { 0xBF };
+        if (d < low or d > high) { return false; }
+        for (var k = 2; k <= more; k = k + 1) {
+            if (((data[i + k] as int) & 0xC0) != 0x80) { return false; }
+        }
+        i = i + more + 1;
+    }
+    return true;
+}
+
+# Appends the UTF-8 of the decoded text; answers how often the input was bad.
+func decodeInto(d: bytes, encoding: string, edits out: list[int]): int {
+    return match encoding {
+        "utf-16le" => decodeUtf16(d, false, edits: out),
+        "utf-16be" => decodeUtf16(d, true, edits: out),
+        "gbk" => decodeGb18030(d, edits: out),
+        "gb18030" => decodeGb18030(d, edits: out),
+        "big5" => decodeBig5(d, edits: out),
+        "euc-jp" => decodeEucJp(d, edits: out),
+        "shift_jis" => decodeShiftJis(d, edits: out),
+        "iso-2022-jp" => decodeIso2022Jp(d, edits: out),
+        "euc-kr" => decodeEucKr(d, edits: out),
+        "replacement" => decodeReplacement(d, edits: out),
+        _ => decodeSingleByte(d, encoding, edits: out),
+    };
+}
+
+func decodeReplacement(d: bytes, edits out: list[int]): int {
+    if (d.length() == 0) { return 0; }
+    pushUtf8(edits: out, REPLACEMENT);
+    return 1;
+}
+
+func decodeSingleByte(d: bytes, encoding: string, edits out: list[int]): int {
+    var table: list[int] = [];
+    if (encoding == "x-user-defined") {
+        for (var i = 0; i < 128; i = i + 1) { table.push(0xF780 + i); }
+    } else {
+        var row = singleByteIndex(encoding);
+        if (row == "") { row = singleByteIndex("windows-1252"); }
+        for (var i = 0; i < 128; i = i + 1) { table.push(packed3(row, i)); }
+    }
+    var errors = 0;
+    let n = d.length();
+    for (var i = 0; i < n; i = i + 1) {
+        let c = d[i] as int;
+        if (c < 0x80) {
+            out.push(c);
+            continue;
+        }
+        let u = table[c - 0x80];
+        if (u == 0) { errors = errors + 1; }
+        pushUtf8(edits: out, if (u == 0) { REPLACEMENT } else { u });
+    }
+    return errors;
+}
+
+func decodeUtf16(d: bytes, big: bool, edits out: list[int]): int {
+    let n = d.length();
+    var errors = 0;
+    var lead = 0;
+    var i = 0;
+    while (i + 1 < n) {
+        let a = d[i] as int;
+        let b = d[i + 1] as int;
+        let u = if (big) { (a << 8) | b } else { (b << 8) | a };
+        i = i + 2;
+        if (u >= 0xDC00 and u < 0xE000 and lead != 0) {
+            pushUtf8(edits: out, 0x10000 + ((lead - 0xD800) << 10) + (u - 0xDC00));
+            lead = 0;
+            continue;
+        }
+        if (lead != 0) {
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+            lead = 0;
+        }
+        if (u >= 0xD800 and u < 0xDC00) {
+            lead = u;
+        } else if (u >= 0xDC00 and u < 0xE000) {
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+        } else {
+            pushUtf8(edits: out, u);
+        }
+    }
+    if (lead != 0 or i < n) {
+        pushUtf8(edits: out, REPLACEMENT);
+        errors = errors + 1;
+    }
+    return errors;
+}
+
+# What follows a lead byte whose pair stands for nothing: U+FFFD, and an ASCII trail byte is read again.
+func badPair(trail: int, edits out: list[int]): int {
+    pushUtf8(edits: out, REPLACEMENT);
+    return if (trail >= 0 and trail < 0x80) { 1 } else { 2 };
+}
+
+func gb18030Range(pointer: int, ranges: list[int]): int {
+    if ((pointer > 39419 and pointer < 189000) or pointer > 1237575) { return 0; }
+    if (pointer == 7457) { return 0xE7C7; }
+    var i = ranges.length() - 2;
+    while (i > 0 and ranges[i] > pointer) { i = i - 2; }
+    return ranges[i + 1] + pointer - ranges[i];
+}
+
+func decodeGb18030(d: bytes, edits out: list[int]): int {
+    let index = gbkIndex();
+    let ranges = gb18030Ranges();
+    let n = d.length();
+    var errors = 0;
+    var i = 0;
+    while (i < n) {
+        let a = d[i] as int;
+        if (a <= 0x80 or a == 0xFF) {
+            if (a < 0x80) {
+                out.push(a);
+            } else if (a == 0x80) {
+                pushUtf8(edits: out, 0x20AC);
+            } else {
+                pushUtf8(edits: out, REPLACEMENT);
+                errors = errors + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        let b = at(d, i + 1);
+        if (b >= 0x30 and b <= 0x39) {
+            let c = at(d, i + 2);
+            let e = at(d, i + 3);
+            let u = if (c >= 0x81 and c <= 0xFE and e >= 0x30 and e <= 0x39) {
+                gb18030Range((a - 0x81) * 12600 + (b - 0x30) * 1260 + (c - 0x81) * 10 + e - 0x30, ranges)
+            } else {
+                0
+            };
+            if (u != 0) {
+                pushUtf8(edits: out, u);
+                i = i + 4;
+                continue;
+            }
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+            # The end inside a character of four bytes takes them all; else its last bytes are read again.
+            i = if (c == -1 or (c >= 0x81 and c <= 0xFE and e == -1)) { n } else { i + 1 };
+            continue;
+        }
+        var u = 0;
+        if ((b >= 0x40 and b <= 0x7E) or (b >= 0x80 and b <= 0xFE)) {
+            u = packed3(index[a - 0x81], b - (if (b < 0x7F) { 0x40 } else { 0x41 }));
+        }
+        if (u == 0) {
+            errors = errors + 1;
+            i = i + badPair(b, edits: out);
+            continue;
+        }
+        pushUtf8(edits: out, u);
+        i = i + 2;
+    }
+    return errors;
+}
+
+func decodeBig5(d: bytes, edits out: list[int]): int {
+    let index = big5Index();
+    let n = d.length();
+    var errors = 0;
+    var i = 0;
+    while (i < n) {
+        let a = d[i] as int;
+        if (a < 0x80) {
+            out.push(a);
+            i = i + 1;
+            continue;
+        }
+        if (a == 0x80 or a == 0xFF) {
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+            i = i + 1;
+            continue;
+        }
+        let b = at(d, i + 1);
+        var u = 0;
+        if ((b >= 0x40 and b <= 0x7E) or (b >= 0xA1 and b <= 0xFE)) {
+            let k = b - (if (b < 0x7F) { 0x40 } else { 0x62 });
+            let pointer = (a - 0x81) * 157 + k;
+            if (pointer == 1133 or pointer == 1135 or pointer == 1164 or pointer == 1166) {
+                pushUtf8(edits: out, if (pointer < 1140) { 0xCA } else { 0xEA });
+                pushUtf8(edits: out, if (pointer == 1133 or pointer == 1164) { 0x304 } else { 0x30C });
+                i = i + 2;
+                continue;
+            }
+            if (a - 0x81 < index.length()) { u = packed3(index[a - 0x81], k); }
+        }
+        if (u == 0) {
+            errors = errors + 1;
+            i = i + badPair(b, edits: out);
+            continue;
+        }
+        pushUtf8(edits: out, u);
+        i = i + 2;
+    }
+    return errors;
+}
+
+func decodeEucKr(d: bytes, edits out: list[int]): int {
+    let index = eucKrIndex();
+    let n = d.length();
+    var errors = 0;
+    var i = 0;
+    while (i < n) {
+        let a = d[i] as int;
+        if (a < 0x80) {
+            out.push(a);
+            i = i + 1;
+            continue;
+        }
+        if (a == 0x80 or a == 0xFF) {
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+            i = i + 1;
+            continue;
+        }
+        let b = at(d, i + 1);
+        let u = if (b >= 0x41 and b <= 0xFE and a - 0x81 < index.length()) { packed3(index[a - 0x81], b - 0x41) } else { 0 };
+        if (u == 0) {
+            errors = errors + 1;
+            i = i + badPair(b, edits: out);
+            continue;
+        }
+        pushUtf8(edits: out, u);
+        i = i + 2;
+    }
+    return errors;
+}
+
+func jisCharacter(index: list[string], pointer: int): int {
+    let r = pointer // 94;
+    if (pointer < 0 or r >= index.length()) { return 0; }
+    return packed3(index[r], pointer % 94);
+}
+
+func decodeEucJp(d: bytes, edits out: list[int]): int {
+    let index = jis0208Index();
+    let extra = jis0212Index();
+    let n = d.length();
+    var errors = 0;
+    var i = 0;
+    while (i < n) {
+        let a = d[i] as int;
+        if (a < 0x80) {
+            out.push(a);
+            i = i + 1;
+            continue;
+        }
+        if (a != 0x8E and a != 0x8F and (a < 0xA1 or a == 0xFF)) {
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+            i = i + 1;
+            continue;
+        }
+        let b = at(d, i + 1);
+        if (a == 0x8E and b >= 0xA1 and b <= 0xDF) {
+            pushUtf8(edits: out, 0xFF61 - 0xA1 + b);
+            i = i + 2;
+            continue;
+        }
+        if (a == 0x8F and b >= 0xA1 and b <= 0xFE) {
+            let c = at(d, i + 2);
+            let u = if (c >= 0xA1 and c <= 0xFE) { jisCharacter(extra, (b - 0xA1) * 94 + c - 0xA1) } else { 0 };
+            if (u == 0) {
+                errors = errors + 1;
+                i = i + 1 + badPair(c, edits: out);
+                continue;
+            }
+            pushUtf8(edits: out, u);
+            i = i + 3;
+            continue;
+        }
+        let u = if (a >= 0xA1 and b >= 0xA1 and b <= 0xFE) { jisCharacter(index, (a - 0xA1) * 94 + b - 0xA1) } else { 0 };
+        if (u == 0) {
+            errors = errors + 1;
+            i = i + badPair(b, edits: out);
+            continue;
+        }
+        pushUtf8(edits: out, u);
+        i = i + 2;
+    }
+    return errors;
+}
+
+func decodeShiftJis(d: bytes, edits out: list[int]): int {
+    let index = jis0208Index();
+    let n = d.length();
+    var errors = 0;
+    var i = 0;
+    while (i < n) {
+        let a = d[i] as int;
+        if (a <= 0x80) {
+            pushUtf8(edits: out, a);
+            i = i + 1;
+            continue;
+        }
+        if (a >= 0xA1 and a <= 0xDF) {
+            pushUtf8(edits: out, 0xFF61 - 0xA1 + a);
+            i = i + 1;
+            continue;
+        }
+        if (a == 0xA0 or a > 0xFC) {
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+            i = i + 1;
+            continue;
+        }
+        let b = at(d, i + 1);
+        var u = 0;
+        if ((b >= 0x40 and b <= 0x7E) or (b >= 0x80 and b <= 0xFC)) {
+            let pointer = (a - (if (a < 0xA0) { 0x81 } else { 0xC1 })) * 188 + b - (if (b < 0x7F) { 0x40 } else { 0x41 });
+            u = if (pointer >= 8836 and pointer <= 10715) { 0xE000 - 8836 + pointer } else { jisCharacter(index, pointer) };
+        }
+        if (u == 0) {
+            errors = errors + 1;
+            i = i + badPair(b, edits: out);
+            continue;
+        }
+        pushUtf8(edits: out, u);
+        i = i + 2;
+    }
+    return errors;
+}
+
+const JP_ASCII: int = 0;
+const JP_ROMAN: int = 1;
+const JP_KATAKANA: int = 2;
+const JP_DOUBLE: int = 3;
+
+func decodeIso2022Jp(d: bytes, edits out: list[int]): int {
+    let index = jis0208Index();
+    let n = d.length();
+    var errors = 0;
+    var mode = JP_ASCII;
+    var output = false;
+    var i = 0;
+    while (i < n) {
+        let a = d[i] as int;
+        if (a == 0x1B) {
+            let b = at(d, i + 1);
+            let c = at(d, i + 2);
+            var next = -1;
+            if (b == 0x28 and c == 0x42) { next = JP_ASCII; }
+            if (b == 0x28 and c == 0x4A) { next = JP_ROMAN; }
+            if (b == 0x28 and c == 0x49) { next = JP_KATAKANA; }
+            if (b == 0x24 and (c == 0x40 or c == 0x42)) { next = JP_DOUBLE; }
+            if (next >= 0) {
+                mode = next;
+                # Two escapes with nothing between them could hide text.
+                if (output) {
+                    pushUtf8(edits: out, REPLACEMENT);
+                    errors = errors + 1;
+                }
+                output = true;
+                i = i + 3;
+                continue;
+            }
+            output = false;
+            pushUtf8(edits: out, REPLACEMENT);
+            errors = errors + 1;
+            i = i + 1;
+            continue;
+        }
+        output = false;
+        var u = -1;
+        var size = 1;
+        if (mode == JP_ASCII or mode == JP_ROMAN) {
+            if (a < 0x80 and a != 0x0E and a != 0x0F) {
+                u = a;
+                if (mode == JP_ROMAN and a == 0x5C) { u = 0xA5; }
+                if (mode == JP_ROMAN and a == 0x7E) { u = 0x203E; }
+            }
+        } else if (mode == JP_KATAKANA) {
+            if (a >= 0x21 and a <= 0x5F) { u = 0xFF61 - 0x21 + a; }
+        } else if (a >= 0x21 and a <= 0x7E) {
+            let b = at(d, i + 1);
+            if (b >= 0x21 and b <= 0x7E) {
+                let found = jisCharacter(index, (a - 0x21) * 94 + b - 0x21);
+                if (found != 0) { u = found; }
+            }
+            # An escape in the place of the second byte is still read as one.
+            if (b != 0x1B) { size = 2; }
+        }
+        if (u < 0) {
+            u = REPLACEMENT;
+            errors = errors + 1;
+        }
+        pushUtf8(edits: out, u);
+        i = i + size;
+    }
+    return errors;
+}

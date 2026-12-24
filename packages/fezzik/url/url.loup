@@ -1,0 +1,711 @@
+@mode(host.dual)
+
+# URLs by the URL standard (https://url.spec.whatwg.org/): the record, its parser and its writer.
+# Ported from Ladybird (Libraries/LibURL/Rust/src/url/parser.rs, types.rs, serialize.rs), Copyright (c) 2018-present, the
+# Ladybird developers. BSD-2-Clause; see LICENSES/ladybird.txt.
+
+from fezzik.encoding.encode import (encodeText);
+from fezzik.url.host import (parseHost);
+from fezzik.url.percent import (SET_C0, SET_FRAGMENT, SET_PATH, SET_QUERY, SET_SPECIAL_QUERY, SET_USERINFO, bytesOf,
+    pushEncoded);
+
+## A URL. Its parts are percent-encoded, as they stand in `href()`.
+pub class Url {
+    ## In lower case, without the colon.
+    pub var scheme: string;
+    pub var username: string;
+    pub var password: string;
+    ## None without a host, "" for an empty one; an IPv6 address has its brackets.
+    pub var host: string?;
+    ## -1 for none, and for the default one of the scheme.
+    pub var port: int;
+    ## With its slashes, or all that follows the scheme if `opaque`.
+    pub var path: string;
+    pub var opaque: bool;
+    ## Without the `?`.
+    pub var query: string?;
+    ## Without the `#`.
+    pub var fragment: string?;
+
+    pub func constructor() {
+        self.scheme = "";
+        self.username = "";
+        self.password = "";
+        self.host = None;
+        self.port = -1;
+        self.path = "";
+        self.opaque = false;
+        self.query = None;
+        self.fragment = None;
+    }
+
+    pub func href(): string {
+        let f = self.fragment;
+        match (f) {
+            Some(x) => { return self.withoutFragment() + "#" + x; }
+            None => { return self.withoutFragment(); }
+        }
+    }
+
+    ## The URL as text up to its fragment.
+    pub func withoutFragment(): string {
+        var parts: list[string] = [self.scheme, ":"];
+        let h = self.host;
+        match (h) {
+            Some(x) => {
+                parts.push("//");
+                if (self.username != "" or self.password != "") {
+                    parts.push(self.username);
+                    if (self.password != "") {
+                        parts.push(":");
+                        parts.push(self.password);
+                    }
+                    parts.push("@");
+                }
+                parts.push(self.hostAndPort());
+            }
+            None => {
+                # Else the path would read as a host.
+                if (!self.opaque and self.path.startsWith("//")) { parts.push("/."); }
+            }
+        }
+        parts.push(self.path);
+        let q = self.query;
+        match (q) {
+            Some(x) => {
+                parts.push("?");
+                parts.push(x);
+            }
+            None => {}
+        }
+        return parts.join("");
+    }
+
+    pub func isSpecial(): bool { return isSpecialScheme(self.scheme); }
+
+    ## The origin as text: scheme, host and port; "null" for an opaque one, which is the same as no other, itself included.
+    pub func origin(): string {
+        if (self.scheme == "blob") {
+            match (parseUrl(self.path, None)) {
+                Some(u) => { return if (u.scheme == "http" or u.scheme == "https") { u.origin() } else { "null" }; }
+                None => { return "null"; }
+            }
+        }
+        if (!self.isSpecial() or self.scheme == "file") { return "null"; }
+        return self.tupleOrigin();
+    }
+
+    ## Scheme, host and port, also where the standard's origin is opaque: for an embedder's own schemes.
+    pub func tupleOrigin(): string { return self.scheme + "://" + self.hostAndPort(); }
+
+    pub func sameOrigin(other: Url): bool {
+        let mine = self.origin();
+        return mine != "null" and mine == other.origin();
+    }
+
+    ## The port to connect to: its own or the scheme's; -1 if neither is there.
+    pub func effectivePort(): int { return if (self.port >= 0) { self.port } else { defaultPort(self.scheme) }; }
+
+    ## The parts of the path between its slashes, still percent-encoded.
+    pub func segments(): list[string] {
+        if (self.opaque or self.path == "") { return []; }
+        return self.path.split("/").slice(1);
+    }
+
+    pub func copy(): Url {
+        let u = Url();
+        safe {
+            u.scheme = self.scheme;
+            u.username = self.username;
+            u.password = self.password;
+            u.host = self.host;
+            u.port = self.port;
+            u.path = self.path;
+            u.opaque = self.opaque;
+            u.query = self.query;
+            u.fragment = self.fragment;
+        }
+        return u;
+    }
+
+    # What the script interface of URLs calls protocol, host, search and hash.
+
+    pub func protocol(): string { return self.scheme + ":"; }
+
+    pub func hostAndPort(): string {
+        let h = self.host ?? "";
+        return if (self.port >= 0) { h + ":" + self.port.to_string() } else { h };
+    }
+
+    pub func search(): string {
+        let q = self.query ?? "";
+        return if (q == "") { "" } else { "?" + q };
+    }
+
+    pub func hash(): string {
+        let f = self.fragment ?? "";
+        return if (f == "") { "" } else { "#" + f };
+    }
+}
+
+pub func isSpecialScheme(scheme: string): bool { return scheme == "file" or defaultPort(scheme) >= 0; }
+
+## The port that a special scheme has without one; -1 for `file` and other schemes.
+pub func defaultPort(scheme: string): int {
+    return match scheme {
+        "http" => 80,
+        "https" => 443,
+        "ws" => 80,
+        "wss" => 443,
+        "ftp" => 21,
+        _ => -1,
+    };
+}
+
+## The host, or "" without one.
+pub func hostOf(u: Url): string { return u.host ?? ""; }
+
+## Reads a URL, a relative one against `base`; None if it is none.
+pub func parseUrl(text: string, base: Url?): Url? { return parseUrlIn(text, base, "utf-8"); }
+
+## parseUrl for a page in another encoding, in which its URLs write their queries.
+pub func parseUrlIn(text: string, base: Url?, encoding: string): Url? {
+    let p = UrlParser(Url(), base, encoding);
+    var ok = false;
+    safe {
+        p.setInput(text, true);
+        ok = p.run(STATE_SCHEME_START, false);
+    }
+    if (!ok) { return None; }
+    return Some(p.result());
+}
+
+# The states of the standard's "basic URL parser".
+pub const STATE_SCHEME_START: int = 0;
+const STATE_SCHEME: int = 1;
+const STATE_NO_SCHEME: int = 2;
+const STATE_SPECIAL_RELATIVE: int = 3;
+const STATE_PATH_OR_AUTHORITY: int = 4;
+const STATE_RELATIVE: int = 5;
+const STATE_RELATIVE_SLASH: int = 6;
+const STATE_SPECIAL_SLASHES: int = 7;
+const STATE_SPECIAL_IGNORE_SLASHES: int = 8;
+const STATE_AUTHORITY: int = 9;
+pub const STATE_HOST: int = 10;
+pub const STATE_HOSTNAME: int = 11;
+pub const STATE_PORT: int = 12;
+const STATE_FILE: int = 13;
+const STATE_FILE_SLASH: int = 14;
+const STATE_FILE_HOST: int = 15;
+pub const STATE_PATH_START: int = 16;
+const STATE_PATH: int = 17;
+const STATE_OPAQUE: int = 18;
+pub const STATE_QUERY: int = 19;
+pub const STATE_FRAGMENT: int = 20;
+
+func isLetter(c: int): bool { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90); }
+
+# What no path and no query encodes or ends at.
+func isPlain(c: int): bool {
+    return isLetter(c) or (c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46 or c == 95 or c == 61 or c == 37;
+}
+
+func isDriveLetter(b: list[int], at: int): bool {
+    return b.length() >= at + 2 and isLetter(b[at]) and (b[at + 1] == 58 or b[at + 1] == 124);
+}
+
+func isNormalDrive(s: string): bool {
+    return s.byteLength() == 2 and isLetter(s.byteAt(0) as int) and (s.byteAt(1) as int) == 58;
+}
+
+# 1 for `.`, 2 for `..`, also written with %2e; 0 for other segments.
+func dotsOf(b: list[int]): int {
+    let n = b.length();
+    if (n == 0 or n > 6) { return 0; }
+    var dots = 0;
+    var i = 0;
+    while (i < n) {
+        if (b[i] == 46) {
+            i = i + 1;
+        } else if (i + 2 < n and b[i] == 37 and b[i + 1] == 50 and (b[i + 2] == 101 or b[i + 2] == 69)) {
+            i = i + 3;
+        } else {
+            return 0;
+        }
+        dots = dots + 1;
+    }
+    return if (dots > 2) { 0 } else { dots };
+}
+
+func textOf(b: list[int]): string { return bytesFromInts(b).toString(); }
+
+## The standard's "basic URL parser". For fezzik.url.setters; others call parseUrl.
+pub class UrlParser {
+    # The bytes of the input.
+    var input: list[int];
+    let base: Url?;
+    let encoding: string;
+    pub var url: Url;
+    pub var path: list[string];
+    var user: list[int];
+    var pass: list[int];
+    var opaquePath: list[int];
+    var buffer: list[int];
+
+    ## Goes on from `start`, whose path is given in `path` when it is needed.
+    pub func constructor(start: Url, base: Url?, encoding: string) {
+        self.input = [];
+        self.base = base;
+        self.encoding = encoding;
+        self.url = start;
+        self.path = start.segments();
+        self.user = bytesOf(start.username);
+        self.pass = bytesOf(start.password);
+        self.opaquePath = [];
+        self.buffer = [];
+    }
+
+    ## Takes the input without tabs and line ends and, if `trim`, without spaces around it.
+    pub safe modifier func setInput(text: string, trim: bool): void {
+        var start = 0;
+        var end = text.byteLength();
+        if (trim) {
+            while (start < end and (text.byteAt(start) as int) <= 32) { start = start + 1; }
+            while (end > start and (text.byteAt(end - 1) as int) <= 32) { end = end - 1; }
+        }
+        self.input = [];
+        for (var i = start; i < end; i = i + 1) {
+            let c = text.byteAt(i) as int;
+            if (c != 9 and c != 10 and c != 13) { self.input.push(c); }
+        }
+    }
+
+    ## The URL with what was read.
+    pub func result(): Url {
+        let u = self.url;
+        safe {
+            u.username = textOf(self.user);
+            u.password = textOf(self.pass);
+            if (u.opaque) {
+                u.path = textOf(self.opaquePath);
+            } else {
+                u.path = if (self.path.length() == 0) { "" } else { "/" + self.path.join("/") };
+            }
+        }
+        return u;
+    }
+
+    func hasCredentials(): bool { return self.user.length() > 0 or self.pass.length() > 0; }
+
+    func at(i: int): int { return if (i < self.input.length()) { self.input[i] } else { -1 }; }
+
+    safe modifier func takeAuthority(b: Url): void {
+        self.user = bytesOf(b.username);
+        self.pass = bytesOf(b.password);
+        self.url.host = b.host;
+        self.url.port = b.port;
+    }
+
+    safe modifier func shorten(): void {
+        let n = self.path.length();
+        if (n == 0 or (n == 1 and self.url.scheme == "file" and isNormalDrive(self.path[0]))) { return; }
+        self.path.pop();
+    }
+
+    # Sets the host from the buffer.
+    safe modifier func takeHost(): bool {
+        match (parseHost(self.buffer, self.url.isSpecial())) {
+            Some(h) => { self.url.host = Some(h); }
+            None => { return false; }
+        }
+        self.buffer = [];
+        return true;
+    }
+
+    # The user and password in the buffer, before an `@`.
+    safe modifier func takeUserinfo(inPassword: bool): bool {
+        var second = inPassword;
+        for (c in self.buffer) {
+            if (c == 58 and !second) {
+                second = true;
+            } else if (second) {
+                pushEncoded(edits: self.pass, c, SET_USERINFO);
+            } else {
+                pushEncoded(edits: self.user, c, SET_USERINFO);
+            }
+        }
+        self.buffer = [];
+        return second;
+    }
+
+    safe modifier func takeQuery(): void {
+        let chosen = if (self.url.isSpecial()) { SET_SPECIAL_QUERY } else { SET_QUERY };
+        var out = bytesOf(self.url.query ?? "");
+        let webSocket = self.url.scheme == "ws" or self.url.scheme == "wss";
+        if (self.encoding == "utf-8" or webSocket or !self.url.isSpecial()) {
+            for (c in self.buffer) { pushEncoded(edits: out, c, chosen); }
+        } else {
+            for (c in encodeText(textOf(self.buffer), self.encoding)) {
+                if (c >= 0) {
+                    pushEncoded(edits: out, c, chosen);
+                    continue;
+                }
+                for (x in bytesOf(i"%26%23{$ -c $}%3B")) { out.push(x); }
+            }
+        }
+        self.url.query = Some(textOf(out));
+        self.buffer = [];
+    }
+
+    ## Runs from a state. `only` is the standard's "state override given": reads just that part. False for a failure.
+    pub safe modifier func run(start: int, only: bool): bool {
+        var state = start;
+        var p = 0;
+        var sawAt = false;
+        var sawPassword = false;
+        var inBrackets = false;
+        let hasBase = self.base != None;
+        let base = self.base ?? Url();
+        let u = self.url;
+        var special = u.isSpecial();
+        let size = self.input.length();
+        while (p <= size) {
+            let c = self.at(p);
+            let slash = c == 47 or (c == 92 and special);
+            if (state == STATE_SCHEME_START) {
+                if (isLetter(c)) {
+                    self.buffer.push(c | 32);
+                    state = STATE_SCHEME;
+                } else if (!only) {
+                    state = STATE_NO_SCHEME;
+                    p = p - 1;
+                } else {
+                    return false;
+                }
+            } else if (state == STATE_SCHEME) {
+                if (isLetter(c)) {
+                    self.buffer.push(c | 32);
+                } else if ((c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46) {
+                    self.buffer.push(c);
+                } else if (c == 58) {
+                    let scheme = textOf(self.buffer);
+                    if (only) {
+                        if (isSpecialScheme(scheme) != special) { return true; }
+                        if (scheme == "file" and (self.hasCredentials() or u.port >= 0)) { return true; }
+                        if (u.scheme == "file" and (u.host ?? "") == "") { return true; }
+                    }
+                    u.scheme = scheme;
+                    if (only) {
+                        if (u.port == defaultPort(scheme)) { u.port = -1; }
+                        return true;
+                    }
+                    self.buffer = [];
+                    special = isSpecialScheme(scheme);
+                    if (scheme == "file") {
+                        state = STATE_FILE;
+                    } else if (special and hasBase and base.scheme == scheme) {
+                        state = STATE_SPECIAL_RELATIVE;
+                    } else if (special) {
+                        state = STATE_SPECIAL_SLASHES;
+                    } else if (self.at(p + 1) == 47) {
+                        state = STATE_PATH_OR_AUTHORITY;
+                        p = p + 1;
+                    } else {
+                        u.opaque = true;
+                        state = STATE_OPAQUE;
+                    }
+                } else if (!only) {
+                    self.buffer = [];
+                    state = STATE_NO_SCHEME;
+                    p = -1;
+                } else {
+                    return false;
+                }
+            } else if (state == STATE_NO_SCHEME) {
+                if (!hasBase or (base.opaque and c != 35)) { return false; }
+                if (base.opaque) {
+                    u.scheme = base.scheme;
+                    u.opaque = true;
+                    self.opaquePath = bytesOf(base.path);
+                    u.query = base.query;
+                    u.fragment = Some("");
+                    state = STATE_FRAGMENT;
+                } else {
+                    state = if (base.scheme == "file") { STATE_FILE } else { STATE_RELATIVE };
+                    p = p - 1;
+                }
+            } else if (state == STATE_SPECIAL_RELATIVE) {
+                if (c == 47 and self.at(p + 1) == 47) {
+                    state = STATE_SPECIAL_IGNORE_SLASHES;
+                    p = p + 1;
+                } else {
+                    state = STATE_RELATIVE;
+                    p = p - 1;
+                }
+            } else if (state == STATE_PATH_OR_AUTHORITY) {
+                if (c == 47) {
+                    state = STATE_AUTHORITY;
+                } else {
+                    state = STATE_PATH;
+                    p = p - 1;
+                }
+            } else if (state == STATE_RELATIVE) {
+                u.scheme = base.scheme;
+                special = u.isSpecial();
+                if (c == 47 or (special and c == 92)) {
+                    state = STATE_RELATIVE_SLASH;
+                } else {
+                    self.takeAuthority(base);
+                    self.path = base.segments();
+                    u.query = base.query;
+                    if (c == 63) {
+                        u.query = Some("");
+                        state = STATE_QUERY;
+                    } else if (c == 35) {
+                        u.fragment = Some("");
+                        state = STATE_FRAGMENT;
+                    } else if (c != -1) {
+                        u.query = None;
+                        self.shorten();
+                        state = STATE_PATH;
+                        p = p - 1;
+                    }
+                }
+            } else if (state == STATE_RELATIVE_SLASH) {
+                if (special and (c == 47 or c == 92)) {
+                    state = STATE_SPECIAL_IGNORE_SLASHES;
+                } else if (c == 47) {
+                    state = STATE_AUTHORITY;
+                } else {
+                    self.takeAuthority(base);
+                    state = STATE_PATH;
+                    p = p - 1;
+                }
+            } else if (state == STATE_SPECIAL_SLASHES) {
+                state = STATE_SPECIAL_IGNORE_SLASHES;
+                p = if (c == 47 and self.at(p + 1) == 47) { p + 1 } else { p - 1 };
+            } else if (state == STATE_SPECIAL_IGNORE_SLASHES) {
+                if (c != 47 and c != 92) {
+                    state = STATE_AUTHORITY;
+                    p = p - 1;
+                }
+            } else if (state == STATE_AUTHORITY) {
+                if (c == 64) {
+                    if (sawAt) {
+                        # An `@` that was not the last one belongs to what stands before it.
+                        for (x in [37, 52, 48]) {
+                            if (sawPassword) { self.pass.push(x); }
+                            else { self.user.push(x); }
+                        }
+                    }
+                    sawAt = true;
+                    sawPassword = self.takeUserinfo(sawPassword);
+                } else if (c == -1 or slash or c == 63 or c == 35) {
+                    if (sawAt and self.buffer.length() == 0) { return false; }
+                    p = p - self.buffer.length() - 1;
+                    self.buffer = [];
+                    state = STATE_HOST;
+                } else {
+                    self.buffer.push(c);
+                }
+            } else if (state == STATE_HOST or state == STATE_HOSTNAME) {
+                if (only and u.scheme == "file") {
+                    p = p - 1;
+                    state = STATE_FILE_HOST;
+                } else if (c == 58 and !inBrackets) {
+                    if (self.buffer.length() == 0 or (only and start == STATE_HOSTNAME)) { return false; }
+                    if (!self.takeHost()) { return false; }
+                    state = STATE_PORT;
+                } else if (c == -1 or slash or c == 63 or c == 35) {
+                    p = p - 1;
+                    if (self.buffer.length() == 0) {
+                        if (special) { return false; }
+                        if (only and (self.hasCredentials() or u.port >= 0)) { return false; }
+                    }
+                    if (!self.takeHost()) { return false; }
+                    if (only) { return true; }
+                    state = STATE_PATH_START;
+                } else {
+                    if (c == 91) { inBrackets = true; }
+                    if (c == 93) { inBrackets = false; }
+                    self.buffer.push(c);
+                }
+            } else if (state == STATE_PORT) {
+                if (c >= 48 and c <= 57) {
+                    self.buffer.push(c);
+                } else if (c == -1 or slash or c == 63 or c == 35 or only) {
+                    if (self.buffer.length() > 0) {
+                        var port = 0;
+                        for (d in self.buffer) {
+                            port = port * 10 + d - 48;
+                            if (port > 65535) { return false; }
+                        }
+                        u.port = if (port == defaultPort(u.scheme)) { -1 } else { port };
+                        self.buffer = [];
+                        if (only) { return true; }
+                    }
+                    if (only) { return false; }
+                    state = STATE_PATH_START;
+                    p = p - 1;
+                } else {
+                    return false;
+                }
+            } else if (state == STATE_FILE) {
+                u.scheme = "file";
+                special = true;
+                u.host = Some("");
+                if (c == 47 or c == 92) {
+                    state = STATE_FILE_SLASH;
+                } else if (hasBase and base.scheme == "file") {
+                    u.host = base.host;
+                    self.path = base.segments();
+                    u.query = base.query;
+                    if (c == 63) {
+                        u.query = Some("");
+                        state = STATE_QUERY;
+                    } else if (c == 35) {
+                        u.fragment = Some("");
+                        state = STATE_FRAGMENT;
+                    } else if (c != -1) {
+                        u.query = None;
+                        if (self.startsWithDrive(p)) { self.path = []; }
+                        else { self.shorten(); }
+                        state = STATE_PATH;
+                        p = p - 1;
+                    }
+                } else {
+                    state = STATE_PATH;
+                    p = p - 1;
+                }
+            } else if (state == STATE_FILE_SLASH) {
+                if (c == 47 or c == 92) {
+                    state = STATE_FILE_HOST;
+                } else {
+                    if (hasBase and base.scheme == "file") {
+                        u.host = base.host;
+                        let before = base.segments();
+                        if (!self.startsWithDrive(p) and before.length() > 0 and isNormalDrive(before[0])) {
+                            self.path.push(before[0]);
+                        }
+                    }
+                    state = STATE_PATH;
+                    p = p - 1;
+                }
+            } else if (state == STATE_FILE_HOST) {
+                if (c == -1 or c == 47 or c == 92 or c == 63 or c == 35) {
+                    p = p - 1;
+                    if (!only and self.buffer.length() == 2 and isDriveLetter(self.buffer, 0)) {
+                        # The buffer stays: it is the path's first segment.
+                        state = STATE_PATH;
+                    } else if (self.buffer.length() == 0) {
+                        u.host = Some("");
+                        if (only) { return true; }
+                        state = STATE_PATH_START;
+                    } else {
+                        if (!self.takeHost()) { return false; }
+                        if ((u.host ?? "") == "localhost") { u.host = Some(""); }
+                        if (only) { return true; }
+                        state = STATE_PATH_START;
+                    }
+                } else {
+                    self.buffer.push(c);
+                }
+            } else if (state == STATE_PATH_START) {
+                if (special) {
+                    state = STATE_PATH;
+                    if (c != 47 and c != 92) { p = p - 1; }
+                } else if (!only and c == 63) {
+                    u.query = Some("");
+                    state = STATE_QUERY;
+                } else if (!only and c == 35) {
+                    u.fragment = Some("");
+                    state = STATE_FRAGMENT;
+                } else if (c != -1) {
+                    state = STATE_PATH;
+                    if (c != 47) { p = p - 1; }
+                } else if (only and u.host == None) {
+                    self.path.push("");
+                }
+            } else if (state == STATE_PATH) {
+                if (c == -1 or slash or (!only and (c == 63 or c == 35))) {
+                    let dots = dotsOf(self.buffer);
+                    if (dots == 2) {
+                        self.shorten();
+                        if (!slash) { self.path.push(""); }
+                    } else if (dots == 1) {
+                        if (!slash) { self.path.push(""); }
+                    } else {
+                        if (u.scheme == "file" and self.path.length() == 0 and self.buffer.length() == 2 and
+                            isDriveLetter(self.buffer, 0)) {
+                            self.buffer[1] = 58;
+                        }
+                        self.path.push(textOf(self.buffer));
+                    }
+                    self.buffer = [];
+                    if (c == 63) {
+                        u.query = Some("");
+                        state = STATE_QUERY;
+                    }
+                    if (c == 35) {
+                        u.fragment = Some("");
+                        state = STATE_FRAGMENT;
+                    }
+                } else {
+                    pushEncoded(edits: self.buffer, c, SET_PATH);
+                    while (p + 1 < size and isPlain(self.input[p + 1])) {
+                        p = p + 1;
+                        self.buffer.push(self.input[p]);
+                    }
+                }
+            } else if (state == STATE_OPAQUE) {
+                if (c == 63) {
+                    u.query = Some("");
+                    state = STATE_QUERY;
+                } else if (c == 35) {
+                    u.fragment = Some("");
+                    state = STATE_FRAGMENT;
+                } else if (c == 32) {
+                    let next = self.at(p + 1);
+                    if (next == 63 or next == 35) {
+                        for (x in [37, 50, 48]) { self.opaquePath.push(x); }
+                    } else {
+                        self.opaquePath.push(32);
+                    }
+                } else if (c != -1) {
+                    pushEncoded(edits: self.opaquePath, c, SET_C0);
+                    while (p + 1 < size and (isPlain(self.input[p + 1]) or self.input[p + 1] == 47)) {
+                        p = p + 1;
+                        self.opaquePath.push(self.input[p]);
+                    }
+                }
+            } else if (state == STATE_QUERY) {
+                if (c == -1 or (!only and c == 35)) {
+                    self.takeQuery();
+                    if (c == 35) {
+                        u.fragment = Some("");
+                        state = STATE_FRAGMENT;
+                    }
+                } else {
+                    self.buffer.push(c);
+                    while (p + 1 < size and isPlain(self.input[p + 1])) {
+                        p = p + 1;
+                        self.buffer.push(self.input[p]);
+                    }
+                }
+            } else {
+                var out: list[int] = [];
+                for (var i = p; i < size; i = i + 1) { pushEncoded(edits: out, self.at(i), SET_FRAGMENT); }
+                u.fragment = Some(textOf(out));
+                return true;
+            }
+            p = p + 1;
+        }
+        return true;
+    }
+
+    func startsWithDrive(p: int): bool {
+        if (!isDriveLetter(self.input, p)) { return false; }
+        let c = self.at(p + 2);
+        return c == -1 or c == 47 or c == 92 or c == 63 or c == 35;
+    }
+}
