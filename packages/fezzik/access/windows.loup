@@ -1,0 +1,883 @@
+@mode(host.native)
+
+# UNVERIFIED: type-checked only; it has never run on Windows.
+#
+# The tree as UI Automation providers of a window. A provider is a COM object, and UI Automation keeps those that it asked for as long as it likes: each
+# node has a block of raw memory with its interfaces, a count of who holds it, what it says and its neighbours. The methods run in the middle of the
+# window's loop; they read those blocks, and write what a reader asks for into another, which `pump` works off. They touch nothing else of ours.
+# All on the window's thread, which UI Automation is told to use (ProviderOptions_UseComThreading).
+# Interfaces and numbers by uiautomationcore.h and uiautomationclient.h; roles by Core-AAM (roles.loup).
+
+from fezzik.sandbox.memory import (freeBlock, get16, get64, getSigned32, newBlock, newWideText, put16, put32, put64);
+from .grid import (Places);
+from .node import (Request, ACT_EXPAND, ACT_FOCUS, ACT_PRESS, ACT_SELECT, ACT_SET_NUMBER, ACT_SET_TEXT, ACT_TOGGLE_SELECTED, EV_ADDED, EV_ANNOUNCE,
+    EV_FOCUS, EV_LIVE, EV_LOST, EV_NAME, EV_REMOVED, EV_STATE, EV_VALUE, LIVE_ASSERTIVE, LIVE_POLITE, ST_CHECKABLE, ST_CHECKED, ST_DISABLED,
+    ST_EXPANDABLE, ST_EXPANDED, ST_FOCUSABLE, ST_INVALID, ST_MIXED, ST_PRESSED, ST_PROTECTED, ST_READONLY, ST_REQUIRED, ST_SELECTABLE, ST_SELECTED,
+    ST_TOGGLE, ST_VERTICAL);
+from .points import (textOf);
+from .roles import (isEntryRole, RoleTable, ROLE_FORM, ROLE_GENERIC, ROLE_HEADING, ROLE_MAIN, ROLE_NAVIGATION, ROLE_SEARCH);
+from .tree import (AccessTree);
+
+extern native "ole32" func CoInitializeEx(reserved: int, kind: uint32): int32;
+extern native "oleaut32" func SysAllocString(text: int): int;
+extern native "oleaut32" func SysAllocStringLen(text: int, n: uint32): int;
+extern native "oleaut32" func SysFreeString(text: int): void;
+extern native "oleaut32" func SysStringLen(text: int): uint32;
+extern native "oleaut32" func SafeArrayCreateVector(kind: uint16, low: int32, n: uint32): int;
+extern native "oleaut32" func SafeArrayPutElement(array: int, index: int, value: int): int32;
+extern native "user32" func ClientToScreen(window: int, point: int): int32;
+extern native "user32" func ScreenToClient(window: int, point: int): int32;
+extern native "user32" func PostMessageW(window: int, message: uint32, a: int, b: int): int32;
+extern native "comctl32" func SetWindowSubclass(window: int, proc: uint64, id: int, data: int): int32;
+extern native "comctl32" func RemoveWindowSubclass(window: int, proc: uint64, id: int): int32;
+extern native "comctl32" func DefSubclassProc(window: int, message: uint32, a: int, b: int): int;
+extern native "uiautomationcore" func UiaReturnRawElementProvider(window: int, a: int, b: int, provider: int): int;
+extern native "uiautomationcore" func UiaHostProviderFromHwnd(window: int, out: int): int32;
+extern native "uiautomationcore" func UiaClientsAreListening(): int32;
+extern native "uiautomationcore" func UiaRaiseAutomationEvent(provider: int, id: int32): int32;
+extern native "uiautomationcore" func UiaRaiseAutomationPropertyChangedEvent(provider: int, id: int32, before: int, now: int): int32;
+extern native "uiautomationcore" func UiaRaiseStructureChangedEvent(provider: int, kind: int32, id: int, n: int32): int32;
+extern native "uiautomationcore" func UiaRaiseNotificationEvent(provider: int, kind: int32, how: int32, text: int, activity: int): int32;
+extern native "uiautomationcore" func UiaDisconnectProvider(provider: int): int32;
+
+# ---------------------------------------------------------------- the blocks
+
+# The interfaces of an element, in the order of their places in its block: 16 bytes each, the table of methods and the block's own address.
+const I_SIMPLE: int = 0;
+const I_FRAGMENT: int = 1;
+const I_ROOT: int = 2;
+const I_INVOKE: int = 3;
+const I_TOGGLE: int = 4;
+const I_VALUE: int = 5;
+const I_RANGE: int = 6;
+const I_EXPAND: int = 7;
+const I_ITEM: int = 8;
+const I_COUNT: int = 9;
+
+const IIDS: string = "d6dd68d1-86fd-4332-8666-9abedea2d24c f7063da8-8359-439c-9297-bbc5299a7d87 620ce2a5-ab8f-40a9-86cb-de3c75599b58 " +
+    "54fcb24b-e18e-47a2-b4d3-eccbe77599a2 56d00bd0-c4f4-433c-a836-1a52a57e0892 c7935180-6fb3-4201-b174-7df73adbf64a " +
+    "36dc7aef-33e6-4691-afe1-2be7274b3d33 d847d3a5-cab0-4a98-8c32-ecb45c59ad24 2acad808-b2d4-452d-a407-91ff1ad167b2";
+
+const E_HOLDERS: int = 144;
+const E_ID: int = 152;
+const E_SHARED: int = 160;
+const E_KIND: int = 168;
+const E_STATES: int = 176;
+const E_ACTIONS: int = 184;
+const E_PARENT: int = 192;
+const E_NEXT: int = 200;
+const E_PREVIOUS: int = 208;
+const E_FIRST: int = 216;
+const E_LAST: int = 224;
+# x, y, w, h; w is -1 without a place
+const E_RECT: int = 232;
+# Texts as BSTR, 0 for none.
+const E_NAME: int = 264;
+const E_DESCRIPTION: int = 272;
+const E_VALUE: int = 280;
+const E_AUTOMATION: int = 288;
+const E_ROLE: int = 296;
+const E_SHORTCUT: int = 304;
+const E_ROLE_TEXT: int = 312;
+const TEXTS: int = 7;
+# The bits of doubles.
+const E_NUMBER: int = 320;
+const E_LEAST: int = 328;
+const E_MOST: int = 336;
+const E_STEP: int = 344;
+const E_HAS_NUMBER: int = 352;
+const E_LEVEL: int = 360;
+const E_PLACE: int = 368;
+const E_PLACES: int = 376;
+const E_LIVE: int = 384;
+const E_LANDMARK: int = 392;
+const E_IS_HEADING: int = 400;
+const E_IS_ENTRY: int = 408;
+const E_IS_PLAIN: int = 416;
+const E_SIZE: int = 424;
+
+# What all elements of a window share: how much is asked, the window, the root's block and that with the keyboard, the interfaces' ids; then what is asked.
+const S_ASKED: int = 0;
+const S_WINDOW: int = 8;
+const S_ROOT: int = 16;
+const S_FOCUS: int = 24;
+const S_IIDS: int = 32;
+const S_ENTRIES: int = 176;
+const ENTRY: int = 24;
+const MOST_ASKED: int = 256;
+
+const OK: int = 0;
+const NO_INTERFACE: int = 0x80004002;
+const BAD_POINTER: int = 0x80004003;
+const NOT_AVAILABLE: int = 0x80040201;
+const NOT_ENABLED: int = 0x80040200;
+
+func elementOf(this_: int): int { return get64(this_ + 8); }
+func isGone(e: int): bool { return get64(e + E_SHARED) == 0; }
+
+func hold(e: int): void { put64(e + E_HOLDERS, get64(e + E_HOLDERS) + 1); }
+
+func letGo(e: int): int {
+    let n = get64(e + E_HOLDERS) - 1;
+    put64(e + E_HOLDERS, n);
+    if (n == 0) {
+        for (i in 0..TEXTS) { SysFreeString(get64(e + E_NAME + 8 * i)); }
+        freeBlock(e);
+    }
+    return n;
+}
+
+# Gives an interface of an element away, 0 for no element.
+func give(out: int, e: int, which: int): int {
+    if (out == 0) { return BAD_POINTER; }
+    if (e == 0) {
+        put64(out, 0);
+        return OK;
+    }
+    hold(e);
+    put64(out, e + 16 * which);
+    return OK;
+}
+
+func ask(e: int, action: int, argument: int): int {
+    let common = get64(e + E_SHARED);
+    if (common == 0) { return NOT_AVAILABLE; }
+    if ((get64(e + E_ACTIONS) & action) == 0) { return NOT_ENABLED; }
+    let n = get64(common + S_ASKED);
+    if (n >= MOST_ASKED) { return NOT_ENABLED; }
+    let at = common + S_ENTRIES + n * ENTRY;
+    put64(at, get64(e + E_ID));
+    put64(at + 8, action);
+    put64(at + 16, argument);
+    put64(common + S_ASKED, n + 1);
+    # Wakes the loop.
+    PostMessageW(get64(common + S_WINDOW), 0 as uint32, 0, 0);
+    return OK;
+}
+
+func hasState(e: int, state: int): bool { return (get64(e + E_STATES) & state) != 0; }
+
+# Whether an element has an interface.
+func offers(e: int, which: int): bool {
+    let actions = get64(e + E_ACTIONS);
+    match (which) {
+        I_SIMPLE => { return true; }
+        I_FRAGMENT => { return true; }
+        I_ROOT => { return if (isGone(e)) { false } else { get64(get64(e + E_SHARED) + S_ROOT) == e }; }
+        I_INVOKE => { return (actions & ACT_PRESS) != 0 and !hasState(e, ST_CHECKABLE) and !hasState(e, ST_TOGGLE); }
+        I_TOGGLE => { return hasState(e, ST_CHECKABLE) or hasState(e, ST_TOGGLE); }
+        I_VALUE => { return get64(e + E_IS_ENTRY) != 0 and get64(e + E_HAS_NUMBER) == 0; }
+        I_RANGE => { return get64(e + E_HAS_NUMBER) != 0; }
+        I_EXPAND => { return hasState(e, ST_EXPANDABLE); }
+        I_ITEM => { return hasState(e, ST_SELECTABLE); }
+        _ => { return false; }
+    }
+}
+
+# ---------------------------------------------------------------- IUnknown, the same for all
+
+func queryInterface(this_: int, iid: int, out: int): int {
+    if (out == 0 or iid == 0) { return BAD_POINTER; }
+    put64(out, 0);
+    let e = elementOf(this_);
+    let a = get64(iid);
+    let b = get64(iid + 8);
+    # IUnknown itself
+    if (a == 0 and b == 0x46000000000000C0) { return give(out, e, I_SIMPLE); }
+    let common = get64(e + E_SHARED);
+    if (common == 0) { return NO_INTERFACE; }
+    for (i in 0..I_COUNT) {
+        if (get64(common + S_IIDS + 16 * i) == a and get64(common + S_IIDS + 16 * i + 8) == b) { return if (offers(e, i)) { give(out, e, i) } else { NO_INTERFACE }; }
+    }
+    return NO_INTERFACE;
+}
+
+func addRef(this_: int): int {
+    let e = elementOf(this_);
+    hold(e);
+    return get64(e + E_HOLDERS);
+}
+
+func release(this_: int): int { return letGo(elementOf(this_)); }
+
+# ---------------------------------------------------------------- IRawElementProviderSimple
+
+# ProviderOptions_ServerSideProvider and UseComThreading
+func providerOptions(this_: int, out: int): int {
+    put32(out, 0x21);
+    return OK;
+}
+
+func patternProvider(this_: int, pattern: int, out: int): int {
+    put64(out, 0);
+    let e = elementOf(this_);
+    if (isGone(e)) { return NOT_AVAILABLE; }
+    let which = match (pattern & 0xFFFFFFFF) {
+        10000 => I_INVOKE,
+        10002 => I_VALUE,
+        10003 => I_RANGE,
+        10005 => I_EXPAND,
+        10010 => I_ITEM,
+        10015 => I_TOGGLE,
+        _ => -1,
+    };
+    return if (which >= 0 and offers(e, which)) { give(out, e, which) } else { OK };
+}
+
+func variantInt(out: int, v: int): void {
+    put16(out, 3);
+    put32(out + 8, v);
+}
+
+func variantBool(out: int, v: bool): void {
+    put16(out, 11);
+    put16(out + 8, if (v) { 65535 } else { 0 });
+}
+
+func copyOf(text: int): int { return if (text == 0) { 0 } else { SysAllocStringLen(text, SysStringLen(text)) }; }
+
+func variantText(out: int, text: int): void {
+    if (text == 0) { return; }
+    put16(out, 8);
+    put64(out + 8, copyOf(text));
+}
+
+func propertyValue(this_: int, property: int, out: int): int {
+    # VT_EMPTY: UI Automation finds a value itself.
+    put64(out, 0);
+    put64(out + 8, 0);
+    put64(out + 16, 0);
+    let e = elementOf(this_);
+    if (isGone(e)) { return NOT_AVAILABLE; }
+    fillVariant(e, property & 0xFFFFFFFF, out);
+    return OK;
+}
+
+func fillVariant(e: int, property: int, out: int): void {
+    match (property) {
+        30003 => { variantInt(out, get64(e + E_KIND)); }
+        30004 => { variantText(out, get64(e + E_ROLE_TEXT)); }
+        30005 => { variantText(out, get64(e + E_NAME)); }
+        30007 => { variantText(out, get64(e + E_SHORTCUT)); }
+        30008 => { variantBool(out, get64(get64(e + E_SHARED) + S_FOCUS) == e); }
+        30009 => { variantBool(out, hasState(e, ST_FOCUSABLE)); }
+        30010 => { variantBool(out, !hasState(e, ST_DISABLED)); }
+        30011 => { variantText(out, get64(e + E_AUTOMATION)); }
+        30013 => { variantText(out, get64(e + E_DESCRIPTION)); }
+        30016 => { variantBool(out, get64(e + E_IS_PLAIN) == 0); }
+        30017 => { variantBool(out, get64(e + E_IS_PLAIN) == 0); }
+        30019 => { variantBool(out, hasState(e, ST_PROTECTED)); }
+        30022 => { variantBool(out, get64(e + E_RECT + 16) < 0); }
+        30023 => { variantInt(out, if (hasState(e, ST_VERTICAL)) { 2 } else { 0 }); }
+        30025 => { variantBool(out, hasState(e, ST_REQUIRED)); }
+        30101 => { variantText(out, get64(e + E_ROLE)); }
+        30103 => { variantBool(out, !hasState(e, ST_INVALID)); }
+        30135 => { variantInt(out, get64(e + E_LIVE)); }
+        30152 => { if (get64(e + E_PLACE) > 0) { variantInt(out, get64(e + E_PLACE)); } }
+        30153 => { if (get64(e + E_PLACES) > 0) { variantInt(out, get64(e + E_PLACES)); } }
+        30154 => { if (get64(e + E_LEVEL) > 0) { variantInt(out, get64(e + E_LEVEL)); } }
+        30157 => { if (get64(e + E_LANDMARK) > 0) { variantInt(out, get64(e + E_LANDMARK)); } }
+        30159 => { variantText(out, get64(e + E_DESCRIPTION)); }
+        30173 => {
+            if (get64(e + E_IS_HEADING) != 0) {
+                let level = get64(e + E_LEVEL);
+                variantInt(out, 80050 + (if (level > 9) { 9 } else { level }));
+            }
+        }
+        _ => {}
+    }
+}
+
+func hostProvider(this_: int, out: int): int {
+    put64(out, 0);
+    let e = elementOf(this_);
+    if (!offers(e, I_ROOT)) { return OK; }
+    return UiaHostProviderFromHwnd(get64(get64(e + E_SHARED) + S_WINDOW), out) as int;
+}
+
+# ---------------------------------------------------------------- IRawElementProviderFragment and its root
+
+func navigate(this_: int, direction: int, out: int): int {
+    put64(out, 0);
+    let e = elementOf(this_);
+    if (isGone(e)) { return NOT_AVAILABLE; }
+    let field = match (direction & 0xFFFFFFFF) {
+        0 => E_PARENT,
+        1 => E_NEXT,
+        2 => E_PREVIOUS,
+        3 => E_FIRST,
+        _ => E_LAST,
+    };
+    return give(out, get64(e + field), I_FRAGMENT);
+}
+
+func runtimeId(this_: int, out: int): int {
+    put64(out, 0);
+    let e = elementOf(this_);
+    # The window gives the root's.
+    if (offers(e, I_ROOT)) { return OK; }
+    let array = SafeArrayCreateVector(3 as uint16, 0 as int32, 2 as uint32);
+    if (array == 0) { return OK; }
+    let small = newBlock(8);
+    # UiaAppendRuntimeId
+    put32(small + 4, 3);
+    SafeArrayPutElement(array, small, small + 4);
+    put32(small, 1);
+    put32(small + 4, get64(e + E_ID));
+    SafeArrayPutElement(array, small, small + 4);
+    freeBlock(small);
+    put64(out, array);
+    return OK;
+}
+
+@unsafe("the bits of a number that C reads as a double")
+func bitsOf(v: float): int { return reinterpret[float, int](v); }
+@unsafe("the bits that C wrote as a double")
+func floatOf(v: int): float { return reinterpret[int, float](v); }
+
+func bounds(this_: int, out: int): int {
+    for (i in 0..4) { put64(out + 8 * i, 0); }
+    let e = elementOf(this_);
+    if (isGone(e)) { return NOT_AVAILABLE; }
+    if (get64(e + E_RECT + 16) < 0) { return OK; }
+    let point = newBlock(8);
+    put32(point, get64(e + E_RECT));
+    put32(point + 4, get64(e + E_RECT + 8));
+    ClientToScreen(get64(get64(e + E_SHARED) + S_WINDOW), point);
+    put64(out, bitsOf(getSigned32(point) as float));
+    put64(out + 8, bitsOf(getSigned32(point + 4) as float));
+    put64(out + 16, bitsOf(get64(e + E_RECT + 16) as float));
+    put64(out + 24, bitsOf(get64(e + E_RECT + 24) as float));
+    freeBlock(point);
+    return OK;
+}
+
+func embeddedRoots(this_: int, out: int): int {
+    put64(out, 0);
+    return OK;
+}
+
+func setFocus(this_: int): int { return ask(elementOf(this_), ACT_FOCUS, 0); }
+
+func fragmentRoot(this_: int, out: int): int {
+    put64(out, 0);
+    let e = elementOf(this_);
+    return if (isGone(e)) { NOT_AVAILABLE } else { give(out, get64(get64(e + E_SHARED) + S_ROOT), I_ROOT) };
+}
+
+func holdsPoint(e: int, x: int, y: int): bool {
+    let r = e + E_RECT;
+    return x >= get64(r) and y >= get64(r + 8) and x < get64(r) + get64(r + 16) and y < get64(r + 8) + get64(r + 24);
+}
+
+func fromPoint(this_: int, x: float, y: float, out: int): int {
+    put64(out, 0);
+    let root = elementOf(this_);
+    if (isGone(root)) { return NOT_AVAILABLE; }
+    let point = newBlock(8);
+    put32(point, x as int);
+    put32(point + 4, y as int);
+    ScreenToClient(get64(get64(root + E_SHARED) + S_WINDOW), point);
+    let px = getSigned32(point);
+    let py = getSigned32(point + 4);
+    freeBlock(point);
+    var best = root;
+    var at = get64(root + E_LAST);
+    while (at != 0) {
+        if (holdsPoint(at, px, py)) {
+            best = at;
+            at = get64(at + E_LAST);
+        } else {
+            at = get64(at + E_PREVIOUS);
+        }
+    }
+    return give(out, best, I_FRAGMENT);
+}
+
+func focused(this_: int, out: int): int {
+    put64(out, 0);
+    let e = elementOf(this_);
+    return if (isGone(e)) { NOT_AVAILABLE } else { give(out, get64(get64(e + E_SHARED) + S_FOCUS), I_FRAGMENT) };
+}
+
+# ---------------------------------------------------------------- the patterns
+
+func invoke(this_: int): int { return ask(elementOf(this_), ACT_PRESS, 0); }
+
+func toggleOf(e: int): int {
+    return if (e == 0) { 0 } else if (hasState(e, ST_MIXED)) { 2 } else if (hasState(e, ST_CHECKED) or hasState(e, ST_PRESSED)) { 1 } else { 0 };
+}
+
+func toggleState(this_: int, out: int): int {
+    put32(out, toggleOf(elementOf(this_)));
+    return OK;
+}
+
+func setText(this_: int, text: int): int {
+    let copy = SysAllocString(text);
+    let done = ask(elementOf(this_), ACT_SET_TEXT, copy);
+    if (done != OK) { SysFreeString(copy); }
+    return done;
+}
+
+func getText(this_: int, out: int): int {
+    let e = elementOf(this_);
+    # What a password says is nobody's.
+    put64(out, if (hasState(e, ST_PROTECTED)) { 0 } else { copyOf(get64(e + E_VALUE)) });
+    return OK;
+}
+
+func textReadOnly(this_: int, out: int): int {
+    let e = elementOf(this_);
+    put32(out, if (hasState(e, ST_READONLY) or (get64(e + E_ACTIONS) & ACT_SET_TEXT) == 0) { 1 } else { 0 });
+    return OK;
+}
+
+func setNumber(this_: int, v: float): int { return ask(elementOf(this_), ACT_SET_NUMBER, bitsOf(v)); }
+
+func numberReadOnly(this_: int, out: int): int {
+    put32(out, if ((get64(elementOf(this_) + E_ACTIONS) & ACT_SET_NUMBER) == 0) { 1 } else { 0 });
+    return OK;
+}
+
+func numberNow(this_: int, out: int): int { return numberAt(this_, out, E_NUMBER); }
+func numberMost(this_: int, out: int): int { return numberAt(this_, out, E_MOST); }
+func numberLeast(this_: int, out: int): int { return numberAt(this_, out, E_LEAST); }
+func numberStep(this_: int, out: int): int { return numberAt(this_, out, E_STEP); }
+
+func numberAt(this_: int, out: int, field: int): int {
+    put64(out, get64(elementOf(this_) + field));
+    return OK;
+}
+
+func expand(this_: int): int { return if (hasState(elementOf(this_), ST_EXPANDED)) { OK } else { ask(elementOf(this_), ACT_EXPAND, 0) }; }
+func collapse(this_: int): int { return if (hasState(elementOf(this_), ST_EXPANDED)) { ask(elementOf(this_), ACT_EXPAND, 0) } else { OK }; }
+
+func expandState(this_: int, out: int): int {
+    put32(out, if (hasState(elementOf(this_), ST_EXPANDED)) { 1 } else { 0 });
+    return OK;
+}
+
+func select(this_: int): int { return ask(elementOf(this_), ACT_SELECT, 0); }
+func addToSelection(this_: int): int { return if (hasState(elementOf(this_), ST_SELECTED)) { OK } else { ask(elementOf(this_), ACT_TOGGLE_SELECTED, 0) }; }
+func removeFromSelection(this_: int): int { return if (hasState(elementOf(this_), ST_SELECTED)) { ask(elementOf(this_), ACT_TOGGLE_SELECTED, 0) } else { OK }; }
+
+func isSelected(this_: int, out: int): int {
+    put32(out, if (hasState(elementOf(this_), ST_SELECTED)) { 1 } else { 0 });
+    return OK;
+}
+
+func selectionContainer(this_: int, out: int): int { return give(out, get64(elementOf(this_) + E_PARENT), I_SIMPLE); }
+
+# ---------------------------------------------------------------- the window
+
+func onMessage(window: int, message: int, a: int, b: int, id: int, common: int): int {
+    # WM_GETOBJECT for UiaRootObjectId
+    if ((message & 0xFFFFFFFF) == 0x3D and (b & 0xFFFFFFFF) == 0xFFFFFFE7) {
+        let root = get64(common + S_ROOT);
+        if (root != 0) { return UiaReturnRawElementProvider(window, a, b, root); }
+    }
+    return DefSubclassProc(window, message as uint32, a, b);
+}
+
+const SUBCLASS: int = 0x46657A7A;
+
+# The tables of methods, one after the other, 10 places each.
+func makeTables(): int {
+    let t = newBlock(I_COUNT * 80);
+    for (i in 0..I_COUNT) {
+        put64(t + 80 * i, addressOf(queryInterface) as int);
+        put64(t + 80 * i + 8, addressOf(addRef) as int);
+        put64(t + 80 * i + 16, addressOf(release) as int);
+    }
+    let simple = t + 24;
+    put64(simple, addressOf(providerOptions) as int);
+    put64(simple + 8, addressOf(patternProvider) as int);
+    put64(simple + 16, addressOf(propertyValue) as int);
+    put64(simple + 24, addressOf(hostProvider) as int);
+    let fragment = t + 80 * I_FRAGMENT + 24;
+    put64(fragment, addressOf(navigate) as int);
+    put64(fragment + 8, addressOf(runtimeId) as int);
+    put64(fragment + 16, addressOf(bounds) as int);
+    put64(fragment + 24, addressOf(embeddedRoots) as int);
+    put64(fragment + 32, addressOf(setFocus) as int);
+    put64(fragment + 40, addressOf(fragmentRoot) as int);
+    let root = t + 80 * I_ROOT + 24;
+    put64(root, addressOf(fromPoint) as int);
+    put64(root + 8, addressOf(focused) as int);
+    put64(t + 80 * I_INVOKE + 24, addressOf(invoke) as int);
+    let toggle = t + 80 * I_TOGGLE + 24;
+    put64(toggle, addressOf(invoke) as int);
+    put64(toggle + 8, addressOf(toggleState) as int);
+    let value = t + 80 * I_VALUE + 24;
+    put64(value, addressOf(setText) as int);
+    put64(value + 8, addressOf(getText) as int);
+    put64(value + 16, addressOf(textReadOnly) as int);
+    let range = t + 80 * I_RANGE + 24;
+    put64(range, addressOf(setNumber) as int);
+    put64(range + 8, addressOf(numberNow) as int);
+    put64(range + 16, addressOf(numberReadOnly) as int);
+    put64(range + 24, addressOf(numberMost) as int);
+    put64(range + 32, addressOf(numberLeast) as int);
+    # The large change and the small one.
+    put64(range + 40, addressOf(numberStep) as int);
+    put64(range + 48, addressOf(numberStep) as int);
+    let open_ = t + 80 * I_EXPAND + 24;
+    put64(open_, addressOf(expand) as int);
+    put64(open_ + 8, addressOf(collapse) as int);
+    put64(open_ + 16, addressOf(expandState) as int);
+    let item = t + 80 * I_ITEM + 24;
+    put64(item, addressOf(select) as int);
+    put64(item + 8, addressOf(addToSelection) as int);
+    put64(item + 16, addressOf(removeFromSelection) as int);
+    put64(item + 24, addressOf(isSelected) as int);
+    put64(item + 32, addressOf(selectionContainer) as int);
+    return t;
+}
+
+func digit(c: int): int { return if (c <= 57) { c - 48 } else { c - 87 }; }
+
+# "d6dd68d1-86fd-4332-8666-9abedea2d24c" as the 16 bytes of a GUID: the first three parts as little numbers, the rest as it stands.
+func putGuid(at: int, s: string): void {
+    var bytes_: list[int] = [];
+    let plain = s.replace("-", "");
+    for (i in 0..16) { bytes_.push(digit(plain.byteAt(2 * i) as int) * 16 + digit(plain.byteAt(2 * i + 1) as int)); }
+    let order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    var low = 0;
+    var high = 0;
+    for (i in 0..8) {
+        low = low | (bytes_[order[i]] << (8 * i));
+        high = high | (bytes_[order[8 + i]] << (8 * i));
+    }
+    put64(at, low);
+    put64(at + 8, high);
+}
+
+func landmarkOf(role: int): int {
+    match (role) {
+        ROLE_FORM => { return 80001; }
+        ROLE_MAIN => { return 80002; }
+        ROLE_NAVIGATION => { return 80003; }
+        ROLE_SEARCH => { return 80004; }
+        _ => { return 0; }
+    }
+}
+
+func newBstr(s: string): int {
+    if (s == "") { return 0; }
+    let w = newWideText(s);
+    let made = SysAllocString(w);
+    freeBlock(w);
+    return made;
+}
+
+func bstrText(p: int): string {
+    let n = SysStringLen(p) as int;
+    var points: list[int] = [];
+    var i = 0;
+    while (i < n) {
+        let c = get16(p + 2 * i);
+        let d = if (i + 1 < n) { get16(p + 2 * i + 2) } else { 0 };
+        if (c >= 0xD800 and c < 0xDC00 and d >= 0xDC00 and d < 0xE000) {
+            points.push(0x10000 + ((c - 0xD800) << 10) + d - 0xDC00);
+            i = i + 2;
+            continue;
+        }
+        points.push(if (c >= 0xD800 and c < 0xE000) { 0xFFFD } else { c });
+        i = i + 1;
+    }
+    return textOf(points, 0, points.length());
+}
+
+pub class WindowsAccess {
+    let tree: AccessTree;
+    let roles: RoleTable;
+    let counts: Places;
+    let window: int;
+    let handle: int;
+    # Kept for the life of the process: a reader may hold elements after we are gone.
+    let tables: int;
+    let common: int;
+    var elements: dict[int, int];
+    var isOpen: bool;
+
+    ## `window` is the node whose children the window `handle` (an HWND) shows. On the window's own thread, as all here.
+    pub safe func constructor(tree: AccessTree, window: int, handle: int) {
+        self.tree = tree;
+        self.roles = RoleTable();
+        self.counts = Places(tree);
+        self.window = window;
+        self.handle = handle;
+        self.tables = makeTables();
+        let s = newBlock(S_ENTRIES + MOST_ASKED * ENTRY);
+        put64(s + S_WINDOW, handle);
+        for ((i, iid) in IIDS.split(" ").enumerate()) { putGuid(s + S_IIDS + 16 * i, iid); }
+        self.common = s;
+        self.elements = {};
+        self.isOpen = false;
+    }
+
+    ## Makes the elements and answers UI Automation from now on: the tree is there.
+    pub safe modifier func open(): bool {
+        # COINIT_APARTMENTTHREADED; somebody may have done it before.
+        CoInitializeEx(0, 2 as uint32);
+        let root = self.make(self.window);
+        put64(self.common + S_ROOT, root);
+        self.fill(self.window);
+        self.build(self.window);
+        self.refreshPlaces();
+        self.tree.takeEvents();
+        put64(self.common + S_FOCUS, self.elements.get(self.tree.focus) ?? 0);
+        self.isOpen = (SetWindowSubclass(self.handle, addressOf(onMessage), SUBCLASS, self.common) as int) != 0;
+        return self.isOpen;
+    }
+
+    safe modifier func make(id: int): int {
+        let e = newBlock(E_SIZE);
+        for (i in 0..I_COUNT) {
+            put64(e + 16 * i, self.tables + 80 * i);
+            put64(e + 16 * i + 8, e);
+        }
+        put64(e + E_HOLDERS, 1);
+        put64(e + E_ID, id);
+        put64(e + E_SHARED, self.common);
+        put64(e + E_RECT + 16, -1);
+        self.elements[id] = e;
+        return e;
+    }
+
+    safe modifier func build(top: int): void {
+        var work: list[int] = [top];
+        while (work.length() > 0) {
+            let id = work.pop();
+            let parent = self.elements.get(id) ?? 0;
+            if (parent == 0) { continue; }
+            match (self.tree.node(id)) {
+                Some(n) => {
+                    var before = 0;
+                    put64(parent + E_FIRST, 0);
+                    for (c in n.children) {
+                        if (!self.elements.containsKey(c)) {
+                            self.make(c);
+                            self.fill(c);
+                            work.push(c);
+                        }
+                        let e = self.elements[c];
+                        put64(e + E_PARENT, parent);
+                        put64(e + E_PREVIOUS, before);
+                        put64(e + E_NEXT, 0);
+                        if (before == 0) { put64(parent + E_FIRST, e); } else { put64(before + E_NEXT, e); }
+                        before = e;
+                    }
+                    put64(parent + E_LAST, before);
+                }
+                None => {}
+            }
+        }
+    }
+
+    func putText(e: int, field: int, s: string): void {
+        SysFreeString(get64(e + field));
+        put64(e + field, newBstr(s));
+    }
+
+    safe modifier func fill(id: int): void {
+        let e = self.elements.get(id) ?? 0;
+        if (e == 0) { return; }
+        match (self.tree.node(id)) {
+            Some(n) => {
+                put64(e + E_KIND, self.roles.uia[n.role]);
+                put64(e + E_STATES, n.states);
+                put64(e + E_ACTIONS, n.actions);
+                self.putText(e, E_NAME, if (n.isText()) { n.text } else { n.name });
+                self.putText(e, E_DESCRIPTION, n.description);
+                self.putText(e, E_VALUE, n.value);
+                self.putText(e, E_AUTOMATION, n.extraOf("id"));
+                self.putText(e, E_ROLE, if (n.isText()) { "" } else { self.roles.name(n.role) });
+                self.putText(e, E_SHORTCUT, n.shortcut);
+                self.putText(e, E_ROLE_TEXT, n.roleText);
+                put64(e + E_NUMBER, bitsOf(n.number));
+                put64(e + E_LEAST, bitsOf(n.least));
+                put64(e + E_MOST, bitsOf(n.most));
+                put64(e + E_STEP, bitsOf(n.step));
+                put64(e + E_HAS_NUMBER, if (n.hasNumber) { 1 } else { 0 });
+                put64(e + E_LEVEL, n.level);
+                let (place, all) = self.counts.placeOf(n);
+                put64(e + E_PLACE, place);
+                put64(e + E_PLACES, all);
+                put64(e + E_LIVE, if (n.live == LIVE_POLITE) { 1 } else if (n.live == LIVE_ASSERTIVE) { 2 } else { 0 });
+                put64(e + E_LANDMARK, landmarkOf(n.role));
+                put64(e + E_IS_HEADING, if (n.role == ROLE_HEADING) { 1 } else { 0 });
+                put64(e + E_IS_ENTRY, if (isEntryRole(n.role)) { 1 } else { 0 });
+                put64(e + E_IS_PLAIN, if (n.role == ROLE_GENERIC and n.name == "") { 1 } else { 0 });
+            }
+            None => {}
+        }
+    }
+
+    ## The nodes stand elsewhere now: after layout and scrolling, but not more often than some times in a second.
+    pub safe modifier func refreshPlaces(): void {
+        for (id in self.elements.keys()) {
+            let r = self.elements[id] + E_RECT;
+            match (self.tree.placeOf(id)) {
+                Some(p) => {
+                    put64(r, p.x);
+                    put64(r + 8, p.y);
+                    put64(r + 16, p.w);
+                    put64(r + 24, p.h);
+                }
+                None => { put64(r + 16, -1); }
+            }
+        }
+    }
+
+    safe modifier func drop(id: int): void {
+        let e = self.elements[id];
+        if (get64(self.common + S_FOCUS) == e) { put64(self.common + S_FOCUS, 0); }
+        self.elements.remove(id);
+        for (field in [E_PARENT, E_NEXT, E_PREVIOUS, E_FIRST, E_LAST, E_SHARED]) { put64(e + field, 0); }
+        if (self.isOpen) { UiaDisconnectProvider(e); }
+        letGo(e);
+    }
+
+    ## Does what readers asked, and tells them what changed. Call it once in every turn of the loop.
+    pub safe modifier func pump(): void {
+        self.obey();
+        let heard = (UiaClientsAreListening() as int) != 0;
+        var rebuilt: list[int] = [];
+        for (e in self.tree.takeEvents()) {
+            match (e.kind) {
+                EV_ADDED => { if (!rebuilt.contains(e.id)) { rebuilt.push(e.id); } }
+                EV_REMOVED => { if (!rebuilt.contains(e.id)) { rebuilt.push(e.id); } }
+                EV_LOST => {
+                    for (id in self.elements.keys()) { self.fill(id); }
+                    rebuilt = self.elements.keys();
+                }
+                EV_FOCUS => {
+                    # It may be new: then its block is made below.
+                    if (!self.elements.containsKey(e.id)) { for (id in rebuilt) { self.build(id); } }
+                    let to = self.elements.get(e.id) ?? 0;
+                    put64(self.common + S_FOCUS, to);
+                    if (to != 0 and heard) { UiaRaiseAutomationEvent(to, 20005 as int32); }
+                }
+                EV_LIVE => {
+                    let of_ = self.elements.get(e.id) ?? 0;
+                    if (of_ != 0 and heard) { UiaRaiseAutomationEvent(of_, 20024 as int32); }
+                }
+                EV_ANNOUNCE => {
+                    let text = newBstr(e.text);
+                    let activity = newBstr("fezzik.announcement");
+                    # NotificationKind_Other; ImportantAll or All
+                    if (heard) { UiaRaiseNotificationEvent(get64(self.common + S_ROOT), 4 as int32, (if (e.other == LIVE_ASSERTIVE) { 0 } else { 2 }) as int32, text, activity); }
+                    SysFreeString(text);
+                    SysFreeString(activity);
+                }
+                _ => {
+                    self.fill(e.id);
+                    if (heard) {
+                        match (e.kind) {
+                            EV_NAME => { self.tell(e.id, 30005); }
+                            EV_VALUE => { self.tellValue(e.id); }
+                            EV_STATE => {
+                                if ((e.other & (ST_CHECKED + ST_MIXED + ST_PRESSED)) != 0) { self.tellInt(e.id, 30086, toggleOf(self.elements.get(e.id) ?? 0)); }
+                                if ((e.other & ST_EXPANDED) != 0) { self.tellInt(e.id, 30070, self.bit(e.id, ST_EXPANDED)); }
+                                if ((e.other & ST_DISABLED) != 0) { self.tell(e.id, 30010); }
+                                # SelectionItem_ElementSelected
+                                if ((e.other & ST_SELECTED) != 0 and self.bit(e.id, ST_SELECTED) == 1) { UiaRaiseAutomationEvent(self.elements[e.id], 20012 as int32); }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if (rebuilt.length() == 0) { return; }
+        for (id in rebuilt) { self.build(id); }
+        for (id in self.elements.keys()) { if (!self.tree.holds(id)) { self.drop(id); } }
+        self.refreshPlaces();
+        if (!heard) { return; }
+        for (id in rebuilt) {
+            let e = self.elements.get(id) ?? 0;
+            # StructureChangeType_ChildrenInvalidated
+            if (e != 0) { UiaRaiseStructureChangedEvent(e, 2 as int32, 0, 0 as int32); }
+        }
+    }
+
+    func bit(id: int, state: int): int {
+        let e = self.elements.get(id) ?? 0;
+        return if (e == 0) { 0 } else if (hasState(e, state)) { 1 } else { 0 };
+    }
+
+    # Tells of a property by its value now; what it was before is left empty.
+    safe modifier func tell(id: int, property: int): void {
+        let e = self.elements.get(id) ?? 0;
+        if (e == 0) { return; }
+        let two = newBlock(48);
+        fillVariant(e, property, two + 24);
+        self.raise(e, property, two);
+    }
+
+    safe modifier func tellInt(id: int, property: int, v: int): void {
+        let e = self.elements.get(id) ?? 0;
+        if (e == 0) { return; }
+        let two = newBlock(48);
+        variantInt(two + 24, v);
+        self.raise(e, property, two);
+    }
+
+    safe modifier func tellValue(id: int): void {
+        let e = self.elements.get(id) ?? 0;
+        if (e == 0) { return; }
+        let two = newBlock(48);
+        if (get64(e + E_HAS_NUMBER) != 0) {
+            put16(two + 24, 5);
+            put64(two + 32, get64(e + E_NUMBER));
+            self.raise(e, 30047, two);
+        } else {
+            if (!hasState(e, ST_PROTECTED)) { variantText(two + 24, get64(e + E_VALUE)); }
+            self.raise(e, 30045, two);
+        }
+    }
+
+    # A VARIANT goes as the address of a copy, on x64 and on arm64.
+    safe modifier func raise(e: int, property: int, two: int): void {
+        UiaRaiseAutomationPropertyChangedEvent(e, property as int32, two, two + 24);
+        if (get16(two + 24) == 8) { SysFreeString(get64(two + 32)); }
+        freeBlock(two);
+    }
+
+    safe modifier func obey(): void {
+        let n = get64(self.common + S_ASKED);
+        var asked: list[(int, int, int)] = [];
+        for (i in 0..n) {
+            let at = self.common + S_ENTRIES + i * ENTRY;
+            asked.push((get64(at), get64(at + 8), get64(at + 16)));
+        }
+        put64(self.common + S_ASKED, 0);
+        for ((id, action, a) in asked) {
+            if (action == ACT_SET_TEXT) {
+                let text = bstrText(a);
+                SysFreeString(a);
+                self.tree.perform(id, Request(action = action, text = text));
+            } else {
+                self.tree.perform(id, Request(action = action, text = "", number = if (action == ACT_SET_NUMBER) { floatOf(a) } else { 0.0 }));
+            }
+        }
+    }
+
+    ## The window closes. What readers still hold says from now on that it is not there.
+    pub safe modifier func close(): void {
+        if (self.isOpen) {
+            RemoveWindowSubclass(self.handle, addressOf(onMessage), SUBCLASS);
+            UiaReturnRawElementProvider(self.handle, 0, 0, 0);
+        }
+        for (id in self.elements.keys()) { self.drop(id); }
+        self.isOpen = false;
+        let n = get64(self.common + S_ASKED);
+        for (i in 0..n) {
+            let at = self.common + S_ENTRIES + i * ENTRY;
+            if (get64(at + 8) == ACT_SET_TEXT) { SysFreeString(get64(at + 16)); }
+        }
+        freeBlock(self.common);
+    }
+}

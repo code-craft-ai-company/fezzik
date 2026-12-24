@@ -37,6 +37,8 @@ pub interface EngineServices {
     func openedBy(opener: int, options: PageOptions, url: string): int;
     func frameByNumber(number: int): Frame?;
     func forgetPage(number: int): void;
+    ## Closes the pages whose closing had to wait for a script.
+    func finish(): void;
 }
 
 ## A question that waits for `answer`. `frame` and `node` are of a control, `reply` of a script.
@@ -51,7 +53,24 @@ class Asked {
         self.node = node;
         self.reply = reply;
     }
-    pub func isBlocking(): bool { return self.reply != None; }
+    pub func isBlocking(): bool { return self.reply != None and self.question.kind != ASK_PERMISSION; }
+}
+
+# The answer that a script waits for.
+class Awaited implements ReplyCallback {
+    pub var done: bool;
+    pub var text: string?;
+    pub func constructor() {
+        self.done = false;
+        self.text = None;
+    }
+    pub safe modifier func reply(result: Result[string, string]): void {
+        self.done = true;
+        match (result) {
+            Ok(v) => { self.text = Some(v); }
+            Err(e) => {}
+        }
+    }
 }
 
 class Entry {
@@ -103,6 +122,9 @@ pub class Page implements FrameOwner, PageServices, PageView {
     var restore: Entry?;
     var act_: float;
     var questions: list[Asked];
+    # A script of the page stands in `askAndWait`. What would pull the page from under it is kept for later.
+    var waiting: bool;
+    var after: list[fn(): void];
     var lastQuestion: int;
     var files: list[string];
     var width: int;
@@ -142,6 +164,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.restore = None;
         self.act_ = -1.0;
         self.questions = [];
+        self.waiting = false;
+        self.after = [];
         self.lastQuestion = 0;
         self.files = [];
         self.width = 800;
@@ -173,6 +197,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
         if (self.closed) { return false; }
         match (parseUrl(url, None)) {
             Some(u) => {
+                let me = self;
+                if (self.later(func(): void { safe { let good = me.navigate(url); } })) { return true; }
                 self.goingTo = -1;
                 self.givenHtml = None;
                 self.top.navigate(Navigation(url = u.href(), byUser = true));
@@ -184,6 +210,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     ## Shows a text as a page. It has no origin of its own; its relative addresses start at `baseUrl`.
     pub safe modifier func loadHtml(text: string, baseUrl: string): void {
+        let me = self;
+        if (self.later(func(): void { safe { me.loadHtml(text, baseUrl); } })) { return; }
         self.goingTo = -1;
         self.givenHtml = Some(text);
         self.top.navigate(Navigation(url = if (parseUrl(baseUrl, None) == None) { "about:blank" } else { baseUrl }, html = Some(text)));
@@ -191,12 +219,18 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     pub safe modifier func reload(): void {
         if (self.at < 0) { return; }
+        let me = self;
+        if (self.later(func(): void { safe { me.reload(); } })) { return; }
         let e = self.entries[self.at];
         self.goingTo = self.at;
         self.top.navigate(Navigation(url = e.url, how = HISTORY_KEEP, html = e.html, reload = true));
     }
 
-    pub safe modifier func stop(): void { self.top.stop(); }
+    pub safe modifier func stop(): void {
+        let me = self;
+        if (self.later(func(): void { safe { me.stop(); } })) { return; }
+        self.top.stop();
+    }
     pub func canGoBack(): bool { return self.at > 0; }
     pub func canGoForward(): bool { return self.at + 1 < self.entries.length(); }
     pub safe modifier func back(): void { self.go(-1); }
@@ -209,6 +243,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
         }
         let to = self.at + delta;
         if (to < 0 or to >= self.entries.length()) { return; }
+        let me = self;
+        if (self.later(func(): void { safe { me.go(delta); } })) { return; }
         let e = self.entries[to];
         if (e.content == self.document_ and self.top.content != None) {
             self.traverse(to, e);
@@ -329,6 +365,11 @@ pub class Page implements FrameOwner, PageServices, PageView {
         match (self.top.content) {
             Some(c) => {
                 if (!self.bridge.isTrusted(c.policy.origin)) { return false; }
+                if (self.isAsking()) {
+                    let me = self;
+                    self.after.push(func(): void { safe { let sent = me.send(channel, data); } });
+                    return true;
+                }
                 for (w in c.allWorlds()) { w.bridgeMessage(channel, data); }
                 return true;
             }
@@ -407,6 +448,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     pub safe modifier func close(): void {
         if (self.closed) { return; }
+        let me = self;
+        if (self.later(func(): void { safe { me.close(); } })) { return; }
         self.closed = true;
         self.top.close();
         self.frames = {};
@@ -544,6 +587,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     ## Works for some ms: loads, scripts, timers, frames.
     pub safe modifier func tick(now: int): int {
+        self.engine.finish();
+        self.finish();
         if (self.closed) { return -1; }
         let e = self.embedder();
         let start = e.monotonic();
@@ -613,14 +658,14 @@ pub class Page implements FrameOwner, PageServices, PageView {
         }
         for (f in self.allFrames()) {
             match (f.content) {
-                Some(c) => { if (c.canPaint()) { self.frameOf(f, c); } }
+                Some(c) => { if (c.canPaint()) { self.frameOf(edits: f, c); } }
                 None => {}
             }
             if (self.closed) { return; }
         }
     }
 
-    safe modifier func frameOf(f: Frame, content: Content): void {
+    safe modifier func frameOf(edits f: Frame, content: Content): void {
         let c = content;
         let r = c.rendering;
         let time = c.now();
@@ -632,6 +677,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
             let (x, y) = r.scrollOf(0);
             self.entries[self.at].scrolled(x, y);
         }
+        if (self.isAsking()) { return; }
+        if (f.takeResized() and c.events.isHeard("resize")) { let heard = c.events.fire(WINDOW, "resize", false, false); }
         if (self.isAsking()) { return; }
         for (n in scrolled) {
             if (c.closed) { return; }
@@ -689,6 +736,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     # A question of alert, confirm or prompt is open.
     func isAsking(): bool {
+        if (self.waiting) { return true; }
         for (q in self.questions) { if (q.isBlocking()) { return true; } }
         return false;
     }
@@ -919,6 +967,43 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub func isTrusted(origin: string): bool { return self.bridge.isTrusted(origin); }
     pub safe modifier func ask(kind: int, origin: string, text: string, initial: string, reply: ReplyCallback): bool {
         return self.put(Question(id = 0, page = self.number_, origin = origin, kind = kind, text = text, initial = initial), None, -1, Some(reply));
+    }
+    pub safe modifier func askAndWait(kind: int, origin: string, text: string, initial: string): string? {
+        # One at a time; and none once the page is to go.
+        if (self.closed or self.isAsking() or self.after.length() > 0) { return None; }
+        let answer = Awaited();
+        self.waiting = true;
+        let early = self.put(Question(id = 0, page = self.number_, origin = origin, kind = kind, text = text, initial = initial), None, -1, Some(answer));
+        if (!early) {
+            let e = self.embedder();
+            if (e.canWait()) { e.waitFor(func(): bool { return answer.done; }); }
+            # An alert that cannot be waited for stays, as nothing hangs on its answer.
+            if (!answer.done and (kind != ASK_ALERT or e.canWait())) { self.takeBack(); }
+        }
+        self.waiting = false;
+        return answer.text;
+    }
+    # Declines what a script asks.
+    safe modifier func takeBack(): void {
+        for (q in self.questions.slice(0)) {
+            if (q.isBlocking()) {
+                self.answer(q.question.id, []);
+                self.embedder().onAskOver(self.number_, q.question.id);
+            }
+        }
+    }
+    # While a script waits for the user: takes its question back and does this when the script has ended. False: do it now.
+    safe modifier func later(action: fn(): void): bool {
+        if (!self.waiting) { return false; }
+        self.after.push(action);
+        self.takeBack();
+        return true;
+    }
+    pub safe modifier func finish(): void {
+        if (self.isAsking()) { return; }
+        let all = self.after;
+        self.after = [];
+        for (f in all) { f(); }
     }
     pub safe modifier func askPermission(permission: int, origin: string, reply: ReplyCallback): bool {
         return self.put(Question(id = 0, page = self.number_, origin = origin, kind = ASK_PERMISSION, permission = permission), None, -1, Some(reply));

@@ -1,0 +1,241 @@
+@mode(host.dual)
+
+# The way of a Linux program to its screen readers: asks the user's session bus whether anybody wants accessibility and where the accessibility bus
+# is, goes there, puts the program under the registry, answers what is asked and tells what changes. Nothing waits: `pump` does what can be done now.
+
+from .atspi import (Exporter, ROOT_PATH);
+from .bus import (Bus, BUS_CLOSED, BUS_READY, Pipe);
+from .tree import (AccessTree);
+from .wire import (Message, Writer, MSG_CALL, MSG_ERROR, MSG_RETURN, MSG_SIGNAL);
+
+pub interface Connector {
+    ## Connects to a D-Bus address, "unix:path=/run/user/1000/bus"; None when nobody is there.
+    func open(address: string): Pipe?;
+}
+
+final class HeldBus {
+    pub let bus: Bus;
+    pub func constructor(bus: Bus) { self.bus = bus; }
+}
+
+const REGISTRY: string = "org.a11y.atspi.Registry";
+const REGISTRY_PATH: string = "/org/a11y/atspi/registry";
+const STATUS: string = "org.a11y.Status";
+
+pub class AccessLink {
+    let tree: AccessTree;
+    let connector: Connector;
+    let uid: int;
+    let exporter: Exporter;
+    # The session's bus, to ask where the other is; and that.
+    var session: HeldBus? = None;
+    var access: HeldBus? = None;
+    # Whether the first calls on each have been made, and their numbers.
+    var asked: bool = false;
+    var joined: bool = false;
+    var statusCall: int = -1;
+    var addressCall: int = -1;
+    var embedCall: int = -1;
+    var listenersCall: int = -1;
+    ## Somebody has turned accessibility on: fill the tree, call `enable`.
+    pub var isWanted: bool = false;
+    ## The program is known to the readers, and answers.
+    pub var isReady: bool = false;
+    # Somebody has asked to be told of events.
+    var isHeard: bool = false;
+    var enabled: bool = false;
+
+    pub safe func constructor(tree: AccessTree, appName: string, connector: Connector, uid: int) {
+        self.tree = tree;
+        self.connector = connector;
+        self.uid = uid;
+        self.exporter = Exporter(tree, appName);
+    }
+
+    safe modifier func open(address: string): HeldBus? {
+        match (self.connector.open(address)) {
+            Some(pipe) => {
+                let bus = Bus(pipe);
+                bus.greet(self.uid);
+                return Some(HeldBus(bus));
+            }
+            None => { return None; }
+        }
+    }
+
+    ## Looks for readers through the session's bus. False: there is none.
+    pub safe modifier func seek(address: string): bool {
+        self.session = self.open(address);
+        return self.session.is_some();
+    }
+
+    ## Goes to an accessibility bus whose address is known. False: nobody is there.
+    pub safe modifier func join(address: string): bool {
+        self.isReady = false;
+        self.joined = false;
+        self.isHeard = false;
+        self.enabled = true;
+        self.access = self.open(address);
+        return self.access.is_some();
+    }
+
+    ## The tree is there: joins the readers' bus as soon as its address is known. Needed only after `seek`.
+    pub safe modifier func enable(): void {
+        if (self.enabled) { return; }
+        self.enabled = true;
+        self.askAddress();
+    }
+
+    pub safe modifier func setOrigin(window: int, x: int, y: int): void { self.exporter.setOrigin(window, x, y); }
+
+    safe modifier func askAddress(): void {
+        match (self.session) {
+            Some(h) => {
+                if (h.bus.state == BUS_READY and self.addressCall < 0) {
+                    self.addressCall = h.bus.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", []);
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## Takes what has come, answers it, and tells of the tree's events. Call it when a descriptor is readable, and after the tree has changed.
+    pub safe modifier func pump(): void {
+        self.pumpSession();
+        match (self.access) {
+            Some(h) => {
+                let bus = h.bus;
+                self.pumpAccess(edits: bus);
+            }
+            None => {}
+        }
+        # With nobody listening they are dropped.
+        let events = self.tree.takeEvents();
+        if (events.length() == 0) { return; }
+        match (self.access) {
+            Some(h) => {
+                if (!self.isReady or !self.isHeard) { return; }
+                for (m in self.exporter.tell(events)) { h.bus.send(edits: m); }
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func pumpSession(): void {
+        match (self.session) {
+            Some(h) => {
+                let bus = h.bus;
+                let got = bus.take();
+                if (bus.state == BUS_CLOSED) {
+                    self.session = None;
+                    return;
+                }
+                if (bus.state != BUS_READY) { return; }
+                if (!self.asked) {
+                    self.asked = true;
+                    addMatch(edits: bus, "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/a11y/bus'");
+                    self.askStatus(edits: bus);
+                    if (self.enabled) { self.askAddress(); }
+                }
+                for (m in got) {
+                    if (m.kind == MSG_SIGNAL and m.member == "PropertiesChanged" and m.path == "/org/a11y/bus") { self.askStatus(edits: bus); }
+                    if (m.kind == MSG_RETURN and m.replyTo == self.statusCall and m.signature == "a{sv}") { self.readStatus(m); }
+                    if (m.replyTo == self.addressCall and self.addressCall >= 0) {
+                        self.addressCall = -1;
+                        if (m.kind == MSG_RETURN and m.signature == "s") {
+                            let r = m.reader();
+                            let address = r.text();
+                            self.join(address);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func askStatus(edits bus: Bus): void {
+        let w = Writer();
+        w.text(STATUS);
+        self.statusCall = bus.call("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "GetAll", "s", w.out);
+    }
+
+    safe modifier func readStatus(m: Message): void {
+        let r = m.reader();
+        let end = r.array(8);
+        var on = false;
+        while (r.more(end)) {
+            r.pad(8);
+            let name = r.text();
+            let form = r.signature();
+            if (form == "b") {
+                let v = r.bool();
+                if (v and (name == "IsEnabled" or name == "ScreenReaderEnabled")) { on = true; }
+            } else {
+                r.skip(form, 0);
+            }
+        }
+        self.isWanted = on;
+    }
+
+    safe modifier func pumpAccess(edits bus: Bus): void {
+        let got = bus.take();
+        if (bus.state == BUS_CLOSED) {
+            self.access = None;
+            self.isReady = false;
+            # Another may come in its place.
+            self.enabled = false;
+            return;
+        }
+        if (bus.state != BUS_READY) { return; }
+        if (!self.joined) {
+            self.joined = true;
+            self.isReady = true;
+            self.exporter.busName = bus.name;
+            addMatch(edits: bus, i"type='signal',interface='{$ REGISTRY $}',path='{$ REGISTRY_PATH $}'");
+            let w = Writer();
+            w.struct_();
+            w.text(bus.name);
+            w.text(ROOT_PATH);
+            self.embedCall = bus.call(REGISTRY, ROOT_PATH, "org.a11y.atspi.Socket", "Embed", "(so)", w.out);
+            self.askListeners(edits: bus);
+        }
+        for (m in got) {
+            if (m.kind == MSG_CALL) {
+                match (self.exporter.answer(m)) {
+                    Some(a) => { bus.send(edits: a); }
+                    None => {}
+                }
+                continue;
+            }
+            if (m.kind == MSG_SIGNAL) {
+                if (m.face == REGISTRY and m.path == REGISTRY_PATH) { self.askListeners(edits: bus); }
+                continue;
+            }
+            if (m.replyTo == self.embedCall and m.kind == MSG_RETURN and m.signature == "(so)") {
+                let r = m.reader();
+                r.pad(8);
+                self.exporter.parentName = r.text();
+                self.exporter.parentPath = r.path();
+            }
+            if (m.replyTo == self.listenersCall) {
+                # Without a registry to ask, everything is told.
+                self.isHeard = m.kind == MSG_ERROR;
+                if (m.kind == MSG_RETURN and m.signature.startsWith("a")) {
+                    let r = m.reader();
+                    self.isHeard = r.uint32() > 0;
+                }
+            }
+        }
+    }
+
+    safe modifier func askListeners(edits bus: Bus): void {
+        self.listenersCall = bus.call(REGISTRY, REGISTRY_PATH, REGISTRY, "GetRegisteredEvents", "", []);
+    }
+}
+
+safe func addMatch(edits bus: Bus, rule: string): void {
+    let w = Writer();
+    w.text(rule);
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", w.out);
+}

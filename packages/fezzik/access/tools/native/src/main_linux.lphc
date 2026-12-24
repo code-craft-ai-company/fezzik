@@ -1,0 +1,226 @@
+@mode(host.native)
+
+# The Linux side with a real bus. In one process stand a stand-in for the registry and a reader, in the same program, over a connection of their own;
+# and the program that is read. Start a bus of its own for it, never the user's:
+#   dbus-daemon --session --nofork --address=unix:path=<scratch>/bus & FEZZIK_ACCESS_BUS=unix:path=<scratch>/bus ./native
+# With FEZZIK_ACCESS_STAY=1 it goes on answering, for a look with busctl. With FEZZIK_ACCESS_SERVE=1 it is only the program that is read, for the
+# system's own registry (at-spi2-registryd on that bus) and libatspi. Ends with 0 when all went as it should.
+
+from fezzik.access.bus import (answerTo, Bus, BUS_READY);
+from fezzik.access.linux import (LinuxAccess, UnixConnector);
+from fezzik.access.page import (PageAccess);
+from fezzik.access.roles import (ROLE_APPLICATION, ROLE_BUTTON, ROLE_WINDOW);
+from fezzik.access.node import (AccessNode, AccessOwner, Rect, Request, ACT_PRESS);
+from fezzik.access.source import (PlainSource);
+from fezzik.access.tree import (AccessTree);
+from fezzik.access.wire import (Message, Writer, MSG_CALL, MSG_SIGNAL);
+from fezzik.dom.document import (Document);
+from fezzik.dom.forms import (formsFor);
+from fezzik.dom.parser import (parsePage);
+from fezzik.sandbox.memory import (cText, freeBlock, newCText);
+
+@symbol("getenv") extern native "c" func c_getenv(name: int): int;
+@symbol("getuid") extern native "c" func c_getuid(): uint32;
+@symbol("usleep") extern native "c" func c_usleep(us: uint32): int32;
+
+func environment(name: string): string {
+    let n = newCText(name);
+    let p = c_getenv(n);
+    freeBlock(n);
+    return cText(p, 4096);
+}
+
+class Bar implements AccessOwner {
+    pub var presses: int = 0;
+    pub func constructor() {}
+    pub safe modifier func perform(id: int, r: Request): bool {
+        self.presses = self.presses + 1;
+        return true;
+    }
+    pub func placeOf(id: int): Rect? { return Some(Rect(x = 4, y = 4, w = 80, h = 24)); }
+}
+
+class Reading {
+    let bus: Bus;
+    let app: LinuxAccess;
+    pub var signals: list[string] = [];
+    pub var owner: string = "";
+    pub func constructor(bus: Bus, app: LinuxAccess) {
+        self.bus = bus;
+        self.app = app;
+    }
+
+    ## Both sides take what has come; the reply to a call, if one is among it.
+    pub safe modifier func turn(wanted: int): Message? {
+        self.app.pump();
+        var found: Message? = None;
+        for (m in self.bus.take()) {
+            if (m.kind == MSG_CALL) {
+                if (m.member == "Embed") {
+                    self.owner = m.from_;
+                    let w = Writer();
+                    w.struct_();
+                    w.text(self.bus.name);
+                    w.text("/org/a11y/atspi/accessible/root");
+                    let a = answerTo(m, "(so)", w.out);
+                    self.bus.send(edits: a);
+                } else if (m.member == "GetRegisteredEvents") {
+                    let w = Writer();
+                    let list_ = w.open(8);
+                    w.struct_();
+                    w.text(self.bus.name);
+                    w.text("object:");
+                    w.close(list_);
+                    let a = answerTo(m, "a(ss)", w.out);
+                    self.bus.send(edits: a);
+                }
+            } else if (m.kind == MSG_SIGNAL and m.face.startsWith("org.a11y.atspi.Event")) {
+                let r = m.reader();
+                let detail = r.text();
+                self.signals.push(i"{$ m.member $}:{$ detail $} {$ r.int32() $} {$ r.int32() $}");
+            } else if (m.replyTo == wanted and wanted > 0) { found = Some(m); }
+        }
+        return found;
+    }
+
+    pub safe modifier func ask(path: string, face: string, member: string, sig: string, body: list[int]): Message {
+        let n = self.bus.call(self.owner, path, face, member, sig, body);
+        for (i in 0..2000) {
+            match (self.turn(n)) {
+                Some(m) => { return m; }
+                None => { c_usleep(500 as uint32); }
+            }
+        }
+        throw RuntimeError("no answer to " + member);
+    }
+
+    pub safe modifier func walk(path: string, depth: int): void {
+        let role = self.ask(path, "org.a11y.atspi.Accessible", "GetRoleName", "", []).reader().text();
+        let w = Writer();
+        w.text("org.a11y.atspi.Accessible");
+        w.text("Name");
+        let named = self.ask(path, "org.freedesktop.DBus.Properties", "Get", "ss", w.out).reader();
+        named.signature();
+        println(i"{$ "  ".repeat(depth) $}{$ role $} '{$ named.text() $}'");
+        let kids = self.ask(path, "org.a11y.atspi.Accessible", "GetChildren", "", []).reader();
+        let end = kids.array(8);
+        while (kids.more(end) and depth < 30) {
+            kids.pad(8);
+            kids.text();
+            let next = kids.path();
+            self.walk(next, depth + 1);
+        }
+    }
+}
+
+safe func main(): int {
+    let address = environment("FEZZIK_ACCESS_BUS");
+    if (address == "") {
+        println("FEZZIK_ACCESS_BUS names no bus.");
+        return 2;
+    }
+    let tree = AccessTree(ROLE_APPLICATION, "Trial");
+    let window = AccessNode(tree.newId(), ROLE_WINDOW);
+    window.name = "Trial window";
+    let bar = Bar();
+    let button = AccessNode(tree.newId(), ROLE_BUTTON);
+    button.name = "Back";
+    button.actions = ACT_PRESS;
+    button.owner = tree.addOwner(bar);
+    let d = Document("https://example.org/");
+    let f = formsFor(edits: d);
+    parsePage(edits: d, 0, "<!DOCTYPE html><title>Trial page</title><body><h1>Hello</h1><p id=p>Text with a <a href=/x>link</a>.</p><ul><li>One<li>Two</ul>" +
+        "<input aria-label=Name value=Ann><button>Send</button>");
+    d.readyState = "complete";
+    d.takeChanges();
+    let page = PageAccess(edits: tree, d, f, PlainSource(d));
+    window.children = [button.id, page.root];
+    let buttonPath = i"/org/a11y/atspi/accessible/{$ button.id $}";
+    tree.put(edits: window);
+    tree.put(edits: button);
+    tree.setChildren(tree.root, [window.id]);
+    page.setActive(true);
+    page.update();
+
+    if (environment("FEZZIK_ACCESS_SERVE") != "") {
+        let served = LinuxAccess(tree, "Trial");
+        if (!served.join(address)) { return 1; }
+        for (i in 0..15000) {
+            if (i % 1000 == 999) {
+                d.setTextContent(d.elementById(0, "p"), i"Text number {$ i // 1000 $}");
+                page.note(d.takeChanges());
+                page.update();
+            }
+            served.pump();
+            c_usleep(1000 as uint32);
+        }
+        served.close();
+        return 0;
+    }
+
+    # The stand-in for the registry first: the program looks for it as soon as it is on the bus.
+    let connector = UnixConnector();
+    let bus = Bus(connector.open(address).unwrap());
+    bus.greet(c_getuid() as int);
+    var turns = 0;
+    while (bus.state != BUS_READY and turns < 2000) {
+        bus.take();
+        c_usleep(500 as uint32);
+        turns = turns + 1;
+    }
+    let w = Writer();
+    w.text("org.a11y.atspi.Registry");
+    w.int32(0);
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", w.out);
+    let rule = Writer();
+    rule.text("type='signal'");
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", rule.out);
+
+    let app = LinuxAccess(tree, "Trial");
+    if (!app.join(address)) {
+        println("BAD: no bus at " + address);
+        return 1;
+    }
+    let reading = Reading(bus, app);
+    for (i in 0..2000) {
+        if (reading.owner != "") { break; }
+        reading.turn(-1);
+        c_usleep(500 as uint32);
+    }
+    if (reading.owner == "") {
+        println("BAD: the program did not come to the registry");
+        return 1;
+    }
+    println("The program is " + reading.owner);
+    reading.walk("/org/a11y/atspi/accessible/root", 0);
+
+    let first = Writer();
+    first.int32(0);
+    let pressed = reading.ask(buttonPath, "org.a11y.atspi.Action", "DoAction", "i", first.out).reader().bool();
+    var bad = 0;
+    if (!pressed or bar.presses != 1) {
+        println("BAD: the button was not pressed");
+        bad = bad + 1;
+    }
+    reading.signals = [];
+    d.setTextContent(d.elementById(0, "p"), "Another text");
+    page.note(d.takeChanges());
+    page.update();
+    for (i in 0..200) {
+        reading.turn(-1);
+        c_usleep(500 as uint32);
+    }
+    println("Signals: " + reading.signals.join("; "));
+    if (!reading.signals.contains("TextChanged:insert 0 12")) {
+        println("BAD: the new text was not told");
+        bad = bad + 1;
+    }
+    while (environment("FEZZIK_ACCESS_STAY") != "") {
+        reading.turn(-1);
+        c_usleep(2000 as uint32);
+    }
+    app.close();
+    for (p in connector.pipes) { p.close(); }
+    println(if (bad == 0) { "All went as it should." } else { i"{$ bad $} went wrong." });
+    return if (bad == 0) { 0 } else { 1 };
+}

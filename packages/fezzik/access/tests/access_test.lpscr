@@ -6,9 +6,12 @@ from fezzik.dom.forms import (Forms, formsFor);
 from fezzik.dom.parser import (parsePage);
 from fezzik.access.dump import (dumpOf, eventLine);
 from fezzik.access.page import (PageAccess);
-from fezzik.access.roles import (ROLE_WINDOW);
+from fezzik.access.node import (AccessNode, Rect, Request, ACT_PRESS);
+from fezzik.access.roles import (ROLE_BUTTON, ROLE_TOOLBAR, ROLE_WINDOW);
 from fezzik.access.source import (PlainSource);
 from fezzik.access.tree import (AccessTree);
+from fezzik.access.atspi import (Exporter, ROOT_PATH);
+from fezzik.access.wire import (encode, Framer, isPath, isSignature, Message, Writer, MSG_CALL);
 
 class Shown {
     pub let doc: Document;
@@ -213,4 +216,195 @@ safe func test_changes(): void {
     s.next();
     expect(s.tree.size() < size, "nothing is left behind");
     expect(s.isSame(), "after emptying");
+}
+
+# ---------------------------------------------------------------- AT-SPI
+
+safe func ask(edits x: Exporter, path: string, face: string, member: string, sig: string, body: list[int]): Message {
+    let m = Message(MSG_CALL);
+    m.serial = 7;
+    m.from_ = ":1.9";
+    m.path = path;
+    m.face = face;
+    m.member = member;
+    m.signature = sig;
+    m.body = body;
+    # Over the wire and back, both ways.
+    let there = overWire(edits: m);
+    let back = x.answer(there).unwrap();
+    return overWire(edits: back);
+}
+
+safe func overWire(edits m: Message): Message {
+    if (m.serial == 0) { m.serial = 1; }
+    let f = Framer();
+    let data = encode(m);
+    f.add(data.slice(0, 20));
+    expect(f.next().is_none(), "a message in two parts");
+    f.add(data.slice(20, data.length()));
+    let got = f.next();
+    expect(!f.bad, "a sound message: " + m.member + " " + m.signature);
+    return got.unwrap();
+}
+
+safe func ints(of_: list[int]): list[int] {
+    let w = Writer();
+    for (v in of_) { w.int32(v); }
+    return w.out;
+}
+
+safe func test_atspi(): void {
+    let s = Shown("<!DOCTYPE html><title>T</title><body><p>One two <a href=/x>link</a> three.</p><input id=i aria-label=N value='Grüße du'>" +
+        "<table><tr><th>A<th>B</tr><tr><td>1<td>2</tr></table>");
+    let x = Exporter(s.tree, "Fezzik");
+    let page = x.pathOf(s.page.root);
+    let root = ask(edits: x, ROOT_PATH, "org.a11y.atspi.Accessible", "GetRole", "", []);
+    expect(root.reader().uint32() == 75, "an application");
+    let kids = ask(edits: x, page, "org.a11y.atspi.Accessible", "GetChildren", "", []);
+    expect(kids.signature == "a(so)", "children");
+    let r = kids.reader();
+    let end = r.array(8);
+    r.pad(8);
+    r.text();
+    let p = r.path();
+    r.pad(8);
+    r.text();
+    let entry = r.path();
+    let t = ask(edits: x, p, "org.a11y.atspi.Text", "GetText", "ii", ints([0, -1])).reader().text();
+    expect(t == "One two \u{FFFC} three.", "a paragraph's text: " + t);
+    let word = ask(edits: x, p, "org.a11y.atspi.Text", "GetStringAtOffset", "iu", ints([5, 1])).reader();
+    expect(word.text() == "two " and word.int32() == 4 and word.int32() == 8, "a word");
+    let sig = ask(edits: x, p, "org.a11y.atspi.Text", "GetText", "i", ints([0]));
+    expect(sig.error == "org.freedesktop.DBus.Error.InvalidArgs", "wrong arguments");
+    let hm = ask(edits: x, page + "9", "org.a11y.atspi.Accessible", "GetRole", "", []);
+    expect(hm.error == "org.freedesktop.DBus.Error.UnknownObject", "no such node");
+    let w = Writer();
+    w.text("org.a11y.atspi.Text");
+    w.text("CharacterCount");
+    let count = ask(edits: x, entry, "org.freedesktop.DBus.Properties", "Get", "ss", w.out).reader();
+    expect(count.signature() == "i" and count.int32() == 8, "characters, not bytes");
+
+    # All cells and headings of a table with one call.
+    let rule = Writer();
+    rule.struct_();
+    let states = rule.open(4);
+    rule.close(states);
+    rule.int32(1);
+    let pairs = rule.open(8);
+    rule.close(pairs);
+    rule.int32(1);
+    let roles = rule.open(4);
+    rule.int32(0);
+    rule.int32((1 << 24) | (1 << 25));
+    rule.close(roles);
+    rule.int32(2);
+    let faces = rule.open(4);
+    rule.close(faces);
+    rule.int32(1);
+    rule.bool(false);
+    rule.int32(1);
+    rule.int32(0);
+    rule.bool(true);
+    let found = ask(edits: x, page, "org.a11y.atspi.Collection", "GetMatches", "(aiia{ss}iaiiasib)uib", rule.out).reader();
+    let last = found.array(8);
+    var n = 0;
+    while (found.more(last)) {
+        found.pad(8);
+        found.text();
+        let cell = found.path();
+        n = n + 1;
+        if (n == 4) {
+            let at = ask(edits: x, cell, "org.a11y.atspi.TableCell", "GetRowColumnSpan", "", []).reader();
+            expect(at.int32() == 1 and at.int32() == 1, "the last cell's place");
+            let heads = ask(edits: x, cell, "org.a11y.atspi.TableCell", "GetColumnHeaderCells", "", []).reader();
+            expect(heads.uint32() > 0, "its heading");
+        }
+    }
+    expect(n == 4, i"four cells, not {$ n $}");
+
+    # What changes is told.
+    s.tree.takeEvents();
+    s.doc.setData(s.doc.firstChild(s.page.nodeFor(x.idOf(p))), "One, two ");
+    s.page.note(s.doc.takeChanges());
+    s.page.update();
+    var told: list[string] = [];
+    for (m in x.tell(s.tree.takeEvents())) {
+        let b = overWire(edits: m).reader();
+        let detail = b.text();
+        told.push(i"{$ m.member $} {$ detail $} {$ b.int32() $} {$ b.int32() $}");
+    }
+    expect(told.join(";") == "TextChanged insert 3 1", told.join(";"));
+}
+
+safe func test_untrusted(): void {
+    let m = Message(MSG_CALL);
+    m.serial = 1;
+    m.path = "/a";
+    m.member = "M";
+    m.signature = "a{sv}";
+    let w = Writer();
+    let a = w.open(8);
+    w.struct_();
+    w.text("k");
+    w.textVariant("v");
+    w.close(a);
+    m.body = w.out;
+    let good = encode(m);
+    var taken = 0;
+    # Any byte may be anything: a message is taken or refused, and nothing else happens.
+    for (i in 0..good.length()) {
+        for (v in [0, 1, 40, 97, 127, 255]) {
+            var data = good.slice(0, good.length());
+            data[i] = v;
+            let f = Framer();
+            f.add(data);
+            match (f.next()) {
+                Some(got) => { taken = taken + 1; }
+                None => {}
+            }
+        }
+    }
+    expect(taken > 0 and taken < good.length() * 6, "some are refused");
+    expect(!isSignature("a") and !isSignature("(") and !isSignature("()") and !isSignature("{sv}") and isSignature("a{s(ii)}") and !isSignature("aé"), "signatures");
+    expect(!isSignature("a".repeat(200) + "i"), "nesting");
+    expect(!isPath("a") and !isPath("/a/") and !isPath("//") and isPath("/a_1/B"), "paths");
+}
+
+# The selection, live regions, and nodes that come from no document.
+safe func test_rest(): void {
+    let s = Shown("<!DOCTYPE html><body><p id=a>One  <b>two</b></p><p id=b>Three</p><div aria-live=assertive aria-atomic=true id=l>Now: <span id=n>1</span></div>");
+    let d = s.doc;
+    let two = d.firstChild(d.lastChild(byId(s, "a")));
+    let three = d.firstChild(byId(s, "b"));
+    s.page.select(two, 1, three, 2);
+    same(s.next(), "selection text\ncaret text\nselection text");
+    let t = s.tree.node(s.page.idFor(two)).unwrap();
+    expect(t.selectionStart == 1 and t.selectionEnd == 3 and t.caret == -1, "where it begins");
+    let e = s.tree.node(s.page.idFor(three)).unwrap();
+    expect(e.selectionStart == 0 and e.selectionEnd == 2 and e.caret == 2, "where it ends");
+    let one = d.firstChild(byId(s, "a"));
+    s.page.select(one, 5, one, 5);
+    s.next();
+    expect(s.tree.node(s.page.idFor(one)).unwrap().caret == 4, "white space counts once");
+    s.page.select(-1, 0, -1, 0);
+    s.next();
+    expect(s.tree.node(s.page.idFor(one)).unwrap().caret == -1, "no caret");
+
+    d.setData(d.firstChild(byId(s, "n")), "2");
+    same(s.next(), "text-out text \"1\"\ntext-in text \"2\"\nlive generic \"Now: 2\"");
+
+    let b = AccessNode(s.tree.newId(), ROLE_BUTTON);
+    b.name = "Back";
+    b.actions = ACT_PRESS;
+    b.rect = Some(Rect(x = 10, y = 10, w = 20, h = 20));
+    let bar = AccessNode(s.tree.newId(), ROLE_TOOLBAR);
+    bar.children = [b.id];
+    s.tree.put(edits: bar);
+    s.tree.put(edits: b);
+    s.tree.setChildren(s.tree.root, [bar.id, s.page.root]);
+    s.tree.settle();
+    expect(s.tree.nodeAt(s.tree.root, 12, 12) == b.id, "at a point");
+    expect(!s.tree.perform(b.id, Request(action = ACT_PRESS)), "nobody listens");
+    s.page.close();
+    expect(s.tree.size() == 3, "the page is gone, the bar is not");
 }
