@@ -1,0 +1,286 @@
+@mode(host.dual)
+
+# What was downloaded, and how it goes. The embedder moves the bytes and writes the files; here is the record of them.
+
+from fezzik.profile.address import (Site);
+from fezzik.profile.filename import (beginsLikeProgram, canRun, nameParts, safeFileName);
+from fezzik.profile.kept import (KeptFile);
+from fezzik.storage.backend import (StorageBackend);
+from fezzik.storage.codec import (Packer, Unpacker);
+
+const VERSION: int = 1;
+const MOST: int = 2000;
+const TRIES: int = 10000;
+# A long address, as of `data:`, is kept only so far.
+const LONGEST_ADDRESS: int = 4096;
+
+pub const DOWNLOAD_RUNNING: int = 1;
+pub const DOWNLOAD_PAUSED: int = 2;
+pub const DOWNLOAD_DONE: int = 3;
+pub const DOWNLOAD_FAILED: int = 4;
+pub const DOWNLOAD_CANCELLED: int = 5;
+## The program ended before it was done.
+pub const DOWNLOAD_CUT_OFF: int = 6;
+
+pub struct Download {
+    pub let id: int;
+    pub let url: string;
+    ## The page it came from, "" for none.
+    pub let page: string;
+    pub let path: string;
+    pub let mime: string;
+    ## Milliseconds since 1970; `ended` is 0 until then.
+    pub let started: int;
+    pub let ended: int = 0;
+    ## DOWNLOAD_*.
+    pub let state: int = DOWNLOAD_RUNNING;
+    ## Bytes; `total` is -1 when it is not known.
+    pub let received: int = 0;
+    pub let total: int = -1;
+    pub let error: string = "";
+    ## Opening it may run it: ask the user before.
+    pub let runs: bool = false;
+
+    pub func isOpen(): bool { return self.state == DOWNLOAD_RUNNING or self.state == DOWNLOAD_PAUSED; }
+
+    ## 0 to 100, or -1 when the size is not known.
+    pub func percent(): int {
+        if (self.state == DOWNLOAD_DONE) { return 100; }
+        if (self.total <= 0) { return -1; }
+        if (self.received >= self.total) { return 100; }
+        return (self.received as float / (self.total as float) * 100.0) as int;
+    }
+}
+
+## The embedder's knowledge of its disk.
+pub interface FileLook {
+    ## Whether there is a file, folder or link of that path.
+    func exists(path: string): bool;
+}
+
+pub class Downloads {
+    pub let file: KeptFile;
+    # In the order they started.
+    var items: list[Download] = [];
+    var next: int = 1;
+
+    pub safe func constructor(backend: StorageBackend, place: string) {
+        self.file = KeptFile(backend, place + "downloads", VERSION);
+        self.items = [];
+        self.next = 1;
+        self.load();
+    }
+
+    safe func load(): void {
+        let me = self;
+        match self.file.read() {
+            Some(data) => {
+                let u = Unpacker(data);
+                var next = u.number();
+                while (!u.atEnd()) {
+                    let id = u.number();
+                    let url = u.text();
+                    let page = u.text();
+                    let path = u.text();
+                    let mime = u.text();
+                    let started = u.number();
+                    let ended = u.number();
+                    let state = u.number();
+                    let received = u.number();
+                    let total = u.number() - 1;
+                    let error = u.text();
+                    let runs = u.flag();
+                    if (u.bad) { break; }
+                    let open_ = state == DOWNLOAD_RUNNING or state == DOWNLOAD_PAUSED;
+                    self.items.push(Download(id = id, url = url, page = page, path = path, mime = mime, started = started,
+                        ended = if (open_) { started } else { ended }, state = if (open_) { DOWNLOAD_CUT_OFF } else { state }, received = received,
+                        total = total, error = error, runs = runs));
+                    if (id >= next) { next = id + 1; }
+                }
+                me.next = if (next < 1) { 1 } else { next };
+            }
+            None => {}
+        }
+    }
+
+    # File systems of macOS and Windows take "A" and "a" for one name.
+    func isTaken(path: string, look: FileLook): bool {
+        let low = path.toLowerCase();
+        for (d in self.items) { if (d.isOpen() and d.path.toLowerCase() == low) { return true; } }
+        return look.exists(path);
+    }
+
+    ## A path in `folder` that no file and no open download has: "a.txt", else "a (1).txt" and so on. None when there is none. Create the file
+    ## so that it fails if there is one by then (O_EXCL, CREATE_NEW), and ask again if it does.
+    pub func freePath(folder: string, name: string, look: FileLook): string? {
+        let clean = safeFileName(name);
+        let start = if (folder == "" or folder.endsWith("/") or folder.endsWith("\\")) { folder } else { folder + "/" };
+        if (!self.isTaken(start + clean, look)) { return Some(start + clean); }
+        let (stem, ending) = nameParts(clean);
+        for (i in 1..TRIES) {
+            let path = start + stem + " (" + i.to_string() + ")" + ending;
+            if (!self.isTaken(path, look)) { return Some(path); }
+        }
+        return None;
+    }
+
+    ## A download begins; its number. `path` comes from `freePath`, or the user chose it. `total`: -1 when it is not known.
+    pub safe func start(url: string, page: string, path: string, mime: string, total: int, now: int): int {
+        let me = self;
+        let id = self.next;
+        me.next = id + 1;
+        let address = if (url.byteLength() > LONGEST_ADDRESS) { url.split(",")[0] } else { url };
+        self.items.push(Download(id = id, url = if (address.byteLength() > LONGEST_ADDRESS) { "" } else { address }, page = page, path = path, mime = mime,
+            started = if (now < 0) { 0 } else { now }, total = if (total < 0) { -1 } else { total }, runs = canRun(path, mime)));
+        if (self.items.length() > MOST) { self.trim_(); }
+        self.file.touch();
+        return id;
+    }
+
+    # Drops the oldest that are not open.
+    safe func trim_(): void {
+        let me = self;
+        var spare = self.items.length() - MOST;
+        var out: list[Download] = [];
+        for (d in self.items) {
+            if (spare > 0 and !d.isOpen()) {
+                spare = spare - 1;
+            } else {
+                out.push(d);
+            }
+        }
+        me.items = out;
+    }
+
+    func at(id: int): int {
+        for ((i, d) in self.items.enumerate()) { if (d.id == id) { return i; } }
+        return -1;
+    }
+
+    pub func get(id: int): Download? {
+        let i = self.at(id);
+        if (i < 0) { return None; }
+        let d = self.items[i];
+        return Some(d);
+    }
+
+    ## The latest first.
+    pub func list_(): list[Download] {
+        var out: list[Download] = [];
+        var i = self.items.length() - 1;
+        while (i >= 0) {
+            out.push(self.items[i]);
+            i = i - 1;
+        }
+        return out;
+    }
+
+    pub func open_(): int {
+        var n = 0;
+        for (d in self.items) { if (d.isOpen()) { n = n + 1; } }
+        return n;
+    }
+
+    ## So many bytes have come, of so many (-1: not known). Not worth a `save`.
+    pub safe func progress(id: int, received: int, total: int): bool {
+        let i = self.at(id);
+        if (i < 0) { return false; }
+        let d = self.items[i];
+        if (!d.isOpen()) { return false; }
+        self.items[i] = d with (received = if (received < 0) { 0 } else { received }, total = if (total < 0) { -1 } else { total });
+        self.file.touch();
+        return true;
+    }
+
+    ## The first bytes of the file: it may be a program whatever its name says.
+    pub safe func sawStart(id: int, head: bytes): void {
+        let i = self.at(id);
+        if (i < 0 or !beginsLikeProgram(head)) { return; }
+        let d = self.items[i];
+        self.items[i] = d with (runs = true);
+        self.file.touch();
+    }
+
+    ## One that is running stops for a while, or goes on.
+    pub safe func pause(id: int, paused: bool): bool {
+        let i = self.at(id);
+        if (i < 0) { return false; }
+        let d = self.items[i];
+        if (!d.isOpen()) { return false; }
+        self.items[i] = d with (state = if (paused) { DOWNLOAD_PAUSED } else { DOWNLOAD_RUNNING });
+        self.file.touch();
+        return true;
+    }
+
+    safe func end(id: int, state: int, error: string, now: int): bool {
+        let i = self.at(id);
+        if (i < 0) { return false; }
+        let d = self.items[i];
+        if (!d.isOpen()) { return false; }
+        self.items[i] = d with (state = state, error = error, ended = if (now < d.started) { d.started } else { now });
+        self.file.touch();
+        return true;
+    }
+
+    ## The file is whole and has its name. These three answer false for a download that has ended.
+    pub safe func finish(id: int, received: int, now: int): bool {
+        if (!self.progress(id, received, received)) { return false; }
+        return self.end(id, DOWNLOAD_DONE, "", now);
+    }
+
+    pub safe func fail(id: int, error: string, now: int): bool { return self.end(id, DOWNLOAD_FAILED, error, now); }
+    pub safe func cancel(id: int, now: int): bool { return self.end(id, DOWNLOAD_CANCELLED, "", now); }
+
+    # Forgets all other records.
+    safe func keepOnly(kept: list[Download]): bool {
+        let me = self;
+        if (kept.length() != self.items.length()) {
+            me.items = kept;
+            self.file.forget();
+        }
+        return self.save();
+    }
+
+    ## Forgets the record, not the file; not of one that is open. This and the next write at once; false when the backend refused.
+    pub safe func remove(id: int): bool {
+        var out: list[Download] = [];
+        for (d in self.items) { if (d.id != id or d.isOpen()) { out.push(d); } }
+        return self.keepOnly(out);
+    }
+
+    ## Forgets those that began from `from_` to before `to`.
+    pub safe func clearTime(from_: int, to: int): bool {
+        var out: list[Download] = [];
+        for (d in self.items) { if (d.isOpen() or d.started < from_ or d.started >= to) { out.push(d); } }
+        return self.keepOnly(out);
+    }
+
+    ## Forgets those that came from a site or from a page of it.
+    pub safe func clearSite(host: string): bool {
+        let site = Site(host);
+        var out: list[Download] = [];
+        for (d in self.items) { if (d.isOpen() or !(site.holdsAddress(d.url) or site.holdsAddress(d.page))) { out.push(d); } }
+        return self.keepOnly(out);
+    }
+
+    pub safe func save(): bool {
+        if (!self.file.changed) { return true; }
+        let p = Packer();
+        p.number(self.next);
+        for (d in self.items) {
+            p.number(d.id);
+            p.text(d.url);
+            p.text(d.page);
+            p.text(d.path);
+            p.text(d.mime);
+            p.number(d.started);
+            p.number(d.ended);
+            p.number(d.state);
+            p.number(d.received);
+            p.number(d.total + 1);
+            p.text(d.error);
+            p.flag(d.runs);
+        }
+        return self.file.write(p.done());
+    }
+}

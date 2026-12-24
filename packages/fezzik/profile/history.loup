@@ -1,0 +1,372 @@
+@mode(host.dual)
+
+# Which pages the user has seen. They stand in sixteen files by their address, so that a visit writes little and damage costs little.
+
+from fezzik.compress.checksum import (crc32);
+from fezzik.profile.address import (Query, Site, Suggestion, fits, hostIn, keptAddress, queryOf, ranked, typedForm);
+from fezzik.profile.kept import (KEPT_LOST, KEPT_NEWER, KeptFile);
+from fezzik.storage.backend import (StorageBackend);
+from fezzik.storage.codec import (Packer, Unpacker, bytesOf);
+
+const VERSION: int = 1;
+const FILES: int = 16;
+# Visits of a page whose time is kept; of older ones only their number.
+const TIMES: int = 20;
+const LONGEST_TITLE: int = 1000;
+const DAY: int = 86400000;
+
+## A page of the history. Times are milliseconds since 1970.
+pub struct SeenPage {
+    pub let url: string;
+    pub let title: string;
+    pub let visits: int;
+    ## How many of them the user typed.
+    pub let typed: int;
+    pub let last: int;
+}
+
+pub struct Visit {
+    pub let url: string;
+    pub let title: string;
+    pub let time: int;
+}
+
+class Seen {
+    pub let url: string;
+    pub let address: string;
+    pub var title: string = "";
+    pub var lowTitle: string = "";
+    # In order.
+    pub var times: list[int] = [];
+    # Visits before those, and when the first was.
+    pub var older: int = 0;
+    pub var first: int = 0;
+    pub var typed: int = 0;
+
+    pub func constructor(url: string) {
+        self.url = url;
+        self.address = typedForm(url);
+        self.title = "";
+        self.lowTitle = "";
+        self.times = [];
+        self.older = 0;
+        self.first = 0;
+        self.typed = 0;
+    }
+
+    pub func visits(): int { return self.older + self.times.length(); }
+    pub func last(): int { return self.times[self.times.length() - 1]; }
+
+    pub safe func setTitle(t: string): void {
+        let me = self;
+        me.title = t;
+        me.lowTitle = t.toLowerCase();
+    }
+
+    pub safe func setCounts(times: list[int], older: int, first: int, typed: int): void {
+        let me = self;
+        me.times = times;
+        me.older = older;
+        me.first = first;
+        me.typed = typed;
+    }
+
+    pub safe func visit(now: int, typed: bool): void {
+        let me = self;
+        # A clock that was set back does not disturb the order.
+        var at = now;
+        if (self.times.length() > 0) {
+            let before = self.last();
+            if (before > at) { at = before; }
+        } else {
+            me.first = at;
+        }
+        self.times.push(at);
+        if (typed) { me.typed = self.typed + 1; }
+        if (self.times.length() > TIMES) {
+            me.times = self.times.slice(self.times.length() - TIMES, self.times.length());
+            me.older = self.older + 1;
+        }
+    }
+
+    # Takes out the visits from `from_` to before `to`; whether there were any.
+    pub safe func cut(from_: int, to: int): bool {
+        let me = self;
+        var left: list[int] = [];
+        for (t in self.times) { if (t < from_ or t >= to) { left.push(t); } }
+        var older = self.older;
+        # When exactly those were is not known: rather too many go than too few.
+        if (older > 0 and from_ <= self.times[0] and to > self.first) { older = 0; }
+        if (left.length() == self.times.length() and older == self.older) { return false; }
+        me.times = left;
+        me.older = older;
+        if (older == 0 and left.length() > 0) { me.first = left[0]; }
+        if (self.typed > self.visits()) { me.typed = self.visits(); }
+        return true;
+    }
+
+    # How often and how lately: a visit counts from 100 down to 10 with its age.
+    pub func weight(now: int): int {
+        var sum = 0;
+        for (t in self.times) {
+            let age = (now - t) / DAY;
+            sum = sum + (if (age < 4) { 100 } else if (age < 14) { 70 } else if (age < 31) { 50 } else if (age < 90) { 30 } else { 10 });
+        }
+        let older = if (self.older > 1000) { 1000 } else { self.older };
+        let typed = if (self.typed > 20) { 20 } else { self.typed };
+        return sum + older * 10 + typed * 100;
+    }
+
+    pub func shown(): SeenPage {
+        return SeenPage(url = self.url, title = self.title, visits = self.visits(), typed = self.typed, last = self.last());
+    }
+}
+
+class Shard {
+    pub let file: KeptFile;
+    pub var pages: dict[string, Seen] = {};
+
+    pub func constructor(file: KeptFile) {
+        self.file = file;
+        self.pages = {};
+    }
+
+    pub safe func load(): void {
+        match self.file.read() {
+            Some(data) => {
+                let u = Unpacker(data);
+                while (!u.atEnd()) {
+                    let page = Seen(u.text());
+                    page.setTitle(u.text());
+                    let older = u.number();
+                    let first = u.number();
+                    let typed = u.number();
+                    var times: list[int] = [];
+                    var t = 0;
+                    let n = u.count();
+                    for (i in 0..n) {
+                        t = t + u.number();
+                        times.push(t);
+                    }
+                    if (u.bad or times.length() == 0) { break; }
+                    page.setCounts(times, older, first, typed);
+                    self.pages[page.url] = page;
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe func take(url: string): void { self.pages.remove(url); }
+
+    pub safe func save(): bool {
+        if (!self.file.changed) { return true; }
+        let p = Packer();
+        for (page in self.pages.values()) {
+            p.text(page.url);
+            p.text(page.title);
+            p.number(page.older);
+            p.number(page.first);
+            p.number(page.typed);
+            p.number(page.times.length());
+            var before = 0;
+            for (t in page.times) {
+                p.number(t - before);
+                before = t;
+            }
+        }
+        return self.file.write(p.done());
+    }
+}
+
+pub class History {
+    var shards: list[Shard] = [];
+    ## The pages that are kept; those seen longest ago go first.
+    pub let most: int;
+    var count_: int = 0;
+
+    ## `place`: the start of its keys.
+    pub safe func constructor(backend: StorageBackend, place: string, most: int) {
+        var shards: list[Shard] = [];
+        var n = 0;
+        for (i in 0..FILES) {
+            let s = Shard(KeptFile(backend, place + "history-" + i.to_string(), VERSION));
+            s.load();
+            n = n + s.pages.len();
+            shards.push(s);
+        }
+        self.shards = shards;
+        self.most = most;
+        self.count_ = n;
+    }
+
+    func shardOf(url: string): Shard {
+        let s = self.shards[crc32(bytesOf(url)) & (FILES - 1)];
+        return s;
+    }
+
+    pub func count(): int { return self.count_; }
+
+    ## Whether a part of it could not be read.
+    pub func damaged(): bool {
+        for (s in self.shards) { if (s.file.state == KEPT_LOST or s.file.state == KEPT_NEWER) { return true; } }
+        return false;
+    }
+
+    ## A document was loaded, by the user or a link: not a reload, a step back or a frame. `typed`: from the address bar. False: this kind of
+    ## address is not kept.
+    pub safe func visit(url: string, now: int, typed: bool): bool {
+        let me = self;
+        match keptAddress(url) {
+            Some(href) => {
+                let s = self.shardOf(href);
+                match s.pages.get(href) {
+                    Some(page) => { page.visit(now, typed); }
+                    None => {
+                        let page = Seen(href);
+                        page.visit(now, typed);
+                        s.pages[href] = page;
+                        me.count_ = self.count_ + 1;
+                    }
+                }
+                s.file.touch();
+                if (self.count_ > self.most + self.most / 10) { self.shrink(); }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## The title of a page that was visited; without effect for another.
+    pub safe func setTitle(url: string, title: string): void {
+        match keptAddress(url) {
+            Some(href) => {
+                let s = self.shardOf(href);
+                match s.pages.get(href) {
+                    Some(page) => {
+                        let t = if (title.length() > LONGEST_TITLE) { title.substring(0, LONGEST_TITLE) } else { title };
+                        if (page.title == t) { return; }
+                        page.setTitle(t);
+                        s.file.touch();
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    safe func shrink(): void {
+        var times: list[int] = [];
+        for (s in self.shards) { for (page in s.pages.values()) { times.push(page.last()); } }
+        times.sort(func(a: int, b: int): int { return a - b; });
+        let limit = times[times.length() - self.most];
+        var spare = times.length() - self.most;
+        for (s in self.shards) {
+            for (url in s.pages.keys()) {
+                if (spare > 0 and s.pages[url].last() <= limit) {
+                    self.drop(s, url);
+                    s.file.touch();
+                    spare = spare - 1;
+                }
+            }
+        }
+    }
+
+    safe func drop(s: Shard, url: string): void {
+        let me = self;
+        s.take(url);
+        me.count_ = self.count_ - 1;
+    }
+
+    pub func page(url: string): SeenPage? {
+        let href = keptAddress(url) ?? "";
+        match self.shardOf(href).pages.get(href) {
+            Some(page) => { return Some(page.shown()); }
+            None => { return None; }
+        }
+    }
+
+    ## For the address bar: the pages that hold every typed word in address or title, the best first. "" gives those used most.
+    pub func suggest(typed: string, now: int, most: int): list[Suggestion] {
+        let q = queryOf(typed);
+        var out: list[Suggestion] = [];
+        for (s in self.shards) {
+            for (page in s.pages.values()) {
+                let fit = fits(q, page.address, page.lowTitle);
+                if (fit == 0) { continue; }
+                let score = fit * page.weight(now);
+                if (out.length() >= most) { if (out[out.length() - 1].score >= score) { continue; } }
+                out = ranked(out, Suggestion(url = page.url, title = page.title, score = score,
+                    completes = q.whole != "" and page.address.startsWith(q.whole)), most);
+            }
+        }
+        return out;
+    }
+
+    ## For a page of the history: the visits from `from_` to before `to`, the latest first, that hold every word of `query` ("" for all).
+    pub func visits(query: string, from_: int, to: int, most: int): list[Visit] {
+        let q = queryOf(query);
+        var out: list[Visit] = [];
+        for (s in self.shards) {
+            for (page in s.pages.values()) {
+                if (fits(q, page.address, page.lowTitle) == 0) { continue; }
+                for (t in page.times) { if (t >= from_ and t < to) { out.push(Visit(url = page.url, title = page.title, time = t)); } }
+            }
+        }
+        out.sort(func(a: Visit, b: Visit): int { return b.time - a.time; });
+        return if (out.length() > most) { out.slice(0, most) } else { out };
+    }
+
+    ## Forgets a page.
+    pub safe func remove(url: string): bool {
+        let href = keptAddress(url) ?? "";
+        let s = self.shardOf(href);
+        if (s.pages.containsKey(href)) {
+            self.drop(s, href);
+            s.file.forget();
+        }
+        return self.save();
+    }
+
+    ## Forgets the visits from `from_` to before `to`. This and the other ways to forget write at once; false when the backend refused.
+    pub safe func clearTime(from_: int, to: int): bool {
+        for (s in self.shards) {
+            for (page in s.pages.values()) {
+                if (!page.cut(from_, to)) { continue; }
+                s.file.forget();
+                if (page.visits() == 0) { self.drop(s, page.url); }
+            }
+        }
+        return self.save();
+    }
+
+    ## Forgets the pages of a site: of the domain registered for `host`, and all below it.
+    pub safe func clearSite(host: string): bool {
+        let site = Site(host);
+        for (s in self.shards) {
+            for (url in s.pages.keys()) {
+                if (!site.holds(hostIn(url))) { continue; }
+                self.drop(s, url);
+                s.file.forget();
+            }
+        }
+        return self.save();
+    }
+
+    ## Forgets everything, also what could not be read.
+    pub safe func clear(): void {
+        let me = self;
+        for (s in self.shards) {
+            s.pages.clear();
+            s.file.erase();
+        }
+        me.count_ = 0;
+    }
+
+    pub safe func save(): bool {
+        var ok = true;
+        for (s in self.shards) { if (!s.save()) { ok = false; } }
+        return ok;
+    }
+}

@@ -1,0 +1,198 @@
+@mode(host.dual)
+
+# One part of a profile on the backend. It stands in two places that are written in turn, each with a number that grows and a checksum:
+# when a write is cut off or the disk damages one, the other still holds the state before it.
+
+from fezzik.compress.checksum import (crc32);
+from fezzik.storage.backend import (StorageBackend);
+from fezzik.storage.codec import (Packer, Unpacker);
+
+const MAGIC: string = "fezzik-kept";
+
+## There was nothing yet.
+pub const KEPT_NONE: int = 0;
+pub const KEPT_GOOD: int = 1;
+## The newest place was damaged; what was read is the state before it.
+pub const KEPT_OLDER: int = 2;
+## Nothing could be read: the part starts empty.
+pub const KEPT_LOST: int = 3;
+## A later version of the program wrote it. The part starts empty and is not saved, so that nothing of it is lost.
+pub const KEPT_NEWER: int = 4;
+
+# What one place holds.
+class Sealed {
+    pub let version: int;
+    pub let turn: int;
+    pub let payload: bytes;
+
+    pub func constructor(version: int, turn: int, payload: bytes) {
+        self.version = version;
+        self.turn = turn;
+        self.payload = payload;
+    }
+}
+
+func opened(data: bytes): Sealed? {
+    let u = Unpacker(data);
+    if (u.text() != MAGIC) { return None; }
+    let sum = u.number();
+    let body = u.data();
+    if (u.bad) { return None; }
+    if (crc32(body) != sum) { return None; }
+    let inner = Unpacker(body);
+    let version = inner.number();
+    let turn = inner.number();
+    let payload = inner.data();
+    if (inner.bad) { return None; }
+    return Some(Sealed(version, turn, payload));
+}
+
+func sealed_(version: int, turn: int, payload: bytes): bytes {
+    let body = Packer();
+    body.number(version);
+    body.number(turn);
+    body.data(payload);
+    let packed = body.done();
+    let p = Packer();
+    p.text(MAGIC);
+    p.number(crc32(packed));
+    p.data(packed);
+    return p.done();
+}
+
+pub class KeptFile {
+    let backend: StorageBackend;
+    let place: string;
+    let version: int;
+    ## KEPT_*: how reading went.
+    pub var state: int = KEPT_NONE;
+    ## The version that wrote what was read.
+    pub var found: int = 0;
+    ## Whether there is something to write.
+    pub var changed: bool = false;
+    # Whether the older place must go too, since the user wants something forgotten.
+    var forgetting: bool = false;
+    # The place that holds the newest state: "a", "b", or "" for neither.
+    var current: string = "";
+    var turn: int = 0;
+
+    pub func constructor(backend: StorageBackend, place: string, version: int) {
+        self.backend = backend;
+        self.place = place;
+        self.version = version;
+        self.state = KEPT_NONE;
+        self.found = 0;
+        self.changed = false;
+        self.forgetting = false;
+        self.current = "";
+        self.turn = 0;
+    }
+
+    safe func look(slot: string): bytes? {
+        try {
+            return self.backend.read(self.place + "." + slot);
+        } catch (Exception as e) {
+            return None;
+        }
+    }
+
+    ## The newest state that can be read. Never fails; `state` says what happened.
+    pub safe func read(): bytes? {
+        let me = self;
+        var there = 0;
+        var damaged = 0;
+        var best: Sealed? = None;
+        var turn = -1;
+        for (slot in ["a", "b"]) {
+            match self.look(slot) {
+                Some(data) => {
+                    there = there + 1;
+                    match opened(data) {
+                        Some(s) => {
+                            if (s.turn > turn) {
+                                turn = s.turn;
+                                best = Some(s);
+                                me.current = slot;
+                            }
+                        }
+                        None => { damaged = damaged + 1; }
+                    }
+                }
+                None => {}
+            }
+        }
+        match best {
+            Some(s) => {
+                me.turn = s.turn;
+                me.found = s.version;
+                if (s.version > self.version) {
+                    me.state = KEPT_NEWER;
+                    return None;
+                }
+                me.state = if (damaged > 0) { KEPT_OLDER } else { KEPT_GOOD };
+                let payload = s.payload;
+                return Some(payload);
+            }
+            None => {
+                me.state = if (there > 0) { KEPT_LOST } else { KEPT_NONE };
+                return None;
+            }
+        }
+    }
+
+    pub safe func touch(): void { let me = self; me.changed = true; }
+
+    ## Something was removed that must not stay in the older place either.
+    pub safe func forget(): void {
+        let me = self;
+        me.changed = true;
+        me.forgetting = true;
+    }
+
+    ## Writes a new state; false when the backend refused, and then it is still `changed`.
+    pub safe func write(payload: bytes): bool {
+        let me = self;
+        if (self.state == KEPT_NEWER) { return false; }
+        let next = if (self.current == "a") { "b" } else { "a" };
+        let data = sealed_(self.version, self.turn + 1, payload);
+        var ok = false;
+        try {
+            ok = self.backend.write(self.place + "." + next, data);
+        } catch (Exception as e) {
+            ok = false;
+        }
+        if (!ok) { return false; }
+        if (self.forgetting) { self.backend.delete(self.place + "." + (if (next == "a") { "b" } else { "a" })); }
+        me.turn = self.turn + 1;
+        me.current = next;
+        me.changed = false;
+        me.forgetting = false;
+        return true;
+    }
+
+    ## Removes both places, also those of a later version; the part can be written again.
+    pub safe func erase(): void {
+        let me = self;
+        # The older one first: cut off in between, it must not come back.
+        let newest = if (self.current == "") { "a" } else { self.current };
+        self.backend.delete(self.place + "." + (if (newest == "a") { "b" } else { "a" }));
+        self.backend.delete(self.place + "." + newest);
+        me.state = KEPT_NONE;
+        me.current = "";
+        me.turn = 0;
+        me.changed = false;
+        me.forgetting = false;
+    }
+}
+
+## A number that may be negative.
+pub safe func packSigned(p: Packer, n: int): void {
+    p.flag(n < 0);
+    p.number(if (n < 0) { -n } else { n });
+}
+
+pub safe func unpackSigned(u: Unpacker): int {
+    let negative = u.flag();
+    let n = u.number();
+    return if (negative) { -n } else { n };
+}

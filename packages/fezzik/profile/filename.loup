@@ -1,0 +1,236 @@
+@mode(host.dual)
+
+# Under which name a download is kept, and whether opening it could run it. Servers choose names, so none is trusted.
+
+from fezzik.encoding.decode import (decodeStrict, decodeText);
+from fezzik.net.types import (latinBytes);
+from fezzik.tls.wire import (utf8Bytes);
+from fezzik.url.percent import (percentDecode, percentDecodeBytes);
+from fezzik.url.url import (parseUrl);
+
+# File systems allow 255 bytes; room is left for " (12)" and for a suffix while the file is written.
+const LONGEST: int = 200;
+
+# Types and the ending of a name that has none.
+const ENDINGS: string = " application/pdf=pdf application/zip=zip application/json=json application/gzip=gz application/xml=xml text/xml=xml " +
+    "text/html=html text/plain=txt text/css=css text/csv=csv text/javascript=js image/png=png image/jpeg=jpg image/gif=gif image/webp=webp " +
+    "image/svg+xml=svg image/avif=avif audio/mpeg=mp3 audio/wav=wav audio/ogg=ogg video/mp4=mp4 video/webm=webm ";
+
+# Endings of what Windows, macOS, a Linux desktop or an interpreter runs, installs or mounts when it is opened.
+const RUNS: string = " exe com scr pif msi msp msix msixbundle appx appxbundle appinstaller bat cmd ps1 psm1 vbs vbe js jse mjs ws wsf wsh hta cpl msc " +
+    "dll sys ocx drv reg inf lnk url scf chm gadget application appref-ms settingcontent-ms library-ms search-ms iso img vhd vhdx jar jnlp " +
+    "app dmg pkg mpkg command tool workflow action scpt scptd applescript terminal inetloc fileloc webloc osx kext prefpane mobileconfig " +
+    "sh bash zsh csh ksh fish run bin out elf so appimage deb rpm flatpak flatpakref snap desktop apk ipa " +
+    "py pyw pyc pyz rb pl php lua tcl lpscr lphc docm dotm xlsm xltm xlam xll pptm potm ppam ppsm sldm ";
+
+const RUNNING_TYPES: string = " application/x-msdownload application/x-msdos-program application/vnd.microsoft.portable-executable application/x-msi " +
+    "application/x-ms-installer application/x-executable application/x-elf application/x-sharedlib application/x-mach-binary application/x-sh " +
+    "application/x-shellscript application/x-csh application/x-apple-diskimage application/java-archive application/vnd.debian.binary-package " +
+    "application/x-rpm application/vnd.android.package-archive application/vnd.appimage application/x-desktop text/x-shellscript text/x-python ";
+
+# Names that Windows gives a meaning, whatever follows the first dot.
+const DEVICES: string = " con prn aux nul conin$ conout$ com0 com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt0 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9 ";
+
+func isSpace(c: int): bool { return c == 32 or c == 9 or c == 10 or c == 13; }
+
+# The parameters of a Content-Disposition: names in lower case, values without quotes and escapes, one byte for each character.
+func parameters(header: list[int]): dict[string, list[int]] {
+    var out: dict[string, list[int]] = {};
+    let n = header.length();
+    var i = 0;
+    # The disposition type itself.
+    while (i < n and header[i] != 59) { i = i + 1; }
+    while (i < n) {
+        i = i + 1;
+        while (i < n and (isSpace(header[i]) or header[i] == 59)) { i = i + 1; }
+        var name: list[int] = [];
+        while (i < n and header[i] != 61 and header[i] != 59) {
+            if (!isSpace(header[i])) { name.push(if (header[i] < 128) { header[i] } else { 63 }); }
+            i = i + 1;
+        }
+        if (i >= n) { break; }
+        if (header[i] == 59) { continue; }
+        i = i + 1;
+        while (i < n and isSpace(header[i])) { i = i + 1; }
+        var value: list[int] = [];
+        if (i < n and header[i] == 34) {
+            i = i + 1;
+            while (i < n and header[i] != 34) {
+                # Only before a quote or a backslash: some servers send paths of Windows as they are.
+                if (header[i] == 92 and i + 1 < n) { if (header[i + 1] == 34 or header[i + 1] == 92) { i = i + 1; } }
+                value.push(header[i]);
+                i = i + 1;
+            }
+            while (i < n and header[i] != 59) { i = i + 1; }
+        } else {
+            while (i < n and header[i] != 59) {
+                value.push(header[i]);
+                i = i + 1;
+            }
+            while (value.length() > 0) {
+                if (!isSpace(value[value.length() - 1])) { break; }
+                value.pop();
+            }
+        }
+        let key = bytesFromInts(name).decode().toLowerCase();
+        # The first one counts.
+        if (!out.containsKey(key)) { out[key] = value; }
+    }
+    return out;
+}
+
+# RFC 8187: charset'language'text with escapes.
+func extended(value: list[int]): string {
+    var quotes: list[int] = [];
+    for ((i, c) in value.enumerate()) { if (c == 39) { quotes.push(i); } }
+    if (quotes.length() < 2) { return ""; }
+    let charset = latinName(value.slice(0, quotes[0]));
+    let body = value.slice(quotes[1] + 1, value.length());
+    let raw = bytesFromInts(percentDecodeBytes(body));
+    if (charset == "utf-8") { return decodeStrict(raw, "utf-8") ?? ""; }
+    if (charset == "iso-8859-1") { return decodeText(raw, "windows-1252"); }
+    return "";
+}
+
+func latinName(b: list[int]): string {
+    var kept: list[int] = [];
+    for (c in b) { kept.push(if (c < 128) { c } else { 63 }); }
+    return bytesFromInts(kept).decode().toLowerCase();
+}
+
+## The name that a Content-Disposition gives, as it stands there; "" for none. `header` has a character for each byte, as `fezzik.net` gives it.
+pub func dispositionName(header: string): string {
+    let all = parameters(latinBytes(header));
+    match all.get("filename*") {
+        Some(v) => {
+            let name = extended(v);
+            if (name != "") { return name; }
+        }
+        None => {}
+    }
+    match all.get("filename") {
+        Some(v) => {
+            let raw = bytesFromInts(v.slice(0, v.length()));
+            return decodeStrict(raw, "utf-8") ?? decodeText(raw, "windows-1252");
+        }
+        None => { return ""; }
+    }
+}
+
+# Whether a character could mislead about the name or about where the file goes.
+func isHidden(c: int): bool {
+    return c < 32 or (c >= 127 and c < 160) or c == 0xAD or c == 0x61C or (c >= 0x200B and c <= 0x200F) or (c >= 0x2028 and c <= 0x202E) or
+        (c >= 0x2060 and c <= 0x206F) or c == 0xFEFF or c == 0xFFFD;
+}
+
+func isRefused(c: int): bool { return c == 34 or c == 42 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 92 or c == 124; }
+
+# The code point of one character.
+func codeOf(ch: string): int {
+    let first = ch.byteAt(0) as int;
+    let n = ch.byteLength();
+    if (n == 1) { return first; }
+    var v = first & (if (n == 2) { 31 } else if (n == 3) { 15 } else { 7 });
+    for (var i = 1; i < n; i = i + 1) { v = (v << 6) | ((ch.byteAt(i) as int) & 63); }
+    return v;
+}
+
+# The start of a text, not longer than some bytes and without half a character.
+func cutTo(text: string, most: int): string {
+    let b = utf8Bytes(text);
+    if (b.length() <= most) { return text; }
+    var end = most;
+    while (end > 0 and (b[end] & 0xC0) == 0x80) { end = end - 1; }
+    let kept = b.slice(0, end);
+    return bytesFromInts(kept).decode();
+}
+
+## A name in two: "a.tar.gz" is "a" and ".tar.gz", "read.me" "read" and ".me", ".x" and "x" have no ending.
+pub func nameParts(name: string): (string, string) {
+    let parts = name.split(".");
+    let n = parts.length();
+    if (n < 2 or parts[0] == "") { return (name, ""); }
+    let last = "." + parts[n - 1];
+    var ending = last;
+    if (n > 2 and parts[n - 2].toLowerCase() == "tar") { ending = "." + parts[n - 2] + last; }
+    if (ending.byteLength() > 40) { return (name, ""); }
+    return (name.substring(0, name.length() - ending.length()), ending);
+}
+
+## Makes any text a name that is one file in the folder it is put in, on every system: no path, nothing hidden, no name with a meaning of its
+## own. "download" when nothing is left.
+pub func safeFileName(text: string): string {
+    let pieces = text.replace("\\", "/").split("/");
+    var out: list[string] = [];
+    for (ch in pieces[pieces.length() - 1].chars()) {
+        let c = codeOf(ch);
+        if (isHidden(c)) { continue; }
+        out.push(if (isRefused(c)) { "_" } else { ch });
+    }
+    var name = out.join("").trim();
+    while (name.startsWith(".") or name.startsWith("~") or name.startsWith(" ")) { name = name.substring(1, name.length()); }
+    while (name.endsWith(".") or name.endsWith(" ")) { name = name.substring(0, name.length() - 1); }
+    if (name == "") { return "download"; }
+    let low = name.toLowerCase();
+    if (DEVICES.contains(" " + low.split(".")[0].trim() + " ") or low == "desktop.ini" or low == "thumbs.db") { name = "_" + name; }
+    if (name.byteLength() > LONGEST) {
+        let (stem, ending) = nameParts(name);
+        name = cutTo(stem, LONGEST - ending.byteLength()).trim() + ending;
+    }
+    return name;
+}
+
+## The name for a download, safe to use: from the Content-Disposition ("" for none), else the end of the address, else "download". One without
+## an ending gets that of its type.
+pub func downloadName(disposition: string, url: string, mime: string): string {
+    var name = "";
+    let given = dispositionName(disposition);
+    if (given != "") { name = safeFileName(given); }
+    if (name == "") {
+        match parseUrl(url, None) {
+            Some(u) => {
+                if (u.scheme != "data" and u.scheme != "blob") {
+                    let pieces = u.path.split("/");
+                    name = safeFileName(decodeText(percentDecode(pieces[pieces.length() - 1]), "utf-8"));
+                }
+            }
+            None => {}
+        }
+    }
+    if (name == "") { name = "download"; }
+    let (stem, ending) = nameParts(name);
+    if (ending == "") {
+        let key = " " + essence(mime) + "=";
+        let at = ENDINGS.indexOf(key);
+        if (at >= 0 and key != " =") {
+            let rest = ENDINGS.substring(at + key.length(), ENDINGS.length());
+            name = name + "." + rest.split(" ")[0];
+        }
+    }
+    return name;
+}
+
+func essence(mime: string): string { return mime.split(";")[0].trim().toLowerCase(); }
+
+## Whether opening a file of this name and type may run what is in it, on any system.
+pub func canRun(name: string, mime: string): bool {
+    let parts = name.toLowerCase().split(".");
+    if (parts.length() > 1) { if (RUNS.contains(" " + parts[parts.length() - 1].trim() + " ")) { return true; } }
+    let kind = essence(mime);
+    return kind != "" and RUNNING_TYPES.contains(" " + kind + " ");
+}
+
+## The same by a file's first bytes: programs of Windows, Linux and macOS, and scripts with `#!`.
+pub func beginsLikeProgram(head: bytes): bool {
+    if (head.len() < 4) { return false; }
+    let a = head[0] as int;
+    let b = head[1] as int;
+    let c = head[2] as int;
+    let d = head[3] as int;
+    if ((a == 77 and b == 90) or (a == 35 and b == 33)) { return true; }
+    if (a == 127 and b == 69 and c == 76 and d == 70) { return true; }
+    # Mach-O, in both byte orders, and for several processors.
+    if (a == 0xFE and b == 0xED and c == 0xFA and (d == 0xCE or d == 0xCF)) { return true; }
+    if ((a == 0xCE or a == 0xCF) and b == 0xFA and c == 0xED and d == 0xFE) { return true; }
+    return a == 0xCA and b == 0xFE and c == 0xBA and (d == 0xBE or d == 0xBF);
+}
