@@ -1,4 +1,5 @@
-Licences of what others wrote and this repository holds.
+Fezzik itself is under the MIT licence (`../LICENSE`). Here are the licences of what others wrote and this repository holds; they go on
+applying to those parts.
 
 | Text | For |
 |---|---|
@@ -8,3 +9,6 @@ Licences of what others wrote and this repository holds.
 | `Unicode-3.0.txt` | tables made from the Unicode Character Database |
 | `hpack.txt` | the HPACK tables of `fezzik.net` |
 | `harfbuzz.txt` | the shaping modules of `fezzik.font` that name HarfBuzz at their head |
+| `packages/fezzik/codec/LICENSE-image-webp.txt` | parts of `fezzik.codec` that name image-webp |
+| `packages/fezzik/compress/LICENSE-brotli.txt` | the Brotli dictionary and tables of `fezzik.compress` |
+| `packages/fezzik/media/LICENSE-libvpx.txt`, `LICENSE-opus.txt` | parts of `fezzik.media` that name libvpx or Opus |
