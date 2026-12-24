@@ -22,6 +22,7 @@ from fezzik.js.machine import (Machine, FR_PC, FR_FP, FR_CODE, FR_DST, FR_ARGC, 
     FLAG_NEW, FLAG_RESUMED, E_PARENT, E_NAMES, E_OBJECT, E_SLOTS, CO_START, CO_YIELD, CO_RUNNING, CO_DONE, CO_GENERATOR, CO_ASYNC, CO_ASYNC_GENERATOR,
     CO_MODULE, SEND_NEXT, SEND_THROW, SEND_RETURN, EVENT_RETURN, EVENT_YIELD, EVENT_AWAIT, EVENT_YIELD_RESULT, C_FIELDS, C_UNIT, C_START, C_END,
     I_ARRAY_NEXT);
+from fezzik.js.normalize import (Normalizer);
 from fezzik.js.regexp_compile import (RegExpProgram);
 from fezzik.js.ast import (FN_STRICT, FN_ASYNC, FN_GENERATOR, FN_DERIVED);
 from fezzik.js.bytecode import (X_ADD, X_ADDFIELD, X_ADDI, X_ADDPRIV, X_AITERCALL, X_AITERCLOSE, X_ARGS, X_ARRHOLE, X_ARRPUSH, X_ARRSPREAD, X_ASYNCSTART, X_AWAIT,
@@ -48,6 +49,13 @@ pub abstract class Interp : Machine {
 
     ## `steps` have run out. Sets more, or throws JsStop.
     pub abstract func tick(): void;
+    ## `localeCompare` and Intl.Collator.
+    pub abstract func compareTexts(x: int, y: int, locales: int, options: int): int;
+    pub abstract func localeNumber(f: float, locales: int, options: int): string;
+    ## what: 0 date and time, 1 date, 2 time.
+    pub abstract func localeDate(t: float, locales: int, options: int, what: int): string;
+    ## Whether the own properties of an exotic object come before what its traps answer.
+    pub abstract func ownFirst(o: int): bool;
     pub abstract func newRegExp(source: int, flags: int): int;
     pub abstract func directEval(source: int, env: int, strict: bool, place: int, t: int): int;
     pub abstract func importCall(module: int, unit: int, specifier: int, options: int): int;
@@ -59,6 +67,8 @@ pub abstract class Interp : Machine {
     ## Milliseconds since 1970, a number in [0, 1), and the minutes that local time is ahead of UTC then.
     pub abstract func clock(): float;
     pub abstract func random(): float;
+    ## The IANA name of the host's time zone.
+    pub abstract func zoneName(): string;
     pub abstract func zoneOffset(ms: float): int;
     ## A function of the embedder: number i.
     pub abstract func hostCall(i: int, t: int, a: int, n: int): int;
@@ -94,6 +104,27 @@ pub abstract class Interp : Machine {
         self.setWord(o, D3, b);
         return o;
     }
+
+    var normalizer_: Option[Normalizer] = None;
+
+    ## Made at its first use.
+    pub func normalizer(): Normalizer {
+        let m = self;
+        match self.normalizer_ {
+            Some(n) => { return n; }
+            None => {
+                let n = Normalizer();
+                safe { m.normalizer_ = Some(n); }
+                return n;
+            }
+        }
+    }
+
+    ## Keeps a value as long as the engine lives: for one that a Loup closure holds.
+    pub func keepAlways(v: int): void { self.pinned.push(v); }
+
+    pub func powerOfTen(e: int): float { return pow(10.0, e as float); }
+    pub func numberOf(f: float): int { return ofFloat(f); }
 
     ## Keeps what a WeakRef gave until the jobs are done.
     pub func keepThisTurn(v: int): void { self.kept.push(v); }
@@ -926,7 +957,7 @@ pub abstract class Interp : Machine {
             return v;
         }
         let g = self.intrinsic(I_GLOBAL);
-        if (!self.has_(g, F_EXOTIC)) {
+        if (!self.has_(g, F_EXOTIC) or self.ownFirst(g)) {
             let k = self.slotOf(g, name);
             if (k > 0) {
                 self.remember(c, g, k);
@@ -938,7 +969,7 @@ pub abstract class Interp : Machine {
         return self.throwError(I_REFERENCE_ERROR, self.keyText(name) + " is not defined");
     }
 
-    func globalSet(name: int, v: int, strict: bool): void {
+    func globalSet(name: int, v: int, strict: bool, c: int): void {
         let lex = self.intrinsic(I_LEXICAL);
         let i = self.slotOf(lex, name);
         if (i > 0) {
@@ -947,9 +978,15 @@ pub abstract class Interp : Machine {
             let s = self.word(lex, SHAPE) & ADDR;
             if ((self.tableValue(self.mem[s + S_TABLE] & ADDR, self.shapeFind(s, name)) & A_WRITE) == 0) { self.throwType("Assignment to constant variable."); }
             self.mem[at] = v;
+            self.remember(c, lex, i);
             return;
         }
         let g = self.intrinsic(I_GLOBAL);
+        let k = if (c >= 0 and (!self.has_(g, F_EXOTIC) or self.ownFirst(g))) { self.slotOf(g, name) } else { 0 };
+        if (k > 0) {
+            let old = self.ownValue(g, name);
+            if (old != HOLE and !isCell(old) and (self.foundAttrs & A_WRITE) != 0) { self.remember(c, g, k); }
+        }
         if (strict and !self.hasProperty(g, name)) { self.throwError(I_REFERENCE_ERROR, self.keyText(name) + " is not defined"); }
         if (!self.setFor(g, name, v, g) and strict) { self.failedSet(g, name); }
     }
@@ -1051,7 +1088,7 @@ pub abstract class Interp : Machine {
             }
             e = self.mem[a + E_PARENT];
         }
-        self.globalSet(name, v, strict);
+        self.globalSet(name, v, strict, -1);
     }
 
     # Declares a `var` (v is HOLE) or a function of a sloppy eval where its caller's variables are.
@@ -1673,7 +1710,17 @@ pub abstract class Interp : Machine {
         let d = fp + m.code[pc + 1];
         match (op) {
             X_SETGLOBAL => {
-                self.globalSet(m.code[pc + 1], m.st[fp + m.code[pc + 2]], m.code[pc + 3] == 1);
+                let c = m.code[pc + 4];
+                let v = m.st[fp + m.code[pc + 2]];
+                if (m.ic[c] != 0 and m.ic[c + 3] == m.lexCount and m.mem[(m.ic[c + 2] & ADDR) + SHAPE] == m.ic[c]) {
+                    let at = (m.mem[(m.ic[c + 2] & ADDR) + SLOTS] & ADDR) + m.ic[c + 1];
+                    let old = m.mem[at];
+                    if (!isCell(old) and old != HOLE) {
+                        m.mem[at] = v;
+                        return pc + 5;
+                    }
+                }
+                self.globalSet(m.code[pc + 1], v, m.code[pc + 3] == 1, c);
                 return pc + 5;
             }
             X_FAILCONST => { self.throwType("Assignment to constant variable."); }

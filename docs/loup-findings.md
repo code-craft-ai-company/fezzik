@@ -39,3 +39,5 @@ func g(n: int): Resp {
 `bytesFromInts(x.field)` straight in a `return`, a constructor's argument or an assignment to a field; give it a name first.
 
 Also met natively: `list + [classObject]` crashed; `==` on enums that hold `bytes` is false; `map`, `filter`, `any` on class fields do not build.
+
+- A method named `finalize` counts as a destructor: the class becomes slow natively, and an error may be raised at exit. Use another name.

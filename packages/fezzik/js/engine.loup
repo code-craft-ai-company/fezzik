@@ -4,9 +4,10 @@
 
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, isObj, isStr, isPtr, isInt, isSym, ofInt, ofFloat, ofBool, JsThrow, JsStop);
 from fezzik.js.heap import (FINAL);
-from fezzik.js.objects import (D0, D1, D2, D4, O_HOST, O_NATIVE, O_ERROR, O_PROMISE, F_CTOR, F_EXOTIC, F_LAZY, F_PROTO, A_WRITE, A_ENUM, A_CONF, A_HIDDEN, A_ALL,
+from fezzik.js.objects import (D0, D1, D2, D4, O_HOST, O_NATIVE, O_ERROR, O_PROMISE, O_TYPED, O_DATAVIEW, O_BUFFER, I_BUFFER, I_TYPED_FIRST, D3, F_CTOR, F_EXOTIC, F_LAZY, F_PROTO, A_WRITE, A_ENUM, A_CONF, A_HIDDEN, A_ALL,
     INTRINSICS, SHAPE, I_OBJECT, I_FUNCTION, I_GLOBAL, I_GLOBAL_THIS, I_LEXICAL, I_OBJECT_SHAPE, I_ARRAY_SHAPE, I_RESULT_SHAPE, I_ARRAY, I_TYPE_ERROR, I_ITERATOR, I_ASYNC_ITERATOR,
     I_GENERATOR, I_ASYNC_GENERATOR);
+from fezzik.js.exotics import (elementSize);
 from fezzik.js.machine import (Machine, FULFILLED, REJECTED, FR_SIZE);
 from fezzik.js.interp import (Interp);
 from fezzik.js.modules import (Modules, ModuleSource);
@@ -14,7 +15,15 @@ from fezzik.js.builtins_object import (installObject, installFunction, installSy
 from fezzik.js.builtins_array import (installArray);
 from fezzik.js.builtins_iterator import (installIterator);
 from fezzik.js.builtins_collection import (installCollections);
-#INSTALL-IMPORTS
+from fezzik.js.builtins_string import (installString);
+from fezzik.js.builtins_regexp import (installRegExp, makeRegExp);
+from fezzik.js.builtins_number import (installNumbers);
+from fezzik.js.builtins_json import (installJson, parseJson, stringify);
+from fezzik.js.builtins_promise import (installPromise);
+from fezzik.js.builtins_date import (installDate);
+from fezzik.js.builtins_typed import (installTypedArrays, newBuffer, typedOn, detach);
+from fezzik.js.builtins_console import (installConsole, inspect);
+from fezzik.js.builtins_intl import (installIntl, localeNumber, localeDate, compareTexts);
 
 ## What the engine asks of whoever embeds it.
 pub interface JsHost {
@@ -56,6 +65,10 @@ pub struct JsResult {
     ## Of what was thrown: "TypeError: …", and the same with the calls.
     pub let message: string = "";
     pub let stack: string = "";
+    ## Where the error was made; line 0 when that is not known.
+    pub let source: string = "";
+    pub let line: int = 0;
+    pub let column: int = 0;
     ## The host or the step limit stopped it; value is then undefined.
     pub let stopped: bool = false;
 }
@@ -168,6 +181,7 @@ pub class JsEngine : Modules {
     var numberOfHostCall: int = -1;
     var numberOfHostConstruct: int = -1;
 
+    var zone: string = "UTC";
     pub func constructor(host: JsHost, limits: JsLimits) {
         self.host = host;
         self.limits = limits;
@@ -230,7 +244,15 @@ pub class JsEngine : Modules {
         installArray(self);
         installIterator(self);
         installCollections(self);
-        #INSTALL
+        installString(self);
+        installRegExp(self);
+        installNumbers(self);
+        installJson(self);
+        installPromise(self);
+        installDate(self);
+        installTypedArrays(self);
+        installConsole(self);
+        installIntl(self);
         installGlobals(self);
         if (globalClass >= 0) { self.showClass(globalClass); }
         return r;
@@ -293,13 +315,20 @@ pub class JsEngine : Modules {
     func failure(v: int): JsResult {
         let isError = self.isKind(v, O_ERROR);
         let message = self.errorText(v);
-        return JsResult(ok = false, value = v, message = message, stack = if (isError) { self.stackText(v) } else { message });
+        let (source, line, column) = self.placeOfError(v);
+        return JsResult(ok = false, value = v, message = message, source = source, line = line, column = column, stack = if (isError) { self.stackText(v) } else { message });
     }
 
     ## Runs a script; the value of its last statement.
     pub func evalScript(realm: int, source: string, name: string): JsResult {
         let m = self;
-        return self.enterWith(realm, func(): int { return m.runScript(source, name); });
+        return self.enterWith(realm, func(): int { return m.runScript(source, name, 1); });
+    }
+
+    ## The same for a script that begins at a line of its file, as one in HTML does.
+    pub func evalScriptAt(realm: int, source: string, name: string, line: int): JsResult {
+        let m = self;
+        return self.enterWith(realm, func(): int { return m.runScript(source, name, line); });
     }
 
     ## Loads a module, or, with a source, takes that for the module at the URL; links and evaluates it. The value is a promise for its
@@ -574,6 +603,8 @@ pub class JsEngine : Modules {
         return p != NULL and self.hasProperty(p, key);
     }
 
+    pub override func ownFirst(o: int): bool { return self.kind(o) == O_HOST and !self.classes[self.word(o, D0)].overrides; }
+
     pub override func hostGet(o: int, key: int): int {
         if (isSym(key)) { return HOLE; }
         match self.accessOf(o) {
@@ -606,6 +637,78 @@ pub class JsEngine : Modules {
             Some(x) => { return x.keys(self, o); }
             None => { return []; }
         }
+    }
+
+    # ---- Bytes ----
+
+    ## An ArrayBuffer with a copy of the bytes.
+    pub func newArrayBuffer(data: bytes): int {
+        let n = data.length();
+        let o = newBuffer(self, n, self.intrinsic(I_BUFFER));
+        let a = (self.word(o, D0) & ADDR) + 1;
+        let m = self;
+        var i = 0;
+        while (i + 8 <= n) {
+            var w = 0;
+            for (var k = 7; k >= 0; k = k - 1) { w = (w << 8) | (data[i + k] as int); }
+            m.mem[a + (i >> 3)] = w;
+            i = i + 8;
+        }
+        while (i < n) {
+            self.store(self.word(o, D0), i, 1, data[i] as int);
+            i = i + 1;
+        }
+        return o;
+    }
+
+    ## A typed array (E_UINT8, E_CLAMPED, … of exotics.loup) with a copy of the bytes.
+    pub func newTypedArray(type_: int, data: bytes): int {
+        return typedOn(self, type_, self.newArrayBuffer(data), 0, data.length() / elementSize(type_), self.intrinsic(I_TYPED_FIRST + type_));
+    }
+
+    ## A copy of the bytes of an ArrayBuffer, a typed array or a DataView; None for other values.
+    pub func bytesOf(v: int): Option[bytes] {
+        var b = v;
+        var at = 0;
+        var n = 0;
+        if (self.isKind(v, O_TYPED) or self.isKind(v, O_DATAVIEW)) {
+            b = self.word(v, D0);
+            at = self.word(v, D1);
+            n = self.viewLength(v) * (if (self.kind(v) == O_TYPED) { elementSize(self.word(v, D3)) } else { 1 });
+        } else if (self.isKind(v, O_BUFFER)) {
+            n = self.word(v, D1);
+        } else {
+            return None;
+        }
+        var out: list[int] = [];
+        let s = self.word(b, D0);
+        for (var i = 0; i < n; i = i + 1) { out.push(self.load(s, at + i, 1)); }
+        return Some(bytesFromInts(out));
+    }
+
+    ## Writes bytes into a buffer or a view; how many fitted.
+    pub func writeBytes(v: int, data: bytes): int {
+        let view = !self.isKind(v, O_BUFFER);
+        let b = if (view) { self.word(v, D0) } else { v };
+        let at = if (view) { self.word(v, D1) } else { 0 };
+        let room = if (view) { self.viewLength(v) * (if (self.kind(v) == O_TYPED) { elementSize(self.word(v, D3)) } else { 1 }) } else { self.word(v, D1) };
+        let n = if (data.length() < room) { data.length() } else { room };
+        for (var i = 0; i < n; i = i + 1) { self.store(self.word(b, D0), at + i, 1, data[i] as int); }
+        return n;
+    }
+
+    ## Takes the bytes from an ArrayBuffer, as a transfer does.
+    pub func detachBuffer(b: int): void { detach(self, b); }
+
+    ## A value as console.log shows it.
+    pub func inspectValue(v: int): string { return inspect(self, v, 2); }
+
+    ## The value of a JSON text; throws a SyntaxError.
+    pub func parseJsonText(text: string): int { return parseJson(self, self.str(text)); }
+    ## A value as JSON; None when it has no form there.
+    pub func jsonOf(v: int): Option[string] {
+        let s = stringify(self, v, UNDEF, UNDEF);
+        return if (s == UNDEF) { None } else { Some(self.text(s)) };
     }
 
     # ---- For the lower layers ----
@@ -657,12 +760,18 @@ pub class JsEngine : Modules {
         }
     }
 
-    pub override func newRegExp(source: int, flags: int): int { return self.throwType("no RegExp"); }
+    pub override func newRegExp(source: int, flags: int): int { return makeRegExp(self, source, flags); }
+    pub override func localeNumber(f: float, locales: int, options: int): string { return localeNumber(self, f, locales, options); }
+    pub override func localeDate(t: float, locales: int, options: int, what: int): string { return localeDate(self, t, locales, options, what); }
+    pub override func compareTexts(x: int, y: int, locales: int, options: int): int { return compareTexts(self, x, y, locales, options); }
     pub override func resolveUrl(specifier: string, referrer: string): Option[string] { return self.host.resolveModule(specifier, referrer); }
     pub override func requestModule(url: string): ModuleSource { return self.host.loadModule(url); }
     pub override func clock(): float { return self.host.now(); }
     pub override func random(): float { return self.host.random(); }
     pub override func zoneOffset(ms: float): int { return self.host.zoneOffset(ms); }
+    pub override func zoneName(): string { return self.zone; }
+    ## The IANA name of the zone that `JsHost.zoneOffset` tells of; "UTC" at first.
+    pub safe modifier func setZoneName(name: string): void { self.zone = name; }
     pub override func log(level: string, text: string): void { self.host.log(level, text); }
 }
 

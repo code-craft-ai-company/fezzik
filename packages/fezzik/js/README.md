@@ -1,6 +1,6 @@
 # fezzik.js
 
-JavaScript.
+JavaScript: the language and its built-ins, without a DOM. It is run by an interpreter; there is no JIT.
 
 ## Front end
 
@@ -42,9 +42,14 @@ A value is an `int`. `fezzik.js.value` has the tests (`isObj`, `isStr`, `isNum`,
 | `JsEngine(host: JsHost, limits: JsLimits)` | `JsLimits {heapWords, steps, stack, nesting}`, all with defaults; `QuietHost()` is a host for tests |
 | `newRealm(): int`, `newRealmWith(globalClass, payload)` | a global object with all built-ins, or one of a host class; `globalOf(realm)`, `setGlobalThis(realm, o)`, `enterRealm(realm)` |
 | `evalScript(realm, source, name): JsResult` | `JsResult {ok, value, message, stack, stopped}` |
+| `evalScriptAt(realm, source, name, line)` | the same for a source that begins at a line of its file; a failed `JsResult` has `source`, `line` and `column` of the error too |
 | `evalModule(realm, url, source: Option[string]): JsResult` | the value is a promise for the namespace; `provideModule(url, source)` when the host said `ModuleSource.Later` |
 | `callFunction(f, this, args): JsResult`, `constructObject(f, args)` | |
 | `attempt_(realm, f: fn(): int): JsResult` | runs Loup code that uses the throwing functions below |
+| `addCallJob(f, argument)` | a microtask, as `queueMicrotask` makes |
+| `newArrayBuffer(bytes)`, `newTypedArray(type, bytes)`, `bytesOf(v): Option[bytes]`, `writeBytes(v, bytes): int`, `detachBuffer(v)` | the types are the E_ constants of `exotics.loup` |
+| `parseJsonText(text): int`, `jsonOf(v): Option[string]`, `inspectValue(v): string` | the last as `console.log` shows it |
+| `setZoneName(name)` | the IANA name of the zone that `JsHost.zoneOffset` tells of; "UTC" at first |
 | `runJobs()` | promise jobs, unhandled rejections, and, outside of all scripts, garbage collection |
 | `root(v): Root` | keeps v alive: `value()`, `set_(v)`, `release()`; or `addTracer(f)` with `mark(v)` |
 | `promiseState(p): (int, int)`, `newPromise()`, `resolvePromise(p, v)`, `rejectPromise(p, v)`, `whenSettled(p, f)` | states 0 pending, 1 fulfilled, 2 rejected |
@@ -60,3 +65,32 @@ These run in a host function or in `attempt_`; what a script throws passes throu
 
 How long a value lives: everything made or returned since the last `runJobs()` that was called outside of all scripts is safe. What must live longer needs
 a `Root`, a tracer, or to be reachable from the global object. A host object lives while a script or a tracer reaches it: mark the wrappers that must keep their identity.
+
+## How it is made
+
+| Modules | |
+|---|---|
+| `value`, `heap`, `strings`, `bigint`, `objects`, `exotics` | values, the collector, UTF-16 strings with ropes and atoms, shapes and properties, proxies, array and typed array elements |
+| `bytecode`, `compiler`, `machine`, `interp`, `modules` | register code, made from the tree when a function first runs; frames, calls, coroutines and jobs; the loop with inline caches; scripts, `eval` and modules |
+| `builtins*`, `normalize*`, `engine` | the built-in objects; Unicode normalisation and collation; the public API |
+
+A value is one int (NaN-boxing): the bits of a double, or, in the range of the negative NaNs, a small integer or a tag and an address; so values need no allocation, equal
+numbers have equal bits, and the common tests are comparisons of ints. Loup counts references and never frees a cycle, so cells
+name each other by address in one `list[int]`, which a mark and sweep collector clears; a cell costs its words and no allocation of Loup's. Reading a word is a few
+nanoseconds in a native build, where an object of Loup's with counted fields costs many times that. Native, on one machine: `fib(25)` takes about 0.1 s, a million turns of a
+simple loop 0.12 s, a realm 1 ms. Under `loup run` everything is some hundred times slower.
+
+No method of these classes may be called `finalize`: Loup takes that for a destructor, and then guards every read of a list, which made the engine ten times slower.
+
+Limits: `JsLimits`, 2000 levels of JSON, 1500 of an expression, 500 MB of source and 100000 different regular expressions in one engine (code is never freed).
+
+## Not yet
+
+- `arguments` never follows the parameters (it is unmapped in sloppy functions too); proper tail calls.
+- SharedArrayBuffer, Atomics, `Array.fromAsync`, Float16Array, Temporal, `using`, decorators.
+- Intl knows English as written in the US, UTC and the host's own zone. No DisplayNames or DurationFormat. Collation is by letters, accents and case, without the tables of
+  the Unicode Collation Algorithm.
+- One realm's Loup closures are kept as long as the engine lives.
+
+Sources of the runtime: written from ECMAScript 2025 and ECMA-402, not ported from LibJS. `normalize_data.loup` is made by `tooling/gen_normalize.py` from the Unicode
+Character Database (Unicode License V3).

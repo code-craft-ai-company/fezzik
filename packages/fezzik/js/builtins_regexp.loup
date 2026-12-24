@@ -1,0 +1,497 @@
+@mode(host.dual)
+
+# RegExp over the matcher in regexp_compile.loup and regexp_run.loup.
+#
+# An O_REGEXP: D0 the number of its program, D1 source, D2 flags as a string, D3 as bits. `lastIndex` is an ordinary property.
+
+from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ZERO, isObj, isStr, ofInt, ofNum, ofBool);
+from fezzik.js.objects import (D0, D1, D2, D3, D4, O_REGEXP, O_ITERATOR, A_WRITE, A_CONF, A_HIDDEN, I_OBJECT, I_REGEXP, I_REGEXP_CTOR, I_REGEXP_EXEC, I_REGEXP_ITERATOR, I_ITERATOR,
+    I_SYNTAX_ERROR);
+from fezzik.js.regexp_compile import (RegExpProgram, compileRegExpUnits);
+from fezzik.js.regexp_run import (runRegExp, REGEXP_MATCH, REGEXP_LIMIT);
+from fezzik.js.interp import (Interp);
+from fezzik.js.builtins import (method, symbolMethod, constructorOf, species, tag, speciesOf);
+from fezzik.js.builtins_string import (isRegExp, substitution, pointAt);
+
+pub const IT_REGEXP: int = 5;
+const STEP_LIMIT: int = 200000000;
+
+const R_INDICES: int = 1;
+const R_GLOBAL: int = 2;
+const R_STICKY: int = 128;
+const R_UNICODE: int = 96;
+const LETTERS: string = "dgimsuvy";
+
+pub func installRegExp(vm: Interp): void {
+    let proto = vm.newObject();
+    vm.setIntrinsic(I_REGEXP, proto);
+    let c = constructorOf(vm, "RegExp", 2, func(vm: Interp, t: int, a: int, n: int): int {
+        let x = vm.st[a];
+        let flags = vm.st[a + 1];
+        let like = isRegExp(vm, x);
+        if (vm.target == UNDEF and like and flags == UNDEF and vm.get(x, vm.kConstructor) == vm.callee) { return x; }
+        var source = x;
+        var f = flags;
+        if (vm.isKind(x, O_REGEXP)) {
+            source = vm.word(x, D1);
+            if (flags == UNDEF) { f = vm.word(x, D2); }
+        } else if (like) {
+            source = vm.get(x, vm.key("source"));
+            if (flags == UNDEF) { f = vm.get(x, vm.kFlags); }
+        }
+        let r = makeRegExp(vm, if (source == UNDEF) { vm.emptyStr } else { vm.toStr(source) }, if (f == UNDEF) { vm.emptyStr } else { vm.toStr(f) });
+        if (vm.target != UNDEF and vm.target != vm.callee) { vm.setProto(r, vm.protoFor(vm.target, I_REGEXP)); }
+        return r;
+    }, proto);
+    vm.setIntrinsic(I_REGEXP_CTOR, c);
+    species(vm, c);
+    method(vm, c, "escape", 1, func(vm: Interp, t: int, a: int, n: int): int {
+        if (!isStr(vm.st[a])) { return vm.throwType("RegExp.escape requires a string"); }
+        return vm.str(escaped(vm, vm.st[a]));
+    });
+
+    let exec = method(vm, proto, "exec", 1, func(vm: Interp, t: int, a: int, n: int): int {
+        needRegExp(vm, t, "exec");
+        return execBuiltin(vm, t, vm.toStr(vm.st[a]));
+    });
+    vm.setIntrinsic(I_REGEXP_EXEC, exec);
+    method(vm, proto, "test", 1, func(vm: Interp, t: int, a: int, n: int): int {
+        if (!isObj(t)) { return vm.throwType("RegExp.prototype.test called on incompatible receiver " + vm.show(t)); }
+        let s = vm.toStr(vm.st[a]);
+        if (isPlain(vm, t)) { return ofBool(step(vm, t, s).length() > 0); }
+        return ofBool(execAny(vm, t, s) != NULL);
+    });
+    method(vm, proto, "toString", 0, func(vm: Interp, t: int, a: int, n: int): int {
+        if (!isObj(t)) { return vm.throwType("RegExp.prototype.toString requires that 'this' be an Object"); }
+        return vm.str("/" + vm.toText(vm.get(t, vm.key("source"))) + "/" + vm.toText(vm.get(t, vm.kFlags)));
+    });
+    method(vm, proto, "compile", 2, func(vm: Interp, t: int, a: int, n: int): int {
+        needRegExp(vm, t, "compile");
+        let same = vm.isKind(vm.st[a], O_REGEXP);
+        let source = if (same) { vm.word(vm.st[a], D1) } else if (vm.st[a] == UNDEF) { vm.emptyStr } else { vm.toStr(vm.st[a]) };
+        let flags = if (same) { vm.word(vm.st[a], D2) } else if (vm.st[a + 1] == UNDEF) { vm.emptyStr } else { vm.toStr(vm.st[a + 1]) };
+        let r = makeRegExp(vm, source, flags);
+        for (var i = D0; i <= D3; i = i + 1) { vm.setWord(t, i, vm.word(r, i)); }
+        vm.put(t, vm.kLastIndex, ZERO);
+        return t;
+    });
+    for ((i, name) in ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"].enumerate()) {
+        let bit = 1 << i;
+        vm.defineAccessor(proto, vm.key(name), vm.native(vm.key("get " + name), 0, func(vm: Interp, t: int, a: int, n: int): int {
+            if (vm.isKind(t, O_REGEXP)) { return ofBool((vm.word(t, D3) & bit) != 0); }
+            if (t == vm.intrinsic(I_REGEXP)) { return UNDEF; }
+            return vm.throwType("RegExp.prototype." + name + " getter called on non-RegExp object");
+        }), UNDEF, A_CONF);
+    }
+    vm.defineAccessor(proto, vm.kFlags, vm.native(vm.key("get flags"), 0, func(vm: Interp, t: int, a: int, n: int): int {
+        if (!isObj(t)) { return vm.throwType("RegExp.prototype.flags getter called on non-object"); }
+        var out = "";
+        for ((i, name) in ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"].enumerate()) {
+            if (vm.toBool(vm.get(t, vm.key(name)))) { out = out + LETTERS.slice(i, i + 1); }
+        }
+        return vm.str(out);
+    }), UNDEF, A_CONF);
+    vm.defineAccessor(proto, vm.key("source"), vm.native(vm.key("get source"), 0, func(vm: Interp, t: int, a: int, n: int): int {
+        if (vm.isKind(t, O_REGEXP)) { return shownSource(vm, vm.word(t, D1)); }
+        if (t == vm.intrinsic(I_REGEXP)) { return vm.str("(?:)"); }
+        return vm.throwType("RegExp.prototype.source getter called on non-RegExp object");
+    }), UNDEF, A_CONF);
+
+    symbolMethod(vm, proto, vm.sMatch, "[Symbol.match]", 1, A_HIDDEN, func(vm: Interp, t: int, a: int, n: int): int {
+        needObject(vm, t);
+        let s = vm.toStr(vm.st[a]);
+        let flags = vm.toText(vm.get(t, vm.kFlags));
+        if (!flags.contains("g")) { return execAny(vm, t, s); }
+        vm.put(t, vm.kLastIndex, ZERO);
+        let out = vm.newArray(4);
+        let plain = isPlain(vm, t);
+        while (true) {
+            vm.spend(1);
+            var part = UNDEF;
+            if (plain) {
+                let g = step(vm, t, s);
+                if (g.length() == 0) { break; }
+                part = vm.substring(s, g[0], g[1]);
+            } else {
+                let r = execAny(vm, t, s);
+                if (r == NULL) { break; }
+                part = vm.toStr(vm.get(r, ofInt(0)));
+            }
+            vm.push(out, part);
+            if (vm.strLen(part) == 0) { advance(vm, t, s, flags); }
+        }
+        return if (vm.lengthOf(out) == 0) { NULL } else { out };
+    });
+    symbolMethod(vm, proto, vm.sMatchAll, "[Symbol.matchAll]", 1, A_HIDDEN, func(vm: Interp, t: int, a: int, n: int): int {
+        needObject(vm, t);
+        let s = vm.toStr(vm.st[a]);
+        let c = speciesOf(vm, t, vm.intrinsic(I_REGEXP_CTOR));
+        let flags = vm.toStr(vm.get(t, vm.kFlags));
+        let r = vm.construct(c, [t, flags], c);
+        vm.put(r, vm.kLastIndex, ofNum(vm.toLength(vm.get(t, vm.kLastIndex))));
+        let it = vm.newKind(O_ITERATOR, 11, vm.rootShape(vm.intrinsic(I_REGEXP_ITERATOR)));
+        vm.setWord(it, D0, IT_REGEXP);
+        vm.setWord(it, D1, r);
+        vm.setWord(it, D2, s);
+        vm.setWord(it, D3, flags);
+        return it;
+    });
+    symbolMethod(vm, proto, vm.sSearch, "[Symbol.search]", 1, A_HIDDEN, func(vm: Interp, t: int, a: int, n: int): int {
+        needObject(vm, t);
+        let s = vm.toStr(vm.st[a]);
+        let before = vm.get(t, vm.kLastIndex);
+        if (!vm.sameValue(before, ZERO)) { vm.put(t, vm.kLastIndex, ZERO); }
+        let r = execAny(vm, t, s);
+        if (!vm.sameValue(vm.get(t, vm.kLastIndex), before)) { vm.put(t, vm.kLastIndex, before); }
+        return if (r == NULL) { ofInt(-1) } else { vm.get(r, vm.kIndex) };
+    });
+    symbolMethod(vm, proto, vm.sReplace, "[Symbol.replace]", 2, A_HIDDEN, replaceAll_);
+    symbolMethod(vm, proto, vm.sSplit, "[Symbol.split]", 2, A_HIDDEN, split);
+
+    let it = vm.newObjectOf(vm.intrinsic(I_ITERATOR));
+    vm.setIntrinsic(I_REGEXP_ITERATOR, it);
+    method(vm, it, "next", 0, func(vm: Interp, t: int, a: int, n: int): int {
+        if (!vm.isKind(t, O_ITERATOR) or vm.word(t, D0) != IT_REGEXP) { return vm.throwType("next method called on incompatible receiver " + vm.show(t)); }
+        let r = vm.word(t, D1);
+        if (r == UNDEF) { return vm.iterResult(UNDEF, true); }
+        let s = vm.word(t, D2);
+        let flags = vm.text(vm.word(t, D3));
+        let x = execAny(vm, r, s);
+        if (x == NULL or !flags.contains("g")) { vm.setWord(t, D1, UNDEF); }
+        if (x == NULL) { return vm.iterResult(UNDEF, true); }
+        if (flags.contains("g") and vm.strLen(vm.toStr(vm.get(x, ofInt(0)))) == 0) { advance(vm, r, s, flags); }
+        return vm.iterResult(x, false);
+    });
+    tag(vm, it, "RegExp String Iterator");
+}
+
+## A RegExp object, or a SyntaxError.
+pub func makeRegExp(vm: Interp, source: int, flags: int): int {
+    let m = vm;
+    let flagText = vm.text(flags);
+    let key = flagText + "/" + vm.text(source);
+    var i = vm.regexpNumbers.get(key) ?? -1;
+    # What stands for a lone surrogate in text could be another one.
+    if (i < 0 or key.contains("\u{FFFD}")) {
+        # Programs are never freed.
+        if (vm.regexps.length() >= 100000) { return vm.throwRange("Out of memory: too many regular expressions"); }
+        match compileRegExpUnits(vm.unitsOf(source), flagText) {
+            Ok(p) => {
+                m.regexps.push(p);
+                i = vm.regexps.length() - 1;
+                m.regexpNumbers[key] = i;
+            }
+            Err(e) => { return vm.throwError(I_SYNTAX_ERROR, "Invalid regular expression: /" + vm.text(source) + "/" + flagText + ": " + e); }
+        }
+    }
+    var bits = 0;
+    for (var k = 0; k < LETTERS.byteLength(); k = k + 1) {
+        if (flagText.contains(LETTERS.slice(k, k + 1))) { bits = bits | (1 << k); }
+    }
+    let o = vm.newKind(O_REGEXP, 9, vm.rootShape(vm.intrinsic(I_REGEXP)));
+    vm.setWord(o, D0, i);
+    vm.setWord(o, D1, source);
+    vm.setWord(o, D2, flags);
+    vm.setWord(o, D3, bits);
+    vm.define(o, vm.kLastIndex, ZERO, A_WRITE);
+    return o;
+}
+
+func needRegExp(vm: Interp, t: int, name: string): void {
+    if (!vm.isKind(t, O_REGEXP)) { vm.throwType("Method RegExp.prototype." + name + " called on incompatible receiver " + vm.show(t)); }
+}
+
+func needObject(vm: Interp, t: int): void {
+    if (!isObj(t)) { vm.throwType("RegExp method called on incompatible receiver " + vm.show(t)); }
+}
+
+# Whether `exec` is the built-in one, so that the matcher can be used directly.
+func isPlain(vm: Interp, r: int): bool { return vm.isKind(r, O_REGEXP) and vm.get(r, vm.kExec) == vm.intrinsic(I_REGEXP_EXEC); }
+
+func groupsAt(vm: Interp, r: int, s: int, start: int): list[int] {
+    let m = vm;
+    if (vm.lastText != s) {
+        safe {
+            m.lastText = s;
+            m.lastUnits = m.unitsOf(s);
+        }
+    }
+    vm.spend(1);
+    let x = runRegExp(vm.regexps[vm.word(r, D0)], vm.lastUnits, start, STEP_LIMIT);
+    if (x.status == REGEXP_LIMIT) { vm.throwError(I_SYNTAX_ERROR, "Regular expression too expensive"); }
+    if (x.status != REGEXP_MATCH) { return []; }
+    return x.groups;
+}
+
+# RegExpBuiltinExec up to the groups; [] without a match. Keeps lastIndex.
+func step(vm: Interp, r: int, s: int): list[int] {
+    let last = vm.toLength(vm.get(r, vm.kLastIndex));
+    let moves = (vm.word(r, D3) & (R_GLOBAL | R_STICKY)) != 0;
+    let start = if (moves) { last } else { 0 };
+    var g: list[int] = [];
+    if (start <= vm.strLen(s)) { g = groupsAt(vm, r, s, start); }
+    if (moves) { vm.put(r, vm.kLastIndex, if (g.length() == 0) { ZERO } else { ofInt(g[1]) }); }
+    return g;
+}
+
+func execBuiltin(vm: Interp, r: int, s: int): int {
+    let g = step(vm, r, s);
+    if (g.length() == 0) { return NULL; }
+    let p = vm.regexps[vm.word(r, D0)];
+    let withIndices = (vm.word(r, D3) & R_INDICES) != 0;
+    let out = vm.newArray(p.groupCount + 1);
+    let indices = vm.newArray(p.groupCount + 1);
+    for (var i = 0; i <= p.groupCount; i = i + 1) {
+        let start = g[i * 2];
+        vm.push(out, if (start < 0) { UNDEF } else { vm.substring(s, start, g[i * 2 + 1]) });
+        if (withIndices) { vm.push(indices, if (start < 0) { UNDEF } else { vm.arrayOf([ofInt(start), ofInt(g[i * 2 + 1])]) }); }
+    }
+    vm.create(out, vm.kIndex, ofInt(g[0]));
+    vm.create(out, vm.kInput, s);
+    var groups = UNDEF;
+    var groupIndices = UNDEF;
+    if (p.groupNames.length() > 0) {
+        groups = vm.newObjectOf(NULL);
+        groupIndices = vm.newObjectOf(NULL);
+        for (x in p.groupNames) {
+            let k = vm.key(x.0);
+            # The one of several with the same name that took part.
+            if (g[x.1 * 2] >= 0 or vm.ownValue(groups, k) == HOLE) {
+                vm.create(groups, k, vm.get(out, ofInt(x.1)));
+                if (withIndices) { vm.create(groupIndices, k, vm.get(indices, ofInt(x.1))); }
+            }
+        }
+    }
+    vm.create(out, vm.kGroups, groups);
+    if (withIndices) {
+        vm.create(indices, vm.kGroups, groupIndices);
+        vm.create(out, vm.kIndices, indices);
+    }
+    return out;
+}
+
+# RegExpExec
+func execAny(vm: Interp, r: int, s: int): int {
+    let f = vm.get(r, vm.kExec);
+    if (f == vm.intrinsic(I_REGEXP_EXEC) and vm.isKind(r, O_REGEXP)) { return execBuiltin(vm, r, s); }
+    if (vm.isCallable(f)) {
+        let x = vm.call(f, r, [s]);
+        if (!isObj(x) and x != NULL) { return vm.throwType("object null is not a function"); }
+        return x;
+    }
+    needRegExp(vm, r, "exec");
+    return execBuiltin(vm, r, s);
+}
+
+func advance(vm: Interp, r: int, s: int, flags: string): void {
+    let i = vm.toLength(vm.get(r, vm.kLastIndex));
+    vm.put(r, vm.kLastIndex, ofNum(nextPlace(vm, s, i, flags.contains("u") or flags.contains("v"))));
+}
+
+func nextPlace(vm: Interp, s: int, i: int, unicode: bool): int {
+    if (!unicode or i + 1 >= vm.strLen(s)) { return i + 1; }
+    return i + (if (pointAt(vm, s, i) > 0xFFFF) { 2 } else { 1 });
+}
+
+func replaceAll_(vm: Interp, t: int, a: int, n: int): int {
+    needObject(vm, t);
+    let s = vm.toStr(vm.st[a]);
+    var by = vm.st[a + 1];
+    let isF = vm.isCallable(by);
+    if (!isF) { by = vm.toStr(by); }
+    let flags = vm.toText(vm.get(t, vm.kFlags));
+    let global_ = flags.contains("g");
+    if (global_) { vm.put(t, vm.kLastIndex, ZERO); }
+    let len = vm.strLen(s);
+    var out = vm.emptyStr;
+    var done = 0;
+    if (isPlain(vm, t)) {
+        let p = vm.regexps[vm.word(t, D0)];
+        while (true) {
+            let g = step(vm, t, s);
+            if (g.length() == 0) { break; }
+            if (global_ and g[0] == g[1]) { advance(vm, t, s, flags); }
+            var captures: list[int] = [];
+            for (var i = 1; i <= p.groupCount; i = i + 1) { captures.push(if (g[i * 2] < 0) { UNDEF } else { vm.substring(s, g[i * 2], g[i * 2 + 1]) }); }
+            var names = UNDEF;
+            if (p.groupNames.length() > 0) {
+                names = vm.newObjectOf(NULL);
+                for (x in p.groupNames) {
+                    if (captures[x.1 - 1] != UNDEF or vm.ownValue(names, vm.key(x.0)) == HOLE) { vm.create(names, vm.key(x.0), captures[x.1 - 1]); }
+                }
+            }
+            out = vm.concat(out, vm.substring(s, done, g[0]));
+            out = vm.concat(out, replacement(vm, s, g[0], vm.substring(s, g[0], g[1]), captures, names, by, isF));
+            done = g[1];
+            if (!global_) { break; }
+        }
+        return vm.concat(out, vm.substring(s, done, len));
+    }
+    var results: list[int] = [];
+    while (true) {
+        vm.spend(1);
+        let r = execAny(vm, t, s);
+        if (r == NULL) { break; }
+        vm.keepTemp(r);
+        results.push(r);
+        if (!global_) { break; }
+        if (vm.strLen(vm.toStr(vm.get(r, ofInt(0)))) == 0) { advance(vm, t, s, flags); }
+    }
+    for (r in results) {
+        let count = vm.lengthOf(r);
+        let matched = vm.toStr(vm.get(r, ofInt(0)));
+        var position = vm.toInt(vm.get(r, vm.kIndex));
+        position = if (position < 0) { 0 } else if (position > len) { len } else { position };
+        var captures: list[int] = [];
+        for (var i = 1; i < count; i = i + 1) {
+            let v = vm.get(r, vm.indexKey(i));
+            captures.push(if (v == UNDEF) { v } else { vm.toStr(v) });
+        }
+        var names = vm.get(r, vm.kGroups);
+        if (names != UNDEF) { names = vm.toObject(names); }
+        let x = replacement(vm, s, position, matched, captures, names, by, isF);
+        if (position >= done) {
+            out = vm.concat(vm.concat(out, vm.substring(s, done, position)), x);
+            done = position + vm.strLen(matched);
+        }
+    }
+    return if (done >= len) { out } else { vm.concat(out, vm.substring(s, done, len)) };
+}
+
+func replacement(vm: Interp, s: int, position: int, matched: int, captures: list[int], names: int, by: int, isF: bool): int {
+    if (!isF) { return substitution(vm, s, position, vm.strLen(matched), captures, names, by); }
+    var args: list[int] = [matched];
+    for (c in captures) { args.push(c); }
+    args.push(ofInt(position));
+    args.push(s);
+    if (names != UNDEF) { args.push(names); }
+    return vm.toStr(vm.call(by, UNDEF, args));
+}
+
+func split(vm: Interp, t: int, a: int, n: int): int {
+    needObject(vm, t);
+    let s = vm.toStr(vm.st[a]);
+    let limitValue = vm.st[a + 1];
+    let c = speciesOf(vm, t, vm.intrinsic(I_REGEXP_CTOR));
+    let flags = vm.toText(vm.get(t, vm.kFlags));
+    let unicode = flags.contains("u") or flags.contains("v");
+    let sticky = flags.contains("y");
+    let plain = c == vm.intrinsic(I_REGEXP_CTOR) and isPlain(vm, t);
+    let r = if (plain) { t } else { vm.construct(c, [t, vm.str(if (sticky) { flags } else { flags + "y" })], c) };
+    let limit = if (limitValue == UNDEF) { 0xFFFFFFFF } else { vm.toUint32(limitValue) };
+    let out = vm.newArray(4);
+    if (limit == 0) { return out; }
+    let len = vm.strLen(s);
+    if (len == 0) {
+        let hit = if (plain) { groupsAt(vm, r, s, 0).length() > 0 } else { execAny(vm, r, s) != NULL };
+        if (!hit) { vm.push(out, s); }
+        return out;
+    }
+    var p = 0;
+    var q = 0;
+    while (q < len) {
+        vm.spend(1);
+        var at = q;
+        var end = -1;
+        var groups: list[int] = [];
+        if (plain) {
+            # Searching on from q finds the same as trying each place in turn.
+            let g = groupsAt(vm, r, s, q);
+            if (g.length() == 0) {
+                if (!sticky) { break; }
+            } else {
+                at = g[0];
+                end = g[1];
+                for (var i = 2; i < vm.regexps[vm.word(r, D0)].groupCount * 2 + 2; i = i + 2) {
+                    groups.push(if (g[i] < 0) { UNDEF } else { vm.substring(s, g[i], g[i + 1]) });
+                }
+                if (at >= len) { break; }
+            }
+        } else {
+            vm.put(r, vm.kLastIndex, ofNum(q));
+            let x = execAny(vm, r, s);
+            if (x != NULL) {
+                end = vm.toLength(vm.get(r, vm.kLastIndex));
+                if (end > len) { end = len; }
+                if (end != p) {
+                    let count = vm.lengthOf(x);
+                    for (var i = 1; i < count; i = i + 1) { groups.push(vm.get(x, vm.indexKey(i))); }
+                }
+            }
+        }
+        if (end < 0 or end == p) {
+            q = nextPlace(vm, s, at, unicode);
+            continue;
+        }
+        vm.push(out, vm.substring(s, p, at));
+        if (vm.lengthOf(out) >= limit) { return out; }
+        for (g in groups) {
+            vm.push(out, g);
+            if (vm.lengthOf(out) >= limit) { return out; }
+        }
+        p = end;
+        q = p;
+    }
+    vm.push(out, vm.substring(s, p, len));
+    return out;
+}
+
+# The source as it can stand between slashes.
+func shownSource(vm: Interp, source: int): int {
+    let us = vm.unitsOf(source);
+    if (us.length() == 0) { return vm.str("(?:)"); }
+    var out: list[int] = [];
+    var inClass = false;
+    var i = 0;
+    while (i < us.length()) {
+        let u = us[i];
+        i = i + 1;
+        if (u == 92 and i < us.length() and us[i] != 10 and us[i] != 13) {
+            out.push(u);
+            out.push(us[i]);
+            i = i + 1;
+            continue;
+        }
+        if (u == 91) { inClass = true; }
+        if (u == 93) { inClass = false; }
+        if (u == 47 and !inClass) {
+            out.push(92);
+            out.push(47);
+        } else if (u == 10 or u == 13) {
+            if (out.length() == 0 or out[out.length() - 1] != 92) { out.push(92); }
+            out.push(if (u == 10) { 110 } else { 114 });
+        } else if (u == 0x2028 or u == 0x2029) {
+            for (x in vm.unitsOf(vm.str(if (u == 0x2028) { "\\u2028" } else { "\\u2029" }))) { out.push(x); }
+        } else {
+            out.push(u);
+        }
+    }
+    return vm.strOfUnits(out);
+}
+
+func escaped(vm: Interp, s: int): string {
+    let digits = "0123456789abcdef";
+    var out = "";
+    let us = vm.unitsOf(s);
+    for ((i, u) in us.enumerate()) {
+        let one = vm.text(vm.charStr(u));
+        let word = (u >= 48 and u <= 57) or (u >= 65 and u <= 90) or (u >= 97 and u <= 122);
+        if (i == 0 and word) {
+            out = out + "\\x" + digits.slice(u >> 4, (u >> 4) + 1) + digits.slice(u & 15, (u & 15) + 1);
+        } else if (word or u == 95) {
+            out = out + one;
+        } else if ("^$\\.*+?()[]{}|/".contains(one)) {
+            out = out + "\\" + one;
+        } else if (u >= 9 and u <= 13) {
+            out = out + "\\" + "tnvfr".slice(u - 9, u - 8);
+        } else if (u == 32 or (u < 128 and ",-=<>#&!%:;@~'`\"".contains(one)) or u == 0xA0) {
+            out = out + "\\x" + digits.slice(u >> 4, (u >> 4) + 1) + digits.slice(u & 15, (u & 15) + 1);
+        } else if ((u >= 0xD800 and u <= 0xDFFF) or u == 0xFEFF or u == 0x2028 or u == 0x2029) {
+            out = out + "\\u";
+            for (var k = 12; k >= 0; k = k - 4) { out = out + digits.slice((u >> k) & 15, ((u >> k) & 15) + 1); }
+        } else {
+            out = out + one;
+        }
+    }
+    return out;
+}
