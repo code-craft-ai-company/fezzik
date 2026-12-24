@@ -81,7 +81,13 @@ frame or page, write the right-hand column. The full list is in `docs/loup-findi
 | `match (word()) { "a" => … }` on a string | `let w = word(); match (w) { … }` |
 | `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
 | `f() == g()` on new objects | `let a = f(); a == b` |
+| `for (x in d.get(k) ?? [])` where `k` is missing | `let l = d.get(k) ?? []; for (x in l) { … }` |
+| a list parameter handed on to a method of an interface: `func f(c: Cb, l: list[R]) { c.call(l); }` | call `c.call` where the list was made |
 | a struct, list, tuple or enum answered through an interface (loup#2161, loup#1477) | an object of a final class |
+
+Loup counts references, so objects that hold each other stay for ever unless one lets go: a parent and its child, a list of listeners and a listener
+that holds its owner. Who makes such a circle gives it a `close()` that cuts it (`Document`, `Events`, `Forms`, the observers), and whoever ends the
+document calls them all. The callback that is running needs a name of its own when `close` replaces it: `let held = self.callbacks[i]; held.call();`.
 
 **Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
 `self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
