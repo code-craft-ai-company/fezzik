@@ -18,6 +18,7 @@ the same pixels on every platform: only `+ - * /` and the square root of floats 
   `colorStyle`, `linearStyle`, `radialStyle`, `conicStyle` (then `addStop`), `patternStyle`.
 - `blend`: `OP_*` numbers and `composite`. `DisplayItem.PushLayer.blendMode` counts in the order of CSS `mix-blend-mode`: 0 normal,
   1 multiply, … 15 luminosity, 16 plus-darker, 17 plus-lighter.
+- `filter`: `applyFilters`, `filterMargin`: CSS filter functions on a `Surface`.
 - `device`, `shader`, `scale`, `blur`, `text`, `borders`, `trig`: what these stand on.
 
 What a display list means here: rectangles snap to device px while the transform only scales and moves; a `PushTransform` matrix is in CSS px of
@@ -29,7 +30,13 @@ Time: a page-like list at 1280x720 (cards with shadows, every border style, grad
 shared 4-core cloud machine. In the Stage0 interpreter it is seconds. Lists and canvas calls made of random hostile numbers were run natively
 too: nothing fails; the worst canvas case, a dashed outline of 50000 dashes, takes seconds.
 
-Not yet: contrast and gamma for text, subpixel (LCD) text, decoration lines that skip descenders, filters, colour spaces other than sRGB, drawing on
+Text: the edges of dark glyphs are made stronger, so that thin strokes of small text do not look pale. Fonts with colour glyphs (layers or
+pictures) are asked through `FontSource`; a text's shadow then has the glyphs' shape in one colour.
+
+Layers: `PushFilter` runs `filter` over what is drawn in it, `PushMask` puts its content on the layer around it by a `MASK_*`,
+`BackdropFilter` reads what the current layer has so far, not the ones below it. `FilterFunction.Reference` is left out here.
+
+Not yet: subpixel (LCD) text, colour spaces other than sRGB, drawing on
 more than one core. In the canvas: shadow offsets are rounded to whole px, `letterSpacing`, `wordSpacing` and `direction` by text content (one
 direction holds for a whole text), ink bounds in `measureText`. Blurs stop growing at a standard deviation of 150 px, dashes at 50000 a path.
 

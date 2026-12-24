@@ -32,22 +32,22 @@ animations, transitions, ...), `idOf(node)`, the same number for nodes that shar
 - `fezzik.style.ua`: `uaSheet(): string`, `quirksSheet(): string`.
 
 `blendMode` counts as Compositing 1 lists them: 0 normal, 1 multiply, 2 screen, 3 overlay, 4 darken, 5 lighten, 6 color-dodge, 7 color-burn,
-8 hard-light, 9 soft-light, 10 difference, 11 exclusion, 12 hue, 13 saturation, 14 color, 15 luminosity, 16 plus-lighter.
-`unicodeBidi`: 0 normal, 1 embed, 2 isolate, 3 bidi-override, 4 isolate-override, 5 plaintext.
+8 hard-light, 9 soft-light, 10 difference, 11 exclusion, 12 hue, 13 saturation, 14 color, 15 luminosity, 16 plus-darker,
+17 plus-lighter (`BLEND_*` in `fezzik.base.display`). `unicodeBidi` is a `BIDI_*`.
 
 How it works: a rule's declarations are read once (`cascade`, `values`); a value that needs nothing of the element is kept, one with `em`,
 `currentcolor`, `var()` and so on is read again for each. Elements with the same parent style and the same rules share a style object.
 
 ## Not yet
 
-- No field in `ComputedStyle`, so not understood: `filter`, `backdrop-filter`, `clip-path`, `mask`, `perspective`, `writing-mode`,
-  `border-image`, `line-clamp`, `scroll-*`, `will-change`, `contain`, SVG's `fill` and `stroke`.
-- 3-D transforms are laid flat. `background-clip: text` gives the text the background's colour instead.
-- `min()`, `max()` and `clamp()` with a percentage are exact for `width` and `height`; elsewhere the viewport's width stands for the reference.
-- A gradient `to` a corner has a fixed angle, radial gradients have no size keywords. String markers and unknown counter styles
-  become a disc and decimal; `lower-greek` and `@counter-style` too.
+- No field in `ComputedStyle`, so not understood: `perspective`, `scroll-snap-*` and `scroll-margin`, `will-change`, `contain`, SVG's `fill`
+  and `stroke` (`fezzik.svg` reads those).
+- 3-D transforms are laid flat.
+- `min()`, `max()` and `clamp()` with percentages are kept as bounds of a `Len`, one below and one above; sums that need more than those
+  take the viewport's width for the reference.
+- Unknown counter styles and `@counter-style` become decimal. `mask-border`, `filter: url()` with more than the reference.
 - `ch` and `ex` are half the font size: the font is not asked. `cqw` and its fellows measure the viewport.
-- `@property` types are not checked, `dir=auto` does not look at the text, subgrid, `::first-line` and `::first-letter` only through `pseudo`.
+- `@property` types are not checked, `dir=auto` does not look at the text, `::first-line` and `::first-letter` only through `pseudo`.
 - Transforms with different kinds of steps change at the half instead of as matrices.
 
 ## Sources

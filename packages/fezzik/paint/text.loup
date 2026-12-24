@@ -3,13 +3,19 @@
 # Glyphs as coverage, kept by font, glyph, size, quarter of a px and how dark they are drawn: the edges of dark glyphs are made stronger,
 # as thin strokes that cover only parts of px look too light otherwise.
 
-from core.math import (floor);
-from fezzik.base.path import (Matrix);
-from fezzik.base.glyphs import (FontSource, GlyphRun);
+from core.math import (floor, sqrt);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.glyphs import (FontSource, GlyphPicture, GlyphRun);
+from fezzik.base.path import (Matrix, Path);
 from fezzik.paint.device import (Device, roundPx);
+from fezzik.paint.scale import (scaled);
+from fezzik.paint.shader import (inverse);
+from fezzik.paint.surface import (premultiply);
 
 ## Glyphs larger than this (device px to the em) are filled as paths each time.
 const LARGEST: float = 160.0;
+## The pictures of glyphs kept in a size.
+const MOST_PICTURES: int = 512;
 ## The cells kept in all; when they are more, all are thrown away.
 const MOST_CELLS: int = 4000000;
 
@@ -26,6 +32,8 @@ pub class GlyphCache {
     var height: list[int] = [];
     var at: list[int] = [];
     var cells: list[int] = [];
+    # Pictures of colour glyphs in the size they are drawn.
+    var pictures: dict[int, Bitmap] = {};
 
     pub func constructor(fonts: FontSource) { self.fonts = fonts; }
 
@@ -37,12 +45,110 @@ pub class GlyphCache {
         self.height = [];
         self.at = [];
         self.cells = [];
+        self.pictures = {};
     }
+
+    pub func isColored(font: int): bool { return self.fonts.isColored(font); }
+
+    ## A run of a font that has colour glyphs: each is a picture, layers of outlines, or as any other.
+    safe modifier func drawColored(edits device: Device, run: GlyphRun, x: float, y: float, m: Matrix): void {
+        let own = device.paintNow();
+        let alpha = device.alphaNow();
+        let em = self.fonts.unitsPerEm(run.font);
+        let px = (run.size as float) / 64.0;
+        let k = px / ((if (em > 0) { em } else { 1000 }) as float);
+        # The size in device px, for the best picture.
+        let size = roundPx(px * sqrt(m.a * m.a + m.b * m.b));
+        # Pictures change the shader, which the text may be painted with, so they come last.
+        var later: list[GlyphPicture] = [];
+        var laterGlyph: list[int] = [];
+        var laterX: list[float] = [];
+        var laterY: list[float] = [];
+        var pen = x;
+        for (i in 0..run.glyphs.len()) {
+            let gx = (pen + (run.xOffsets[i] as float)) / 64.0;
+            let gy = (y - (run.yOffsets[i] as float)) / 64.0;
+            pen = pen + (run.advances[i] as float);
+            let glyph = run.glyphs[i];
+            match (self.fonts.picture(run.font, glyph, size)) {
+                Some(p) => {
+                    later.push(p);
+                    laterGlyph.push(glyph);
+                    laterX.push(gx + (p.x as float) * px / (p.ppem as float));
+                    laterY.push(gy - ((p.y + p.bitmap.height) as float) * px / (p.ppem as float));
+                    continue;
+                }
+                None => {}
+            }
+            let layers = self.fonts.colorLayers(run.font, glyph, 0);
+            let to = Matrix(a = m.a * k, b = m.b * k, c = -m.c * k, d = -m.d * k, e = m.a * gx + m.c * gy + m.e, f = m.b * gx + m.d * gy + m.f);
+            if (layers.len() == 0) {
+                device.fillPath(self.fonts.outline(run.font, glyph), to, false);
+                continue;
+            }
+            for (j in 0..layers.len() // 2) {
+                let color = layers[j * 2 + 1];
+                if (color >= 0) {
+                    device.useColor(premultiply((color & 16777215) | ((((color >> 24) & 255) * alpha + 127) // 255 << 24)));
+                } else {
+                    device.usePaint(own);
+                }
+                device.fillPath(self.fonts.outline(run.font, layers[j * 2]), to, false);
+            }
+            device.usePaint(own);
+        }
+        for ((i, p) in later.enumerate()) {
+            self.drawPicture(edits: device, p, laterX[i], laterY[i], px / (p.ppem as float), m, alpha, run.font & 1048575, laterGlyph[i]);
+        }
+        device.usePaint(own);
+    }
+
+    ## A glyph's picture with its corner at (x, y), a px of it `k` long, both in units of m.
+    safe modifier func drawPicture(edits device: Device, p: GlyphPicture, x: float, y: float, k: float, m: Matrix, alpha: int, key: int, glyph: int): void {
+        let b = p.bitmap;
+        if (m.b != 0.0 or m.c != 0.0 or m.a <= 0.0 or m.d <= 0.0) {
+            let to = Matrix(a = m.a * k, b = m.b * k, c = m.c * k, d = m.d * k, e = m.a * x + m.c * y + m.e, f = m.b * x + m.d * y + m.f);
+            match (inverse(to)) {
+                Some(back) => {
+                    device.shader.image(b, back, true, 0.0, 0.0, alpha);
+                    device.useShader();
+                    device.fillPath(cornersOf(b.width as float, b.height as float), to, false);
+                }
+                None => {}
+            }
+            return;
+        }
+        let w = roundPx((b.width as float) * k * m.a);
+        let h = roundPx((b.height as float) * k * m.d);
+        let left = roundPx(x * m.a + m.e);
+        let top = roundPx(y * m.d + m.f);
+        if (w <= 0 or h <= 0 or w > 2048 or h > 2048 or not device.touches(left, top, left + w, top + h)) {
+            return;
+        }
+        let place = ((key * 65536 + (glyph & 65535)) * 2048 + w) * 2048 + h;
+        var made = b;
+        match (self.pictures.get(place)) {
+            Some(kept) => { made = kept; }
+            None => {
+                made = scaled(b, 0.0, 0.0, b.width as float, b.height as float, w, h, 0, 0, w, h, false);
+                if (self.pictures.len() >= MOST_PICTURES) { self.pictures = {}; }
+                self.pictures[place] = made;
+            }
+        }
+        device.shader.pixels(made, left, top, alpha);
+        device.useShader();
+        device.fillRect(left, top, left + w, top + h);
+    }
+
 
     ## Draws a run with its baseline starting at (x, y) in units of m, 64 of them to one of m's px, with the device's paint.
     pub safe modifier func draw(edits device: Device, run: GlyphRun, x: float, y: float, m: Matrix): void {
         let n = run.glyphs.len();
         if (n == 0 or run.size <= 0) {
+            return;
+        }
+        if (self.fonts.isColored(run.font)) {
+            self.drawColored(edits: device, run, x, y, m);
             return;
         }
         let straight = m.b == 0.0 and m.c == 0.0 and m.a == m.d and m.a > 0.0;
@@ -233,4 +339,16 @@ pub class GlyphCache {
         }
         return g;
     }
+}
+
+func cornersOf(w: float, h: float): Path {
+    let p = Path();
+    safe {
+        p.moveTo(0.0, 0.0);
+        p.lineTo(w, 0.0);
+        p.lineTo(w, h);
+        p.lineTo(0.0, h);
+        p.close();
+    }
+    return p;
 }

@@ -1,0 +1,773 @@
+@mode(host.dual)
+
+# Loup as a language of scripts: `fezzik.guest` over the document. A page's Loup sees plain texts and numbers; what other worlds send as
+# clones comes to it as text: a string as itself, anything else as the clone's JSON.
+#
+# The bridge for Loup, through web.js: `call("bridge.invoke:CHANNEL", text)` answers what the application answered, `call("bridge.send:CHANNEL",
+# text)` only sends; a message of the application is an event `bridge:CHANNEL` at the document, its text the event's detail.
+
+from fezzik.css.selector import (parseSelectorText, querySelectorAllWith);
+from fezzik.dom.custom import (REACT_ATTRIBUTE, REACT_CONNECTED, REACT_UPGRADE, Reaction);
+from fezzik.dom.document import (Document, ShadowInfo);
+from fezzik.dom.events import (Event, EventDetail, Listener, WINDOW, mouseOf);
+from fezzik.dom.observers import (MutationCallback, MutationOptions, MutationRecord, RECORD_CHILDREN);
+from fezzik.dom.syntax import (asciiLower, numberText, trimSpaces);
+from fezzik.engine.clone import (CLONE_LIST, CLONE_STRING, bytesOf, cloneOfText, parseClone);
+from fezzik.engine.embed import (LOG_ERROR, LOG_INFO, SCRIPT_LOUP);
+from fezzik.engine.scripting import (Callback, ErrorReport, HostFunction, ReplyCallback, ResponseCallback, ScriptHost, ScriptLanguage, ScriptRequest,
+    ScriptResponse, ScriptSource, ScriptWorld);
+from fezzik.encoding.decode import (decodeText);
+from fezzik.guest.host import (GuestError, ModuleStore, PageHost);
+from fezzik.guest.runtime import (GuestRuntime);
+from fezzik.guest.web_host import (GuestLimits);
+
+const TYPES: list[string] = ["text/loup", "application/loup", "loup"];
+const FLAGS: list[string] = ["disabled", "hidden", "open", "readonly", "required", "multiple", "autofocus", "draggable", "inert"];
+const MODIFIERS: list[string] = ["shiftKey", "ctrlKey", "altKey", "metaKey"];
+
+pub class LoupLanguage implements ScriptLanguage {
+    let store: fn(ScriptHost): ModuleStore?;
+
+    ## `store` gives a page the directory for the modules that its scripts import (`data-path`), or None: then such an import is an error.
+    pub func constructor(store: fn(ScriptHost): ModuleStore?) { self.store = store; }
+
+    pub func language(): int { return SCRIPT_LOUP; }
+    pub func accepts(type_: string): bool { return TYPES.contains(type_); }
+    pub func newWorld(host: ScriptHost, isolated: bool, grants: list[string]): ScriptWorld {
+        return LoupWorld(host, isolated, grants, self.store(host));
+    }
+}
+
+## A text of a clone: a string as itself.
+pub func plainText(clone: string): string {
+    if (clone == "") { return ""; }
+    match (parseClone(clone)) {
+        Ok(d) => { return if (d.kind[d.root] == CLONE_STRING) { d.text[d.root] } else { clone }; }
+        Err(e) => { return clone; }
+    }
+}
+
+# The first argument of a call, given as the clone of a list.
+safe func firstText(arguments: string): string {
+    match (parseClone(arguments)) {
+        Ok(d) => {
+            if (d.kind[d.root] != CLONE_LIST or d.parts[d.root].length() == 0) { return ""; }
+            let n = d.parts[d.root][0];
+            if (d.kind[n] == CLONE_STRING) { return d.text[n]; }
+            d.root = n;
+            return d.toText();
+        }
+        Err(e) => { return ""; }
+    }
+}
+
+class GuestListener implements Listener {
+    let world: LoupWorld;
+    let callback: int;
+    pub func constructor(world: LoupWorld, callback: int) {
+        self.world = world;
+        self.callback = callback;
+    }
+    pub safe func call(e: Event): void {
+        let w = self.world;
+        w.heard(e, self.callback);
+    }
+}
+
+class GuestTimer implements Callback {
+    let world: LoupWorld;
+    let callback: int;
+    pub func constructor(world: LoupWorld, callback: int) {
+        self.world = world;
+        self.callback = callback;
+    }
+    pub safe modifier func call(time: float): void { self.world.back(self.callback, -1); }
+}
+
+class GuestFetch implements ResponseCallback {
+    let world: LoupWorld;
+    let callback: int;
+    pub func constructor(world: LoupWorld, callback: int) {
+        self.world = world;
+        self.callback = callback;
+    }
+    pub safe modifier func call(response: ScriptResponse): void { self.world.answered(self.callback, response); }
+}
+
+class GuestExport implements HostFunction {
+    let world: LoupWorld;
+    let callback: int;
+    pub func constructor(world: LoupWorld, callback: int) {
+        self.world = world;
+        self.callback = callback;
+    }
+    pub safe modifier func call(arguments: string, reply: ReplyCallback): void {
+        reply.reply(Ok(cloneOfText(self.world.exported(self.callback, firstText(arguments)))));
+    }
+}
+
+class GuestReply implements ReplyCallback {
+    pub var text: string;
+    pub func constructor() { self.text = ""; }
+    pub safe modifier func reply(result: Result[string, string]): void {
+        match (result) {
+            Ok(v) => { self.text = plainText(v); }
+            Err(e) => { self.text = ""; }
+        }
+    }
+}
+
+class GuestWatch implements MutationCallback {
+    let world: LoupWorld;
+    let node: int;
+    let callback: int;
+    pub func constructor(world: LoupWorld, node: int, callback: int) {
+        self.world = world;
+        self.node = node;
+        self.callback = callback;
+    }
+    pub safe func call(observer: int, records: list[MutationRecord]): void {
+        let w = self.world;
+        for (r in records) {
+            let here = if (r.kind == RECORD_CHILDREN) { r.target == self.node } else { w.doc.parent(r.target) == self.node };
+            if (here) {
+                w.back(self.callback, -1);
+                return;
+            }
+        }
+    }
+}
+
+pub class LoupWorld implements ScriptWorld, PageHost {
+    let host: ScriptHost;
+    pub let doc: Document;
+    let isolated: bool;
+    var runtime_: GuestRuntime?;
+    # Events that are being told of, by number.
+    var heard_: list[Event];
+    var functions: dict[string, HostFunction];
+    var exports: dict[string, int];
+    # The callbacks of the elements defined here, by the number of the definition.
+    var connected: dict[int, int];
+    var changed: dict[int, int];
+    var messages: list[string];
+
+    pub func constructor(host: ScriptHost, isolated: bool, grants: list[string], store: ModuleStore?) {
+        self.host = host;
+        self.doc = host.document();
+        self.isolated = isolated;
+        self.runtime_ = None;
+        self.heard_ = [];
+        self.functions = {};
+        self.exports = {};
+        self.connected = {};
+        self.changed = {};
+        self.messages = [];
+        self.runtime_ = Some(GuestRuntime(self, grants, GuestLimits(), store));
+    }
+
+    # ---------------------------------------------------------------- ScriptWorld
+
+    pub func language(): int { return SCRIPT_LOUP; }
+    pub func isIsolated(): bool { return self.isolated; }
+
+    pub safe modifier func runScript(source: ScriptSource): void {
+        match (self.runtime_) {
+            Some(r) => {
+                if (source.node >= 0) {
+                    match (self.doc.attribute(source.node, "data-path")) {
+                        Some(path) => {
+                            if (!r.addModule(path, source.text)) { self.host.console(LOG_ERROR, "The module " + path + " cannot be kept here.", source.url, source.line, 0); }
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+                self.host.enter();
+                let done = r.runScript(source.text, source.url);
+                self.host.leave();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func runModule(source: ScriptSource): void { self.runScript(source); }
+    pub func setImportMap(text: string, baseUrl: string): void {}
+    ## `on…` attributes are JavaScript.
+    pub func attributeHandler(target: int, type_: string, source: string?): void {}
+    pub func runJobs(): void {}
+    pub func hasJobs(): bool { return false; }
+
+    pub safe modifier func react(reaction: Reaction): void {
+        let n = reaction.node;
+        if (reaction.kind == REACT_UPGRADE) {
+            let more = self.host.customElements().startUpgrade(n, reaction.definition);
+            self.host.customElements().endUpgrade(n, true);
+            for (r in more) { self.react(r); }
+        } else if (reaction.kind == REACT_CONNECTED) {
+            let root = self.shadowRoot(n);
+            self.back(self.connected.get(reaction.definition) ?? -1, n);
+        } else if (reaction.kind == REACT_ATTRIBUTE and self.doc.isConnected(n)) { self.back(self.changed.get(reaction.definition) ?? -1, n); }
+    }
+
+    pub safe modifier func message(data: string, origin: string, sourceFrame: int): void {
+        self.messages.push(plainText(data));
+        self.host.enter();
+        let done = self.host.events().fireWith(WINDOW, "message", false, false, false, EventDetail.Message(token = self.messages.length() - 1, origin = origin), -1);
+        self.host.leave();
+        self.messages = self.messages.slice(0, self.messages.length() - 1);
+    }
+    pub safe modifier func popState(state: string): void {
+        self.host.enter();
+        let done = self.host.events().fireWith(WINDOW, "popstate", false, false, false, EventDetail.PopState(token = -1), -1);
+        self.host.leave();
+    }
+    pub safe modifier func bridgeMessage(channel: string, data: string): void { self.dispatchEvent(0, "bridge:" + channel, plainText(data), false, false); }
+    pub safe modifier func addFunction(name: string, f: HostFunction): void { self.functions[name] = f; }
+    pub safe modifier func callGlobal(name: string, argument: string): string? {
+        match (self.exports.get(name)) {
+            Some(id) => { return Some(self.exported(id, argument)); }
+            None => { return None; }
+        }
+    }
+    pub func evaluate(text: string): Result[string, string] { return Err("Loup has no expressions outside a script."); }
+    pub func held(): list[int] {
+        match (self.runtime_) {
+            Some(r) => { return r.heldNodes(); }
+            None => { return []; }
+        }
+    }
+    pub func forget(nodes: list[int]): void {}
+    pub func idle(): void {}
+    pub safe modifier func close(): void {
+        match (self.runtime_) {
+            Some(r) => { r.close(); }
+            None => {}
+        }
+        self.runtime_ = None;
+        self.functions = {};
+        self.exports = {};
+        self.heard_ = [];
+    }
+
+    # ---------------------------------------------------------------- back into the script
+
+    pub safe modifier func back(callback: int, argument: int): void {
+        match (self.runtime_) {
+            Some(r) => {
+                self.host.enter();
+                let good = r.invokeCallback(callback, argument);
+                self.host.leave();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func heard(e: Event, callback: int): void {
+        self.heard_.push(e);
+        self.back(callback, self.heard_.length() - 1);
+        self.heard_ = self.heard_.slice(0, self.heard_.length() - 1);
+    }
+    pub safe modifier func answered(callback: int, response: ScriptResponse): void {
+        match (self.runtime_) {
+            Some(r) => {
+                self.host.enter();
+                let good = r.invokeResponse(callback, response.status, decodeText(response.body, "utf-8"));
+                self.host.leave();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func exported(callback: int, text: string): string {
+        match (self.runtime_) {
+            Some(r) => {
+                self.host.enter();
+                let answer = r.invokeExport(callback, text);
+                self.host.leave();
+                return answer;
+            }
+            None => { return ""; }
+        }
+    }
+
+    # ---------------------------------------------------------------- PageHost
+
+    pub func document(): int { return 0; }
+
+    safe func matches(node: int, selector: string): list[int] {
+        match (parseSelectorText(selector)) {
+            Some(all) => { return querySelectorAllWith(self.doc.tree, node, all, self.host.matcher(if (self.doc.isElement(node)) { node } else { -1 })); }
+            None => { return []; }
+        }
+    }
+    pub safe func querySelector(node: int, selector: string): int {
+        let all = self.matches(node, selector);
+        return if (all.length() == 0) { -1 } else { all[0] };
+    }
+    pub safe func querySelectorAll(node: int, selector: string): list[int] { return self.matches(node, selector); }
+    pub safe modifier func getElementById(id: string): int { return self.doc.elementById(0, id); }
+    pub safe modifier func createElement(tag: string): int {
+        match (self.doc.createElement(tag)) {
+            Ok(n) => { return n; }
+            Err(e) => { return -1; }
+        }
+    }
+    pub func text(node: int): string { return self.doc.textContent(node); }
+    pub safe modifier func setText(node: int, text: string): void {
+        self.doc.setTextContent(node, text);
+        self.host.runReactions();
+    }
+    pub func html(node: int): string { return self.doc.innerHtml(node); }
+    pub safe modifier func setHtml(node: int, html: string): void {
+        self.doc.setInnerHtml(node, html);
+        self.host.runReactions();
+    }
+    func isControl(node: int): bool { return self.doc.isElement(node) and ["input", "textarea", "select", "button", "output"].contains(self.doc.tree.name[node]); }
+    pub safe modifier func value(node: int): string {
+        if (!self.isControl(node)) { return ""; }
+        let f = self.host.forms();
+        if (self.doc.isHtml(node, "select")) {
+            let all = f.selectedOptions(node);
+            return if (all.length() == 0) { "" } else { f.optionValue(all[0]) };
+        }
+        return f.value(node);
+    }
+    pub safe modifier func setValue(node: int, value: string): void {
+        if (!self.isControl(node)) { return; }
+        let f = self.host.forms();
+        if (self.doc.isHtml(node, "select")) {
+            for (o in f.options(node)) {
+                if (f.optionValue(o) == value) {
+                    f.selectOnly(node, o);
+                    return;
+                }
+            }
+            return;
+        }
+        let done = f.setValue(node, value);
+    }
+    pub func hasAttribute(node: int, name: string): bool { return self.doc.isElement(node) and self.doc.hasAttribute(node, asciiLower(name)); }
+    pub func attribute(node: int, name: string): string { return if (self.doc.isElement(node)) { self.doc.attributeOr(node, asciiLower(name), "") } else { "" }; }
+    pub safe modifier func setAttribute(node: int, name: string, value: string): void {
+        if (!self.doc.isElement(node)) { return; }
+        let done = self.doc.setAttribute(node, asciiLower(name), value);
+        self.host.runReactions();
+    }
+    pub safe modifier func removeAttribute(node: int, name: string): void {
+        if (!self.doc.isElement(node)) { return; }
+        self.doc.removeAttribute(node, asciiLower(name));
+        self.host.runReactions();
+    }
+    pub safe modifier func appendChild(parent: int, child: int): void {
+        let done = self.doc.append(parent, child);
+        self.host.runReactions();
+    }
+    pub safe modifier func removeNode(node: int): void {
+        self.doc.remove(node);
+        self.host.runReactions();
+    }
+
+    pub safe modifier func property(node: int, name: string): string {
+        if (!self.doc.isElement(node)) { return ""; }
+        let f = self.host.forms();
+        match (name) {
+            "value" => { return self.value(node); }
+            "checked" => { return f.isChecked(node).to_string(); }
+            "selectedIndex" => { return if (self.doc.isHtml(node, "select")) { f.selectedIndex(node).to_string() } else { "" }; }
+            "textContent" => { return self.text(node); }
+            "innerHTML" => { return self.html(node); }
+            "outerHTML" => { return self.doc.outerHtml(node); }
+            "tagName" => { return self.doc.tagName(node); }
+            "className" => { return self.attribute(node, "class"); }
+            "isConnected" => { return self.doc.isConnected(node).to_string(); }
+            "childElementCount" => { return self.doc.children(node).length().to_string(); }
+            "selectionStart" => {
+                let (a, b, way) = f.selection(node);
+                return a.to_string();
+            }
+            "selectionEnd" => {
+                let (a, b, way) = f.selection(node);
+                return b.to_string();
+            }
+            "scrollTop" => {
+                let (x, y) = self.host.scrollOf(node);
+                return numberText(y);
+            }
+            "scrollLeft" => {
+                let (x, y) = self.host.scrollOf(node);
+                return numberText(x);
+            }
+            "scrollWidth" => {
+                let (w, h) = self.host.scrollSize(node);
+                return numberText(w);
+            }
+            "scrollHeight" => {
+                let (w, h) = self.host.scrollSize(node);
+                return numberText(h);
+            }
+            "offsetWidth" => { return numberText(self.host.boundingBox(node).width); }
+            "offsetHeight" => { return numberText(self.host.boundingBox(node).height); }
+            "clientWidth" => {
+                match (self.host.paddingBox(node)) {
+                    Some(b) => { return numberText(b.width); }
+                    None => { return "0"; }
+                }
+            }
+            "clientHeight" => {
+                match (self.host.paddingBox(node)) {
+                    Some(b) => { return numberText(b.height); }
+                    None => { return "0"; }
+                }
+            }
+            _ => {}
+        }
+        let low = asciiLower(name);
+        return if (FLAGS.contains(low)) { self.doc.hasAttribute(node, low).to_string() } else { self.attribute(node, low) };
+    }
+
+    pub safe modifier func setProperty(node: int, name: string, value: string): void {
+        if (!self.doc.isElement(node)) { return; }
+        let on = value != "" and value != "false" and value != "0";
+        match (name) {
+            "value" => { self.setValue(node, value); }
+            "checked" => { self.host.forms().setChecked(node, on); }
+            "textContent" => { self.setText(node, value); }
+            "innerHTML" => { self.setHtml(node, value); }
+            "className" => { self.setAttribute(node, "class", value); }
+            "scrollTop" => {
+                let (x, y) = self.host.scrollOf(node);
+                self.host.scrollTo(node, x, numberOf(value));
+            }
+            "scrollLeft" => {
+                let (x, y) = self.host.scrollOf(node);
+                self.host.scrollTo(node, numberOf(value), y);
+            }
+            _ => {
+                let low = asciiLower(name);
+                if (!FLAGS.contains(low)) {
+                    self.setAttribute(node, low, value);
+                } else if (on) {
+                    self.setAttribute(node, low, "");
+                } else { self.removeAttribute(node, low); }
+            }
+        }
+    }
+
+    pub safe modifier func callMethod(node: int, name: string): bool {
+        if (!self.doc.isElement(node)) { return false; }
+        let e = self.host.events();
+        match (name) {
+            "focus" => { let done = self.host.input().focus(node, true); }
+            "blur" => { if (self.doc.focused == node) { let done = self.host.input().focus(-1, false); } }
+            "click" => { e.click(node); }
+            "select" => {
+                if (!self.isControl(node)) { return false; }
+                let done = self.host.input().focus(node, true);
+                self.host.editor().selectAll();
+            }
+            "scrollIntoView" => { self.host.scrollIntoView(node, "start", "nearest"); }
+            "remove" => { self.removeNode(node); }
+            "showModal" => { let done = e.showDialog(node, true); }
+            "show" => { let done = e.showDialog(node, false); }
+            "close" => { e.closeDialog(node, None); }
+            "showPopover" => { let done = e.showPopover(node); }
+            "hidePopover" => { let done = e.hidePopover(node); }
+            "submit" => { e.submitNow(node); }
+            "requestSubmit" => { e.submit(node, -1); }
+            "reset" => { e.reset(node); }
+            _ => { return false; }
+        }
+        self.host.runReactions();
+        return true;
+    }
+
+    ## Changes one declaration of the `style` attribute.
+    pub safe modifier func setStyle(node: int, name: string, value: string): void {
+        if (!self.doc.isElement(node)) { return; }
+        var property = "";
+        for (c in name.scalars()) {
+            let n = c.toInt();
+            property = property + (if (n >= 65 and n <= 90) { "-" + asciiLower(c.to_string()) } else { c.to_string() });
+        }
+        var parts: list[string] = [];
+        for (d in declarationsOf(self.attribute(node, "style"))) {
+            let at = d.indexOf(":");
+            if (at < 0) { continue; }
+            if (asciiLower(trimSpaces(d.slice(0, at))) != property) { parts.push(trimSpaces(d)); }
+        }
+        if (value != "" and !value.contains(";")) { parts.push(property + ": " + value); }
+        self.setAttribute(node, "style", parts.join("; "));
+    }
+
+    pub safe modifier func rect(node: int): list[int] {
+        let b = self.host.boundingBox(node);
+        return [whole(b.x), whole(b.y), whole(b.width), whole(b.height)];
+    }
+
+    pub safe modifier func addListener(node: int, event: string, callback: int): void {
+        self.host.events().add(node, event, callback, GuestListener(self, callback), false, false, 0);
+    }
+    func event(n: int): Event? { return if (n >= 0 and n < self.heard_.length()) { Some(self.heard_[n]) } else { None }; }
+    pub func eventType(event: int): string {
+        match (self.event(event)) {
+            Some(e) => { return e.type_; }
+            None => { return ""; }
+        }
+    }
+    pub func eventTarget(event: int): int {
+        match (self.event(event)) {
+            Some(e) => { return e.target(); }
+            None => { return -1; }
+        }
+    }
+    pub func eventProperty(event: int, name: string): string {
+        match (self.event(event)) {
+            Some(e) => {
+                match (name) {
+                    "type" => { return e.type_; }
+                    "bubbles" => { return e.bubbles.to_string(); }
+                    "cancelable" => { return e.cancelable.to_string(); }
+                    "defaultPrevented" => { return e.defaultPrevented().to_string(); }
+                    "isTrusted" => { return e.isTrusted().to_string(); }
+                    "timeStamp" => { return numberText(e.time); }
+                    "detail" => { return self.eventDetail(event); }
+                    _ => { return self.detailOf(e, name); }
+                }
+            }
+            None => { return ""; }
+        }
+    }
+    func detailOf(e: Event, name: string): string {
+        match (e.detail()) {
+            EventDetail.Key(k) => {
+                match (name) {
+                    "key" => { return k.key; }
+                    "code" => { return k.code; }
+                    "repeat" => { return k.repeated.to_string(); }
+                    "isComposing" => { return k.composing.to_string(); }
+                    "location" => { return k.location.to_string(); }
+                    _ => { return modifier_(k.modifiers, name); }
+                }
+            }
+            EventDetail.Input(kind, data, hasData, composing) => {
+                match (name) {
+                    "inputType" => { return kind; }
+                    "data" => { return data; }
+                    "isComposing" => { return composing.to_string(); }
+                    _ => { return ""; }
+                }
+            }
+            EventDetail.Message(token, origin) => {
+                if (name == "origin") { return origin; }
+                return if (name == "data" and token >= 0 and token < self.messages.length()) { self.messages[token] } else { "" };
+            }
+            EventDetail.Toggle(oldState, newState) => { return if (name == "oldState") { oldState } else if (name == "newState") { newState } else { "" }; }
+            EventDetail.HashChange(oldUrl, newUrl) => { return if (name == "oldURL") { oldUrl } else if (name == "newURL") { newUrl } else { "" }; }
+            EventDetail.Clipboard(text, html) => { return if (name == "clipboardData") { text } else { "" }; }
+            EventDetail.Wheel(mouse, dx, dy, dz, mode) => {
+                if (name == "deltaX") { return numberText(dx); }
+                if (name == "deltaY") { return numberText(dy); }
+            }
+            EventDetail.Pointer(mouse, pointer) => {
+                if (name == "pointerId") { return pointer.id.to_string(); }
+                if (name == "pointerType") { return pointer.kind; }
+            }
+            _ => {}
+        }
+        let m = mouseOf(e.detail());
+        match (name) {
+            "clientX" => { return numberText(m.clientX); }
+            "clientY" => { return numberText(m.clientY); }
+            "pageX" => { return numberText(m.pageX); }
+            "pageY" => { return numberText(m.pageY); }
+            "screenX" => { return numberText(m.screenX); }
+            "screenY" => { return numberText(m.screenY); }
+            "movementX" => { return numberText(m.movementX); }
+            "movementY" => { return numberText(m.movementY); }
+            "button" => { return m.button.to_string(); }
+            "buttons" => { return m.buttons.to_string(); }
+            _ => { return modifier_(m.modifiers, name); }
+        }
+    }
+    pub func eventDetail(event: int): string {
+        match (self.event(event)) {
+            Some(e) => {
+                match (e.detail()) {
+                    EventDetail.Custom(token) => { return if (token >= 0 and token < self.messages.length()) { self.messages[token] } else { "" }; }
+                    _ => { return mouseOf(e.detail()).clicks.to_string(); }
+                }
+            }
+            None => { return ""; }
+        }
+    }
+    pub func eventPath(event: int): list[int] {
+        match (self.event(event)) {
+            Some(e) => { return e.composedPath(); }
+            None => { return []; }
+        }
+    }
+    pub func preventDefault(event: int): void {
+        match (self.event(event)) {
+            Some(e) => { e.preventDefault(); }
+            None => {}
+        }
+    }
+    pub func stopPropagation(event: int): void {
+        match (self.event(event)) {
+            Some(e) => { e.stopPropagation(); }
+            None => {}
+        }
+    }
+    pub safe modifier func dispatchEvent(node: int, name: string, detail: string, bubbles: bool, composed: bool): void {
+        self.messages.push(detail);
+        self.host.enter();
+        let good = self.host.events().dispatch(node, Event(name, bubbles, true, composed, EventDetail.Custom(token = self.messages.length() - 1), self.host.now()));
+        self.host.leave();
+        self.messages = self.messages.slice(0, self.messages.length() - 1);
+    }
+
+    pub safe modifier func storageHas(session: bool, key: string): bool {
+        match (self.host.storage(session)) {
+            Some(s) => { return s.get(key) != None; }
+            None => { return false; }
+        }
+    }
+    pub safe modifier func storageGet(session: bool, key: string): string {
+        match (self.host.storage(session)) {
+            Some(s) => { return s.get(key) ?? ""; }
+            None => { return ""; }
+        }
+    }
+    pub safe modifier func storageSet(session: bool, key: string, value: string): void {
+        match (self.host.storage(session)) {
+            Some(s) => { if (!s.set(key, value)) { self.console("error", "The storage of this page is full."); } }
+            None => {}
+        }
+    }
+    pub safe modifier func storageRemove(session: bool, key: string): void {
+        match (self.host.storage(session)) {
+            Some(s) => { s.remove(key); }
+            None => {}
+        }
+    }
+    pub safe modifier func storageClear(session: bool): void {
+        match (self.host.storage(session)) {
+            Some(s) => { s.clear(); }
+            None => {}
+        }
+    }
+
+    pub safe modifier func setTimer(ms: int, callback: int): int { return self.host.setTimer(ms as float, false, GuestTimer(self, callback)); }
+    pub safe modifier func clearTimer(timer: int): void { self.host.clearTimer(timer); }
+    pub safe modifier func fetch(url: string, method: string, body: string, callback: int): void {
+        let n = self.host.fetch(ScriptRequest(url = url, method = if (method == "") { "GET" } else { method }, body = bytesOf(body)), GuestFetch(self, callback));
+    }
+
+    pub safe modifier func callScript(name: string, argument: string): string {
+        if (name.startsWith("bridge.send:")) {
+            self.host.send(name.slice(12), cloneOfText(argument));
+            return "";
+        }
+        if (name.startsWith("bridge.invoke:")) {
+            # Queued by the host for scripts that wait on a promise; Loup waits here.
+            return self.askNow(name.slice(14), argument);
+        }
+        match (self.functions.get(name)) {
+            Some(f) => {
+                let r = GuestReply();
+                f.call("[" + cloneOfText(argument) + "]", r);
+                return r.text;
+            }
+            None => { return self.host.callOther(self, name, argument); }
+        }
+    }
+    safe modifier func askNow(channel: string, argument: string): string {
+        match (self.host.invokeNow(channel, cloneOfText(argument))) {
+            Ok(v) => { return plainText(v); }
+            Err(e) => {
+                self.console("error", channel + ": " + e);
+                return "";
+            }
+        }
+    }
+    pub safe modifier func exportFunction(name: string, callback: int): void {
+        self.exports[name] = callback;
+        self.host.expose(self, name, GuestExport(self, callback));
+    }
+
+    pub safe modifier func defineElement(tag: string, observed: list[string], connected: int, changed: int): void {
+        # The elements that are there react before `defineElement` returns, so their callbacks must be known by then.
+        let next = self.host.customElements().names.length();
+        self.connected[next] = connected;
+        self.changed[next] = changed;
+        match (self.host.defineElement(self, tag, "", observed)) {
+            Ok(n) => { self.host.runReactions(); }
+            Err(e) => { self.console("error", e.message); }
+        }
+    }
+    pub safe modifier func shadowRoot(node: int): int {
+        let there = self.doc.shadowRoot(node);
+        if (there >= 0) { return if (self.doc.shadowRootInfo(there).open) { there } else { -1 }; }
+        match (self.doc.attachShadow(node, ShadowInfo())) {
+            Ok(n) => { return n; }
+            Err(e) => { return -1; }
+        }
+    }
+    pub safe modifier func assignedCount(slot: int): int {
+        var n = 0;
+        for (x in self.doc.assignedNodes(slot, false)) { if (self.doc.isElement(x)) { n = n + 1; } }
+        return n;
+    }
+    pub safe modifier func slotShows(slot: int): bool {
+        for (x in self.doc.assignedNodes(slot, true)) { if (self.doc.isElement(x) or trimSpaces(self.doc.textContent(x)) != "") { return true; } }
+        return false;
+    }
+    pub safe modifier func observeChildren(node: int, attributes: list[string], callback: int): void {
+        let m = self.host.mutations();
+        let o = m.create(GuestWatch(self, node, callback));
+        let done = m.observe(o, node, MutationOptions(childList = true, attributes = attributes.length() > 0, subtree = attributes.length() > 0,
+            filter = if (attributes.length() > 0) { Some(attributes) } else { None }));
+    }
+    pub safe modifier func writeClipboard(text: string): bool { return self.host.writeClipboard(text); }
+    pub func console(level: string, text: string): void { self.host.console(if (level == "error") { LOG_ERROR } else { LOG_INFO }, text, self.host.url(), 0, 0); }
+    pub safe modifier func reportError(error: GuestError): void {
+        self.host.reportError(ErrorReport(message = error.message, url = error.file, line = error.line, column = error.column, stack = error.render()));
+    }
+    pub func now(): int { return self.host.now() as int; }
+}
+
+func modifier_(mods: int, name: string): string {
+    let at = MODIFIERS.indexOf(name);
+    return if (at < 0) { "" } else { ((mods >> at) & 1 == 1).to_string() };
+}
+func whole(v: float): int { return if (v < 0.0) { -((0.5 - v) as int) } else { (v + 0.5) as int }; }
+func numberOf(s: string): float {
+    try {
+        return float.parse(s);
+    } catch (Exception as e) {
+        return 0.0;
+    }
+}
+
+# The declarations of a style attribute: cut at each ";" outside quotes and brackets.
+func declarationsOf(text: string): list[string] {
+    var out: list[string] = [];
+    var from_ = 0;
+    var depth = 0;
+    var quote = 0;
+    for (i in 0..text.byteLength()) {
+        let c = text.byteAt(i) as int;
+        if (quote != 0) {
+            if (c == quote) { quote = 0; }
+        } else if (c == 34 or c == 39) {
+            quote = c;
+        } else if (c == 40) {
+            depth = depth + 1;
+        } else if (c == 41) {
+            depth = depth - 1;
+        } else if (c == 59 and depth <= 0) {
+            out.push(text.substring(from_, i));
+            from_ = i + 1;
+        }
+    }
+    out.push(text.substring(from_, text.byteLength()));
+    return out;
+}

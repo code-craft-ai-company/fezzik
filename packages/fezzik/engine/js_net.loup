@@ -1,0 +1,734 @@
+@mode(host.dual)
+
+# Loading for JavaScript: Headers, Request, Response, fetch and XMLHttpRequest.
+
+from fezzik.dom.syntax import (asciiLower, asciiUpper, sameNoCase);
+from fezzik.encoding.decode import (decodeText, decodeWithoutBom, encodingFromLabel);
+from fezzik.engine.js_data import (JsData, hexText, intsOf, parameterOf, utf8);
+from fezzik.engine.js_data_types import (BlobData, BodyData, FormValue, Xhr);
+from fezzik.engine.js_events import (HostCallback);
+from fezzik.engine.js_tables import (IF_AbortSignal, IF_Blob, IF_Document, IF_Event, IF_File, IF_FormData, IF_Headers, IF_Request, IF_Response,
+    IF_URLSearchParams, IF_XMLHttpRequest, IF_XMLHttpRequestUpload, SLOT_Request_cache, SLOT_Request_credentials, SLOT_Request_headers,
+    SLOT_Request_integrity, SLOT_Request_keepalive, SLOT_Request_method, SLOT_Request_mode, SLOT_Request_redirect, SLOT_Request_referrer,
+    SLOT_Request_referrerPolicy, SLOT_Request_signal, SLOT_Request_url, SLOT_Response_headers, SLOT_Response_ok, SLOT_Response_redirected,
+    SLOT_Response_status, SLOT_Response_statusText, SLOT_Response_type, SLOT_Response_url);
+from fezzik.engine.scripting import (ResponseCallback, ScriptRequest, ScriptResponse);
+from fezzik.js.objects import (D1, D4);
+from fezzik.js.value import (JsThrow, NULL, UNDEF, intOf, isNullish, isObj, ofBool, ofInt);
+from fezzik.net.policy import (isForbiddenHeader);
+from fezzik.net.types import (isFieldValue, isToken, latinBytes, latinText, trimHttp);
+from fezzik.url.form import (parseForm, serializeForm);
+from fezzik.url.mime import (parseMimeType);
+from fezzik.url.url import (Url);
+
+class FetchCallback implements ResponseCallback {
+    let f: fn(ScriptResponse): void;
+    pub func constructor(f: fn(ScriptResponse): void) { self.f = f; }
+    pub func call(response: ScriptResponse): void {
+        let f = self.f;
+        f(response);
+    }
+}
+
+# A guard of a Headers object: who may change what.
+const FREE: int = 0;
+const OF_REQUEST: int = 1;
+const FROZEN: int = 2;
+
+pub abstract class JsNet : JsData {
+    var headerLists: dict[int, list[(string, string)]] = {};
+    var bodies: dict[int, BodyData] = {};
+    var requests: dict[int, Xhr] = {};
+
+    # ---------------------------------------------------------------- Headers
+
+    safe func newHeaders(all: list[(string, string)], guard: int): int {
+        let n = self.nextNumber();
+        self.headerLists[n] = all;
+        let o = self.newObjectAt(IF_Headers, n);
+        self.setHidden(o, "guard", ofInt(guard));
+        return o;
+    }
+    safe func headersIn(o: int): list[(string, string)] { return self.headerLists[self.vm.word(o, D1)]; }
+    # The pairs of `headers` in a dictionary or a constructor.
+    safe func headerPairs(v: int): list[(string, string)] {
+        if (isNullish(v)) { return []; }
+        if (!isObj(v)) { self.vm.throwType("The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'."); }
+        let raw = if (self.isA(v, IF_Headers)) { self.headersIn(v) } else { self.pairsFrom(v) };
+        var out: list[(string, string)] = [];
+        for ((k, x) in raw) {
+            self.checkHeader(k, x);
+            out.push((asciiLower(k), trimHttp(x)));
+        }
+        return out;
+    }
+    safe func checkHeader(name: string, value: string): void {
+        if (!isToken(name)) { self.vm.throwType("Invalid name: '" + name + "'"); }
+        if (!isFieldValue(trimHttp(value))) { self.vm.throwType("Invalid value for the header '" + name + "'"); }
+    }
+    # False when the change is to be ignored.
+    safe func mayChange(o: int, name: string): bool {
+        let guard = intOf(self.hidden(o, "guard"));
+        if (guard == FROZEN) { self.vm.throwType("Headers are immutable"); }
+        return guard != OF_REQUEST or !isForbiddenHeader(name);
+    }
+    pub override safe func Headers_new(init: int): int { return self.newHeaders(self.headerPairs(init), FREE); }
+    pub override safe func Headers_append(t: int, o: int, name: string, value: string): void {
+        self.checkHeader(name, value);
+        if (self.mayChange(o, name)) { self.headerLists[t].push((asciiLower(name), trimHttp(value))); }
+    }
+    pub override safe func Headers_delete(t: int, o: int, name: string): void {
+        self.checkHeader(name, "");
+        if (!self.mayChange(o, name)) { return; }
+        var kept: list[(string, string)] = [];
+        for ((k, v) in self.headerLists[t]) { if (k != asciiLower(name)) { kept.push((k, v)); } }
+        self.headerLists[t] = kept;
+    }
+    pub override safe func Headers_get(t: int, o: int, name: string): string? {
+        self.checkHeader(name, "");
+        return joinedHeader(self.headerLists[t], name);
+    }
+    pub override safe func Headers_getSetCookie(t: int, o: int): int {
+        var out: list[string] = [];
+        for ((k, v) in self.headerLists[t]) { if (k == "set-cookie") { out.push(v); } }
+        return self.textArray(out);
+    }
+    pub override safe func Headers_has(t: int, o: int, name: string): bool { return self.Headers_get(t, o, name).is_some(); }
+    pub override safe func Headers_set(t: int, o: int, name: string, value: string): void {
+        self.checkHeader(name, value);
+        if (!self.mayChange(o, name)) { return; }
+        self.headerLists[t] = withPair(self.headerLists[t], asciiLower(name), trimHttp(value));
+    }
+
+    pub override safe func pairValues(o: int): list[(int, int)] {
+        if (!self.isA(o, IF_Headers)) { return super.pairValues(o); }
+        let all = self.headersIn(o);
+        var names: list[string] = [];
+        for ((k, v) in all) { if (!names.contains(k)) { names.push(k); } }
+        names.sort(func(a: string, b: string): int { return if (a < b) { -1 } else if (a > b) { 1 } else { 0 }; });
+        var out: list[(int, int)] = [];
+        for (name in names) {
+            if (name == "set-cookie") {
+                for ((k, v) in all) { if (k == name) { out.push((self.vm.str(k), self.vm.str(v))); } }
+            } else {
+                out.push((self.vm.str(name), self.vm.str(joinedHeader(all, name) ?? "")));
+            }
+        }
+        return out;
+    }
+
+    # ---------------------------------------------------------------- bodies
+
+    ## The bytes of what a script gives as a body, and their type ("" for none).
+    safe func extracted(v: int): (bytes, string) {
+        if (self.isA(v, IF_Blob)) { return (self.blobBytes(v), self.blob(v).mime); }
+        if (self.isA(v, IF_FormData)) {
+            let boundary = "----FezzikFormBoundary" + hexText(self.random(8));
+            return (self.multipart(self.formEntries(v), boundary), "multipart/form-data; boundary=" + boundary);
+        }
+        if (self.isA(v, IF_URLSearchParams)) { return (utf8(serializeForm(self.pairs(v))), "application/x-www-form-urlencoded;charset=UTF-8"); }
+        match (self.bytesIn(v)) {
+            Some(b) => { return (b, ""); }
+            None => { return (utf8(self.vm.toText(v)), "text/plain;charset=UTF-8"); }
+        }
+    }
+    safe func bodyObject(i: int, d: BodyData): int {
+        let n = self.nextNumber();
+        self.bodies[n] = d;
+        return self.newObjectAt(i, n);
+    }
+    pub override safe func body(o: int): BodyData { return self.bodies[self.vm.word(o, D1)]; }
+
+    safe func mimeOf(o: int): string {
+        let h = self.slot(o, if (self.isA(o, IF_Request)) { SLOT_Request_headers } else { SLOT_Response_headers });
+        return joinedHeader(self.headersIn(h), "content-type") ?? "";
+    }
+
+    pub override safe func readBody(o: int, how: int): int {
+        let w = self;
+        return self.promised(func(): int {
+            let vm = w.vm;
+            let b = w.body(o);
+            if (b.used) { vm.throwType("body stream already read"); }
+            if (b.exists) { b.use(); }
+            match (how) {
+                0 => { return w.bufferOf(b.data); }
+                1 => { return w.blobObject(IF_Blob, BlobData(b.data, asciiLower(w.mimeOf(o)), "", 0.0)); }
+                2 => { return w.uint8Array(b.data); }
+                3 => { return w.formOf(b.data, w.mimeOf(o)); }
+                4 => { return w.jsonOf(decodeText(b.data, "utf-8")); }
+                _ => { return vm.str(decodeText(b.data, "utf-8")); }
+            }
+        });
+    }
+    safe func jsonOf(text: string): int { return self.callNamed(self.vm.get(self.window, self.vm.key("JSON")), "parse", [self.vm.str(text)]); }
+    safe func formOf(data: bytes, mime: string): int {
+        match (parseMimeType(mime)) {
+            Some(m) => {
+                if (m.essence() == "application/x-www-form-urlencoded") {
+                    var out: list[FormValue] = [];
+                    for ((k, v) in parseForm(decodeText(data, "utf-8"))) { out.push(FormValue(name = k, value = v)); }
+                    return self.newFormData(out);
+                }
+                if (m.essence() == "multipart/form-data" and m.parameter("boundary").is_some()) { return self.newFormData(self.partsOf(data, m.parameter("boundary") ?? "")); }
+            }
+            None => {}
+        }
+        return self.vm.throwType("Failed to fetch");
+    }
+    # The entries of a multipart/form-data body.
+    safe func partsOf(data: bytes, boundary: string): list[FormValue] {
+        # One character a byte, so that no byte is lost.
+        let text = "\r\n" + latinText(intsOf(data));
+        var out: list[FormValue] = [];
+        let pieces = text.split("\r\n--" + boundary);
+        for ((i, piece) in pieces.enumerate()) {
+            if (i == 0 or piece.startsWith("--")) { continue; }
+            let end = piece.indexOf("\r\n\r\n");
+            if (end < 0) { self.vm.throwType("Failed to fetch"); }
+            var name = "";
+            var file: string? = None;
+            var mime = "text/plain";
+            for (line in piece.substring(0, end).split("\r\n")) {
+                let colon = line.indexOf(":");
+                if (colon < 0) { continue; }
+                let value = line.substring(colon + 1, line.byteLength());
+                match (asciiLower(line.substring(0, colon))) {
+                    "content-disposition" => {
+                        name = dispositionPart(value, "name") ?? "";
+                        file = dispositionPart(value, "filename");
+                    }
+                    "content-type" => { mime = asciiLower(trimHttp(value)); }
+                    _ => {}
+                }
+            }
+            let content = bytesFromInts(latinBytes(piece.substring(end + 4, piece.byteLength())));
+            match (file) {
+                Some(f) => { out.push(FormValue(name = name, value = "", file = self.blobObject(IF_File, BlobData(content, mime, f, self.hostTime())))); }
+                None => { out.push(FormValue(name = name, value = decodeWithoutBom(content, "utf-8"))); }
+            }
+        }
+        return out;
+    }
+
+    # ---------------------------------------------------------------- Request
+
+    pub override safe func Request_new(input: int, init: int): int {
+        let vm = self.vm;
+        var data = BodyData(b"", false);
+        var headers: list[(string, string)] = [];
+        var type_ = "";
+        let from_ = self.isA(input, IF_Request);
+        var address = "";
+        if (from_) {
+            address = self.slotText(input, SLOT_Request_url);
+            headers = self.headerPairs(self.slot(input, SLOT_Request_headers));
+            let old = self.body(input);
+            if (option_(self, init, "body") == UNDEF) {
+                if (old.used) { vm.throwType("Cannot construct a Request with a Request object that has already been used."); }
+                data = BodyData(old.data, old.exists);
+                if (old.exists) { old.use(); }
+            }
+        } else {
+            match (self.urlFrom(vm.toText(input))) {
+                Some(u) => {
+                    if (u.username != "" or u.password != "") { vm.throwType("Request cannot be constructed from a URL that includes credentials: " + u.href()); }
+                    address = u.href();
+                }
+                None => { vm.throwType("Failed to parse URL from " + vm.toText(input)); }
+            }
+        }
+        var method = if (from_) { self.slotText(input, SLOT_Request_method) } else { "GET" };
+        let asked = self.option(init, "method");
+        if (asked != UNDEF) { method = self.methodWord(vm.toText(asked)); }
+        if (self.option(init, "headers") != UNDEF) { headers = self.headerPairs(self.option(init, "headers")); }
+        let given = self.option(init, "body");
+        if (!isNullish(given)) {
+            if (method == "GET" or method == "HEAD") { vm.throwType("Request with GET/HEAD method cannot have body."); }
+            let (b, mime) = self.extracted(given);
+            data = BodyData(b, true);
+            type_ = mime;
+        }
+        if (type_ != "" and joinedHeader(headers, "content-type").is_none()) { headers.push(("content-type", type_)); }
+        var allowed: list[(string, string)] = [];
+        for ((k, v) in headers) { if (!isForbiddenHeader(k)) { allowed.push((k, v)); } }
+        let o = self.bodyObject(IF_Request, data);
+        self.setSlotText(o, SLOT_Request_url, address);
+        self.setSlotText(o, SLOT_Request_method, method);
+        self.setSlot(o, SLOT_Request_headers, self.newHeaders(allowed, OF_REQUEST));
+        for ((name, at, words) in [("mode", SLOT_Request_mode, "cors no-cors same-origin"), ("credentials", SLOT_Request_credentials, "omit same-origin include"),
+                ("cache", SLOT_Request_cache, "default no-store reload no-cache force-cache only-if-cached"), ("redirect", SLOT_Request_redirect, "follow error manual"),
+                ("referrerPolicy", SLOT_Request_referrerPolicy, " no-referrer no-referrer-when-downgrade same-origin origin strict-origin origin-when-cross-origin strict-origin-when-cross-origin unsafe-url")]) {
+            let v = self.option(init, name);
+            if (v != UNDEF) {
+                if (!words.split(" ").contains(vm.toText(v))) { vm.throwType("The provided value '" + vm.toText(v) + "' is not a valid enum value of '" + name + "'."); }
+                self.setSlot(o, at, vm.str(vm.toText(v)));
+            } else if (from_) {
+                self.setSlot(o, at, self.slot(input, at));
+            }
+        }
+        if (self.slotText(o, SLOT_Request_mode) == "no-cors" and !["GET", "HEAD", "POST"].contains(method)) { vm.throwType("'" + method + "' is unsupported in no-cors mode."); }
+        for ((name, at) in [("integrity", SLOT_Request_integrity), ("referrer", SLOT_Request_referrer)]) { if (self.option(init, name) != UNDEF) { self.setSlotText(o, at, self.optionText(init, name, "")); } }
+        self.setSlot(o, SLOT_Request_keepalive, ofBool(self.optionBool(init, "keepalive")));
+        let signal = self.option(init, "signal");
+        let follow = if (signal == UNDEF and from_) { self.slot(input, SLOT_Request_signal) } else { signal };
+        self.setSlot(o, SLOT_Request_signal, if (isNullish(follow)) { self.newSignal() } else { self.objectArgument(follow, IF_AbortSignal, false) });
+        return o;
+    }
+    safe func methodWord(text: string): string {
+        if (!isToken(text)) { self.vm.throwType("'" + text + "' is not a valid HTTP method."); }
+        let upper = asciiUpper(text);
+        if (["CONNECT", "TRACE", "TRACK"].contains(upper)) { self.vm.throwType("'" + text + "' HTTP method is unsupported."); }
+        return if (["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].contains(upper)) { upper } else { text };
+    }
+    pub override safe func Request_clone(t: int, o: int): int {
+        let b = self.body(o);
+        if (b.used) { self.vm.throwType("Request body is already used"); }
+        let made = self.bodyObject(IF_Request, BodyData(b.data, b.exists));
+        self.copySlots(o, made, SLOT_Request_headers, OF_REQUEST);
+        return made;
+    }
+    safe func copySlots(o: int, made: int, headers: int, guard: int): void {
+        for ((i, v) in self.vm.elementsOf(self.vm.word(o, D4)).enumerate()) { self.setSlot(made, i, v); }
+        self.setSlot(made, headers, self.newHeaders(self.headersIn(self.slot(o, headers)), guard));
+    }
+
+    # ---------------------------------------------------------------- Response
+
+    safe func responseObject(data: BodyData, status: int, statusText: string, headers: list[(string, string)], guard: int): int {
+        let o = self.bodyObject(IF_Response, data);
+        self.setSlot(o, SLOT_Response_status, ofInt(status));
+        self.setSlot(o, SLOT_Response_ok, ofBool(status >= 200 and status <= 299));
+        self.setSlotText(o, SLOT_Response_statusText, statusText);
+        self.setSlot(o, SLOT_Response_headers, self.newHeaders(headers, guard));
+        return o;
+    }
+    safe func responseFrom(data: BodyData, type_: string, init: int): int {
+        let vm = self.vm;
+        let asked = self.option(init, "status");
+        let status = if (asked == UNDEF) { 200 } else { vm.toInt32(asked) };
+        if (status < 200 or status > 599) { return vm.throwRange("The status provided (" + status.to_string() + ") is outside the range [200, 599]."); }
+        if (data.exists and [204, 205, 304].contains(status)) { return vm.throwType("Response with null body status cannot have body"); }
+        var headers = self.headerPairs(self.option(init, "headers"));
+        if (type_ != "" and joinedHeader(headers, "content-type").is_none()) { headers.push(("content-type", type_)); }
+        return self.responseObject(data, status, self.optionText(init, "statusText", ""), headers, FREE);
+    }
+    pub override safe func Response_new(body: int, init: int): int {
+        if (isNullish(body)) { return self.responseFrom(BodyData(b"", false), "", init); }
+        let (data, mime) = self.extracted(body);
+        return self.responseFrom(BodyData(data, true), mime, init);
+    }
+    pub override safe func Response_error(): int {
+        let o = self.responseObject(BodyData(b"", false), 0, "", [], FROZEN);
+        self.setSlotText(o, SLOT_Response_type, "error");
+        return o;
+    }
+    pub override safe func Response_redirect(url: string, status: int): int {
+        if (![301, 302, 303, 307, 308].contains(status)) { return self.vm.throwRange("Invalid status code"); }
+        match (self.urlFrom(url)) {
+            Some(u) => { return self.responseObject(BodyData(b"", false), status, "", [("location", u.href())], FROZEN); }
+            None => { return self.vm.throwType("Failed to parse URL from " + url); }
+        }
+    }
+    pub override safe func Response_json(data: int, init: int): int {
+        let text = self.callNamed(self.vm.get(self.window, self.vm.key("JSON")), "stringify", [data]);
+        if (text == UNDEF) { self.vm.throwType("The data is not JSON serializable"); }
+        return self.responseFrom(BodyData(utf8(self.vm.toText(text)), true), "application/json", init);
+    }
+    pub override safe func Response_clone(t: int, o: int): int {
+        let b = self.body(o);
+        if (b.used) { self.vm.throwType("Response body is already used"); }
+        let made = self.bodyObject(IF_Response, BodyData(b.data, b.exists));
+        self.copySlots(o, made, SLOT_Response_headers, intOf(self.hidden(self.slot(o, SLOT_Response_headers), "guard")));
+        return made;
+    }
+
+    # ---------------------------------------------------------------- fetch
+
+    pub override safe func Window_fetch(t: int, o: int, input: int, init: int): int {
+        let w = self;
+        let vm = self.vm;
+        let p = vm.newPromise();
+        var request = 0;
+        try {
+            request = self.Request_new(input, init);
+        } catch (JsThrow as e) {
+            vm.rejectPromise(p, vm.thrown);
+            return p;
+        }
+        let signal = self.slot(request, SLOT_Request_signal);
+        if (self.isAborted(signal)) {
+            vm.rejectPromise(p, self.abortReason(signal));
+            return p;
+        }
+        let data = self.body(request);
+        let kept = vm.arrayOf([p, request, signal]);
+        self.hold(kept);
+        let state = Xhr();
+        state.request = self.host.fetch(ScriptRequest(url = self.slotText(request, SLOT_Request_url), method = self.slotText(request, SLOT_Request_method),
+            headers = self.headersIn(self.slot(request, SLOT_Request_headers)), body = data.data, mode = self.slotText(request, SLOT_Request_mode),
+            credentials = self.slotText(request, SLOT_Request_credentials), cache = self.slotText(request, SLOT_Request_cache),
+            redirect = self.slotText(request, SLOT_Request_redirect), referrerPolicy = self.slotText(request, SLOT_Request_referrerPolicy)),
+            FetchCallback(func(r: ScriptResponse): void {
+                w.enter(func(): int {
+                    if (state.sent) { return UNDEF; }
+                    state.sent = true;
+                    w.letGo(kept);
+                    if (r.kind == "error") {
+                        w.vm.rejectPromise(p, w.typeError("Failed to fetch"));
+                        return UNDEF;
+                    }
+                    w.vm.resolvePromise(p, w.answered(r));
+                    return UNDEF;
+                });
+            }));
+        self.onAbort(signal, func(): void {
+            if (state.sent) { return; }
+            state.sent = true;
+            w.letGo(kept);
+            w.host.cancelFetch(state.request);
+            w.vm.rejectPromise(p, w.abortReason(signal));
+        }, p);
+        return p;
+    }
+    safe func typeError(message: string): int {
+        let vm = self.vm;
+        let c = vm.get(self.window, vm.key("TypeError"));
+        return vm.construct(c, [vm.str(message)], c);
+    }
+    safe func answered(r: ScriptResponse): int {
+        let opaque = r.kind == "opaque" or r.kind == "opaqueredirect";
+        var headers: list[(string, string)] = [];
+        if (!opaque) { for ((k, v) in r.headers) { if (!["set-cookie", "set-cookie2"].contains(asciiLower(k))) { headers.push((asciiLower(k), v)); } } }
+        let o = self.responseObject(BodyData(if (opaque) { b"" } else { r.body }, !opaque and ![204, 205, 304].contains(r.status)), if (opaque) { 0 } else { r.status },
+            if (opaque) { "" } else { r.statusText }, headers, FROZEN);
+        self.setSlotText(o, SLOT_Response_type, r.kind);
+        self.setSlotText(o, SLOT_Response_url, if (opaque) { "" } else { beforeHash(r.url) });
+        self.setSlot(o, SLOT_Response_redirected, ofBool(r.redirected and !opaque));
+        return o;
+    }
+
+    # ---------------------------------------------------------------- XMLHttpRequest
+
+    pub override safe func XMLHttpRequest_new(): int {
+        let o = self.newTargetObject(IF_XMLHttpRequest);
+        self.requests[self.vm.word(o, D1)] = Xhr();
+        self.setHidden(o, "upload", self.newTargetObject(IF_XMLHttpRequestUpload));
+        return o;
+    }
+    pub override safe func xhr(o: int): Xhr { return self.requests[self.vm.word(o, D1)]; }
+    pub override safe func XMLHttpRequest_upload(t: int, o: int): int { return self.hidden(o, "upload"); }
+
+    safe func moveTo(o: int, state: int): void {
+        let x = self.xhr(o);
+        x.state = state;
+        self.dispatchObject(self.vm.word(o, D1), self.newEvent(IF_Event, "readystatechange", false, false));
+    }
+    # Ends what is under way.
+    safe func dropRequest(o: int): void {
+        let x = self.xhr(o);
+        x.round = x.round + 1;
+        if (x.request >= 0) { self.host.cancelFetch(x.request); }
+        if (x.timer != 0) { self.host.clearTimer(x.timer); }
+        if (x.sent) { self.letGo(o); }
+        x.request = -1;
+        x.timer = 0;
+        x.sent = false;
+        x.answer = None;
+        x.status = 0;
+        x.statusText = "";
+        x.url = "";
+        self.setHidden(o, "response", UNDEF);
+    }
+
+    pub override safe func XMLHttpRequest_open(t: int, o: int, method: string, url: string, isAsync: int, username: string?, password: string?): void {
+        if (!isToken(method)) { self.fail("SyntaxError", "'" + method + "' is not a valid HTTP method."); }
+        if (["CONNECT", "TRACE", "TRACK"].contains(asciiUpper(method))) { self.fail("SecurityError", "'" + method + "' HTTP method is unsupported."); }
+        let word = self.methodWord(method);
+        let u = self.urlFrom(url);
+        if (u.is_none()) { self.fail("SyntaxError", "Invalid URL"); }
+        self.dropRequest(o);
+        let x = self.xhr(o);
+        x.method = word;
+        x.target = (u ?? Url()).href();
+        x.isAsync = isAsync == UNDEF or self.vm.toBool(isAsync);
+        x.headers = [];
+        x.mime = "";
+        if (x.state != 1) { self.moveTo(o, 1); }
+    }
+    safe func needOpened(o: int): Xhr {
+        let x = self.xhr(o);
+        if (x.state != 1 or x.sent) { self.fail("InvalidStateError", "The object's state must be OPENED."); }
+        return x;
+    }
+    pub override safe func XMLHttpRequest_setRequestHeader(t: int, o: int, name: string, value: string): void {
+        let x = self.needOpened(o);
+        if (!isToken(name) or !isFieldValue(trimHttp(value))) { self.fail("SyntaxError", "'" + name + "' is not a valid HTTP header."); }
+        if (isForbiddenHeader(name)) { return; }
+        let old = joinedHeader(x.headers, asciiLower(name));
+        x.headers = withPair(x.headers, asciiLower(name), if (old.is_some()) { (old ?? "") + ", " + trimHttp(value) } else { trimHttp(value) });
+    }
+    pub override safe func setXhrTimeout(o: int, v: int): void {
+        let x = self.xhr(o);
+        if (!x.isAsync and x.state > 0) { self.fail("InvalidAccessError", "Timeouts cannot be set for synchronous requests made from a document."); }
+        x.timeout = v;
+    }
+    pub override safe func XMLHttpRequest_withCredentials(t: int, o: int): bool { return self.xhr(o).withCredentials; }
+    pub override safe func XMLHttpRequest_set_withCredentials(t: int, o: int, v: bool): void {
+        let x = self.xhr(o);
+        if (x.state > 1 or x.sent) { self.fail("InvalidStateError", "The value may only be set if the object's state is UNSENT or OPENED."); }
+        x.withCredentials = v;
+    }
+    pub override safe func XMLHttpRequest_overrideMimeType(t: int, o: int, mime: string): void {
+        let x = self.xhr(o);
+        if (x.state >= 3) { self.fail("InvalidStateError", "MimeType cannot be overridden when the state is LOADING or DONE."); }
+        x.mime = if (parseMimeType(mime).is_some()) { mime } else { "application/octet-stream" };
+    }
+    pub override safe func XMLHttpRequest_responseType(t: int, o: int): string { return self.xhr(o).responseType; }
+    pub override safe func XMLHttpRequest_set_responseType(t: int, o: int, v: string): void {
+        let x = self.xhr(o);
+        # `document` is there for HTML only.
+        if (!["", "arraybuffer", "blob", "document", "json", "text"].contains(v)) { return; }
+        if (x.state >= 3) { self.fail("InvalidStateError", "The response type cannot be set if the object's state is LOADING or DONE."); }
+        if (!x.isAsync and x.state > 0) { self.fail("InvalidAccessError", "The response type cannot be changed for synchronous requests made from a document."); }
+        x.responseType = v;
+    }
+
+    pub override safe func XMLHttpRequest_send(t: int, o: int, body: int): void {
+        let x = self.needOpened(o);
+        var data = b"";
+        let hasBody = !isNullish(body) and x.method != "GET" and x.method != "HEAD";
+        if (hasBody) {
+            var mime = "";
+            if (self.isA(body, IF_Document)) {
+                data = utf8(self.doc.innerHtml(self.numberOfObject(body)));
+                mime = "text/html;charset=UTF-8";
+            } else {
+                (data, mime) = self.extracted(body);
+            }
+            if (mime != "" and joinedHeader(x.headers, "content-type").is_none()) { x.headers.push(("content-type", mime)); }
+        }
+        let request = ScriptRequest(url = x.target, method = x.method, headers = x.headers, body = data, credentials = if (x.withCredentials) { "include" } else { "same-origin" });
+        x.round = x.round + 1;
+        if (!x.isAsync) {
+            let answer = self.host.fetchNow(request);
+            if (answer.kind == "error") {
+                x.state = 4;
+                self.fail("NetworkError", "Failed to load '" + x.target + "'.");
+            }
+            self.accept(o, answer);
+            self.moveTo(o, 4);
+            return;
+        }
+        let w = self;
+        let round = x.round;
+        let upload = self.numberOfObject(self.hidden(o, "upload"));
+        x.sent = true;
+        self.hold(o);
+        self.progress(t, "loadstart", 0, 0);
+        if (hasBody and data.length() > 0) { self.progress(upload, "loadstart", 0, data.length()); }
+        if (x.round != round or x.state != 1) { return; }
+        x.request = self.host.fetch(request, FetchCallback(func(r: ScriptResponse): void {
+            w.enter(func(): int {
+                if (w.requests.containsKey(t)) { if (w.xhr(o).round == round) { w.arrived(o, t, round, r, if (hasBody) { data.length() } else { 0 }); } }
+                return UNDEF;
+            });
+        }));
+        if (x.timeout > 0) {
+            x.timer = self.host.setTimer(x.timeout as float, false, HostCallback(func(time: float): void {
+                w.enter(func(): int {
+                    if (w.requests.containsKey(t)) { if (w.xhr(o).round == round) { w.broke(o, "timeout"); } }
+                    return UNDEF;
+                });
+            }));
+        }
+    }
+
+    safe func accept(o: int, r: ScriptResponse): void {
+        let x = self.xhr(o);
+        x.answer = Some(r);
+        x.status = r.status;
+        x.statusText = r.statusText;
+        x.url = beforeHash(r.url);
+    }
+    # The whole answer has come: the states follow each other as long as no listener ends the request.
+    safe func arrived(o: int, t: int, round: int, r: ScriptResponse, sent: int): void {
+        let x = self.xhr(o);
+        x.request = -1;
+        if (r.kind == "error") {
+            self.broke(o, "error");
+            return;
+        }
+        let upload = self.numberOfObject(self.hidden(o, "upload"));
+        if (sent > 0) { for (kind in ["progress", "load", "loadend"]) { self.progress(upload, kind, sent, sent); } }
+        self.accept(o, r);
+        self.moveTo(o, 2);
+        if (x.round != round) { return; }
+        let n = r.body.length();
+        if (n > 0) {
+            self.moveTo(o, 3);
+            if (x.round == round) { self.progress(t, "progress", n, n); }
+        }
+        if (x.round != round) { return; }
+        if (x.timer != 0) { self.host.clearTimer(x.timer); }
+        x.timer = 0;
+        x.sent = false;
+        self.letGo(o);
+        self.moveTo(o, 4);
+        if (x.round != round) { return; }
+        self.progress(t, "load", n, n);
+        if (x.round == round) { self.progress(t, "loadend", n, n); }
+    }
+    # `kind`: error, timeout or abort.
+    safe func broke(o: int, kind: string): void {
+        let t = self.vm.word(o, D1);
+        self.dropRequest(o);
+        self.moveTo(o, 4);
+        self.progress(t, kind, 0, 0);
+        self.progress(t, "loadend", 0, 0);
+    }
+    pub override safe func XMLHttpRequest_abort(t: int, o: int): void {
+        let x = self.xhr(o);
+        let running = (x.state == 1 and x.sent) or x.state == 2 or x.state == 3;
+        self.dropRequest(o);
+        if (running) {
+            self.moveTo(o, 4);
+            self.progress(t, "abort", 0, 0);
+            self.progress(t, "loadend", 0, 0);
+        }
+        if (x.state == 4) { x.state = 0; }
+    }
+
+    pub override safe func XMLHttpRequest_getResponseHeader(t: int, o: int, name: string): string? {
+        match (self.xhr(o).answer) {
+            Some(r) => { return if (["set-cookie", "set-cookie2"].contains(asciiLower(name))) { None } else { joinedHeader(r.headers, name) }; }
+            None => { return None; }
+        }
+    }
+    pub override safe func XMLHttpRequest_getAllResponseHeaders(t: int, o: int): string {
+        var names: list[string] = [];
+        var headers: list[(string, string)] = [];
+        match (self.xhr(o).answer) {
+            Some(r) => { headers = r.headers; }
+            None => {}
+        }
+        for ((k, v) in headers) {
+            let name = asciiLower(k);
+            if (!names.contains(name) and name != "set-cookie" and name != "set-cookie2") { names.push(name); }
+        }
+        names.sort(func(a: string, b: string): int { return if (a < b) { -1 } else if (a > b) { 1 } else { 0 }; });
+        var out: list[string] = [];
+        for (name in names) { out.push(name + ": " + (joinedHeader(headers, name) ?? "") + "\r\n"); }
+        return out.join("");
+    }
+
+    safe func answerMime(x: Xhr, r: ScriptResponse): string { return if (x.mime != "") { x.mime } else { joinedHeader(r.headers, "content-type") ?? "" }; }
+    safe func textOfAnswer(o: int): string {
+        let x = self.xhr(o);
+        if (x.state < 3) { return ""; }
+        match (x.answer) {
+            Some(r) => {
+                let label = parameterOf(self.answerMime(x, r), "charset") ?? "";
+                return decodeText(r.body, encodingFromLabel(label) ?? "utf-8");
+            }
+            None => { return ""; }
+        }
+    }
+    pub override safe func XMLHttpRequest_responseText(t: int, o: int): string {
+        if (!["", "text"].contains(self.xhr(o).responseType)) { self.fail("InvalidStateError", "The value is only accessible if the object's 'responseType' is '' or 'text'."); }
+        return self.textOfAnswer(o);
+    }
+    pub override safe func XMLHttpRequest_response(t: int, o: int): int {
+        let vm = self.vm;
+        let x = self.xhr(o);
+        if (x.responseType == "" or x.responseType == "text") { return vm.str(self.textOfAnswer(o)); }
+        if (x.state != 4) { return NULL; }
+        let known = self.hidden(o, "response");
+        if (known != UNDEF) { return known; }
+        var made = NULL;
+        match (x.answer) {
+            Some(r) => {
+                match (x.responseType) {
+                    "arraybuffer" => { made = self.bufferOf(r.body); }
+                    "blob" => { made = self.blobObject(IF_Blob, BlobData(r.body, asciiLower(self.answerMime(x, r)), "", 0.0)); }
+                    "document" => { made = self.documentOf(x, r); }
+                    _ => {
+                        try {
+                            made = self.jsonOf(decodeText(r.body, "utf-8"));
+                        } catch (JsThrow as e) {
+                            made = NULL;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        self.setHidden(o, "response", made);
+        return made;
+    }
+    # HTML only: there is no parser of XML.
+    safe func documentOf(x: Xhr, r: ScriptResponse): int {
+        match (parseMimeType(self.answerMime(x, r))) {
+            Some(m) => { if (!m.isHtml()) { return NULL; } }
+            None => { return NULL; }
+        }
+        return self.wrap(self.DOMParser_parseFromString(0, UNDEF, decodeText(r.body, encodingFromLabel(parameterOf(self.answerMime(x, r), "charset") ?? "") ?? "utf-8"), "text/html"));
+    }
+    pub override safe func XMLHttpRequest_responseXML(t: int, o: int): int {
+        let x = self.xhr(o);
+        if (!["", "document"].contains(x.responseType)) { self.fail("InvalidStateError", "The value is only accessible if the object's 'responseType' is '' or 'document'."); }
+        return if (x.responseType == "document") { self.XMLHttpRequest_response(t, o) } else { NULL };
+    }
+
+    pub override safe func releaseData(i: int, t: int): void {
+        match (i) {
+            IF_Headers => { self.headerLists.remove(t); }
+            IF_Request => { self.bodies.remove(t); }
+            IF_Response => { self.bodies.remove(t); }
+            IF_XMLHttpRequest => { self.requests.remove(t); }
+            _ => {}
+        }
+        super.releaseData(i, t);
+    }
+}
+
+safe func option_(w: JsNet, o: int, name: string): int {
+    let v = w.option(o, name);
+    return if (v == NULL) { UNDEF } else { v };
+}
+
+# The values of a header, joined as HTTP does it.
+func joinedHeader(all: list[(string, string)], name: string): string? {
+    var out: list[string] = [];
+    for ((k, v) in all) { if (sameNoCase(k, name)) { out.push(v); } }
+    return if (out.length() == 0) { None } else { Some(out.join(", ")) };
+}
+
+func withPair(all: list[(string, string)], name: string, value: string): list[(string, string)] {
+    var out: list[(string, string)] = [];
+    var placed = false;
+    for ((k, v) in all) {
+        if (k != name) { out.push((k, v)); } else if (!placed) {
+            out.push((name, value));
+            placed = true;
+        }
+    }
+    if (!placed) { out.push((name, value)); }
+    return out;
+}
+
+pub func beforeHash(url: string): string {
+    let i = url.indexOf("#");
+    return if (i < 0) { url } else { url.substring(0, i) };
+}
+
+# `name="…"` of a Content-Disposition, its bytes as UTF-8.
+func dispositionPart(value: string, name: string): string? {
+    let at = value.indexOf("; " + name + "=\"");
+    if (at < 0) { return None; }
+    let rest = value.substring(at + name.byteLength() + 4, value.byteLength());
+    let end = rest.indexOf("\"");
+    if (end < 0) { return None; }
+    let raw = decodeWithoutBom(bytesFromInts(latinBytes(rest.substring(0, end))), "utf-8");
+    return Some(raw.replace("%22", "\"").replace("%0D%0A", "\r\n"));
+}

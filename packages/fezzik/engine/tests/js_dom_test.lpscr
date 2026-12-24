@@ -1,0 +1,173 @@
+@mode(host.scripted)
+
+# JavaScript in pages, through the real engine: an embedder with a scheme of its own stands for the network, and the console gathers what
+# the scripts say.
+
+from debug.assert import (expect, expectEq);
+from fezzik.engine.clone import (bytesOf);
+from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, PageMessage, PageOptions);
+from fezzik.engine.engine import (Engine);
+from fezzik.engine.js_world import (JsLanguage);
+from fezzik.engine.page import (Page);
+
+class Site : Embedder {
+    pub let pages: dict[string, string] = {};
+    pub let lines: list[string] = [];
+    pub let clock: list[float] = [0.0];
+    pub func constructor() {}
+    pub override func monotonic(): float {
+        self.clock[0] = self.clock[0] + 0.05;
+        return self.clock[0];
+    }
+    pub override func now(): float { return 1.7e12 + self.clock[0]; }
+    pub override func ownsScheme(scheme: string): bool { return scheme == "app"; }
+    pub override func isStandardScheme(scheme: string): bool { return scheme == "app"; }
+    pub override safe func serve(request: OutgoingRequest): Answer? {
+        let path = request.url.split("?")[0];
+        if (path == "app://x/echo") { return Some(Answer(201, [("content-type", "application/json"), ("x-method", request.method)], request.body)); }
+        match (self.pages.get(path)) {
+            Some(text) => { return Some(Answer(200, [("content-type", if (path.endsWith(".js")) { "text/javascript" } else if (path.endsWith(".json")) { "application/json" } else { "text/html" })], bytesOf(text))); }
+            None => { return None; }
+        }
+    }
+    pub override func onConsole(page: int, level: int, text: string, url: string, line: int, column: int): void {
+        let all = self.lines;
+        all.push(if (level == 3) { "ERROR " + text } else { text });
+    }
+    pub override func onInvoke(message: PageMessage): Result[string, string] { return Ok("{\"got\":" + message.data + "}"); }
+}
+
+class Rig {
+    pub let site: Site = Site();
+    pub let engine: Engine;
+    pub var page: Page;
+    pub func constructor(pages: dict[string, string]) {
+        for (k in pages.keys()) { self.site.pages["app://x/" + k] = pages[k]; }
+        self.engine = Engine(self.site);
+        let o = PageOptions();
+        safe {
+            o.trustedOrigins = ["app://x"];
+            self.engine.addLanguage(JsLanguage(None));
+            self.page = self.engine.newPage(o);
+            self.page.setView(400, 300, 1.0);
+        }
+    }
+    pub safe func open(name: string): void {
+        self.page.navigate("app://x/" + name);
+        expect(self.page.settle(5000.0), "the page loads");
+    }
+    pub safe func wait(ms: float): void {
+        let end = self.site.clock[0] + ms;
+        while (self.site.clock[0] < end) { let next = self.page.tick(0); }
+    }
+    pub safe func said(): string { return self.site.lines.join("|"); }
+}
+
+# What a page's script says, after a while.
+safe func run(body: string, script: string): string {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><body>" + body + "<script>" + script + "</script>",
+        "m.js": "export const two = 2; export default function f() { return 'module'; }", "data.json": "{\"a\":[1,2]}"});
+    r.open("a");
+    r.wait(60.0);
+    return r.said();
+}
+
+safe func test_the_tree(): void {
+    let said = run("<ul id=list><li class='a b'>one</li></ul>", """
+        const list = document.getElementById('list'), li = document.createElement('li');
+        li.textContent = 'two'; li.dataset.someKey = 'v'; list.append(li, 'text');
+        console.log(list.innerHTML);
+        console.log(list.children.length, list.firstElementChild === document.querySelector('.a'), li instanceof HTMLLIElement, String(li));
+        li.classList.add('x', 'y'); li.classList.toggle('x'); li.style.marginTop = '3px'; li.id = 'second';
+        console.log(li.outerHTML, second === li, li.style.cssText);
+        list.insertAdjacentHTML('afterbegin', '<li>zero</li>');
+        console.log([...list.querySelectorAll('li')].map(e => e.textContent).join(), li.matches('ul > .y'), li.closest('ul') === list);
+        try { list.appendChild(document.documentElement); } catch (e) { console.log(e.name, e instanceof DOMException, e.code); }
+        try { document.querySelector('!'); } catch (e) { console.log(e.name); }
+        console.log('AudioContext' in window, typeof WebSocket, typeof Worker);
+    """);
+    expectEq(said, "<li class=\"a b\">one</li><li data-some-key=\"v\">two</li>text|2 true true [object HTMLLIElement]|" +
+        "<li data-some-key=\"v\" class=\"y\" style=\"margin-top: 3px;\" id=\"second\">two</li> true margin-top: 3px;|zero,one,two true true|" +
+        "HierarchyRequestError true 3|SyntaxError|false undefined undefined", "the tree");
+}
+
+safe func test_events(): void {
+    let said = run("<div id=out onclick='console.log(\"attribute\", this.id, event.type)'><button id=b>x</button></div>", """
+        const out = document.getElementById('out'), b = document.getElementById('b');
+        out.addEventListener('click', e => console.log('capture', e.eventPhase, e.target.id), true);
+        b.addEventListener('click', { handleEvent(e) { console.log('object', e.isTrusted, this !== window); } }, { once: true });
+        b.click(); b.click();
+        const c = new CustomEvent('made', { bubbles: true, cancelable: true, detail: { n: 1 } });
+        window.addEventListener('made', e => { console.log('made', e.detail.n, e.composedPath().length > 3); e.preventDefault(); });
+        console.log(b.dispatchEvent(c), c.defaultPrevented);
+        const stop = new AbortController();
+        b.addEventListener('ping', () => console.log('never'), { signal: stop.signal });
+        stop.abort(); b.dispatchEvent(new Event('ping'));
+        window.onerror = (m) => { console.log('onerror', m); return true; };
+        b.addEventListener('bad', () => { throw new TypeError('oops'); });
+        b.dispatchEvent(new Event('bad'));
+        window.addEventListener('unhandledrejection', e => { console.log('rejection', e.reason); e.preventDefault(); });
+        Promise.reject(7);
+    """);
+    expectEq(said, "capture 1 b|object false true|attribute out click|capture 1 b|attribute out click|made 1 true|false true|onerror Uncaught TypeError: oops|rejection 7", "events");
+}
+
+safe func test_timers_and_promises(): void {
+    let said = run("", """
+        setTimeout((a, b) => console.log('timeout', a + b), 5, 1, 2);
+        const id = setInterval(() => { console.log('tick'); if (++n == 2) clearInterval(id); }, 1); let n = 0;
+        clearTimeout(setTimeout(() => console.log('never'), 1));
+        requestAnimationFrame(t => console.log('frame', typeof t));
+        Promise.resolve().then(() => console.log('promise')); queueMicrotask(() => console.log('micro'));
+        new MutationObserver(l => console.log('mutation', l.length, l[0].type)).observe(document.body, { childList: true });
+        document.body.append(document.createElement('p'));
+        console.log('sync');
+        const port = new MessageChannel(); port.port1.onmessage = e => { console.log('port', e.data.d instanceof Date, e.data.m.get(1)); port.port1.close(); };
+        port.port2.postMessage({ d: new Date(0), m: new Map([[1, 2]]) });
+    """);
+    expect(said.startsWith("sync|promise|micro|mutation 1 childList|"), "the order: " + said);
+    for (part in ["|port true 2", "|frame number", "|timeout 3", "|tick"]) { expect(said.contains(part), part + " in " + said); }
+    expect(said.split("|tick").length() == 3 and !said.contains("never"), "timers stop: " + said);
+}
+
+safe func test_loading(): void {
+    let said = run("", """
+        (async () => {
+            const r = await fetch('data.json');
+            console.log(r.status, r.ok, r.url, r.headers.get('content-type'), (await r.json()).a[1], r.bodyUsed);
+            const p = await fetch('/echo', { method: 'post', body: JSON.stringify({ q: 1 }), headers: { 'X-A': 'b' } });
+            console.log(p.status, p.headers.get('X-Method'), await p.text());
+            try { await fetch('nothing', { signal: AbortSignal.abort() }); } catch (e) { console.log(e.name); }
+            const f = new FormData(); f.append('n', 'v'); f.append('file', new Blob(['abc'], { type: 'text/x' }), 'a.txt');
+            const back = await new Response(f).formData();
+            console.log(back.get('n'), back.get('file').name, await back.get('file').text());
+            const m = await import('./m.js'); console.log(m.default(), m.two);
+            const x = new XMLHttpRequest(); x.open('GET', 'data.json'); x.responseType = 'json';
+            x.onload = () => console.log('xhr', x.status, x.response.a.length, x.getResponseHeader('Content-Type')); x.send();
+        })();
+    """);
+    expectEq(said, "200 true app://x/data.json application/json 2 true|201 POST {\"q\":1}|AbortError|v a.txt abc|module 2|xhr 200 2 application/json", "loading");
+}
+
+safe func test_values(): void {
+    let said = run("<form id=f><input name=a value=1><input type=checkbox name=c checked><select name=s><option>x<option selected>y</select></form>", """
+        const u = new URL('../b?x=1#h', 'https://example.com:8080/a/c'); u.searchParams.append('y', 'a b');
+        console.log(u.href, u.host, [...u.searchParams].length);
+        console.log(new URLSearchParams(new FormData(document.forms.f)).toString(), document.forms.f.elements.s.value);
+        console.log(atob('aGk='), btoa('hi'), new TextDecoder().decode(new TextEncoder().encode('\\u00e9')));
+        const c = structuredClone({ a: [1, { b: new Set([1]) }], u: new Uint8Array([1, 2]) }); console.log(c.a[1].b.has(1), c.u[1]);
+        localStorage.k = 1; localStorage.setItem('j', 'x'); console.log(localStorage.length, localStorage.getItem('k'), Object.keys(localStorage).length);
+        history.pushState({ p: 1 }, '', '?q'); console.log(location.search, history.state.p, location.pathname);
+        console.log(innerWidth, matchMedia('(min-width: 300px)').matches, getComputedStyle(document.body).display, CSS.supports('display', 'grid'));
+        console.log(crypto.randomUUID().length, performance.now() > 0, navigator.userAgent.length > 0);
+        customElements.define('x-a', class extends HTMLElement {
+            static observedAttributes = ['k']; connectedCallback() { this.attachShadow({ mode: 'open' }).innerHTML = '<b>s</b>'; console.log('connected'); }
+            attributeChangedCallback(n, o, v) { console.log(n, o, v); } });
+        const x = document.createElement('x-a'); x.setAttribute('k', 1); document.body.append(x); console.log(x.shadowRoot.firstChild.localName);
+        const r = document.createRange(); r.selectNodeContents(x); console.log(r.startContainer === x, document.title);
+        fezzik.invoke('save', { v: 1 }).then(v => console.log(JSON.stringify(v)));
+        document.body.append(new Image(3, 4)); console.log(document.images[0].width, 'Path2D' in window);
+    """);
+    expectEq(said, "https://example.com:8080/b?x=1&y=a+b#h example.com:8080 2|a=1&c=on&s=y y|hi aGk= \u{E9}|true 2|2 1 2|?q 1 /a|400 true block true|36 true true|" +
+        "k null 1|connected|b|true T|3 false|{\"got\":{\"v\":1}}", "values");
+}

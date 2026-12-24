@@ -6,6 +6,7 @@ from fezzik.guest.host import (GuestResult, ModuleStore);
 from fezzik.guest.runtime import (GuestRuntime);
 from fezzik.guest.web_host import (GuestLimits);
 from fake_page import (FakePage);
+from io.fs import (createDir);
 
 class Page {
     pub let host: FakePage;
@@ -124,9 +125,11 @@ pub func errorCase(): list[string] {
     for (x in p.host.errors) {
         got.push(x.kind + " " + x.code + " " + x.line.to_string() + ":" + x.column.to_string());
     }
-    var bad = same("exits", [a.exitCode, b.exitCode, c.exitCode, d.exitCode, e.exitCode].map(func(v: int): string {
-        return v.to_string();
-    }).join(","), "2,2,1,2,0");
+    var exits = "";
+    for (r in [a, b, c, d, e]) {
+        exits = exits + r.exitCode.to_string();
+    }
+    var bad = same("exits", exits, "22120");
     if (got.len() < 5) {
         bad.push("errors: " + got.join(", "));
         return bad;
@@ -161,11 +164,80 @@ pub func fenceCase(): list[string] {
     let s = slow.runSource("@mode(web.scripted)\nvar n = 0;\nwhile (true) {\n    n = n + 1;\n}\n");
     bad = bad + same("endless", slow.wrong(), "https://site/a.lpweb: error: the script ran longer than 1000 ms");
     let deep = p.runSource("@mode(web.scripted)\nfunc f(n: int): int {\n    return f(n + 1) + 1;\n}\nprintln(f(0));\n");
-    bad = bad + same("deep", (if (deep.errors.len() > 0) { deep.errors[0].message } else { "" }), "calls are nested deeper than 400");
+    bad = bad + same("deep", (if (deep.errors.len() > 0) { deep.errors[0].message } else { "" }), "calls are nested deeper than 200");
+    # Text that nests, and an event that sets itself off.
+    for (t in [["(", "1", ")"], ["1 + ", "1", ""], ["-", "1", ""], ["i\"{$ ", "1", " $}\""], ["{", "", "}"]]) {
+        let text = "@mode(web.scripted)\nlet a = " + t[0].repeat(2000) + t[1] + t[2].repeat(2000) + ";\n";
+        let r = p.runSource(text);
+        bad = bad + same("nested " + t[0], (if (r.errors.len() > 0) { r.errors[0].message } else { "" }), "nested too deeply");
+    }
+    # Just below the limit the compiler has to manage.
+    for (t in [["(", "1", ")", "90"], ["1 + ", "1", "", "390"], ["-", "1", "", "780"]]) {
+        let n = t[3].toInt();
+        let r = p.runSource("@mode(web.scripted)\nlet a = " + t[0].repeat(n) + t[1] + t[2].repeat(n) + ";\n");
+        bad = bad + same("almost " + t[0], r.exitCode.to_string(), "0");
+    }
+    let ping = open();
+    let q = ping.runSource(HEAD + "from web.components import (emit);\nlet b = getElementById(\"go\").unwrap();\n"
+        + "b.on(\"x\", func(e: Event): void {\n    emit(b, \"x\", \"\");\n});\nemit(b, \"x\", \"\");\nprintln(\"on\");\n");
+    bad = bad + same("self-made event", ping.said() + " " + (if (ping.host.errors.len() > 0) { ping.host.errors[0].message } else { "" }),
+        "log: on calls are nested deeper than 200");
     let shown = Page([], GuestLimits());
     let t = shown.runSource("@mode(web.scripted)\nprintln(str(1.5) + repr(\"q\") + i\"{$ 2 $}\");\npanic(\"over\");\n");
     bad = bad + same("language", shown.said() + " " + shown.wrong(), "log: 1.5\"q\"2 https://site/a.lpweb: error: over");
     let after = p.runSource("@mode(web.scripted)\nprintln(\"still here\");\n");
     bad = bad + same("after", p.said(), "log: still here");
+    return bad;
+}
+
+class TempStore implements ModuleStore {
+    let at: string;
+
+    pub func constructor(at: string) { self.at = at; }
+
+    pub func root(): string { return self.at; }
+
+    pub func write(path: string, text: string): bool {
+        let dir = path[0:path.lastIndexOf("/")];
+        if (not exists(dir)) {
+            createDir(dir);
+        }
+        writeText(path, text);
+        return true;
+    }
+}
+
+## A module of the page's own, and the calls that Loup's component library makes through web.js.
+pub func moduleCase(scratch: string): list[string] {
+    let p = open();
+    var bad: list[string] = [];
+    let host = p.host;
+    let guest = GuestRuntime(host, [], GuestLimits(), Some(TempStore(scratch)));
+    safe {
+        bad = bad + same("path", guest.addModule("/app/../x.lpweb", "").to_string(), "false");
+        let a = guest.addModule("/app/helper.lpweb", "@mode(web.scripted)\npub func triple(n: int): int {\n    return n * 3;\n}\n"
+            + "pub func fail(): void {\n    throw ValueError(\"in\");\n}\n");
+        let r = guest.runScript("@mode(web.scripted)\nfrom helper import (triple, fail);\nprintln(triple(4));\nfail();\n", "page.html");
+        host.enter = Some(func(callback: int, argument: int): bool {
+            safe {
+                return guest.invokeCallback(callback, argument);
+            }
+        });
+    }
+    bad = bad + same("module", p.said(), "log: 12");
+    bad = bad + same("trace", p.wrong(), "/app/helper.lpweb:6:11: error[ValueError]: in\n  at fail (/app/helper.lpweb:6:11)\n"
+        + "  at <main> (page.html:4:1)");
+    safe {
+        let s = guest.runScript(HEAD + "let h = getElementById(\"app\").unwrap().handle.to_string();\n"
+            + "let a = callJs(\"__ww_set_prop\", h + \"|title|a|b\");\nprintln(callJs(\"__ww_prop\", h + \"|title\"));\n"
+            + "println(callJs(\"__ww_rect\", h));\nlet d = callJs(\"__ww_dismiss\", h + \"|open|bye\");\n"
+            + "getElementById(\"app\").unwrap().setAttribute(\"open\", \"\");\n", "page.html");
+        bad = bad + same("helpers", s.exitCode.to_string(), "0");
+    }
+    # A press on the document, outside the element: its path is the document alone.
+    let n = host.fire(0, "pointerdown");
+    bad = bad + same("dismissed", host.dispatched.join(",") + host.hasAttribute(host.byId("app"), "open").to_string(),
+        "bye=outsidefalse");
+    bad = bad + same("helper text", p.said(), "log: 12|log: a|b|log: 0,0,100,20");
     return bad;
 }

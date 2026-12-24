@@ -1,0 +1,150 @@
+@mode(host.dual)
+
+# JavaScript as a language of scripts: `fezzik.js` over the document.
+#
+# A world is one document's scripts, with an engine of their own. An engine that gets `JsLanguage(fonts)` with `Engine.addLanguage` runs
+# them; without fonts there is no canvas context. Documents of a trusted origin have a global `fezzik`: `send(channel, data)`,
+# `invoke(channel, data)` (a promise), `on(channel, f)`, `off(channel, f)` and `expose(name, function or object of functions)`, which gives
+# the other worlds of the document promises for the answers.
+
+from fezzik.base.glyphs import (FontSource);
+from fezzik.dom.custom import (Reaction);
+from fezzik.dom.events import (WINDOW);
+from fezzik.engine.clone import (cloneOfText);
+from fezzik.engine.embed import (SCRIPT_JAVASCRIPT);
+from fezzik.engine.js_net import (beforeHash);
+from fezzik.engine.js_window import (JsWindow);
+from fezzik.engine.scripting import (HostFunction, ScriptHost, ScriptLanguage, ScriptSource, ScriptWorld);
+from fezzik.js.builtins_console import (inspect);
+from fezzik.js.engine import (JsLimits);
+from fezzik.js.value import (UNDEF);
+
+const JS_TYPES: list[string] = ["", "text/javascript", "application/javascript", "application/ecmascript", "application/x-ecmascript", "application/x-javascript",
+    "text/ecmascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
+    "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript", "javascript"];
+
+pub class JsLanguage implements ScriptLanguage {
+    let fonts: FontSource?;
+    let limits: JsLimits;
+
+    pub func constructor(fonts: FontSource?, limits: JsLimits = JsLimits()) {
+        self.fonts = fonts;
+        self.limits = limits;
+    }
+    pub func language(): int { return SCRIPT_JAVASCRIPT; }
+    pub func accepts(type_: string): bool { return JS_TYPES.contains(type_); }
+    pub safe func newWorld(host: ScriptHost, isolated: bool, grants: list[string]): ScriptWorld {
+        let w = JsWorld(host, isolated, self.fonts, self.limits);
+        w.begin();
+        return w;
+    }
+}
+
+pub class JsWorld : JsWindow implements ScriptWorld {
+    let isolated: bool;
+    var running: bool = false;
+    # Modules in the page itself, which have no address of their own.
+    var inlineModules: int = 0;
+
+    pub func constructor(host: ScriptHost, isolated: bool, fonts: FontSource?, limits: JsLimits) {
+        super(host, limits);
+        self.isolated = isolated;
+        self.fonts = fonts;
+    }
+
+    pub safe modifier func begin(): void {
+        self.start();
+        self.startNodes();
+        self.startHtml();
+    }
+
+    pub override safe func asWorld(): ScriptWorld { return self; }
+    pub func language(): int { return SCRIPT_JAVASCRIPT; }
+    pub func isIsolated(): bool { return self.isolated; }
+
+    pub safe func runScript(source: ScriptSource): void {
+        if (self.closed) { return; }
+        self.host.enter();
+        self.beginScript(source.node);
+        let r = self.vm.evalScriptAt(0, source.text, source.url, source.line);
+        if (!r.ok) { self.failed(r); }
+        self.endScript();
+        self.turnEnded();
+        self.host.leave();
+    }
+
+    pub safe func runModule(source: ScriptSource): void {
+        if (self.closed) { return; }
+        let m = self;
+        var url = source.url;
+        if (source.node >= 0) {
+            if (!self.doc.hasAttribute(source.node, "src")) {
+                m.inlineModules = self.inlineModules + 1;
+                url = beforeHash(url) + "#module-" + self.inlineModules.to_string();
+            }
+        }
+        self.host.enter();
+        let r = self.vm.evalModule(0, url, Some(source.text));
+        if (!r.ok) { self.failed(r); } else {
+            self.vm.whenSettled(r.value, func(good: bool, v: int): void { if (!good) { m.report(v, false); } });
+        }
+        self.turnEnded();
+        self.host.leave();
+    }
+    pub safe func setImportMap(text: string, baseUrl: string): void { self.readImportMap(text, baseUrl); }
+
+    pub safe func attributeHandler(target: int, type_: string, source: string?): void {
+        # Handlers belong to the page's own scripts.
+        if (!self.isolated and !self.closed) { self.setHandlerText(target, type_, source); }
+    }
+
+    pub safe func runJobs(): void {
+        # A job that calls into the document comes back here through `host.leave`.
+        if (self.running or self.closed) { return; }
+        let m = self;
+        m.running = true;
+        self.vm.runJobs();
+        self.turnEnded();
+        m.running = false;
+    }
+    pub safe func hasJobs(): bool { return !self.closed and !self.running and self.vm.hasJobs(); }
+
+    pub safe func react(reaction: Reaction): void { if (!self.closed) { self.reacted(reaction); } }
+
+    pub safe func message(data: string, origin: string, sourceFrame: int): void {
+        let w = self;
+        self.enter(func(): int {
+            w.deliver(WINDOW, data, origin, w.frameWindow(sourceFrame));
+            return UNDEF;
+        });
+    }
+    pub safe func popState(state: string): void { self.statePopped(state); }
+    pub safe func bridgeMessage(channel: string, data: string): void { if (!self.closed) { self.channelMessage(channel, data); } }
+    pub safe func addFunction(name: string, f: HostFunction): void { self.addForeign(name, f); }
+    pub safe func callGlobal(name: string, argument: string): string? { return if (self.closed) { None } else { self.calledGlobal(name, argument) }; }
+
+    pub safe func evaluate(text: string): Result[string, string] {
+        if (self.closed) { return Err("The page is gone."); }
+        let w = self;
+        self.host.enter();
+        let r = self.vm.evalScript(0, text, "evaluate");
+        var out: Result[string, string] = Err(r.stack);
+        if (r.ok) {
+            let c = self.vm.attempt_(0, func(): int { return w.vm.str(w.cloneOf(r.value)); });
+            # What has no clone, such as an element, is told as text.
+            out = Ok(if (c.ok) { self.vm.text(c.value) } else { cloneOfText(inspect(self.vm, r.value, 1)) });
+        } else if (r.stopped) { out = Err("The script was stopped."); }
+        self.turnEnded();
+        self.host.leave();
+        return out;
+    }
+
+    pub safe func held(): list[int] { return self.heldNodes(); }
+    pub safe func forget(nodes: list[int]): void { self.forgetNodes(nodes); }
+    pub safe func idle(): void {
+        if (self.closed or self.running) { return; }
+        self.checkMedia();
+        self.vm.collectWhenDue();
+    }
+    pub safe func close(): void { if (!self.closed) { self.shut(); } }
+}

@@ -213,7 +213,7 @@ class Generator:
                       else str(self.slot(i, m[1])), text)
 
     def need(self, text):
-        line = f"    pub abstract func {text};"
+        line = f"    pub abstract safe func {text};"
         if line not in self.abstract:
             self.abstract.append(line)
 
@@ -431,12 +431,12 @@ class Generator:
         w = bindings.append
         w("pub abstract class JsBindings : JsBase {")
         for h in HELPERS:
-            w(f"    pub abstract func {h};")
+            w(f"    pub abstract safe func {h};")
         for a in self.abstract:
             w(a)
         w("")
         w("    ## Calls the member with a number: `t` is the number of the node or of the object's data, `o` the object; the n arguments are in st[a] …")
-        w("    pub override func member(op: int, t: int, o: int, a: int, n: int): int {")
+        w("    pub override safe func member(op: int, t: int, o: int, a: int, n: int): int {")
 
         def tree(lo, hi, indent):
             pad = "    " * indent
@@ -453,7 +453,7 @@ class Generator:
         tree(0, len(groups), 2)
         w("    }")
         for name, arms in groups:
-            w(f"\n    func in{name}(op: int, t: int, o: int, a: int, n: int): int {{")
+            w(f"\n    safe func in{name}(op: int, t: int, o: int, a: int, n: int): int {{")
             w("        let m = self.vm;")
             w("        match (op) {")
             for number, code in arms:

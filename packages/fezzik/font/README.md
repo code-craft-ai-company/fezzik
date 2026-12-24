@@ -9,7 +9,7 @@ hostile input: reads outside a file answer 0, and steps, depth and sizes are bou
   `add(file, family, weight, slant, ranges)` takes a font file (`""` and -1: as the file says), `addFace` a parsed one, `addEntry` a
   `FaceEntry` with ranges of weight and stretch that may load later, `setProvider(FontProvider)` a source of more families,
   `setGeneric(name, families)` what "serif" stands for. `version` counts up when layouts become stale. Beyond the interface: `faceOf`,
-  `hasFamily`, `colorLayers(font, glyph, palette)` and `bitmap(font, glyph, ppem)` for colour fonts. Made-up bold and oblique; font 0 of a
+  `hasFamily`, `bitmap(font, glyph, ppem)`, the undecoded `picture` of a colour font. Made-up bold and oblique; font 0 of a
   set without fonts is a box.
 - `host_fonts`: `systemFonts(): FontSet` with the fonts of the machine, found and read lazily; `HostFonts(dirs)`, the provider;
   `fontDirectories()`; `bundledFace()`, DejaVu Sans from `loup.ui.text.dejavu_data`, used when the machine has no fonts.
@@ -38,7 +38,7 @@ hostile input: reads outside a file answer 0, and steps, depth and sizes are bou
 ## Not yet
 
 - Shaping: HarfBuzz's vowel constraints (a dotted circle between certain vowels), `stch`, Arabic without GSUB, AAT `morx`/`kerx`, vertical text.
-- COLR version 1, SVG glyphs. `FontSource` has no way to paint colour layers or pictures, nor to pass the text's language.
+- COLR version 1, SVG glyphs. Text is painted with the first palette of a font only.
 - Optical size is not set from the font size; `font-variation-settings`, `size-adjust` and metric overrides of `@font-face`.
 - The system's own aliases (fontconfig, the Windows registry) are not read; `.pfb`, `.pcf` and `.dfont` files are skipped.
 
