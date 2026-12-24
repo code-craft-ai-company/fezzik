@@ -3,7 +3,7 @@
 Joins the parts into pages: loads, runs, lays out, paints and takes input. A library for whoever embeds pages: the browser in `app/`, later a
 platform for desktop applications. It has no way to the host but the `Embedder` it is given.
 
-    let engine = Engine(embedder);                      # HostEmbedder(network) is one for this machine: derive from it
+    let engine = Engine(embedder);                      # HostEmbedder(random, network) is one for this machine: derive from it
     engine.addLanguage(language);                       # scripts: each language is a ScriptLanguage
     let page = engine.newPage(PageOptions());
     page.setView(800, 600, 1.0);
@@ -17,6 +17,8 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
   Besides: `reload`, `stop`, `back`, `forward`, `find`, `selectedText`, `selectAll`, `paste`, `answer`, `pickOption`, `send`, `evaluate`, `close`.
 - Questions: `Embedder.onAsk(question)` returns at once; `page.answer(question.id, values)` comes later. While `alert`, `confirm` or `prompt` is
   open the page paints, but its scripts, timers and input wait. A language takes part through `ScriptHost.ask`.
+- Permissions: `onPermission` tells what was decided before; for None a page that asks becomes a `Question` (`ASK_PERMISSION`), which stops nothing.
+  Downloads: `onDownload` gets the headers as sent and answers with a path, whose name it makes safe itself.
 - `scripting`: between a document and a language: `ScriptHost`, `ScriptWorld`, `ScriptLanguage`. `guest_world`: `LoupLanguage`, Loup as a page
   language (needs Loup's `source/runtime` and `source/runtime/compiler` on LOUPPATH). `js_*`: JavaScript.
 - `bridge`: only documents of `PageOptions.trustedOrigins` may `send` and `invoke` and hold `loupGrants`; asked anew for each document.
@@ -24,14 +26,14 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
 - `content` (a document and its loading), `frame` (going from one to another, input), `rendering` (styles, layout, list, picture; each only when what
   it is made from changed), `controls`, `animations`, `pictures`, `storage`, `tasks`, `find`.
 
-`tools/shot.lpscr PAGE OUT.png [--width N] [--height N] [--scale PERCENT] [--net] [--times]` makes a picture; `tools/shot.lphc` is the same as a
-native program. Test: `tools/t engine`. Pages to look at: `tests/pages`.
+`tools/shot.lpscr PAGE OUT.png [--width N] [--height N] [--scale PERCENT] [--times]` makes a picture, without scripts; `tools/shot.lphc` is the same as a
+native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `tests/pages`.
 
 ## Not yet
 
 - Loads block the page: one request at a time, and nothing paints during it. Layout and painting run whole, not for the part that changed.
 - Shadow trees in style and layout; `history` entries of inner frames; a repeated POST on reload; `beforeunload`; `window.opener`.
 - Drag and drop, smooth scrolling, touch, video and audio, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
-- XHTML is read as HTML. `sandbox` of an `iframe`, `frame-src` of a frame that redirects itself, COOP/COEP.
+- XHTML is read as HTML. `frame-src` of a frame that redirects itself, COOP/COEP.
 
 Sources: the HTML, CSSOM View and CSP standards, and Ladybird's LibWeb for the order of steps (BSD-2-Clause).

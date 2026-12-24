@@ -430,6 +430,7 @@ class Generator:
         w("        _ => { return -1; }\n    }\n}\n")
         w = bindings.append
         w("pub abstract class JsBindings : JsBase {")
+        w("    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }")
         for h in HELPERS:
             w(f"    pub abstract safe func {h};")
         for a in self.abstract:

@@ -3,10 +3,12 @@
 # The network side of the Fetch standard (https://fetch.spec.whatwg.org/): redirects, cookies, cache, CORS, connections. Every call waits
 # until the answer is there; an observer sees the progress and can cancel.
 
-from fezzik.compress.brotli import (unbrotli);
-from fezzik.compress.inflate import (gunzip, inflateDetect);
-from fezzik.compress.zstd import (unzstd);
-from fezzik.net.cache import (CacheAnswer, CacheEntry, HttpCache, MemoryStorage);
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.compress.held import (Held);
+from fezzik.compress.brotli import (unbrotliHeld);
+from fezzik.compress.inflate import (gunzipHeld, inflateDetectHeld);
+from fezzik.compress.zstd import (unzstdHeld);
+from fezzik.net.cache import (CacheAnswer, HttpCache, MemoryStorage);
 from fezzik.net.connect import (Channel, Connector, ProxySettings, openChannel, proxyFor, proxyHeaders);
 from fezzik.net.cookies import (CookieContext, CookieJar);
 from fezzik.net.cors import (corsCheck, needsPreflight, preflightAllows, preflightRequest, preflightSeconds, unsafeHeaders);
@@ -15,7 +17,7 @@ from fezzik.net.http1 import (Http1Parser, writeRequest);
 from fezzik.net.http2 import (Http2Client, Http2Stream);
 from fezzik.net.policy import (blockedAnswer, plainAddress, isBlockedPort, isReferrerPolicy, mixedContent, refererFor);
 from fezzik.net.sites import (originOf, sameSite, siteOf);
-from fezzik.net.types import (Header, InterceptAction, LoadObserver, Request, Response, hasHeader, headerOf, headerValues, latinBytes,
+from fezzik.net.types import (Header, InterceptAction, LoadObserver, Request, RequestInterceptor, Response, hasHeader, headerOf, headerValues, latinBytes,
     networkError, splitList, withHeader, withoutHeader);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.tls.client import (TlsSession);
@@ -30,22 +32,57 @@ const MAX_IDLE_CONNECTIONS: int = 32;
 const IDLE_MILLIS: int = 60000;
 const MAX_REMEMBERED: int = 500;
 
-## Between the hops of a load; the loader implements it.
-pub interface FetchHooks {
-    func before(request: Request): InterceptAction;
-    func after(request: Request, response: Response): Response;
-}
+## The interceptor around the hops of the network. The first `skip` hops were shown to it already.
+pub final class Hooks {
+    let interceptor: Option[RequestInterceptor];
+    # [how many hops still to skip]
+    let skip: list[int];
 
-class NoHooks implements FetchHooks {
-    pub func constructor() {
+    pub func constructor(interceptor: Option[RequestInterceptor]) {
+        self.interceptor = interceptor;
+        self.skip = [1];
     }
 
     pub func before(request: Request): InterceptAction {
-        return InterceptAction.Proceed;
+        if (self.skip[0] > 0) {
+            self.skip[0] = 0;
+            return InterceptAction.Proceed;
+        }
+        match self.interceptor {
+            Some(i) => {
+                match i.intercept(request) {
+                    InterceptAction.Change(other) => {
+                        if (not other.url.startsWith("http:") and not other.url.startsWith("https:")) {
+                            return InterceptAction.Refuse(reason = "A redirect cannot be changed to an address that is not on the web.");
+                        }
+                        return InterceptAction.Change(request = other);
+                    },
+                    InterceptAction.Proceed => {
+                        return InterceptAction.Proceed;
+                    },
+                    InterceptAction.Answer(response) => {
+                        return InterceptAction.Answer(response = response);
+                    },
+                    InterceptAction.Refuse(reason) => {
+                        return InterceptAction.Refuse(reason = reason);
+                    },
+                }
+            },
+            None => {
+                return InterceptAction.Proceed;
+            },
+        }
     }
 
     pub func after(request: Request, response: Response): Response {
-        return response;
+        match self.interceptor {
+            Some(i) => {
+                return if (i.changesAnswers()) { i.received(request, response) } else { response };
+            },
+            None => {
+                return response;
+            },
+        }
     }
 }
 
@@ -66,10 +103,10 @@ class Idle {
 }
 
 # What one exchange over the network gave.
-struct Exchange {
-    let response: Response;
+final class Exchange {
+    pub let response: Response;
     # The connection was an old one that the server had closed: ask again on a new one.
-    let stale: bool = false;
+    pub let stale: bool = false;
 }
 
 pub class NetworkSession {
@@ -128,11 +165,11 @@ pub class NetworkSession {
     }
 
     pub safe modifier func fetch(request: Request, observer: LoadObserver): Response {
-        return self.fetchThrough(request, observer, NoHooks());
+        return self.fetchThrough(request, observer, Hooks(None));
     }
 
     ## `fetch`, with hooks around every hop.
-    pub safe modifier func fetchThrough(first: Request, observer: LoadObserver, hooks: FetchHooks): Response {
+    pub safe modifier func fetchThrough(first: Request, observer: LoadObserver, hooks: Hooks): Response {
         var request = first;
         var hops = 0;
         # Once an answer came from elsewhere, the rest of the way counts as from elsewhere.
@@ -163,12 +200,21 @@ pub class NetworkSession {
             }
             crossed = crossed or (request.origin != "" and request.mode != "navigate" and request.mode != "websocket"
                 and url.origin() != request.origin);
-            var answer = ready ?? self.hop(request, url, crossed, observer);
-            if (answer.url == "") {
-                answer.url = url.href();
+            var own = Response();
+            match ready {
+                Some(given) => {
+                    own = given.copied();
+                },
+                None => {
+                    own = self.hop(request, url, crossed, observer);
+                },
             }
-            answer.redirected = hops > 0;
-            answer = hooks.after(request, answer);
+            if (own.url == "") {
+                own.url = url.href();
+            }
+            own.redirected = hops > 0;
+            # A name of its own: `x = f(x)` can leak natively (docs/loup-findings.md).
+            let answer = hooks.after(request, own);
             if (answer.kind == "error" or not [301, 302, 303, 307, 308].contains(answer.status) or not hasHeader(answer.headers, "location")) {
                 return answer;
             }
@@ -558,8 +604,7 @@ pub class NetworkSession {
             return Exchange(response = networkError(parser.error));
         }
         self.release(c, parser.keepAlive());
-        # A name of its own: docs/loup-findings.md, "freed memory".
-        let body = bytesFromInts(parser.body);
+        let body = copiedBytes(parser.body);
         return Exchange(response = Response(status = parser.status, statusText = parser.statusText, headers = parser.headers,
             body = body, protocol = "http/1.1"));
     }
@@ -620,8 +665,7 @@ pub class NetworkSession {
             return Exchange(response = networkError(if (channel.error != "") { channel.error } else { stream.error }), stale = stream.refused);
         }
         observer.progress(stream.body.length(), stream.length);
-        # A name of its own: docs/loup-findings.md, "freed memory".
-        let body = bytesFromInts(stream.body);
+        let body = copiedBytes(stream.body);
         return Exchange(response = Response(status = stream.status, headers = stream.headers, body = body, protocol = "h2"));
     }
 }
@@ -647,7 +691,7 @@ func contextOf(request: Request, url: Url): CookieContext {
 }
 
 # Undoes Content-Encoding.
-func decoded(request: Request, response: Response): Response {
+safe func decoded(request: Request, response: Response): Response {
     if (request.method == "HEAD" or response.body.length() == 0) {
         return response;
     }
@@ -662,22 +706,22 @@ func decoded(request: Request, response: Response): Response {
     if (codings.length() > 5) {
         return networkError("The answer is coded too many times.");
     }
-    var out = response;
+    let out = response.copied();
     var i = codings.length() - 1;
     while (i >= 0) {
         let coding = codings[i];
         i = i - 1;
-        let result: Result[bytes, string] = match coding {
-            "gzip" => gunzip(out.body, MAX_BODY),
-            "x-gzip" => gunzip(out.body, MAX_BODY),
-            "deflate" => inflateDetect(out.body, MAX_BODY),
-            "br" => unbrotli(out.body, MAX_BODY),
-            "zstd" => unzstd(out.body, MAX_BODY),
+        let result: Result[Held, string] = match coding {
+            "gzip" => gunzipHeld(out.body, MAX_BODY),
+            "x-gzip" => gunzipHeld(out.body, MAX_BODY),
+            "deflate" => inflateDetectHeld(out.body, MAX_BODY),
+            "br" => unbrotliHeld(out.body, MAX_BODY),
+            "zstd" => unzstdHeld(out.body, MAX_BODY),
             _ => Err("unknown"),
         };
         match result {
             Ok(b) => {
-                out.body = b;
+                out.body = b.data;
             },
             Err(why) => {
                 return networkError("The answer cannot be unpacked (" + coding + ": " + why + ").");

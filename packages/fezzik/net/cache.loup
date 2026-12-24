@@ -7,7 +7,7 @@ from fezzik.net.sites import (siteOf);
 from fezzik.net.types import (Header, Request, Response, hasHeader, headerOf, headerValues, splitList, trimHttp, unquoted, wholeNumber,
     withoutHeader);
 
-pub struct CacheEntry {
+pub final class CacheEntry {
     ## The request's headers that Vary names, with their values then.
     pub let vary: list[Header];
     pub let response: Response;
@@ -17,8 +17,8 @@ pub struct CacheEntry {
 }
 
 pub interface CacheStorage {
-    ## The answers under a key, [] for none.
-    func get(key: string): list[CacheEntry];
+    ## The answers under a key.
+    func get(key: string): Option[list[CacheEntry]];
     func put(key: string, entries: list[CacheEntry]): void;
     func remove(key: string): void;
     func clear(): void;
@@ -41,15 +41,15 @@ pub class MemoryStorage implements CacheStorage {
         self.most = most;
     }
 
-    pub func get(key: string): list[CacheEntry] {
+    pub func get(key: string): Option[list[CacheEntry]] {
         match self.entries.get(key) {
             Some(found) => {
                 self.state[0] = self.state[0] + 1;
                 self.used[key] = self.state[0];
-                return found;
+                return Some(found);
             },
             None => {
-                return [];
+                return None;
             },
         }
     }
@@ -168,6 +168,12 @@ func ageSeconds(e: CacheEntry, now: int): int {
     return base + (now - e.answered) / 1000;
 }
 
+safe func fromCache(kept: Response): Response {
+    let hit = kept.copied();
+    hit.fromCache = true;
+    return hit;
+}
+
 pub class HttpCache {
     let storage: CacheStorage;
 
@@ -193,8 +199,19 @@ pub class HttpCache {
         return true;
     }
 
+    func entriesFor(request: Request): list[CacheEntry] {
+        match self.storage.get(self.keyOf(request)) {
+            Some(found) => {
+                return found;
+            },
+            None => {
+                return [];
+            },
+        }
+    }
+
     func matching(request: Request): Option[CacheEntry] {
-        for (e in self.storage.get(self.keyOf(request))) {
+        for (e in self.entriesFor(request)) {
             var same = true;
             for (v in e.vary) {
                 same = same and (headerOf(request.headers, v.name) ?? "") == v.value;
@@ -206,48 +223,51 @@ pub class HttpCache {
         return None;
     }
 
-    pub func look(request: Request, now: int): CacheAnswer {
+    pub safe func look(request: Request, now: int): CacheAnswer {
         if (not self.takesPart(request) or request.cache == "reload") {
             return CacheAnswer.Miss;
         }
         match self.matching(request) {
             Some(e) => {
-                var hit = e.response;
-                hit.fromCache = true;
-                if (request.cache == "force-cache" or request.cache == "only-if-cached") {
-                    return CacheAnswer.Fresh(response = hit);
-                }
-                let h = e.response.headers;
-                let must = request.cache == "no-cache" or has(h, "no-cache") or has(request.headers, "no-cache");
-                if (not must and ageSeconds(e, now) < freshSeconds(e)) {
-                    return CacheAnswer.Fresh(response = hit);
-                }
-                var ask: list[Header] = [];
-                match headerOf(h, "etag") {
-                    Some(tag) => {
-                        ask.push(Header(name = "If-None-Match", value = tag));
-                    },
-                    None => {
-                        let nothing = 0;
-                    },
-                }
-                match headerOf(h, "last-modified") {
-                    Some(date) => {
-                        ask.push(Header(name = "If-Modified-Since", value = date));
-                    },
-                    None => {
-                        let nothing = 0;
-                    },
-                }
-                if (ask.length() == 0) {
-                    return CacheAnswer.Miss;
-                }
-                return CacheAnswer.Check(entry = e, headers = ask);
+                return self.judged(request, e, now);
             },
             None => {
                 return CacheAnswer.Miss;
             },
         }
+    }
+
+    # What an answer that is there is good for.
+    safe func judged(request: Request, e: CacheEntry, now: int): CacheAnswer {
+        if (request.cache == "force-cache" or request.cache == "only-if-cached") {
+            return CacheAnswer.Fresh(response = fromCache(e.response));
+        }
+        let h = e.response.headers;
+        let must = request.cache == "no-cache" or has(h, "no-cache") or has(request.headers, "no-cache");
+        if (not must and ageSeconds(e, now) < freshSeconds(e)) {
+            return CacheAnswer.Fresh(response = fromCache(e.response));
+        }
+        var ask: list[Header] = [];
+        match headerOf(h, "etag") {
+            Some(tag) => {
+                ask.push(Header(name = "If-None-Match", value = tag));
+            },
+            None => {
+                let nothing = 0;
+            },
+        }
+        match headerOf(h, "last-modified") {
+            Some(date) => {
+                ask.push(Header(name = "If-Modified-Since", value = date));
+            },
+            None => {
+                let nothing = 0;
+            },
+        }
+        if (ask.length() == 0) {
+            return CacheAnswer.Miss;
+        }
+        return CacheAnswer.Check(entry = e, headers = ask);
     }
 
     ## Keeps the answer when it may.
@@ -271,7 +291,10 @@ pub class HttpCache {
                 vary.push(Header(name = name, value = headerOf(request.headers, name) ?? ""));
             }
         }
-        let kept = response with (headers = withoutHeader(h, "set-cookie"));
+        let kept = response.copied();
+        safe {
+            kept.headers = withoutHeader(h, "set-cookie");
+        }
         let entry = CacheEntry(vary = vary, response = kept, asked = asked, answered = now);
         if (freshSeconds(entry) == 0 and not hasHeader(h, "etag") and not hasHeader(h, "last-modified")) {
             return;
@@ -280,7 +303,7 @@ pub class HttpCache {
             return;
         }
         var entries: list[CacheEntry] = [entry];
-        for (old in self.storage.get(self.keyOf(request))) {
+        for (old in self.entriesFor(request)) {
             if (old.vary != vary and entries.length() < 8) {
                 entries.push(old);
             }
@@ -289,7 +312,7 @@ pub class HttpCache {
     }
 
     ## The server said with 304 that `entry` still holds: the answer with its new headers.
-    pub func refresh(request: Request, entry: CacheEntry, answer: Response, asked: int, now: int): Response {
+    pub safe func refresh(request: Request, entry: CacheEntry, answer: Response, asked: int, now: int): Response {
         var headers = entry.response.headers;
         for (h in answer.headers) {
             let name = h.name.toLowerCase();
@@ -303,7 +326,7 @@ pub class HttpCache {
                 headers.push(h);
             }
         }
-        var fresh: Response = entry.response;
+        let fresh = entry.response.copied();
         fresh.headers = headers;
         self.store(request, fresh, asked, now);
         fresh.fromCache = true;

@@ -1,0 +1,571 @@
+@mode(host.dual)
+
+# The tree of one window, or of a whole program: it keeps the nodes, sees what changed and says so. Pages, the browser's bars and an application's
+# own controls all hang in it. Ids are given out once and never again, so that a reader that asks for a node that is gone learns so.
+
+from .node import (AccessEvent, AccessNode, AccessOwner, Rect, Relation, Request, rectAround, rectHolds, sameRest, spoken, ACT_FOCUS, EV_ADDED,
+    EV_ANNOUNCE, EV_CARET, EV_DESCRIPTION, EV_FOCUS, EV_LIVE, EV_LOADED, EV_LOOK, EV_LOST, EV_NAME, EV_REMOVED, EV_REST, EV_ROLE, EV_SELECTION,
+    EV_STATE, EV_TEXT_IN, EV_TEXT_OUT, EV_VALUE, LIVE_ASSERTIVE, LIVE_NONE, LIVE_POLITE, ST_BUSY, ST_PROTECTED);
+from .points import (pointsOf, textOf);
+from .roles import (isInlineRole, ROLE_WINDOW);
+
+# More than these wait for nobody: what is lost is told with EV_LOST.
+const MOST_EVENTS: int = 20000;
+const MOST_READ: int = 20000;
+
+final class HeldOwner {
+    pub let owner: AccessOwner;
+    pub func constructor(owner: AccessOwner) { self.owner = owner; }
+}
+
+pub class AccessTree {
+    var nodes: dict[int, AccessNode];
+    var owners: list[HeldOwner];
+    var nextId: int;
+    ## The node that all others hang under.
+    pub let root: int;
+    ## The node that the keyboard goes to, -1 for none.
+    pub var focus: int;
+    ## Grows with every change.
+    pub var version: int;
+    var events: list[AccessEvent];
+    # Children that lost their parent since `settle`.
+    var orphans: list[int];
+    # Live regions with something new, and what: "" for the whole region.
+    var liveIds: list[int];
+    var liveTexts: list[string];
+    var quiet: bool;
+    # Places that `put` has yet to fill, and children that came since `settle`.
+    var fresh: dict[int, bool];
+    var newcomers: list[int];
+
+    ## `role` is that of the root: ROLE_APPLICATION for a program with several windows, else ROLE_WINDOW.
+    pub func constructor(role: int, name: string) {
+        self.nodes = {};
+        self.owners = [];
+        self.root = 1;
+        self.nextId = 2;
+        self.focus = -1;
+        self.version = 0;
+        self.events = [];
+        self.orphans = [];
+        self.liveIds = [];
+        self.liveTexts = [];
+        self.quiet = false;
+        self.fresh = {};
+        self.newcomers = [];
+        let top = AccessNode(1, role);
+        safe { top.name = name; }
+        self.nodes[1] = top;
+    }
+
+    ## Whoever adds nodes whose actions it wants to hear of asks for a number here, and puts it into them.
+    pub safe modifier func addOwner(o: AccessOwner): int {
+        self.owners.push(HeldOwner(o));
+        return self.owners.length() - 1;
+    }
+
+    pub safe modifier func newId(): int {
+        let id = self.nextId;
+        self.nextId = id + 1;
+        return id;
+    }
+
+    pub func node(id: int): AccessNode? { return self.nodes.get(id); }
+    pub func holds(id: int): bool { return self.nodes.containsKey(id); }
+    pub func size(): int { return self.nodes.length(); }
+
+    ## While on, no live region speaks: for a page that is only now being read.
+    pub safe modifier func setQuiet(on: bool): void { self.quiet = on; }
+
+    # ---------------------------------------------------------------- changing
+
+    safe modifier func tell(e: AccessEvent): void {
+        if (self.events.length() >= MOST_EVENTS) {
+            self.events = [AccessEvent(kind = EV_LOST, id = self.root)];
+            return;
+        }
+        if (self.events.length() == 1 and self.events[0].kind == EV_LOST) { return; }
+        self.events.push(e);
+    }
+
+    pub safe modifier func takeEvents(): list[AccessEvent] {
+        let out = self.events;
+        self.events = [];
+        return out;
+    }
+
+    ## A new node, or another in the place of the one with its id. Its children may come later; call `settle` when all are there.
+    pub safe modifier func put(edits n: AccessNode): void {
+        self.version = self.version + 1;
+        let id = n.id;
+        match (self.nodes.get(id)) {
+            None => {
+                self.nodes[id] = n;
+                for (c in n.children) { self.adopt(c, id); }
+                return;
+            }
+            Some(old) => {
+                n.parent = old.parent;
+                self.nodes[id] = n;
+                if (self.fresh.containsKey(id)) {
+                    self.fresh.remove(id);
+                    for (c in n.children) { self.adopt(c, id); }
+                    return;
+                }
+                self.compare(old, n);
+                self.exchange(id, old.children, n.children);
+            }
+        }
+    }
+
+    safe modifier func adopt(c: int, p: int): void {
+        match (self.nodes.get(c)) {
+            Some(child) => { child.parent = p; }
+            None => {
+                # Not made yet: a place for it, which `put` then fills.
+                let child = AccessNode(c, 0);
+                child.parent = p;
+                self.nodes[c] = child;
+                self.fresh[c] = true;
+            }
+        }
+    }
+
+    safe modifier func compare(old: AccessNode, n: AccessNode): void {
+        let id = n.id;
+        if (old.role != n.role) { self.tell(AccessEvent(kind = EV_ROLE, id = id)); }
+        if (old.name != n.name) { self.tell(AccessEvent(kind = EV_NAME, id = id)); }
+        if (old.description != n.description) { self.tell(AccessEvent(kind = EV_DESCRIPTION, id = id)); }
+        if (old.states != n.states) { self.tell(AccessEvent(kind = EV_STATE, id = id, other = old.states ^ n.states)); }
+        if (old.text != n.text) {
+            self.textChange(id, old.text, n.text);
+            self.liveChange(id, n.text);
+        }
+        if (old.value != n.value or old.number != n.number or old.hasNumber != n.hasNumber) {
+            if (old.value != n.value and !n.hasNumber and !n.has(ST_PROTECTED)) { self.textChange(id, old.value, n.value); }
+            self.tell(AccessEvent(kind = EV_VALUE, id = id, text = n.value));
+        }
+        if (old.selectionStart != n.selectionStart or old.selectionEnd != n.selectionEnd) { self.tell(AccessEvent(kind = EV_SELECTION, id = id)); }
+        if (old.caret != n.caret and n.caret >= 0) { self.tell(AccessEvent(kind = EV_CARET, id = id, at = n.caret)); }
+        if (old.look != n.look) { self.tell(AccessEvent(kind = EV_LOOK, id = id)); }
+        if (!sameRest(old, n)) { self.tell(AccessEvent(kind = EV_REST, id = id)); }
+    }
+
+    # What lies between the common start and the common end went out and came in.
+    safe modifier func textChange(id: int, old: string, now: string): void {
+        let a = pointsOf(old);
+        let b = pointsOf(now);
+        var start = 0;
+        while (start < a.length() and start < b.length() and a[start] == b[start]) { start = start + 1; }
+        var ea = a.length();
+        var eb = b.length();
+        while (ea > start and eb > start and a[ea - 1] == b[eb - 1]) {
+            ea = ea - 1;
+            eb = eb - 1;
+        }
+        if (ea > start) { self.tell(AccessEvent(kind = EV_TEXT_OUT, id = id, at = start, text = textOf(a, start, ea))); }
+        if (eb > start) { self.tell(AccessEvent(kind = EV_TEXT_IN, id = id, at = start, text = textOf(b, start, eb))); }
+    }
+
+    # Other children: what is left after the common start and end went and came, each told by itself.
+    safe modifier func exchange(id: int, old: list[int], now: list[int]): void {
+        if (old == now) { return; }
+        var start = 0;
+        while (start < old.length() and start < now.length() and old[start] == now[start]) { start = start + 1; }
+        var eo = old.length();
+        var en = now.length();
+        while (eo > start and en > start and old[eo - 1] == now[en - 1]) {
+            eo = eo - 1;
+            en = en - 1;
+        }
+        var kept: dict[int, bool] = {};
+        for (var i = start; i < en; i = i + 1) { kept[now[i]] = true; }
+        var was: dict[int, bool] = {};
+        for (var i = start; i < eo; i = i + 1) { was[old[i]] = true; }
+        # From the end, so that the places of those before stay right.
+        for (var i = eo - 1; i >= start; i = i - 1) {
+            let c = old[i];
+            if (kept.containsKey(c)) { continue; }
+            match (self.nodes.get(c)) {
+                Some(child) => {
+                    self.tell(AccessEvent(kind = EV_REMOVED, id = id, other = c, at = i, text = if (child.isText()) { child.text } else { "" }));
+                    if (child.parent == id) {
+                        child.parent = -1;
+                        self.orphans.push(c);
+                    }
+                }
+                None => {}
+            }
+        }
+        for (var i = start; i < en; i = i + 1) {
+            let c = now[i];
+            self.adopt(c, id);
+            if (was.containsKey(c)) { continue; }
+            self.tell(AccessEvent(kind = EV_ADDED, id = id, other = c, at = i));
+            self.newcomers.push(c);
+        }
+    }
+
+    ## Ends a round of changes: nodes that hang nowhere go, with all under them, and live regions speak. Answers the ids that are gone.
+    pub safe modifier func settle(): list[int] {
+        var gone: list[int] = [];
+        for (top in self.orphans) {
+            match (self.nodes.get(top)) {
+                Some(n) => { if (n.parent != -1) { continue; } }
+                None => { continue; }
+            }
+            var work: list[int] = [top];
+            while (work.length() > 0) {
+                let id = work.pop();
+                match (self.nodes.get(id)) {
+                    Some(n) => {
+                        for (c in n.children) {
+                            match (self.nodes.get(c)) {
+                                Some(child) => { if (child.parent == id) { work.push(c); } }
+                                None => {}
+                            }
+                        }
+                        self.nodes.remove(id);
+                        gone.push(id);
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.orphans = [];
+        if (self.focus >= 0 and !self.nodes.containsKey(self.focus)) { self.focus = -1; }
+        for (c in self.newcomers) { if (self.nodes.containsKey(c)) { self.liveChange(c, self.readOut(c)); } }
+        self.newcomers = [];
+        self.speak();
+        return gone;
+    }
+
+    ## Takes a node that its caller hung somewhere out again.
+    pub safe modifier func remove(id: int): list[int] {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                match (self.nodes.get(n.parent)) {
+                    Some(p) => {
+                        var left: list[int] = [];
+                        for (c in p.children) { if (c != id) { left.push(c); } }
+                        self.setChildren(p.id, left);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return self.settle();
+    }
+
+    ## Other children for a node that otherwise stays as it is. `settle` afterwards.
+    pub safe modifier func setChildren(id: int, children: list[int]): void {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                let old = n.children;
+                n.children = children;
+                self.version = self.version + 1;
+                self.exchange(id, old, children);
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func setFocus(id: int): void {
+        if (id == self.focus) { return; }
+        let before = self.focus;
+        self.focus = id;
+        self.version = self.version + 1;
+        self.tell(AccessEvent(kind = EV_FOCUS, id = id, other = before));
+    }
+
+    ## Says something that stands nowhere: "Download finished".
+    pub safe modifier func announce(text: string, assertive: bool): void {
+        self.tell(AccessEvent(kind = EV_ANNOUNCE, id = self.root, other = if (assertive) { LIVE_ASSERTIVE } else { LIVE_POLITE }, text = text));
+    }
+
+    ## A page has come, whole.
+    pub safe modifier func loaded(id: int): void { self.tell(AccessEvent(kind = EV_LOADED, id = id)); }
+
+    # ---------------------------------------------------------------- live regions
+
+    # Something under a node says `text` now: notes it for the live region around it.
+    safe modifier func liveChange(id: int, text: string): void {
+        if (self.quiet or text == "") { return; }
+        var at = id;
+        var whole = false;
+        var steps = 0;
+        while (at >= 0 and steps < 2000) {
+            match (self.nodes.get(at)) {
+                Some(n) => {
+                    if (n.isWhole) { whole = true; }
+                    if (n.live != LIVE_NONE) {
+                        if (n.live < LIVE_POLITE or n.has(ST_BUSY)) { return; }
+                        if (n.relevant != "") { if (!n.relevant.contains("additions") and !n.relevant.contains("text") and !n.relevant.contains("all")) { return; } }
+                        self.liveIds.push(at);
+                        self.liveTexts.push(if (whole) { "" } else { text });
+                        return;
+                    }
+                    at = n.parent;
+                }
+                None => { return; }
+            }
+            steps = steps + 1;
+        }
+    }
+
+    safe modifier func speak(): void {
+        if (self.liveIds.length() == 0) { return; }
+        let ids = self.liveIds;
+        let texts = self.liveTexts;
+        self.liveIds = [];
+        self.liveTexts = [];
+        var done: dict[int, bool] = {};
+        for (i in 0..ids.length()) {
+            let id = ids[i];
+            if (done.containsKey(id)) { continue; }
+            done[id] = true;
+            var parts: list[string] = [];
+            var whole = false;
+            for (var k = i; k < ids.length(); k = k + 1) {
+                if (ids[k] != id) { continue; }
+                if (texts[k] == "") { whole = true; }
+                if (parts.length() < 100) { parts.push(texts[k]); }
+            }
+            match (self.nodes.get(id)) {
+                Some(n) => {
+                    let said = if (whole) { self.readOut(id) } else { parts.join(" ") };
+                    if (said != "") { self.tell(AccessEvent(kind = EV_LIVE, id = id, other = n.live, text = said)); }
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## All that a node and those under it say.
+    pub func readOut(top: int): string {
+        var parts: list[string] = [];
+        var work: list[int] = [top];
+        var seen = 0;
+        while (work.length() > 0 and seen < MOST_READ) {
+            let id = work.pop();
+            seen = seen + 1;
+            match (self.nodes.get(id)) {
+                Some(n) => {
+                    if (n.children.length() == 0) {
+                        let said = spoken(n);
+                        if (said != "") { parts.push(said); }
+                        if (n.value != "" and !n.has(ST_PROTECTED)) {
+                            parts.push(" ");
+                            parts.push(n.value);
+                        }
+                    }
+                    if (!isInlineRole(n.role)) { parts.push(" "); }
+                    for (var i = n.children.length() - 1; i >= 0; i = i - 1) { work.push(n.children[i]); }
+                }
+                None => {}
+            }
+        }
+        var words: list[string] = [];
+        for (w in parts.join("").split(" ")) { if (w != "") { words.push(w); } }
+        return words.join(" ");
+    }
+
+    # ---------------------------------------------------------------- asking
+
+    ## The place of a node among its parent's children, -1 for the root.
+    pub func indexOf(id: int): int {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                match (self.nodes.get(n.parent)) {
+                    Some(p) => { return p.children.indexOf(id); }
+                    None => { return -1; }
+                }
+            }
+            None => { return -1; }
+        }
+    }
+
+    pub func parentOf(id: int): int {
+        match (self.nodes.get(id)) {
+            Some(n) => { return n.parent; }
+            None => { return -1; }
+        }
+    }
+
+    ## Whether a node is `top` or under it.
+    pub func isIn(id: int, top: int): bool {
+        var at = id;
+        var steps = 0;
+        while (at >= 0 and steps < 100000) {
+            if (at == top) { return true; }
+            at = self.parentOf(at);
+            steps = steps + 1;
+        }
+        return false;
+    }
+
+    func ownerOf(n: AccessNode): HeldOwner? {
+        let k = n.owner;
+        return if (k < 0 or k >= self.owners.length()) { None } else { Some(self.owners[k]) };
+    }
+
+    ## Where it stands; without a place of its own, around what is in it.
+    pub func placeOf(id: int): Rect? {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                match (self.ownerOf(n)) {
+                    Some(h) => { return h.owner.placeOf(id); }
+                    None => {}
+                }
+                if (n.rect.is_some()) { return n.rect; }
+                var all: Rect? = None;
+                for (c in n.children) {
+                    match (self.nodes.get(c)) {
+                        Some(k) => {
+                            match (k.rect) {
+                                Some(r) => {
+                                    all = match (all) {
+                                        Some(a) => Some(rectAround(a, r)),
+                                        None => Some(r),
+                                    };
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                return all;
+            }
+            None => { return None; }
+        }
+    }
+
+    pub func textPlaces(id: int, start: int, end: int): list[Rect] {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                match (self.ownerOf(n)) {
+                    Some(h) => { return h.owner.textPlaces(id, start, end); }
+                    None => { return []; }
+                }
+            }
+            None => { return []; }
+        }
+    }
+
+    pub func relationsOf(id: int): list[Relation] {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                match (self.ownerOf(n)) {
+                    Some(h) => { return h.owner.relationsOf(id); }
+                    None => { return []; }
+                }
+            }
+            None => { return []; }
+        }
+    }
+
+    ## Asks the owner to do something. False: it cannot be done.
+    pub func perform(id: int, r: Request): bool {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                if (!n.can(r.action)) { return false; }
+                match (self.ownerOf(n)) {
+                    Some(h) => { return h.owner.perform(id, r); }
+                    None => { return false; }
+                }
+            }
+            None => { return false; }
+        }
+    }
+
+    pub func canFocus(id: int): bool {
+        match (self.nodes.get(id)) {
+            Some(n) => { return n.can(ACT_FOCUS); }
+            None => { return false; }
+        }
+    }
+
+    ## The deepest node under `top` at a point of the window, or -1.
+    pub func nodeAt(top: int, x: int, y: int): int {
+        var best = -1;
+        var at = top;
+        var steps = 0;
+        while (at >= 0 and steps < 10000) {
+            steps = steps + 1;
+            match (self.nodes.get(at)) {
+                Some(n) => {
+                    match (self.placeOf(at)) {
+                        Some(r) => { if (!rectHolds(r, x, y)) { return best; } }
+                        None => { if (at != top) { return best; } }
+                    }
+                    best = at;
+                    match (self.ownerOf(n)) {
+                        Some(h) => {
+                            let found = h.owner.nodeAt(x, y);
+                            if (found >= 0 and self.isIn(found, at)) {
+                                # Another owner's nodes may hang in it: the page of a frame.
+                                let inner = self.foreignAt(found, n.owner, x, y);
+                                if (inner < 0) { return found; }
+                                best = found;
+                                at = inner;
+                                continue;
+                            }
+                        }
+                        None => {}
+                    }
+                    var next = -1;
+                    for (var i = n.children.length() - 1; i >= 0 and next < 0; i = i - 1) {
+                        match (self.placeOf(n.children[i])) {
+                            Some(r) => { if (rectHolds(r, x, y)) { next = n.children[i]; } }
+                            None => {}
+                        }
+                    }
+                    at = next;
+                }
+                None => { return best; }
+            }
+        }
+        return best;
+    }
+
+    func foreignAt(id: int, owner: int, x: int, y: int): int {
+        match (self.nodes.get(id)) {
+            Some(n) => {
+                for (c in n.children) {
+                    match (self.nodes.get(c)) {
+                        Some(k) => {
+                            if (k.owner == owner) { continue; }
+                            match (self.placeOf(c)) {
+                                Some(r) => { if (rectHolds(r, x, y)) { return c; } }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        return -1;
+    }
+
+    ## The window that a node is in; the root when there is none between.
+    pub func windowOf(id: int): int {
+        var at = id;
+        var steps = 0;
+        while (at >= 0 and steps < 100000) {
+            match (self.nodes.get(at)) {
+                Some(n) => {
+                    if (n.role == ROLE_WINDOW) { return at; }
+                    at = n.parent;
+                }
+                None => { return self.root; }
+            }
+            steps = steps + 1;
+        }
+        return self.root;
+    }
+}

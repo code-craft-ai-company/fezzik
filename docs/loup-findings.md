@@ -69,3 +69,7 @@ Bytes leak natively, with both compilers, about eight bytes for each byte: `let 
 `Some(bytes)` or `Ok(bytes)` (200 values of 100 KB: 156 MB instead of 13). `return bytesFromInts(localList);` is clean. Measured with
 `docs/loup-findings/bytes_in_option.loup` (W=direct, copied or some). Perhaps loup#3050. `fezzik.base.bytes` now uses the clean form. For large
 values, hand out an object that holds the bytes, or a plain `bytes` with a flag beside it, if measuring shows that this is clean.
+
+A call after `*` in a list, `[*f(x), y]`, takes its element type from any function of the name `f` in the program: with `list[int]` here and
+`list[string]` in another module a native program of either compiler crashes. Name it first: `let a = f(x); [*a, y]`. Shown by
+`docs/loup-findings/spread_call_same_name.txt` (three modules); expected 12237 and 7.
