@@ -10,12 +10,13 @@ small hostile input cannot fill the memory. Damaged input answers `Err` with a s
 | | `unzlib(data: bytes, limit: int): Result[bytes, string]` | zlib; checks Adler-32 |
 | | `gunzip(data: bytes, limit: int): Result[bytes, string]` | gzip, several members; checks CRC-32 |
 | | `inflateDetect(data: bytes, limit: int): Result[bytes, string]` | HTTP's `deflate`: zlib, or raw where servers get it wrong |
-| | `class Inflater(kind: int, limit: int)` | a stream: `feed(data): Result[bytes, string]` answers what came out, `finished(): bool`; `kind` is `INFLATE_RAW`, `INFLATE_ZLIB` or `INFLATE_GZIP`. `modifier` methods: call them in `safe` |
+| | `class Inflater(kind: int, limit: int)` | a stream: `feed(data): Result[Held, string]` answers what came out, `finished(): bool`; `kind` is `INFLATE_RAW`, `INFLATE_ZLIB` or `INFLATE_GZIP`. `modifier` methods: call them in `safe` |
 | `fezzik.compress.brotli` | `unbrotli(data: bytes, limit: int): Result[bytes, string]` | Brotli |
 | `fezzik.compress.zstd` | `unzstd(data: bytes, limit: int): Result[bytes, string]` | Zstandard, several frames |
 | `fezzik.compress.deflate` | `deflateRaw(data: bytes): bytes`, `zlibCompress(data: bytes): bytes`, `gzip(data: bytes): bytes` | compression |
 | `fezzik.compress.checksum` | `class Crc32` (`update`, `value`), `crc32(data: bytes): int`, `adler32(data: bytes): int` | |
 | `fezzik.compress.huffman` | `class HuffmanTable` | canonical prefix codes read from the low bit; also for WebP |
+| `fezzik.compress.held` | `class Held(data: bytes)` | bytes that are handed on without a copy; `inflateRawHeld`, `unzlibHeld`, `gunzipHeld`, `inflateDetectHeld`, `unbrotliHeld` and `unzstdHeld` answer `Result[Held, string]` |
 
 **Not yet:** Zstandard dictionaries (a frame that needs one is an error), checking Zstandard's content checksum, large-window Brotli,
 Brotli and Zstandard compression, streaming for Brotli and Zstandard.

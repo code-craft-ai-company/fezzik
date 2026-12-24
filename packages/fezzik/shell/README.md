@@ -41,8 +41,8 @@ Alerts, confirmations, prompts and menus are drawn in the window everywhere. The
 
 ## Not yet
 
-Nested menus; menu bars; drag and drop; popups that reach outside the window; notifications; the screen reader's view of a page; a synchronous
-`alert`; labels outside Latin, Greek and Cyrillic; X11.
+Nested menus; menu bars; drag and drop; popups that reach outside the window; notifications; the screen reader's view of a page; on macOS and Windows
+`Shell.waitFor` (confirm and prompt count as declined there); labels outside Latin, Greek and Cyrillic; X11.
 
 ## Sources
 

@@ -11,7 +11,8 @@ hostile input: reads outside a file answer 0, and steps, depth and sizes are bou
   `setGeneric(name, families)` what "serif" stands for. `version` counts up when layouts become stale. Beyond the interface: `faceOf`,
   `hasFamily`, `bitmap(font, glyph, ppem)`, the undecoded `picture` of a colour font. Made-up bold and oblique; font 0 of a
   set without fonts is a box.
-- `host_fonts`: `systemFonts(): FontSet` with the fonts of the machine, found and read lazily; `HostFonts(dirs)`, the provider;
+- `disk`: what finding fonts needs of the disk; `disk_posix`, `disk_windows` and `disk_io` (interpreter) give it.
+- `host_fonts`: `systemFonts(disk): FontSet` with the fonts of the machine, found and read lazily; `HostFonts(disk, dirs)`, the provider;
   `fontDirectories()`; `bundledFace()`, DejaVu Sans from `loup.ui.text.dejavu_data`, used when the machine has no fonts.
 - `face`: `parseFont(data, index): Result[FontFace, string]` for TrueType, CFF, CFF2 and collections. `FontFace` has metrics, names, `axes`,
   `withAxes(values)`, `glyphOf`, `advance`, `outline`, `colorLayers`, `paletteColor`, `bitmap`.

@@ -3,11 +3,11 @@
 # The fonts of the machine: finds the files, reads of each only what it must to know its families and characters, and gives
 # them to a FontSet.
 
-from io.buffer import (Buffer, BufferView);
-from io.fs import (DirRights, FileKind, OpenMode, directory, readBytes, _FSD_PENDING);
+from io.fs import (readBytes);
 from loup.ui.text.dejavu_data import (DEJAVU_SANS_LENGTH, bundledFaceChunks);
 from system.env import (os);
 from fezzik.base.glyphs import (SLANT_NORMAL, SLANT_ITALIC);
+from fezzik.font.disk import (FontDisk);
 from fezzik.font.face import (FontFace, familyNamesOf, hasCharacter, parseFont, styleOf);
 from fezzik.font.fontset import (FaceEntry, FaceLoader, FontProvider, FontSet);
 from fezzik.font.sfnt import (Sfnt);
@@ -109,10 +109,10 @@ class HostFace {
         self.cmap = None;
     }
 
-    pub safe modifier func has(file: FontFile, codePoint: int): bool {
+    pub safe modifier func has(disk: FontDisk, file: FontFile, codePoint: int): bool {
         if (self.cmap == None) {
             # Four bytes more, for a table never begins at 0.
-            let parts = readParts(file.dir, file.name, [(self.cmapAt - 4, self.cmapLength + 4)]);
+            let parts = disk.parts(file.dir + "/" + file.name, [(self.cmapAt - 4, self.cmapLength + 4)]);
             let data = if (parts.length() > 0) { parts[0] } else { bytesFromInts([]) };
             self.cmap = Some(Sfnt(data, {"cmap": 4}, {"cmap": data.length() - 4}));
         }
@@ -178,37 +178,6 @@ class BundledLoader implements FaceLoader {
     pub func load(): FontFace? { return bundledFace(); }
 }
 
-# Parts of a file, each an offset and a length; what is behind its end is missing. [] when it cannot be read.
-func readParts(dir: string, name: string, parts: list[(int, int)]): list[bytes] {
-    var out: list[bytes] = [];
-    try {
-        let folder = directory(dir, DirRights.Read);
-        let file = folder.open(name, OpenMode.Read);
-        var pending = false;
-        for ((at, length) in parts) {
-            let one = Buffer.allocate(length);
-            if (file._readAtNow(one, at) == _FSD_PENDING) {
-                pending = true;
-                break;
-            }
-            out.push(one.filled().toBytes());
-        }
-        file.close();
-        folder.close();
-        if (not pending) { return out; }
-        let all = readBytes(dir + "/" + name);
-        out = [];
-        for ((at, length) in parts) {
-            var stop = at + length;
-            if (stop > all.length()) { stop = all.length(); }
-            out.push(if (at < stop) { all.slice(at, stop) } else { bytesFromInts([]) });
-        }
-        return out;
-    } catch (Exception as e) {
-        return [];
-    }
-}
-
 func number(data: bytes, at: int, size: int): int {
     if (at + size > data.length()) { return 0; }
     var v = 0;
@@ -233,9 +202,9 @@ func plain(name: string): string {
 }
 
 # The faces of a file: its table directories and small tables are read, not the file.
-func facesIn(dir: string, name: string): list[HostFace] {
+func facesIn(disk: FontDisk, dir: string, name: string): list[HostFace] {
     var out: list[HostFace] = [];
-    let heads = readParts(dir, name, [(0, 4096)]);
+    let heads = disk.parts(dir + "/" + name, [(0, 4096)]);
     if (heads.length() == 0) { return out; }
     let head = heads[0];
     var starts = [0];
@@ -247,7 +216,7 @@ func facesIn(dir: string, name: string): list[HostFace] {
         var directoryOf = head;
         var start = starts[index];
         if (start + 1024 > head.length() and start > 0) {
-            let more = readParts(dir, name, [(start, 4096)]);
+            let more = disk.parts(dir + "/" + name, [(start, 4096)]);
             if (more.length() == 0) { continue; }
             directoryOf = more[0];
             start = 0;
@@ -282,7 +251,7 @@ func facesIn(dir: string, name: string): list[HostFace] {
             if (wanted.length() == 5) { break; }
             wanted.push((offset, bounded(length, MAX_NAMES)));
         }
-        let pieces = readParts(dir, name, wanted);
+        let pieces = disk.parts(dir + "/" + name, wanted);
         if (pieces.length() < wanted.length() or cmapAt == 0) { continue; }
         var offsets: dict[string, int] = {};
         var lengths: dict[string, int] = {};
@@ -294,11 +263,12 @@ func facesIn(dir: string, name: string): list[HostFace] {
             }
             total += pieces[i].length();
         }
-        let joined = Buffer.allocate(total + 1);
+        var joined: list[int] = [];
         for (p in pieces) {
-            if (p.length() > 0) { joined.append(BufferView.of(p)); }
+            for (i in 0..p.length()) { joined.push(p[i] as int); }
         }
-        let file = Sfnt(joined.filled().toBytes(), offsets, lengths);
+        let whole = bytesFromInts(joined);
+        let file = Sfnt(whole, offsets, lengths);
         let families = familyNamesOf(file);
         if (families.length() == 0) { continue; }
         let style = styleOf(file);
@@ -324,6 +294,7 @@ func facesIn(dir: string, name: string): list[HostFace] {
 
 # What has been found so far.
 class Index {
+    let disk: FontDisk;
     let dirs: list[string];
     var files: list[FontFile];
     var listed: bool;
@@ -335,7 +306,8 @@ class Index {
     var covering: dict[int, string];
     var bundled: FaceEntry?;
 
-    pub func constructor(dirs: list[string]) {
+    pub func constructor(disk: FontDisk, dirs: list[string]) {
+        self.disk = disk;
         self.dirs = dirs;
         self.files = [];
         self.listed = false;
@@ -349,19 +321,13 @@ class Index {
     safe modifier func listFiles(dir: string, depth: int): void {
         if (depth > MAX_DEPTH or self.files.length() >= MAX_FILES) { return; }
         var inner: list[string] = [];
-        try {
-            let folder = directory(dir, DirRights.Read);
-            for (e in folder.list(".")) {
-                let low = e.name.to_lowercase();
-                if (low.endsWith(".ttf") or low.endsWith(".otf") or low.endsWith(".ttc") or low.endsWith(".otc")) {
-                    self.files.push(FontFile(dir, e.name));
-                } else if (e.kind == FileKind.Directory or (e.kind == FileKind.Symlink and not low.contains("."))) {
-                    inner.push(e.name);
-                }
+        for ((name, maybe) in self.disk.names(dir)) {
+            let low = name.to_lowercase();
+            if (low.endsWith(".ttf") or low.endsWith(".otf") or low.endsWith(".ttc") or low.endsWith(".otc")) {
+                self.files.push(FontFile(dir, name));
+            } else if (maybe and not low.contains(".")) {
+                inner.push(name);
             }
-            folder.close();
-        } catch (Exception as e) {
-            return;
         }
         for (name in inner) { self.listFiles(dir + "/" + name, depth + 1); }
     }
@@ -376,7 +342,7 @@ class Index {
     safe modifier func readFile(i: int): void {
         let f = self.files[i];
         if (f.known) { return; }
-        f.learn(facesIn(f.dir, f.name));
+        f.learn(facesIn(self.disk, f.dir, f.name));
         self.read += 1;
         for (face in f.faces) {
             for (name in face.families) {
@@ -425,7 +391,7 @@ class Index {
             self.readFile(i);
             let f = self.files[i];
             for (face in f.faces) {
-                if (face.has(f, codePoint)) {
+                if (face.has(self.disk, f, codePoint)) {
                     self.covering[codePoint] = face.families[0];
                     return self.family(face.families[0]);
                 }
@@ -440,7 +406,7 @@ class Index {
 pub class HostFonts implements FontProvider {
     let index: Index;
 
-    pub func constructor(dirs: list[string]) { self.index = Index(dirs); }
+    pub func constructor(disk: FontDisk, dirs: list[string]) { self.index = Index(disk, dirs); }
 
     pub func family(name: string): list[FaceEntry] {
         let i = self.index;
@@ -454,8 +420,8 @@ pub class HostFonts implements FontProvider {
 }
 
 ## A set with the fonts of this machine, for the applications on it; the sets of pages go over it: `FontSet(Some(set))`.
-pub safe func systemFonts(): FontSet {
+pub safe func systemFonts(disk: FontDisk): FontSet {
     let set = FontSet(None);
-    set.setProvider(HostFonts(fontDirectories()));
+    set.setProvider(HostFonts(disk, fontDirectories()));
     return set;
 }

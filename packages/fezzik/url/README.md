@@ -26,7 +26,7 @@ URLs and what belongs to them. Needs `fezzik.encoding`.
 
 `fezzik.url.host`: `parseHost`, `isIpHost`. `fezzik.url.idna`: `domainToAscii`, `domainToUnicode` (for showing; it does not look for
 letters that imitate others), `punycodeEncode`, `punycodeDecode`. `fezzik.url.percent`: `percentEncode(text, SET_…)`, `percentDecode`.
-`fezzik.url.base64`: `decodeBase64(data): bytes?` (forgiving), `encodeBase64(data): string`.
+`fezzik.url.base64`: `decodeBase64Held(data): Held?` (forgiving), `decodeBase64(data): bytes?` (the same; natively its answer is never freed), `encodeBase64(data): string`.
 
 A host with other letters than ASCII and more than 4096 characters is refused; the standard has no limit.
 

@@ -3,7 +3,7 @@
 Joins the parts into pages: loads, runs, lays out, paints and takes input. A library for whoever embeds pages: the browser in `app/`, later a
 platform for desktop applications. It has no way to the host but the `Embedder` it is given.
 
-    let engine = Engine(embedder);                      # HostEmbedder(random, network) is one for this machine: derive from it
+    let engine = Engine(embedder);                      # HostEmbedder(random, disk, network) is one for this machine: derive from it
     engine.addLanguage(language);                       # scripts: each language is a ScriptLanguage
     let page = engine.newPage(PageOptions());
     page.setView(800, 600, 1.0);
@@ -34,6 +34,7 @@ native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `test
 - Loads block the page: one request at a time, and nothing paints during it. Layout and painting run whole, not for the part that changed.
 - Shadow trees in style and layout; `history` entries of inner frames; a repeated POST on reload; `beforeunload`; `window.opener`.
 - Drag and drop, smooth scrolling, touch, video and audio, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
+- On macOS and Windows `confirm` and `prompt` count as declined, since the window's loop cannot run inside of itself there.
 - XHTML is read as HTML. `frame-src` of a frame that redirects itself, COOP/COEP.
 
 Sources: the HTML, CSSOM View and CSP standards, and Ladybird's LibWeb for the order of steps (BSD-2-Clause).

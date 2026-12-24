@@ -7,7 +7,7 @@ access: the data, the clock and the sound device come from the caller through in
 | Module | Public | |
 |---|---|---|
 | `fezzik.media.demux` | `openMedia(source: MediaSource): Result[MediaFile, string]` | WebM/Matroska, Ogg, WAV, FLAC, MP3, MP4, chosen by content; `Err(NOT_YET)`: call again when more is loaded |
-| | `interface MediaSource { read(at, count): Option[bytes]; size(): int; loaded(): list[int] }` | `None`: not yet; fewer bytes than asked: the end; `size` −1 while unknown; `loaded`: start, end, start, end … |
+| | `interface MediaSource { read(at, count): Option[Held]; size(): int; loaded(): list[int] }` | `None`: not yet; fewer bytes than asked: the end; `size` −1 while unknown; `loaded`: start, end, start, end … |
 | | `BytesSource(data)`, `GrowingSource(size)` with `put(at, data)`, `finish()` | the data at once; the data as it arrives |
 | | `MediaFile`: `container`, `tracks: list[Track]`, `duration` (µs, −1 unknown), `read(track): Result[Option[Packet], string]`, `seek(track, us): Result[int, string]`, `loadedTimes(): list[int]` | each track has its own place; `Ok(None)` is the end; `seek` goes to the last key packet at or before the time and answers its time |
 | | `Track`: `kind` (`"audio"`, `"video"`), `codec`, `name`, `language`, `enabled`, `rate`, `channels`, `width`, `height`, `setup`, … ; `Packet`: `track`, `time`, `duration`, `key`, `data` | |

@@ -17,8 +17,9 @@ A load waits until its answer is there; the observer sees the progress and can c
     struct Header { name: string; value: string; }
     struct Request { method, url: string; headers: list[Header]; body: bytes; mode, credentials, cache, redirect, destination: string;
                      origin, topLevelUrl, referrer, referrerPolicy: string; topNavigation: bool }
-    struct Response { status: int; statusText, url: string; headers: list[Header]; body: bytes; kind, error: string;
-                      redirected, fromCache: bool; protocol: string }
+    final class Response { status: int; statusText, url: string; headers: list[Header]; body: bytes; kind, error: string;
+                      redirected, fromCache: bool; protocol: string;
+                      copied(): Response }       an object: change a `copied` one when others may hold it
     getRequest(url: string): Request         a GET with the defaults
     makeResponse(status, contentType, body): Response       for scheme handlers and interceptors
     networkError(reason: string): Response   kind "error", status 0
@@ -28,6 +29,7 @@ A load waits until its answer is there; the observer sees the progress and can c
     interface RequestInterceptor {
         func intercept(request: Request): InterceptAction;                   every request, and every hop of a redirect
         func received(request: Request, response: Response): Response;       the answer, before the caller sees it
+        func changesAnswers(): bool { return false; }                        `received` is only asked when this says true
     }
     enum InterceptAction { Proceed, Change(request: Request), Answer(response: Response), Refuse(reason: string) }
 
@@ -39,16 +41,19 @@ A load waits until its answer is there; the observer sees the progress and can c
         setProxy(ProxySettings); setUserAgent(string); setLanguages(string); closeIdle()
 
     interface Connector { func connect(host: string, port: int): Connection; }       `fezzik.net.connect`; IoError on failure
-    interface Connection { receive(): bytes; send(data: bytes): void; close(): void }
+    interface Connection { receive(): Held; send(data: bytes): void; close(): void }
 
-`fezzik.net.host_session`: `systemSession(): NetworkSession`, with the machine's sockets, clock, entropy, root certificates and proxy variables.
+`systemSession(): NetworkSession`, with the machine's sockets, clock, entropy, root certificates and proxy variables, comes from
+`fezzik.net.host_session` for interpreted programs, `fezzik.net.host_posix` for native ones on Linux and macOS, and `fezzik.net.host_windows`
+for native ones on Windows, which passes the type check but never ran. The native two also have `randomInts(n)`; only the source of the random numbers
+differs, the rest is `fezzik.net.host_machine`.
 
 ## The parts
 
 - `http1`: `writeRequest`, class `Http1Parser`. `http2`: class `Http2Client`. `hpack`: `HpackEncoder`, `HpackDecoder`.
 - `cookies`: class `CookieJar`: `store(setCookie, url, now, context)`, `cookieHeader(url, now, context)`, `scriptCookies(…)`,
   `setFromScript(text, …)`, `allowThirdParty(yes)`, `export()`, `restore(…)`, `clear(domain)`. `now` is in milliseconds since 1970.
-- `cache`: interface `CacheStorage`, class `MemoryStorage(bytes)`, class `HttpCache(storage)`. `hsts`: class `HstsStore`.
+- `cache`: interface `CacheStorage` (its `get` answers an Option), class `MemoryStorage(bytes)`, class `HttpCache(storage)`. `hsts`: class `HstsStore`.
 - `cors`: `corsCheck`, `needsPreflight`, `preflightRequest`, `preflightAllows`, `scriptView` (what a script may see of an answer).
 - `csp`: `parseCsp`, `policiesOf(headers)`, class `CspPolicy`: `allowsUrl`, `allowsInline`, `allowsEval`. The session does not ask it: the engine
   has the policies, and an interceptor sees every hop.
