@@ -10,3 +10,6 @@ filed there.
 - Native builds of the bootstrap compiler do not lower `net.tcp`, `text.toBytes`, `list.sort(cmp)` and `set[T]` (loup#962).
 - Test threads overflow their 2 MB stack with a crash, not a `StackOverflowError`.
 - `loup.crypto` is not constant-time, and has no SHA-1 (the WebSocket handshake needs it).
+- Native, speed: passing a list field to a method of the same object, or `a.pixels` as a read argument beside another list as `edits`, copies the
+  whole list on every call. Pass the object and index inside.
+- Native: `list.reverse()` on a list of class objects does not build (E-BUILD-NATIVE).

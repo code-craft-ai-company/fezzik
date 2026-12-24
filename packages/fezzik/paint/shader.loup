@@ -1,0 +1,488 @@
+@mode(host.dual)
+
+# What gives a pixel its colour when it is not one colour for all: gradients and pictures. `row` writes premultiplied pixels to `out`.
+
+from core.math import (sqrt, floor);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.display import (ColorStop);
+from fezzik.base.path import (Matrix, identity);
+from fezzik.paint.surface import (premultiply, scalePixel);
+from fezzik.paint.trig import (turnOf);
+
+pub const SHADE_PIXELS: int = 0;  # a picture, pixel for pixel
+pub const SHADE_IMAGE: int = 1;  # a picture through a matrix
+pub const SHADE_LINEAR: int = 2;
+pub const SHADE_RADIAL: int = 3;
+pub const SHADE_CONIC: int = 4;
+pub const SHADE_TWO_CIRCLES: int = 5;
+
+const TABLE: int = 1024;
+# A place along the gradient: 2^16 to an entry of the table.
+const PERIOD: int = 67108864;
+const PERIOD_FLOAT: float = 67108864.0;
+
+func fixed(v: float): int {
+    if (v > 1.0e15) {
+        return 1000000000000000;
+    }
+    if (v < -1.0e15) {
+        return -1000000000000000;
+    }
+    if (v == v) {
+        return floor(v) as int;
+    }
+    return 0;
+}
+
+## The inverse; None for a matrix that flattens.
+pub func inverse(m: Matrix): Option[Matrix] {
+    let det = m.a * m.d - m.b * m.c;
+    if (not (det > 1.0e-18 or det < -1.0e-18) or not (det < 1.0e18 and det > -1.0e18)) {
+        return None;
+    }
+    return Some(Matrix(a = m.d / det, b = -m.b / det, c = -m.c / det, d = m.a / det, e = (m.c * m.f - m.d * m.e) / det,
+        f = (m.b * m.e - m.a * m.f) / det));
+}
+
+pub class Shader {
+    pub var kind: int = 0;
+    pub var out: list[uint32] = [];
+    ## 0 to 255, over all.
+    pub var alpha: int = 255;
+    pub var bitmap: Bitmap;
+    ## SHADE_PIXELS: the place of the picture's corner.
+    pub var x: int = 0;
+    pub var y: int = 0;
+    ## After `row`: all its pixels are alike.
+    pub var even: bool = false;
+
+    # From device px to the picture's or the gradient's.
+    var m: Matrix = identity();
+    var smooth: bool = true;
+    # Repeats in the space of the gradient or picture; 0.0 for none.
+    var tileW: float = 0.0;
+    var tileH: float = 0.0;
+
+    # A table of colours: one before the first stop, TABLE between the first and the last, one after.
+    var table: list[uint32] = [];
+    var first: float = 0.0;
+    var scale: float = 1.0;
+    var repeating: bool = false;
+    # Linear: t = tx * x + ty * y + t0. Radial and conic: the centre, the radii, the turn.
+    var tx: float = 0.0;
+    var ty: float = 0.0;
+    var t0: float = 0.0;
+    var cx: float = 0.0;
+    var cy: float = 0.0;
+    var rx: float = 1.0;
+    var ry: float = 1.0;
+    # Two circles: from (cx, cy) with rx to (ex, ey) with ry.
+    var ex: float = 0.0;
+    var ey: float = 0.0;
+
+    pub func constructor() { self.bitmap = Bitmap(0, 0, true, []); }
+
+    ## A premultiplied picture with its corner at x, y.
+    pub safe modifier func pixels(bitmap: Bitmap, x: int, y: int, alpha: int): void {
+        self.kind = SHADE_PIXELS;
+        self.bitmap = bitmap;
+        self.x = x;
+        self.y = y;
+        self.alpha = alpha;
+    }
+
+    ## A picture whose px lie in device space by the inverse of `toImage`; outside it is its edge, or it repeats every tileW x tileH.
+    pub safe modifier func image(bitmap: Bitmap, toImage: Matrix, smooth: bool, tileW: float, tileH: float, alpha: int): void {
+        self.kind = SHADE_IMAGE;
+        self.bitmap = bitmap;
+        self.m = toImage;
+        self.smooth = smooth;
+        self.tileW = tileW;
+        self.tileH = tileH;
+        self.alpha = alpha;
+    }
+
+    ## The stops of the gradient that `linear`, `radial`, `conic` or `circles` then places.
+    pub safe modifier func stops(stops: list[ColorStop], repeating: bool, alpha: int): void {
+        self.alpha = 255;
+        self.repeating = repeating;
+        while (self.table.len() < TABLE + 2) {
+            self.table.push(0);
+        }
+        let n = stops.len();
+        if (n == 0) {
+            var i = 0;
+            while (i < TABLE + 2) {
+                self.table[i] = 0;
+                i = i + 1;
+            }
+            return;
+        }
+        # A stop does not lie before the one that precedes it.
+        var at: list[float] = [];
+        var colors: list[int] = [];
+        var last = -1.0e9;
+        for (s in stops) {
+            var a = s.at;
+            if (not (a > last)) {
+                a = last;
+            }
+            if (a > 1.0e9) {
+                a = 1.0e9;
+            }
+            last = a;
+            at.push(a);
+            var c = premultiply(s.color);
+            if (alpha != 255) {
+                c = scalePixel(c, alpha);
+            }
+            colors.push(c);
+        }
+        self.first = at[0];
+        let span = at[n - 1] - at[0];
+        self.table[0] = colors[0] as uint32;
+        self.table[TABLE + 1] = colors[n - 1] as uint32;
+        if (not (span > 1.0e-7)) {
+            # No length: the first colour before it and the last after it; a repeating one is its last colour.
+            self.scale = 1.0e7 * PERIOD_FLOAT;
+            var i = 1;
+            while (i <= TABLE) {
+                self.table[i] = colors[n - 1] as uint32;
+                i = i + 1;
+            }
+            return;
+        }
+        self.scale = PERIOD_FLOAT / span;
+        var k = 0;
+        var i = 0;
+        while (i < TABLE) {
+            let t = at[0] + ((i as float) + 0.5) / 1024.0 * span;
+            while (k < n - 2 and at[k + 1] <= t) {
+                k = k + 1;
+            }
+            var c = colors[k];
+            if (n > 1) {
+                let gap = at[k + 1] - at[k];
+                var f = if (gap > 0.0) { (t - at[k]) / gap } else { 1.0 };
+                if (f < 0.0) {
+                    f = 0.0;
+                }
+                if (f > 1.0) {
+                    f = 1.0;
+                }
+                c = mix(colors[k], colors[k + 1], (f * 65536.0 + 0.5) as int);
+            }
+            self.table[i + 1] = c as uint32;
+            i = i + 1;
+        }
+    }
+
+    ## From (x0, y0) to (x1, y1), in the space that `toGradient` leads to from device px.
+    pub safe modifier func linear(toGradient: Matrix, x0: float, y0: float, x1: float, y1: float, tileW: float, tileH: float): void {
+        self.kind = SHADE_LINEAR;
+        self.m = toGradient;
+        self.tileW = tileW;
+        self.tileH = tileH;
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = dx * dx + dy * dy;
+        if (len > 0.0) {
+            self.tx = dx / len * self.scale;
+            self.ty = dy / len * self.scale;
+            self.t0 = -(x0 * dx + y0 * dy) / len * self.scale - self.first * self.scale;
+        } else {
+            self.tx = 0.0;
+            self.ty = 0.0;
+            self.t0 = 1.0e14;
+        }
+    }
+
+    pub safe modifier func radial(toGradient: Matrix, cx: float, cy: float, rx: float, ry: float, tileW: float, tileH: float): void {
+        self.kind = SHADE_RADIAL;
+        self.m = toGradient;
+        self.tileW = tileW;
+        self.tileH = tileH;
+        self.cx = cx;
+        self.cy = cy;
+        # An ellipse without a size is taken as a tiny one (CSS Images 3, 3.2.3).
+        self.rx = if (rx > 1.0e-4) { rx } else { 1.0e-4 };
+        self.ry = if (ry > 1.0e-4) { ry } else { 1.0e-4 };
+    }
+
+    ## `angle` in degrees: 0 points up, and it grows clockwise.
+    pub safe modifier func conic(toGradient: Matrix, cx: float, cy: float, angle: float, tileW: float, tileH: float): void {
+        self.kind = SHADE_CONIC;
+        self.m = toGradient;
+        self.tileW = tileW;
+        self.tileH = tileH;
+        self.cx = cx;
+        self.cy = cy;
+        let turn = angle / 360.0;
+        self.t0 = turn - floor(turn);
+    }
+
+    ## Canvas's radial gradient between two circles.
+    pub safe modifier func circles(toGradient: Matrix, x0: float, y0: float, r0: float, x1: float, y1: float, r1: float): void {
+        self.kind = SHADE_TWO_CIRCLES;
+        self.m = toGradient;
+        self.tileW = 0.0;
+        self.tileH = 0.0;
+        self.cx = x0;
+        self.cy = y0;
+        self.rx = r0;
+        self.ex = x1;
+        self.ey = y1;
+        self.ry = r1;
+    }
+
+    ## Writes the pixels x … x + n of the row y to `out`. SHADE_PIXELS is read from the bitmap directly instead.
+    pub safe modifier func row(x: int, y: int, n: int): void {
+        while (self.out.len() < n) {
+            self.out.push(0);
+        }
+        self.even = false;
+        let px = (x as float) + 0.5;
+        let py = (y as float) + 0.5;
+        let u = self.m.a * px + self.m.c * py + self.m.e;
+        let v = self.m.b * px + self.m.d * py + self.m.f;
+        if (self.kind == SHADE_IMAGE) {
+            self.imageRow(u, v, n);
+        } else if (self.kind == SHADE_LINEAR) {
+            self.linearRow(u, v, n);
+        } else if (self.kind == SHADE_TWO_CIRCLES) {
+            self.circlesRow(u, v, n);
+        } else {
+            self.roundRow(u, v, n);
+        }
+    }
+
+    ## Copies n pixels of the picture, from its pixel `at` on, to `out`.
+    pub safe modifier func load(at: int, n: int): void {
+        while (self.out.len() < n) {
+            self.out.push(0);
+        }
+        var i = 0;
+        while (i < n) {
+            self.out[i] = self.bitmap.pixels[at + i];
+            i = i + 1;
+        }
+    }
+
+    func color(t: int): uint32 {
+        var p = t;
+        if (self.repeating) {
+            p = t % PERIOD;
+            if (p < 0) {
+                p = p + PERIOD;
+            }
+        } else if (p < 0) {
+            return self.table[0];
+        } else if (p >= PERIOD) {
+            return self.table[TABLE + 1];
+        }
+        return self.table[(p >> 16) + 1];
+    }
+
+    safe modifier func linearRow(u0: float, v0: float, n: int): void {
+        var i = 0;
+        if (self.tileW > 0.0) {
+            var u = u0;
+            var v = v0;
+            while (i < n) {
+                let uu = u - floor(u / self.tileW) * self.tileW;
+                let vv = v - floor(v / self.tileH) * self.tileH;
+                self.out[i] = self.color(fixed(uu * self.tx + vv * self.ty + self.t0));
+                u = u + self.m.a;
+                v = v + self.m.b;
+                i = i + 1;
+            }
+            return;
+        }
+        # 8 more bits, so that the steps add up over a long row.
+        var step = fixed((self.m.a * self.tx + self.m.b * self.ty) * 256.0);
+        # Steeper than this, every pixel is past the ends anyway; and the sum must fit.
+        if (step > 10000000000000) {
+            step = 10000000000000;
+        }
+        if (step < -10000000000000) {
+            step = -10000000000000;
+        }
+        var t = fixed((u0 * self.tx + v0 * self.ty + self.t0) * 256.0);
+        if (step == 0) {
+            let c = self.color(t >> 8);
+            self.even = true;
+            while (i < n) {
+                self.out[i] = c;
+                i = i + 1;
+            }
+            return;
+        }
+        if (self.repeating) {
+            while (i < n) {
+                self.out[i] = self.color(t >> 8);
+                t = t + step;
+                i = i + 1;
+            }
+            return;
+        }
+        while (i < n) {
+            let p = t >> 24;
+            if (p < 0) {
+                self.out[i] = self.table[0];
+            } else if (p >= TABLE) {
+                self.out[i] = self.table[TABLE + 1];
+            } else {
+                self.out[i] = self.table[p + 1];
+            }
+            t = t + step;
+            i = i + 1;
+        }
+    }
+
+    safe modifier func roundRow(u0: float, v0: float, n: int): void {
+        let radial = self.kind == SHADE_RADIAL;
+        let tiled = self.tileW > 0.0;
+        let kx = 1.0 / self.rx;
+        let ky = 1.0 / self.ry;
+        var i = 0;
+        while (i < n) {
+            var u = u0 + (i as float) * self.m.a;
+            var v = v0 + (i as float) * self.m.b;
+            if (tiled) {
+                u = u - floor(u / self.tileW) * self.tileW;
+                v = v - floor(v / self.tileH) * self.tileH;
+            }
+            u = u - self.cx;
+            v = v - self.cy;
+            var t = 0.0;
+            if (radial) {
+                u = u * kx;
+                v = v * ky;
+                t = sqrt(u * u + v * v);
+            } else {
+                t = turnOf(u, -v) - self.t0;
+                if (t < 0.0) {
+                    t = t + 1.0;
+                }
+            }
+            self.out[i] = self.color(fixed((t - self.first) * self.scale));
+            i = i + 1;
+        }
+    }
+
+    safe modifier func circlesRow(u0: float, v0: float, n: int): void {
+        # The largest w with a radius r0 + w (r1 - r0) >= 0 whose circle goes through the point.
+        let dx = self.ex - self.cx;
+        let dy = self.ey - self.cy;
+        let dr = self.ry - self.rx;
+        let a = dx * dx + dy * dy - dr * dr;
+        var i = 0;
+        while (i < n) {
+            let u = u0 + (i as float) * self.m.a - self.cx;
+            let v = v0 + (i as float) * self.m.b - self.cy;
+            let b = u * dx + v * dy + self.rx * dr;
+            let c = u * u + v * v - self.rx * self.rx;
+            var w = 0.0;
+            var found = false;
+            if (a > -1.0e-9 and a < 1.0e-9) {
+                if (b != 0.0) {
+                    w = c / (2.0 * b);
+                    found = self.rx + w * dr >= 0.0;
+                }
+            } else {
+                let disc = b * b - a * c;
+                if (disc >= 0.0) {
+                    let root = sqrt(disc);
+                    let w1 = (b + root) / a;
+                    let w2 = (b - root) / a;
+                    let hi = if (w1 > w2) { w1 } else { w2 };
+                    let lo = if (w1 > w2) { w2 } else { w1 };
+                    if (self.rx + hi * dr >= 0.0) {
+                        w = hi;
+                        found = true;
+                    } else if (self.rx + lo * dr >= 0.0) {
+                        w = lo;
+                        found = true;
+                    }
+                }
+            }
+            self.out[i] = if (found) { self.color(fixed((w - self.first) * self.scale)) } else { 0 as uint32 };
+            i = i + 1;
+        }
+    }
+
+    safe modifier func imageRow(u0: float, v0: float, n: int): void {
+        let w = self.bitmap.width;
+        let h = self.bitmap.height;
+        let ready = self.bitmap.premultiplied;
+        var i = 0;
+        if (w == 0 or h == 0) {
+            while (i < n) {
+                self.out[i] = 0;
+                i = i + 1;
+            }
+            return;
+        }
+        let tiled = self.tileW > 0.0;
+        # A picture that repeats at its own size blends its edges with the other side; one with gaps is transparent there.
+        while (i < n) {
+            var u = u0 + (i as float) * self.m.a;
+            var v = v0 + (i as float) * self.m.b;
+            if (tiled) {
+                u = u - floor(u / self.tileW) * self.tileW;
+                v = v - floor(v / self.tileH) * self.tileH;
+                if (u >= (w as float) or v >= (h as float)) {
+                    self.out[i] = 0;
+                    i = i + 1;
+                    continue;
+                }
+            }
+            if (self.smooth) {
+                let fu = fixed((u - 0.5) * 256.0);
+                let fv = fixed((v - 0.5) * 256.0);
+                let xa = side(fu >> 8, w, tiled);
+                let xb = side((fu >> 8) + 1, w, tiled);
+                let ya = side(fv >> 8, h, tiled) * w;
+                let yb = side((fv >> 8) + 1, h, tiled) * w;
+                let px = fu & 255;
+                let py = fv & 255;
+                var c00 = self.bitmap.pixels[ya + xa] as int;
+                var c10 = self.bitmap.pixels[ya + xb] as int;
+                var c01 = self.bitmap.pixels[yb + xa] as int;
+                var c11 = self.bitmap.pixels[yb + xb] as int;
+                if (not ready) {
+                    c00 = premultiply(c00);
+                    c10 = premultiply(c10);
+                    c01 = premultiply(c01);
+                    c11 = premultiply(c11);
+                }
+                self.out[i] = mix(mix(c00, c10, px * 256), mix(c01, c11, px * 256), py * 256) as uint32;
+            } else {
+                var c = self.bitmap.pixels[side(fixed(v), h, tiled) * w + side(fixed(u), w, tiled)] as int;
+                if (not ready) {
+                    c = premultiply(c);
+                }
+                self.out[i] = c as uint32;
+            }
+            i = i + 1;
+        }
+    }
+}
+
+func side(i: int, n: int, wrap: bool): int {
+    if (i < 0) {
+        return if (wrap) { n - 1 } else { 0 };
+    }
+    if (i >= n) {
+        return if (wrap) { 0 } else { n - 1 };
+    }
+    return i;
+}
+
+## a + (b - a) * f / 65536 of two premultiplied pixels.
+func mix(a: int, b: int, f: int): int {
+    let g = 65536 - f;
+    let rb = ((a & 255) | ((a & 16711680) << 16)) * g + ((b & 255) | ((b & 16711680) << 16)) * f + 140737488388096;
+    let ag = (((a >> 8) & 255) | ((a & 4278190080) << 8)) * g + (((b >> 8) & 255) | ((b & 4278190080) << 8)) * f + 140737488388096;
+    return (((ag >> 48) & 255) << 24) | (((rb >> 48) & 255) << 16) | (((ag >> 16) & 255) << 8) | ((rb >> 16) & 255);
+}

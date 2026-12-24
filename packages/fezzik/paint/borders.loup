@@ -1,0 +1,399 @@
+@mode(host.dual)
+
+# Ported from Ladybird (Libraries/LibWeb/Rust/src/painting/record/paint/border.rs), Copyright (c) 2026-present, the Ladybird developers.
+# BSD-2-Clause; see LICENSES/ladybird.txt.
+# Its line proportions, colours and pattern lengths; the parts of a side are cut out by a clip instead of outlined.
+
+from core.math import (floor);
+from fezzik.base.path import (Path, Matrix);
+from fezzik.base.display import (LINE_NONE, LINE_SOLID, LINE_DASHED, LINE_DOTTED, LINE_DOUBLE, LINE_GROOVE, LINE_RIDGE, LINE_INSET, LINE_OUTSET);
+from fezzik.paint.blur import (roundRectPath, addRoundRect, fitRadii);
+from fezzik.paint.device import (Device, roundPx);
+from fezzik.paint.raster import (StrokeStyle, strokePath, flatten, CAP_ROUND);
+from fezzik.paint.surface import (premultiply);
+
+const TOP: int = 0;
+const RIGHT: int = 1;
+const BOTTOM: int = 2;
+const LEFT: int = 3;
+
+## A box with its borders, in px of the space `m` leads from: whole px where m only moves.
+pub class BorderBox {
+    pub var x0: float = 0.0;
+    pub var y0: float = 0.0;
+    pub var x1: float = 0.0;
+    pub var y1: float = 0.0;
+    ## Eight, or none.
+    pub var radii: list[float] = [];
+    ## Of the top, right, bottom and left side.
+    pub var widths: list[float] = [0.0, 0.0, 0.0, 0.0];
+    pub var lines: list[int] = [0, 0, 0, 0];
+    pub var colors: list[int] = [0, 0, 0, 0];
+
+    pub func constructor() {}
+}
+
+func isPattern(line: int): bool { return line == LINE_DASHED or line == LINE_DOTTED; }
+
+## The colour brought up or down by a third in lightness, as far as it is dark or light already.
+func shade(color: int, light: bool): int {
+    let r = (color >> 16) & 255;
+    let g = (color >> 8) & 255;
+    let b = color & 255;
+    var most = if (r > g) { r } else { g };
+    if (b > most) {
+        most = b;
+    }
+    if ((most >= 85) == light) {
+        return color;
+    }
+    let alpha = color & 4278190080;
+    if (most == 0) {
+        return alpha | 5592405;
+    }
+    let want = if (light) { most + 85 } else { most - 85 };
+    return alpha | ((r * want // most) << 16) | ((g * want // most) << 8) | (b * want // most);
+}
+
+## The colour of the side; `inner`: of the inner half of a groove or ridge.
+func sideColor(b: BorderBox, side: int, inner: bool): int {
+    var line = b.lines[side];
+    if (line == LINE_GROOVE) {
+        line = if (inner) { LINE_OUTSET } else { LINE_INSET };
+    } else if (line == LINE_RIDGE) {
+        line = if (inner) { LINE_INSET } else { LINE_OUTSET };
+    }
+    let upper = side == TOP or side == LEFT;
+    if (line == LINE_INSET) {
+        return shade(b.colors[side], not upper);
+    }
+    if (line == LINE_OUTSET) {
+        return shade(b.colors[side], upper);
+    }
+    return b.colors[side];
+}
+
+func thinner(width: float, part: float): float {
+    if (width <= 0.0) {
+        return 0.0;
+    }
+    let w = floor(width * part);
+    return if (w > 1.0) { w } else { 1.0 };
+}
+
+func insetRadii(radii: list[float], by: list[float]): list[float] {
+    if (radii.len() < 8) {
+        return [];
+    }
+    let off = [by[LEFT], by[TOP], by[RIGHT], by[TOP], by[RIGHT], by[BOTTOM], by[LEFT], by[BOTTOM]];
+    var out: list[float] = [];
+    var i = 0;
+    while (i < 8) {
+        out.push(if (radii[i] > off[i]) { radii[i] - off[i] } else { 0.0 });
+        i = i + 1;
+    }
+    return out;
+}
+
+## The ring of the given widths, whose outer edge lies `inset` inside the border box.
+safe func ring(b: BorderBox, inset: list[float], widths: list[float]): Path {
+    let p = Path();
+    let x0 = b.x0 + inset[LEFT];
+    let y0 = b.y0 + inset[TOP];
+    let x1 = b.x1 - inset[RIGHT];
+    let y1 = b.y1 - inset[BOTTOM];
+    let radii = insetRadii(b.radii, inset);
+    addRoundRect(edits: p, x0, y0, x1, y1, radii);
+    let a0 = x0 + widths[LEFT];
+    let b0 = y0 + widths[TOP];
+    let a1 = x1 - widths[RIGHT];
+    let b1 = y1 - widths[BOTTOM];
+    if (a1 > a0 and b1 > b0) {
+        addRoundRect(edits: p, a0, b0, a1, b1, insetRadii(radii, widths));
+    }
+    return p;
+}
+
+## The middle line of the borders, starting in the middle of the top side.
+safe func middle(b: BorderBox): Path {
+    var half: list[float] = [];
+    for (w in b.widths) {
+        half.push(w / 2.0);
+    }
+    let x0 = b.x0 + half[LEFT];
+    let y0 = b.y0 + half[TOP];
+    let x1 = b.x1 - half[RIGHT];
+    let y1 = b.y1 - half[BOTTOM];
+    let r = fitRadii(insetRadii(b.radii, half), x1 - x0, y1 - y0);
+    let whole = roundRectPath(x0, y0, x1, y1, r);
+    let p = Path();
+    let mid = if (r.len() == 8) { (x0 + r[0] + x1 - r[2]) / 2.0 } else { (x0 + x1) / 2.0 };
+    p.moveTo(mid, y0);
+    # The whole path without its first point and its end, turned to start at mid.
+    p.lineTo(whole.points[2], whole.points[3]);
+    var i = 2;
+    var k = 4;
+    while (i < whole.verbs.len() - 1) {
+        if (whole.verbs[i] == 1) {
+            p.lineTo(whole.points[k], whole.points[k + 1]);
+            k = k + 2;
+        } else {
+            p.cubicTo(whole.points[k], whole.points[k + 1], whole.points[k + 2], whole.points[k + 3], whole.points[k + 4], whole.points[k + 5]);
+            k = k + 6;
+        }
+        i = i + 1;
+    }
+    if (r.len() == 0) {
+        p.lineTo(x0, y0);
+    }
+    p.close();
+    return p;
+}
+
+## Strokes a line with dots or dashes stretched to fit it a whole number of times.
+pub safe func strokePattern(edits device: Device, path: Path, m: Matrix, width: float, dotted: bool, closed: bool): void {
+    let lines = flatten(path, 1.0);
+    if (lines.closed.len() == 0) {
+        return;
+    }
+    let length = lines.length(0);
+    let period = if (dotted) { 2.0 * width } else { 4.0 * width };
+    let style = StrokeStyle(width);
+    style.miterLimit = 4.0;
+    if (length > period) {
+        let fits = floor(length / period + 0.5);
+        let times = if (fits > 1.0) { fits } else { 1.0 };
+        if (dotted) {
+            style.cap = CAP_ROUND;
+            style.dashes = [0.0, length / times];
+            style.dashOffset = length / times / 2.0;
+        } else {
+            let dash = length / (2.0 * times);
+            style.dashes = [dash, dash];
+            style.dashOffset = if (closed) { dash * 1.5 } else { dash / 2.0 };
+        }
+    }
+    device.fillPath(strokePath(path, style, 1.0), m, false);
+}
+
+## Draws the borders; `m` leads from the box's space to device px.
+pub safe func drawBorders(edits device: Device, edits b: BorderBox, m: Matrix): void {
+    var seen: list[int] = [];
+    var side = 0;
+    while (side < 4) {
+        if (b.widths[side] > 0.0 and b.lines[side] != LINE_NONE) {
+            seen.push(side);
+        } else {
+            b.widths[side] = 0.0;
+        }
+        side = side + 1;
+    }
+    if (seen.len() == 0) {
+        return;
+    }
+    # All of one colour and one unbroken kind: rings.
+    let first = seen[0];
+    let color = sideColor(b, first, false);
+    var same = true;
+    var alike = seen.len() == 4;
+    var opaque = true;
+    var plain = true;
+    for (s in seen) {
+        let line = b.lines[s];
+        let solid = line == LINE_SOLID or line == LINE_INSET or line == LINE_OUTSET;
+        if (sideColor(b, s, false) != color or not (solid or line == LINE_DOUBLE) or (line == LINE_DOUBLE) != (b.lines[first] == LINE_DOUBLE)) {
+            same = false;
+        }
+        if (line != b.lines[first] or b.widths[s] != b.widths[first] or b.colors[s] != b.colors[first]) {
+            alike = false;
+        }
+        if (((b.colors[s] >> 24) & 255) != 255) {
+            opaque = false;
+        }
+        if (not (solid or line == LINE_GROOVE or line == LINE_RIDGE)) {
+            plain = false;
+        }
+    }
+    if (same) {
+        device.useColor(premultiply(color));
+        drawLines(edits: device, b, m, b.lines[first] == LINE_DOUBLE, false, color, color);
+        return;
+    }
+    let period = if (b.lines[first] == LINE_DOTTED) { 2.0 } else { 4.0 };
+    if (alike and isPattern(b.lines[first]) and b.x1 - b.x0 > period * b.widths[0] and b.y1 - b.y0 > period * b.widths[0]) {
+        device.useColor(premultiply(color));
+        strokePattern(edits: device, middle(b), m, b.widths[0], b.lines[first] == LINE_DOTTED, true);
+        return;
+    }
+    # Side by side. Where two opaque sides meet, the first is drawn into the corner and the second over it, so that nothing shines through
+    # their edge.
+    let overlap = opaque and plain and seen.len() == 4;
+    for (s in seen) {
+        drawSide(edits: device, b, m, s, overlap);
+    }
+}
+
+## The rings of a border of one kind, or of all sides cut to one by a clip.
+safe func drawLines(edits device: Device, b: BorderBox, m: Matrix, double: bool, halves: bool, outer: int, inner: int): void {
+    let none = [0.0, 0.0, 0.0, 0.0];
+    if (not double and not halves) {
+        if (b.radii.len() == 0 and m.b == 0.0 and m.c == 0.0 and m.a == 1.0 and m.d == 1.0) {
+            # Four rectangles.
+            let x0 = roundPx(b.x0 + m.e);
+            let y0 = roundPx(b.y0 + m.f);
+            let x1 = roundPx(b.x1 + m.e);
+            let y1 = roundPx(b.y1 + m.f);
+            let t = y0 + roundPx(b.widths[TOP]);
+            let u = y1 - roundPx(b.widths[BOTTOM]);
+            let l = x0 + roundPx(b.widths[LEFT]);
+            let r = x1 - roundPx(b.widths[RIGHT]);
+            if (t < u and l < r) {
+                device.fillRect(x0, y0, x1, t);
+                device.fillRect(x0, u, x1, y1);
+                device.fillRect(x0, t, l, u);
+                device.fillRect(r, t, x1, u);
+                return;
+            }
+        }
+        device.fillPath(ring(b, none, b.widths), m, true);
+        return;
+    }
+    var line: list[float] = [];
+    var rest: list[float] = [];
+    for (w in b.widths) {
+        let part = thinner(w, if (halves) { 0.5 } else { 0.3333333333333333 });
+        line.push(part);
+        rest.push(w - part);
+    }
+    device.useColor(premultiply(outer));
+    device.fillPath(ring(b, none, line), m, true);
+    device.useColor(premultiply(inner));
+    device.fillPath(ring(b, rest, line), m, true);
+}
+
+safe func drawSide(edits device: Device, b: BorderBox, m: Matrix, side: int, overlap: bool): void {
+    let line = b.lines[side];
+    if (((b.colors[side] >> 24) & 255) == 0) {
+        return;
+    }
+    let before = b.widths[if (side == 0) { 3 } else { side - 1 }];
+    let after = b.widths[(side + 1) % 4];
+    device.useColor(premultiply(sideColor(b, side, false)));
+    let square = b.radii.len() == 0;
+    let alone = square and before == 0.0 and after == 0.0;
+    let own = BorderBox();
+    own.x0 = b.x0;
+    own.y0 = b.y0;
+    own.x1 = b.x1;
+    own.y1 = b.y1;
+    own.radii = b.radii;
+    own.widths = b.widths;
+    let clip = not alone;
+    if (clip) {
+        device.saveClip();
+        device.clipPath(sideRegion(b, side, overlap), m, false, false);
+        if (device.isEmpty()) {
+            device.restoreClip();
+            return;
+        }
+    }
+    if (isPattern(line)) {
+        let w = b.widths[side];
+        let p = Path();
+        let h = w / 2.0;
+        if (square) {
+            if (side == TOP) {
+                p.moveTo(b.x0, b.y0 + h);
+                p.lineTo(b.x1, b.y0 + h);
+            } else if (side == RIGHT) {
+                p.moveTo(b.x1 - h, b.y0);
+                p.lineTo(b.x1 - h, b.y1);
+            } else if (side == BOTTOM) {
+                p.moveTo(b.x1, b.y1 - h);
+                p.lineTo(b.x0, b.y1 - h);
+            } else {
+                p.moveTo(b.x0 + h, b.y1);
+                p.lineTo(b.x0 + h, b.y0);
+            }
+            strokePattern(edits: device, p, m, w, line == LINE_DOTTED, false);
+        } else {
+            strokePattern(edits: device, middle(b), m, w, line == LINE_DOTTED, true);
+        }
+    } else if (line == LINE_DOUBLE) {
+        drawLines(edits: device, own, m, true, false, b.colors[side], b.colors[side]);
+    } else if (line == LINE_GROOVE or line == LINE_RIDGE) {
+        drawLines(edits: device, own, m, false, true, sideColor(b, side, false), sideColor(b, side, true));
+    } else {
+        drawLines(edits: device, own, m, false, false, 0, 0);
+    }
+    if (clip) {
+        device.restoreClip();
+    }
+}
+
+## What a side owns: from the outer edge to the lines through the outer and inner corners at its ends. With `overlap` a side takes the
+## whole of a corner that the next side is drawn over.
+safe func sideRegion(b: BorderBox, side: int, overlap: bool): Path {
+    let w = b.x1 - b.x0;
+    let h = b.y1 - b.y0;
+    let mine = b.widths[side];
+    let before = b.widths[if (side == 0) { 3 } else { side - 1 }];
+    let after = b.widths[(side + 1) % 4];
+    let flat = side == TOP or side == BOTTOM;
+    let along = if (flat) { w } else { h };
+    let across = if (flat) { h } else { w };
+    # How far in the side's part reaches: past the curve of its corners.
+    var depth = mine;
+    if (b.radii.len() == 8) {
+        let i = side * 2;
+        let into = if (flat) { 1 } else { 0 };
+        let r1 = b.radii[i + into];
+        let r2 = b.radii[(i + 2) % 8 + into];
+        depth = if (r1 > depth) { r1 } else { depth };
+        depth = if (r2 > depth) { r2 } else { depth };
+    }
+    if (depth > across) {
+        depth = across;
+    }
+    var s1 = before / mine * depth;
+    var s2 = after / mine * depth;
+    let full1 = overlap and (side == TOP);
+    let full2 = overlap and (side != LEFT);
+    if (full1) {
+        s1 = 0.0;
+    }
+    if (full2) {
+        s2 = 0.0;
+    }
+    if (s1 + s2 > along and s1 + s2 > 0.0) {
+        # The two lines meet: a triangle.
+        let k = along / (s1 + s2);
+        depth = depth * k;
+        s1 = s1 * k;
+        s2 = s2 * k;
+    }
+    let p = Path();
+    if (side == TOP) {
+        p.moveTo(b.x0, b.y0);
+        p.lineTo(b.x1, b.y0);
+        p.lineTo(b.x1 - s2, b.y0 + depth);
+        p.lineTo(b.x0 + s1, b.y0 + depth);
+    } else if (side == RIGHT) {
+        p.moveTo(b.x1, b.y0);
+        p.lineTo(b.x1, b.y1);
+        p.lineTo(b.x1 - depth, b.y1 - s2);
+        p.lineTo(b.x1 - depth, b.y0 + s1);
+    } else if (side == BOTTOM) {
+        p.moveTo(b.x1, b.y1);
+        p.lineTo(b.x0, b.y1);
+        p.lineTo(b.x0 + s2, b.y1 - depth);
+        p.lineTo(b.x1 - s1, b.y1 - depth);
+    } else {
+        p.moveTo(b.x0, b.y1);
+        p.lineTo(b.x0, b.y0);
+        p.lineTo(b.x0 + depth, b.y0 + s2);
+        p.lineTo(b.x0 + depth, b.y1 - s1);
+    }
+    p.close();
+    return p;
+}

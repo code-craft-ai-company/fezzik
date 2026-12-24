@@ -1,0 +1,1052 @@
+@mode(host.dual)
+
+# Exact-area scan conversion. Each edge adds, in every pixel row that it crosses, its signed height to the cells of the columns that it
+# crosses, split by the area to its right; the running sum along the row is the covered area. Only cells near an edge are looked at one by one:
+# between them the coverage is constant, and a row is given as runs. All sums are whole numbers and a closed shape sums to zero.
+# Overlapping parts of one direction are added and cut at full, as FreeType does.
+
+from core.math import (sqrt, floor);
+from fezzik.base.path import (Path, Matrix, PATH_MOVE, PATH_LINE, PATH_QUAD, PATH_CUBIC, PATH_CLOSE);
+
+## A place in x: 2^32 to the px.
+const X_ONE: int = 4294967296;
+const X_SCALE: float = 4294967296.0;
+## The sum of a cell that is covered whole: a height of 256 times a width of 2 * 256.
+const FULL: int = 131072;
+## More edges than this in a row, and the row is taken as one run without sorting them.
+const SORT_LIMIT: int = 48;
+const FAR: float = 1.0e9;
+## The largest distance in px of a flattened curve from the true one.
+pub const TOLERANCE: float = 0.1;
+
+func bounded(v: float): float {
+    if (v > FAR) {
+        return FAR;
+    }
+    if (v < -FAR) {
+        return -FAR;
+    }
+    if (v == v) {
+        return v;
+    }
+    return 0.0;
+}
+
+pub class Raster {
+    ## The region, in device px.
+    pub var left: int = 0;
+    pub var top: int = 0;
+    pub var width: int = 0;
+    pub var height: int = 0;
+    ## The row that `nextRow` gave, its runs, and the coverage of the runs that vary.
+    pub var y: int = 0;
+    pub var runs: int = 0;
+    pub var runStart: list[int] = [];
+    pub var runEnd: list[int] = [];
+    pub var runCover: list[int] = [];
+    pub var cover: list[int] = [];
+
+    var acc: list[int] = [];
+    # The first edge that starts in each row; -1 none. All -1 between shapes.
+    var rowHead: list[int] = [];
+    var row: int = 0;
+    var rowLast: int = -1;
+    var evenOdd: bool = false;
+
+    var edges: int = 0;
+    var edgeX: list[int] = [];
+    var edgeSlope: list[int] = [];
+    var edgeTop: list[int] = [];
+    var edgeBottom: list[int] = [];
+    var edgeDir: list[int] = [];
+    var edgeNext: list[int] = [];
+
+    var active: list[int] = [];
+    var activeCount: int = 0;
+
+    # The clip as floats.
+    var fx0: float = 0.0;
+    var fy0: float = 0.0;
+    var fx1: float = 0.0;
+    var fy1: float = 0.0;
+
+    pub func constructor() {}
+
+    ## Starts a shape: only its part in [x0, x1) x [y0, y1) counts.
+    pub safe modifier func begin(x0: int, y0: int, x1: int, y1: int): void {
+        # A shape whose rows were not all taken leaves its marks.
+        while (self.activeCount > 0 or self.row <= self.rowLast) {
+            self.activeCount = 0;
+            if (self.row <= self.rowLast) {
+                self.rowHead[self.row] = -1;
+                self.row = self.row + 1;
+            }
+        }
+        self.left = x0;
+        self.top = y0;
+        self.width = if (x1 > x0) { x1 - x0 } else { 0 };
+        self.height = if (y1 > y0) { y1 - y0 } else { 0 };
+        while (self.acc.len() < self.width + 4) {
+            self.acc.push(0);
+            self.cover.push(0);
+        }
+        while (self.rowHead.len() < self.height + 1) {
+            self.rowHead.push(-1);
+        }
+        self.row = self.height;
+        self.rowLast = -1;
+        self.edges = 0;
+        self.runs = 0;
+        self.fx0 = x0 as float;
+        self.fy0 = y0 as float;
+        self.fx1 = (x0 + self.width) as float;
+        self.fy1 = (y0 + self.height) as float;
+    }
+
+    safe modifier func pushEdge(ax: float, ay: float, bx: float, by: float, dir: int): void {
+        let ya = ((ay - self.fy0) * 256.0 + 0.5) as int;
+        let yb = ((by - self.fy0) * 256.0 + 0.5) as int;
+        if (yb <= ya) {
+            return;
+        }
+        let xa = ((ax - self.fx0) * X_SCALE) as int;
+        let xb = ((bx - self.fx0) * X_SCALE) as int;
+        let e = self.edges;
+        let r = ya >> 8;
+        if (e < self.edgeX.len()) {
+            self.edgeX[e] = xa;
+            self.edgeSlope[e] = (xb - xa) / (yb - ya);
+            self.edgeTop[e] = ya;
+            self.edgeBottom[e] = yb;
+            self.edgeDir[e] = dir;
+            self.edgeNext[e] = self.rowHead[r];
+        } else {
+            self.edgeX.push(xa);
+            self.edgeSlope.push((xb - xa) / (yb - ya));
+            self.edgeTop.push(ya);
+            self.edgeBottom.push(yb);
+            self.edgeDir.push(dir);
+            self.edgeNext.push(self.rowHead[r]);
+        }
+        self.rowHead[r] = e;
+        self.edges = e + 1;
+        if (r < self.row) {
+            self.row = r;
+        }
+        let last = (yb - 1) >> 8;
+        if (last > self.rowLast) {
+            self.rowLast = last;
+        }
+    }
+
+    ## Adds a side of the shape, in device px. The sides of a shape must close.
+    pub safe modifier func addLine(px: float, py: float, qx: float, qy: float): void {
+        var ax = bounded(px);
+        var ay = bounded(py);
+        var bx = bounded(qx);
+        var by = bounded(qy);
+        var dir = 1;
+        if (ay > by) {
+            dir = -1;
+            let tx = ax;
+            let ty = ay;
+            ax = bx;
+            ay = by;
+            bx = tx;
+            by = ty;
+        }
+        if (ay == by or by <= self.fy0 or ay >= self.fy1 or (ax >= self.fx1 and bx >= self.fx1)) {
+            return;
+        }
+        let slope = (bx - ax) / (by - ay);
+        if (ay < self.fy0) {
+            ax = ax + slope * (self.fy0 - ay);
+            ay = self.fy0;
+        }
+        if (by > self.fy1) {
+            bx = ax + slope * (self.fy1 - ay);
+            by = self.fy1;
+        }
+        if (ax >= self.fx0 and bx >= self.fx0 and ax <= self.fx1 and bx <= self.fx1) {
+            self.pushEdge(ax, ay, bx, by, dir);
+            return;
+        }
+        # What lies to the left covers whole rows; what lies to the right covers nothing.
+        if (ax <= self.fx0 and bx <= self.fx0) {
+            self.pushEdge(self.fx0, ay, self.fx0, by, dir);
+            return;
+        }
+        if (ax >= self.fx1 and bx >= self.fx1) {
+            return;
+        }
+        if (ax < self.fx0) {
+            let y = between(ay + (self.fx0 - ax) / slope, ay, by);
+            self.pushEdge(self.fx0, ay, self.fx0, y, dir);
+            ax = self.fx0;
+            ay = y;
+        } else if (bx < self.fx0) {
+            let y = between(ay + (self.fx0 - ax) / slope, ay, by);
+            self.pushEdge(self.fx0, y, self.fx0, by, dir);
+            bx = self.fx0;
+            by = y;
+        }
+        if (ax > self.fx1) {
+            ay = between(ay + (self.fx1 - ax) / slope, ay, by);
+            ax = self.fx1;
+        } else if (bx > self.fx1) {
+            by = between(ay + (self.fx1 - ax) / slope, ay, by);
+            bx = self.fx1;
+        }
+        self.pushEdge(ax, ay, bx, by, dir);
+    }
+
+    safe modifier func addQuad(ax: float, ay: float, cx: float, cy: float, bx: float, by: float): void {
+        let dx = ax - 2.0 * cx + bx;
+        let dy = ay - 2.0 * cy + by;
+        let n = pieces(sqrt(dx * dx + dy * dy) / 4.0);
+        if (n == 1 or (ay <= self.fy0 and cy <= self.fy0 and by <= self.fy0) or (ay >= self.fy1 and cy >= self.fy1 and by >= self.fy1)) {
+            self.addLine(ax, ay, bx, by);
+            return;
+        }
+        let step = 1.0 / (n as float);
+        var x = ax;
+        var y = ay;
+        var i = 1;
+        while (i < n) {
+            let t = (i as float) * step;
+            let u = 1.0 - t;
+            let nx = u * u * ax + 2.0 * u * t * cx + t * t * bx;
+            let ny = u * u * ay + 2.0 * u * t * cy + t * t * by;
+            self.addLine(x, y, nx, ny);
+            x = nx;
+            y = ny;
+            i = i + 1;
+        }
+        self.addLine(x, y, bx, by);
+    }
+
+    safe modifier func addCubic(ax: float, ay: float, cx: float, cy: float, ex: float, ey: float, bx: float, by: float): void {
+        let n = cubicPieces(ax, ay, cx, cy, ex, ey, bx, by, 1.0);
+        if (n == 1 or (ay <= self.fy0 and cy <= self.fy0 and ey <= self.fy0 and by <= self.fy0)
+                or (ay >= self.fy1 and cy >= self.fy1 and ey >= self.fy1 and by >= self.fy1)) {
+            self.addLine(ax, ay, bx, by);
+            return;
+        }
+        let step = 1.0 / (n as float);
+        var x = ax;
+        var y = ay;
+        var i = 1;
+        while (i < n) {
+            let t = (i as float) * step;
+            let u = 1.0 - t;
+            let p = u * u * u;
+            let q = 3.0 * u * u * t;
+            let r = 3.0 * u * t * t;
+            let s = t * t * t;
+            let nx = p * ax + q * cx + r * ex + s * bx;
+            let ny = p * ay + q * cy + r * ey + s * by;
+            self.addLine(x, y, nx, ny);
+            x = nx;
+            y = ny;
+            i = i + 1;
+        }
+        self.addLine(x, y, bx, by);
+    }
+
+    ## Adds a path, each part closed, through a matrix.
+    pub safe modifier func addPath(path: Path, m: Matrix): void {
+        let a = m.a;
+        let b = m.b;
+        let c = m.c;
+        let d = m.d;
+        let e = m.e;
+        let f = m.f;
+        let n = path.verbs.len();
+        var sx = bounded(e);
+        var sy = bounded(f);
+        var x = sx;
+        var y = sy;
+        var p = 0;
+        var i = 0;
+        while (i < n) {
+            let verb = path.verbs[i];
+            i = i + 1;
+            if (verb == PATH_CLOSE) {
+                self.addLine(x, y, sx, sy);
+                x = sx;
+                y = sy;
+            } else {
+                let ux = path.points[p];
+                let uy = path.points[p + 1];
+                let x1 = bounded(a * ux + c * uy + e);
+                let y1 = bounded(b * ux + d * uy + f);
+                p = p + 2;
+                if (verb == PATH_LINE) {
+                    self.addLine(x, y, x1, y1);
+                    x = x1;
+                    y = y1;
+                } else if (verb == PATH_MOVE) {
+                    self.addLine(x, y, sx, sy);
+                    sx = x1;
+                    sy = y1;
+                    x = x1;
+                    y = y1;
+                } else {
+                    let vx = path.points[p];
+                    let vy = path.points[p + 1];
+                    let x2 = bounded(a * vx + c * vy + e);
+                    let y2 = bounded(b * vx + d * vy + f);
+                    p = p + 2;
+                    if (verb == PATH_QUAD) {
+                        self.addQuad(x, y, x1, y1, x2, y2);
+                        x = x2;
+                        y = y2;
+                    } else {
+                        let wx = path.points[p];
+                        let wy = path.points[p + 1];
+                        let x3 = bounded(a * wx + c * wy + e);
+                        let y3 = bounded(b * wx + d * wy + f);
+                        p = p + 2;
+                        self.addCubic(x, y, x1, y1, x2, y2, x3, y3);
+                        x = x3;
+                        y = y3;
+                    }
+                }
+            }
+        }
+        self.addLine(x, y, sx, sy);
+    }
+
+    ## Ends the shape; `nextRow` gives it.
+    pub safe modifier func finish(evenOdd: bool): void {
+        self.evenOdd = evenOdd;
+        self.activeCount = 0;
+    }
+
+    safe modifier func addRun(start: int, end: int, c: int): void {
+        let k = self.runs;
+        if (k < self.runStart.len()) {
+            self.runStart[k] = start;
+            self.runEnd[k] = end;
+            self.runCover[k] = c;
+        } else {
+            self.runStart.push(start);
+            self.runEnd.push(end);
+            self.runCover.push(c);
+        }
+        self.runs = k + 1;
+    }
+
+    func coverOf(sum: int): int {
+        var v = if (sum < 0) { -sum } else { sum };
+        if (self.evenOdd) {
+            v = v & (2 * FULL - 1);
+            if (v > FULL) {
+                v = 2 * FULL - v;
+            }
+        } else if (v > FULL) {
+            v = FULL;
+        }
+        return (v * 255 + 65536) >> 17;
+    }
+
+    ## Adds what edge e does in the current row; answers its first column times 2^20, plus the column after its last.
+    safe modifier func addEdge(e: int, rowTop: int): int {
+        let limit = self.width << 32;
+        let rowEnd = rowTop + 256;
+        let ya = if (self.edgeTop[e] > rowTop) { self.edgeTop[e] } else { rowTop };
+        let yb = if (self.edgeBottom[e] < rowEnd) { self.edgeBottom[e] } else { rowEnd };
+        let h = yb - ya;
+        let dir = self.edgeDir[e];
+        let xa = self.edgeX[e];
+        var xb = xa + self.edgeSlope[e] * h;
+        if (xb < 0) {
+            xb = 0;
+        }
+        if (xb > limit) {
+            xb = limit;
+        }
+        self.edgeX[e] = xb;
+        let xl = if (xa < xb) { xa } else { xb };
+        let xr = if (xa < xb) { xb } else { xa };
+        let cl = xl >> 32;
+        let cr = xr >> 32;
+        if (cl == cr) {
+            let area = h * (((xl >> 24) & 255) + ((xr >> 24) & 255));
+            self.acc[cl] = self.acc[cl] + dir * (h * 512 - area);
+            self.acc[cl + 1] = self.acc[cl + 1] + dir * area;
+            return (cl << 20) + cl + 2;
+        }
+        let span = xr - xl;
+        var c = cl;
+        var done = 0;
+        var from_ = (xl >> 24) & 255;
+        while (c <= cr) {
+            var sum = h;
+            var to = 256;
+            if (c < cr) {
+                sum = h * (((c + 1) << 32) - xl) // span;
+            } else {
+                to = (xr >> 24) & 255;
+            }
+            let piece = sum - done;
+            let area = piece * (from_ + to);
+            self.acc[c] = self.acc[c] + dir * (piece * 512 - area);
+            self.acc[c + 1] = self.acc[c + 1] + dir * area;
+            done = sum;
+            from_ = 0;
+            c = c + 1;
+        }
+        return (cl << 20) + cr + 2;
+    }
+
+    ## The next row that has coverage, in y, runs, runStart, runEnd, runCover and cover; false when there is none.
+    pub safe modifier func nextRow(): bool {
+        while (self.row <= self.rowLast) {
+            let r = self.row;
+            let rowTop = r << 8;
+            self.row = r + 1;
+            # Edges that start here join the active ones.
+            var e = self.rowHead[r];
+            self.rowHead[r] = -1;
+            while (e >= 0) {
+                if (self.activeCount < self.active.len()) {
+                    self.active[self.activeCount] = e;
+                } else {
+                    self.active.push(e);
+                }
+                self.activeCount = self.activeCount + 1;
+                e = self.edgeNext[e];
+            }
+            self.runs = 0;
+            let n = self.activeCount;
+            if (n == 0) {
+                continue;
+            }
+            if (n <= SORT_LIMIT) {
+                self.sortedRow(n, rowTop);
+            } else {
+                self.crowdedRow(n, rowTop);
+            }
+            # Edges that end here leave.
+            let rowEnd = rowTop + 256;
+            var kept = 0;
+            var i = 0;
+            while (i < n) {
+                let a = self.active[i];
+                if (self.edgeBottom[a] > rowEnd) {
+                    self.active[kept] = a;
+                    kept = kept + 1;
+                }
+                i = i + 1;
+            }
+            self.activeCount = kept;
+            if (self.runs > 0) {
+                self.y = self.top + r;
+                return true;
+            }
+        }
+        self.activeCount = 0;
+        return false;
+    }
+
+    safe modifier func sortedRow(n: int, rowTop: int): void {
+        # By the left end; the order hardly changes from row to row. The key stands in runStart until the runs are made.
+        while (self.keys.len() < n) {
+            self.keys.push(0);
+        }
+        var i = 0;
+        while (i < n) {
+            let e = self.active[i];
+            let key = self.addEdge(e, rowTop);
+            var j = i;
+            while (j > 0 and self.keys[j - 1] > key) {
+                self.keys[j] = self.keys[j - 1];
+                self.active[j] = self.active[j - 1];
+                j = j - 1;
+            }
+            self.keys[j] = key;
+            self.active[j] = e;
+            i = i + 1;
+        }
+        var sum = 0;
+        i = 0;
+        var x = self.keys[0] >> 20;
+        while (i < n) {
+            var end = self.keys[i] & 1048575;
+            i = i + 1;
+            # A gap that is not worth a run of its own is walked through.
+            while (i < n and (self.keys[i] >> 20) <= end + 3) {
+                let other = self.keys[i] & 1048575;
+                if (other > end) {
+                    end = other;
+                }
+                i = i + 1;
+            }
+            sum = self.walk(x, end, sum);
+            if (i < n) {
+                x = self.keys[i] >> 20;
+                let c = self.coverOf(sum);
+                if (c > 0) {
+                    self.addRun(self.left + end, self.left + x, c);
+                }
+            } else if (end < self.width) {
+                let c = self.coverOf(sum);
+                if (c > 0) {
+                    self.addRun(self.left + end, self.left + self.width, c);
+                }
+            }
+        }
+    }
+
+    var keys: list[int] = [];
+
+    safe modifier func crowdedRow(n: int, rowTop: int): void {
+        var lo = self.width;
+        var hi = 0;
+        var i = 0;
+        while (i < n) {
+            let key = self.addEdge(self.active[i], rowTop);
+            if ((key >> 20) < lo) {
+                lo = key >> 20;
+            }
+            if ((key & 1048575) > hi) {
+                hi = key & 1048575;
+            }
+            i = i + 1;
+        }
+        let sum = self.walk(lo, hi, 0);
+        let c = self.coverOf(sum);
+        if (c > 0 and hi < self.width) {
+            self.addRun(self.left + hi, self.left + self.width, c);
+        }
+    }
+
+    ## Sums the cells [start, end) into a run that varies.
+    safe modifier func walk(start: int, end: int, before: int): int {
+        var sum = before;
+        let stop = if (end < self.width) { end } else { self.width };
+        var any = 0;
+        var x = start;
+        while (x < stop) {
+            sum = sum + self.acc[x];
+            self.acc[x] = 0;
+            let c = self.coverOf(sum);
+            self.cover[x] = c;
+            any = any | c;
+            x = x + 1;
+        }
+        while (x < end) {
+            self.acc[x] = 0;
+            x = x + 1;
+        }
+        if (any != 0) {
+            self.addRun(self.left + start, self.left + stop, -1);
+        }
+        return sum;
+    }
+}
+
+func between(v: float, lo: float, hi: float): float {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+## How many lines stand for a curve that is `off` px away from its chord.
+func pieces(off: float): int {
+    if (not (off > TOLERANCE)) {
+        return 1;
+    }
+    let n = sqrt(off / TOLERANCE);
+    if (n > 100.0) {
+        return 100;
+    }
+    return (n as int) + 1;
+}
+
+func cubicPieces(ax: float, ay: float, cx: float, cy: float, ex: float, ey: float, bx: float, by: float, scale: float): int {
+    let px = ax - 2.0 * cx + ex;
+    let py = ay - 2.0 * cy + ey;
+    let qx = cx - 2.0 * ex + bx;
+    let qy = cy - 2.0 * ey + by;
+    let p = px * px + py * py;
+    let q = qx * qx + qy * qy;
+    return pieces(sqrt(if (p > q) { p } else { q }) * 0.75 * scale);
+}
+
+pub const JOIN_MITER: int = 0;
+pub const JOIN_ROUND: int = 1;
+pub const JOIN_BEVEL: int = 2;
+pub const CAP_BUTT: int = 0;
+pub const CAP_ROUND: int = 1;
+pub const CAP_SQUARE: int = 2;
+
+pub class StrokeStyle {
+    pub var width: float = 1.0;
+    pub var join: int = JOIN_MITER;
+    pub var cap: int = CAP_BUTT;
+    pub var miterLimit: float = 10.0;
+    ## Lengths drawn and left out in turn; none for an unbroken line.
+    pub var dashes: list[float] = [];
+    pub var dashOffset: float = 0.0;
+
+    pub func constructor(width: float) { self.width = width; }
+}
+
+## The parts of a path as lines of points.
+pub class Lines {
+    pub var xs: list[float] = [];
+    pub var ys: list[float] = [];
+    ## Where each part starts in xs and ys; one more at the end.
+    pub var starts: list[int] = [0];
+    pub var closed: list[bool] = [];
+
+    pub func constructor() {}
+
+    pub safe modifier func add(x: float, y: float): void {
+        self.xs.push(bounded(x));
+        self.ys.push(bounded(y));
+    }
+
+    pub safe modifier func endPart(closed: bool): void {
+        if (self.xs.len() > self.starts[self.starts.len() - 1]) {
+            self.starts.push(self.xs.len());
+            self.closed.push(closed);
+        }
+    }
+
+    pub func length(part: int): float {
+        var sum = 0.0;
+        let first = self.starts[part];
+        let end = self.starts[part + 1];
+        var i = first + 1;
+        while (i < end) {
+            sum = sum + distance(self.xs[i - 1], self.ys[i - 1], self.xs[i], self.ys[i]);
+            i = i + 1;
+        }
+        if (self.closed[part]) {
+            sum = sum + distance(self.xs[end - 1], self.ys[end - 1], self.xs[first], self.ys[first]);
+        }
+        return sum;
+    }
+}
+
+func distance(ax: float, ay: float, bx: float, by: float): float {
+    let dx = bx - ax;
+    let dy = by - ay;
+    return sqrt(dx * dx + dy * dy);
+}
+
+## Turns curves into lines; `scale` is device px per unit of the path.
+pub safe func flatten(path: Path, scale: float): Lines {
+    let out = Lines();
+    var sx = 0.0;
+    var sy = 0.0;
+    var x = 0.0;
+    var y = 0.0;
+    var p = 0;
+    var open = false;
+    for (verb in path.verbs) {
+        if (verb == PATH_CLOSE) {
+            if (open) {
+                out.endPart(true);
+            }
+            open = false;
+            x = sx;
+            y = sy;
+            continue;
+        }
+        let x1 = path.points[p];
+        let y1 = path.points[p + 1];
+        p = p + 2;
+        if (verb == PATH_MOVE) {
+            out.endPart(false);
+            sx = x1;
+            sy = y1;
+            x = x1;
+            y = y1;
+            out.add(x, y);
+            open = true;
+            continue;
+        }
+        if (not open) {
+            out.add(x, y);
+            open = true;
+        }
+        if (verb == PATH_LINE) {
+            out.add(x1, y1);
+            x = x1;
+            y = y1;
+            continue;
+        }
+        let x2 = path.points[p];
+        let y2 = path.points[p + 1];
+        p = p + 2;
+        # A quadratic curve is raised to a cubic one.
+        var cx = x1;
+        var cy = y1;
+        var ex = x2;
+        var ey = y2;
+        var bx = x2;
+        var by = y2;
+        if (verb == PATH_CUBIC) {
+            bx = path.points[p];
+            by = path.points[p + 1];
+            p = p + 2;
+        } else {
+            cx = x + (x1 - x) * 2.0 / 3.0;
+            cy = y + (y1 - y) * 2.0 / 3.0;
+            ex = x2 + (x1 - x2) * 2.0 / 3.0;
+            ey = y2 + (y1 - y2) * 2.0 / 3.0;
+        }
+        let n = cubicPieces(x, y, cx, cy, ex, ey, bx, by, scale);
+        let step = 1.0 / (n as float);
+        var i = 1;
+        while (i <= n) {
+            let t = (i as float) * step;
+            let u = 1.0 - t;
+            let q0 = u * u * u;
+            let q1 = 3.0 * u * u * t;
+            let q2 = 3.0 * u * t * t;
+            let q3 = t * t * t;
+            out.add(q0 * x + q1 * cx + q2 * ex + q3 * bx, q0 * y + q1 * cy + q2 * ey + q3 * by);
+            i = i + 1;
+        }
+        x = bx;
+        y = by;
+    }
+    out.endPart(false);
+    return out;
+}
+
+## No path is broken into more dashes than this; the rest is left out.
+const MAX_DASHES: int = 50000;
+
+safe func dash(lines: Lines, dashes: list[float], offset: float): Lines {
+    var pattern: list[float] = [];
+    var total = 0.0;
+    for (d in dashes) {
+        if (not (d >= 0.0 and d < FAR)) {
+            return lines;
+        }
+        pattern.push(d);
+        total = total + d;
+    }
+    if (pattern.len() % 2 == 1) {
+        let n = pattern.len();
+        var i = 0;
+        while (i < n) {
+            pattern.push(pattern[i]);
+            i = i + 1;
+        }
+        total = total * 2.0;
+    }
+    if (total <= 0.0) {
+        return lines;
+    }
+    var at = bounded(offset);
+    at = at - floor(at / total) * total;
+    var first = 0;
+    while (first < pattern.len() - 1 and (at > pattern[first] or (at == pattern[first] and at > 0.0))) {
+        at = at - pattern[first];
+        first = first + 1;
+    }
+    let firstLeft = if (pattern[first] > at) { pattern[first] - at } else { 0.0 };
+    let out = Lines();
+    var count = 0;
+    var part = 0;
+    while (part < lines.closed.len()) {
+        let start = lines.starts[part];
+        let end = lines.starts[part + 1];
+        let closed = lines.closed[part];
+        var k = first;
+        var left = firstLeft;
+        var x = lines.xs[start];
+        var y = lines.ys[start];
+        if (k % 2 == 0) {
+            out.add(x, y);
+        }
+        var i = start + 1;
+        let stop = if (closed) { end + 1 } else { end };
+        while (i < stop and count < MAX_DASHES) {
+            let nx = lines.xs[if (i < end) { i } else { start }];
+            let ny = lines.ys[if (i < end) { i } else { start }];
+            var len = distance(x, y, nx, ny);
+            let ux = if (len > 0.0) { (nx - x) / len } else { 0.0 };
+            let uy = if (len > 0.0) { (ny - y) / len } else { 0.0 };
+            while (len > left and count < MAX_DASHES) {
+                x = x + ux * left;
+                y = y + uy * left;
+                len = len - left;
+                if (k % 2 == 0) {
+                    # A dash of no length keeps its direction for its caps.
+                    if (left == 0.0) {
+                        x = x + ux * 1.0e-4;
+                        y = y + uy * 1.0e-4;
+                    }
+                    out.add(x, y);
+                    out.endPart(false);
+                    count = count + 1;
+                } else {
+                    out.add(x, y);
+                }
+                k = k + 1;
+                if (k == pattern.len()) {
+                    k = 0;
+                }
+                left = pattern[k];
+            }
+            left = left - len;
+            x = nx;
+            y = ny;
+            if (k % 2 == 0) {
+                out.add(x, y);
+            }
+            i = i + 1;
+        }
+        out.endPart(false);
+        part = part + 1;
+    }
+    return out;
+}
+
+## The outline of a stroke, to be filled by the non-zero rule. `scale` is device px per unit of the path.
+pub safe func strokePath(path: Path, style: StrokeStyle, scale: float): Path {
+    let out = Path();
+    let half = bounded(style.width) / 2.0;
+    if (not (half > 0.0)) {
+        return out;
+    }
+    let s = if (scale > 1.0e-6) { scale } else { 1.0e-6 };
+    var lines = flatten(path, s);
+    if (style.dashes.len() > 0) {
+        lines = dash(lines, style.dashes, style.dashOffset);
+    }
+    # The turn of a step along an arc of this radius that stays within the tolerance: 1 - cos(a / 2) = tolerance / r.
+    let r = half * s;
+    var a = if (r <= 0.2) { 1.5 } else { 2.0 * sqrt(2.0 * TOLERANCE / r) };
+    # Enormous widths must not make endless arcs.
+    let least = if (lines.closed.len() > 2000) { 0.1 } else { 0.01 };
+    a = if (a > 1.5) { 1.5 } else if (a > least) { a } else { least };
+    let stroker = Stroker(out, half, style, a);
+    var part = 0;
+    while (part < lines.closed.len()) {
+        stroker.part(lines, part);
+        part = part + 1;
+    }
+    return out;
+}
+
+class Stroker {
+    pub let out: Path;
+    pub let half: float;
+    pub let join: int;
+    pub let cap: int;
+    pub let miter: float;
+    # The rotation by one step along an arc.
+    pub let stepCos: float;
+    pub let stepSin: float;
+    # The points of the part without repeats, and the unit direction from each to the next.
+    pub var xs: list[float] = [];
+    pub var ys: list[float] = [];
+    pub var dx: list[float] = [];
+    pub var dy: list[float] = [];
+
+    pub func constructor(out: Path, half: float, style: StrokeStyle, angle: float) {
+        self.out = out;
+        self.half = half;
+        self.join = style.join;
+        self.cap = style.cap;
+        self.miter = if (style.miterLimit > 0.0) { style.miterLimit } else { 10.0 };
+        # A rational rotation, near enough to the angle.
+        let t = angle / 2.0;
+        self.stepCos = (1.0 - t * t) / (1.0 + t * t);
+        self.stepSin = 2.0 * t / (1.0 + t * t);
+    }
+
+    pub safe modifier func part(lines: Lines, index: int): void {
+        self.xs = [];
+        self.ys = [];
+        self.dx = [];
+        self.dy = [];
+        let start = lines.starts[index];
+        let end = lines.starts[index + 1];
+        var closed = lines.closed[index];
+        var i = start;
+        while (i < end) {
+            self.addPoint(lines.xs[i], lines.ys[i]);
+            i = i + 1;
+        }
+        if (closed and self.xs.len() > 1) {
+            let n = self.xs.len();
+            let d = distance(self.xs[n - 1], self.ys[n - 1], self.xs[0], self.ys[0]);
+            if (d > 1.0e-6) {
+                self.dx.push((self.xs[0] - self.xs[n - 1]) / d);
+                self.dy.push((self.ys[0] - self.ys[n - 1]) / d);
+            } else {
+                self.xs.pop();
+                self.ys.pop();
+            }
+        }
+        let n = self.xs.len();
+        if (n == 1) {
+            # A point: only its caps show.
+            if (self.cap != CAP_BUTT) {
+                let x = self.xs[0];
+                let y = self.ys[0];
+                self.out.moveTo(x, y - self.half);
+                self.endCap(x, y, 1.0, 0.0);
+                self.endCap(x, y, -1.0, 0.0);
+                self.out.close();
+            }
+            return;
+        }
+        if (n < 2) {
+            return;
+        }
+        if (n == 2) {
+            closed = false;
+        }
+        if (closed) {
+            self.out.moveTo(self.xs[0] + self.dy[0] * self.half, self.ys[0] - self.dx[0] * self.half);
+            i = 1;
+            while (i <= n) {
+                self.corner(self.xs[i % n], self.ys[i % n], self.dx[i - 1], self.dy[i - 1], self.dx[i % n], self.dy[i % n]);
+                i = i + 1;
+            }
+            self.out.close();
+            self.out.moveTo(self.xs[0] - self.dy[n - 1] * self.half, self.ys[0] + self.dx[n - 1] * self.half);
+            i = n - 1;
+            while (i >= 0) {
+                let before = if (i > 0) { i - 1 } else { n - 1 };
+                self.corner(self.xs[i], self.ys[i], -self.dx[i], -self.dy[i], -self.dx[before], -self.dy[before]);
+                i = i - 1;
+            }
+            self.out.close();
+            return;
+        }
+        self.out.moveTo(self.xs[0] + self.dy[0] * self.half, self.ys[0] - self.dx[0] * self.half);
+        i = 1;
+        while (i < n - 1) {
+            self.corner(self.xs[i], self.ys[i], self.dx[i - 1], self.dy[i - 1], self.dx[i], self.dy[i]);
+            i = i + 1;
+        }
+        self.endCap(self.xs[n - 1], self.ys[n - 1], self.dx[n - 2], self.dy[n - 2]);
+        i = n - 2;
+        while (i > 0) {
+            self.corner(self.xs[i], self.ys[i], -self.dx[i], -self.dy[i], -self.dx[i - 1], -self.dy[i - 1]);
+            i = i - 1;
+        }
+        self.endCap(self.xs[0], self.ys[0], -self.dx[0], -self.dy[0]);
+        self.out.close();
+    }
+
+    pub safe modifier func addPoint(x: float, y: float): void {
+        let n = self.xs.len();
+        if (n > 0) {
+            let d = distance(self.xs[n - 1], self.ys[n - 1], x, y);
+            if (d <= 1.0e-6) {
+                return;
+            }
+            self.dx.push((x - self.xs[n - 1]) / d);
+            self.dy.push((y - self.ys[n - 1]) / d);
+        }
+        self.xs.push(x);
+        self.ys.push(y);
+    }
+
+    ## Goes round the end at x, y of a line in the direction d, from its one side to its other.
+    pub safe modifier func endCap(x: float, y: float, dx: float, dy: float): void {
+        let h = self.half;
+        self.out.lineTo(x + dy * h, y - dx * h);
+        if (self.cap == CAP_SQUARE) {
+            self.out.lineTo(x + (dy + dx) * h, y + (dy - dx) * h);
+            self.out.lineTo(x + (dx - dy) * h, y + (dx + dy) * h);
+        } else if (self.cap == CAP_ROUND) {
+            self.arc(x, y, dy, -dx, dx, dy);
+            self.arc(x, y, dx, dy, -dy, dx);
+        }
+        self.out.lineTo(x - dy * h, y + dx * h);
+    }
+
+    ## Points of the arc about x, y from the unit vector a to b, at most half a turn, without its ends. It goes from x to y.
+    pub safe modifier func arc(x: float, y: float, ax: float, ay: float, bx: float, by: float): void {
+        var vx = ax;
+        var vy = ay;
+        var guard = 0;
+        while (guard < 2000) {
+            let nx = vx * self.stepCos - vy * self.stepSin;
+            let ny = vx * self.stepSin + vy * self.stepCos;
+            # Past b?
+            if (nx * by - ny * bx <= 0.0 and nx * bx + ny * by > 0.0) {
+                return;
+            }
+            vx = nx;
+            vy = ny;
+            self.out.lineTo(x + vx * self.half, y + vy * self.half);
+            guard = guard + 1;
+        }
+    }
+
+    ## The side of the line that is to the left of its direction (y down), at a corner from direction d to e.
+    pub safe modifier func corner(x: float, y: float, dx: float, dy: float, ex: float, ey: float): void {
+        let h = self.half;
+        let cross = dx * ey - dy * ex;
+        let dot = dx * ex + dy * ey;
+        self.out.lineTo(x + dy * h, y - dx * h);
+        if (cross < 0.0) {
+            # The inner side: through the corner itself, which keeps the winding right however short the lines are.
+            if (dot < 0.99) {
+                self.out.lineTo(x, y);
+            }
+        } else if (dot < 0.9999) {
+            if (self.join == JOIN_ROUND) {
+                self.arc(x, y, dy, -dx, ey, -ex);
+            } else if (self.join == JOIN_MITER) {
+                # 1 / sin²(half the angle between the lines) = 2 / (1 + dot) ≤ limit².
+                if (self.miter * self.miter * (1.0 + dot) >= 2.0 and dot > -0.9999) {
+                    let k = h / (1.0 + dot);
+                    self.out.lineTo(x + (dy + ey) * k, y - (dx + ex) * k);
+                }
+            }
+        }
+        self.out.lineTo(x + ey * h, y - ex * h);
+    }
+}
+
+## Is the point inside the filled path? Paths without area contain nothing.
+pub safe func pathContains(path: Path, m: Matrix, evenOdd: bool, x: float, y: float): bool {
+    let r = Raster();
+    # The pixel around the point, blown up so that the point's own neighbourhood decides.
+    let k = 64.0;
+    let ox = bounded(x) * k - 1.0;
+    let oy = bounded(y) * k - 1.0;
+    r.begin(0, 0, 2, 2);
+    r.addPath(path, Matrix(a = m.a * k, b = m.b * k, c = m.c * k, d = m.d * k, e = m.e * k - ox, f = m.f * k - oy));
+    r.finish(evenOdd);
+    var best = 0;
+    while (r.nextRow()) {
+        var i = 0;
+        while (i < r.runs) {
+            if (r.runCover[i] > best) {
+                best = r.runCover[i];
+            }
+            if (r.runCover[i] < 0) {
+                var c = r.runStart[i];
+                while (c < r.runEnd[i]) {
+                    if (r.cover[c] > best) {
+                        best = r.cover[c];
+                    }
+                    c = c + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return best >= 128;
+}

@@ -1,0 +1,609 @@
+@mode(host.dual)
+
+# Drawing on a surface: a clip (a rectangle and, where its edge is not on px, coverage), layers, and one paint: a colour or a shader, put
+# down by a compositing operation. Everything is in device px. The painter and the canvas both stand on it.
+
+from core.math import (floor);
+from fezzik.base.path import (Path, Matrix);
+from fezzik.paint.raster import (Raster);
+from fezzik.paint.shader import (Shader, SHADE_PIXELS);
+from fezzik.paint.surface import (Surface, fillRow, blendSolid, blendCover, blendRow, blendRowCover, blendBitmap, scalePixel);
+from fezzik.paint.blend import (composite, compositeRow, compositeRowCover, OP_OVER);
+from fezzik.paint.blur import (ShadowMask);
+
+## The coverage of a clip: for each of its rows runs, as the raster gives them; one that varies has -1 - its place in `cover`.
+class ClipMask {
+    pub var top: int = 0;
+    ## Row y - top has the runs rows[y - top] up to rows[y - top + 1].
+    pub var rows: list[int] = [0];
+    pub var starts: list[int] = [];
+    pub var ends: list[int] = [];
+    pub var covers: list[int] = [];
+    pub var cover: list[int] = [];
+
+    pub func constructor() {}
+}
+
+struct ClipRect {
+    let x0: int;
+    let y0: int;
+    let x1: int;
+    let y1: int;
+    ## The place of its mask, -1 for none.
+    let mask: int;
+}
+
+struct LayerState {
+    let originX: int;
+    let originY: int;
+    let clips: int;
+    let alpha: int;
+    let op: int;
+    let width: int;
+    let height: int;
+}
+
+const PAINT_COLOR: int = 0;
+const PAINT_SHADER: int = 1;
+const PAINT_CLIP: int = 2;
+
+pub class Device {
+    pub let raster: Raster = Raster();
+    pub let shader: Shader = Shader();
+    pub var target: Surface;
+    ## The device px at the corner of the target.
+    pub var originX: int = 0;
+    pub var originY: int = 0;
+    ## The clip; nothing is drawn outside it.
+    pub var x0: int = 0;
+    pub var y0: int = 0;
+    pub var x1: int = 0;
+    pub var y1: int = 0;
+    var mask: int = -1;
+    var masks: list[ClipMask] = [];
+    var maskCount: int = 0;
+    var clips: list[ClipRect] = [];
+
+    var layers: list[LayerState] = [];
+    var targets: list[Surface] = [];
+    # Surfaces of layers that ended, to be used again.
+    var spare: list[Surface] = [];
+
+    var paint: int = PAINT_COLOR;
+    ## Premultiplied.
+    var color: int = 0;
+    pub var op: int = OP_OVER;
+    # The mask that a clip is being written to.
+    var making: ClipMask = ClipMask();
+
+    pub func constructor(target: Surface) { self.target = target; }
+
+    ## Starts drawing on a surface whose corner is at the device px (originX, originY).
+    pub safe modifier func start(shares target: Surface, originX: int, originY: int): void {
+        self.target = target;
+        self.originX = originX;
+        self.originY = originY;
+        self.clips = [];
+        self.layers = [];
+        self.targets = [];
+        self.op = OP_OVER;
+        self.setClip(originX, originY, originX + target.width, originY + target.height, -1);
+        self.maskCount = 0;
+    }
+
+    safe modifier func setClip(x0: int, y0: int, x1: int, y1: int, mask: int): void {
+        self.x0 = x0;
+        self.y0 = y0;
+        self.x1 = if (x1 > x0) { x1 } else { x0 };
+        self.y1 = if (y1 > y0) { y1 } else { y0 };
+        self.mask = mask;
+    }
+
+    ## Is nothing left to draw on?
+    pub func isEmpty(): bool { return self.x1 <= self.x0 or self.y1 <= self.y0; }
+
+    pub func touches(x0: int, y0: int, x1: int, y1: int): bool {
+        return x0 < self.x1 and x1 > self.x0 and y0 < self.y1 and y1 > self.y0;
+    }
+
+    pub func clipDepth(): int { return self.clips.len(); }
+
+    # ---- Clips ----
+
+    pub safe modifier func saveClip(): void {
+        self.clips.push(ClipRect(x0 = self.x0, y0 = self.y0, x1 = self.x1, y1 = self.y1, mask = self.mask));
+    }
+
+    pub safe modifier func restoreClip(): void {
+        if (self.clips.len() == 0) {
+            return;
+        }
+        let c = self.clips.pop();
+        self.setClip(c.x0, c.y0, c.x1, c.y1, c.mask);
+        self.dropMasks();
+    }
+
+    ## Masks after the ones still in use may be written again.
+    safe modifier func dropMasks(): void {
+        var most = self.mask;
+        var i = self.clips.len() - 1;
+        # Masks are made in order, so the last clip that has one has the highest.
+        while (i >= 0 and most < 0) {
+            most = self.clips[i].mask;
+            i = i - 1;
+        }
+        self.maskCount = most + 1;
+    }
+
+    pub safe modifier func clipRect(x0: int, y0: int, x1: int, y1: int): void {
+        self.setClip(if (x0 > self.x0) { x0 } else { self.x0 }, if (y0 > self.y0) { y0 } else { self.y0 },
+            if (x1 < self.x1) { x1 } else { self.x1 }, if (y1 < self.y1) { y1 } else { self.y1 }, self.mask);
+    }
+
+    ## Clips to a path. `without`: to what lies outside it.
+    pub safe modifier func clipPath(path: Path, m: Matrix, evenOdd: bool, without: bool): void {
+        if (self.isEmpty()) {
+            return;
+        }
+        self.raster.begin(self.x0, self.y0, self.x1, self.y1);
+        self.raster.addPath(path, m);
+        if (without) {
+            let fx0 = self.x0 as float;
+            let fx1 = self.x1 as float;
+            let fy0 = self.y0 as float;
+            let fy1 = self.y1 as float;
+            self.raster.addLine(fx1, fy0, fx1, fy1);
+            self.raster.addLine(fx0, fy1, fx0, fy0);
+        }
+        self.clipToRaster(evenOdd or without);
+    }
+
+    ## Clips to the shape that stands in the raster.
+    pub safe modifier func clipToRaster(evenOdd: bool): void {
+        let mask = ClipMask();
+        mask.top = self.y0;
+        self.making = mask;
+        let was = self.paint;
+        self.paint = PAINT_CLIP;
+        self.raster.finish(evenOdd);
+        var lo = self.x1;
+        var hi = self.x0;
+        while (self.raster.nextRow()) {
+            self.closeMaskRows(self.raster.y);
+            let before = mask.starts.len();
+            self.paintRuns();
+            if (mask.starts.len() > before) {
+                if (mask.starts[before] < lo) {
+                    lo = mask.starts[before];
+                }
+                let last = mask.ends[mask.ends.len() - 1];
+                if (last > hi) {
+                    hi = last;
+                }
+            }
+        }
+        self.paint = was;
+        # Rows without a run at the ends are cut off.
+        var top = 0;
+        while (top + 1 < mask.rows.len() and mask.rows[top + 1] == 0) {
+            top = top + 1;
+        }
+        let bottom = if (mask.starts.len() == 0) { self.y0 } else { mask.top + mask.rows.len() };
+        self.closeMaskRows(bottom);
+        # A mask that no saved clip needs is written over.
+        let kept = self.clips.len() > 0 and self.clips[self.clips.len() - 1].mask == self.mask;
+        let place = if (self.mask >= 0 and not kept) { self.mask } else { self.maskCount };
+        if (place < self.masks.len()) {
+            self.masks[place] = mask;
+        } else {
+            self.masks.push(mask);
+        }
+        self.maskCount = place + 1;
+        self.setClip(lo, self.y0 + top, hi, bottom, place);
+    }
+
+    ## Ends the rows of the mask in the making before the row y.
+    safe modifier func closeMaskRows(y: int): void {
+        let made = self.making;
+        while (made.rows.len() < y - made.top + 1) {
+            made.rows.push(made.starts.len());
+        }
+    }
+
+    # ---- Paint ----
+
+    ## A premultiplied colour.
+    pub safe modifier func useColor(color: int): void {
+        self.paint = PAINT_COLOR;
+        self.color = color;
+    }
+
+    ## What stands in `shader`.
+    pub safe modifier func useShader(): void { self.paint = PAINT_SHADER; }
+
+    ## Fills a rectangle.
+    pub safe modifier func fillRect(ax: int, ay: int, bx: int, by: int): void {
+        let x0 = if (ax > self.x0) { ax } else { self.x0 };
+        let x1 = if (bx < self.x1) { bx } else { self.x1 };
+        var y = if (ay > self.y0) { ay } else { self.y0 };
+        let y1 = if (by < self.y1) { by } else { self.y1 };
+        if (x1 <= x0 or y >= y1) {
+            return;
+        }
+        if (self.mask >= 0) {
+            self.raster.begin(self.x0, self.y0, self.x1, self.y1);
+        }
+        while (y < y1) {
+            self.span(y, x0, x1, 255);
+            y = y + 1;
+        }
+    }
+
+    pub safe modifier func fillPath(path: Path, m: Matrix, evenOdd: bool): void {
+        if (self.isEmpty()) {
+            return;
+        }
+        self.raster.begin(self.x0, self.y0, self.x1, self.y1);
+        self.raster.addPath(path, m);
+        self.fillRaster(evenOdd);
+    }
+
+    ## Fills the shape that stands in the raster.
+    pub safe modifier func fillRaster(evenOdd: bool): void {
+        self.raster.finish(evenOdd);
+        while (self.raster.nextRow()) {
+            self.paintRuns();
+        }
+    }
+
+    safe modifier func paintRuns(): void {
+        let y = self.raster.y;
+        let n = self.raster.runs;
+        var i = 0;
+        while (i < n) {
+            self.span(y, self.raster.runStart[i], self.raster.runEnd[i], self.raster.runCover[i]);
+            i = i + 1;
+        }
+    }
+
+    ## Draws w x h cells of coverage with their corner at (x, y): `cover[at + row * w + column]`.
+    pub safe modifier func fillCover(x: int, y: int, w: int, h: int, cover: list[int], at: int): void {
+        let ax = if (x > self.x0) { x } else { self.x0 };
+        let bx = if (x + w < self.x1) { x + w } else { self.x1 };
+        var r = if (y > self.y0) { y } else { self.y0 };
+        let end = if (y + h < self.y1) { y + h } else { self.y1 };
+        if (bx <= ax) {
+            return;
+        }
+        if (self.mask < 0 and self.paint == PAINT_COLOR and self.op == OP_OVER) {
+            let stride = self.target.width;
+            var to = (r - self.originY) * stride + ax - self.originX;
+            var from_ = at + (r - y) * w + ax - x;
+            while (r < end) {
+                blendCover(edits: self.target.bitmap.pixels, to, cover, from_, bx - ax, self.color);
+                to = to + stride;
+                from_ = from_ + w;
+                r = r + 1;
+            }
+            return;
+        }
+        self.raster.begin(self.x0, self.y0, self.x1, self.y1);
+        while (r < end) {
+            let from_ = at + (r - y) * w - x;
+            var i = ax;
+            while (i < bx) {
+                self.raster.cover[i - self.x0] = cover[from_ + i];
+                i = i + 1;
+            }
+            self.span(r, ax, bx, -1);
+            r = r + 1;
+        }
+    }
+
+    ## Draws the mask of a shadow around the w x h rectangle at (x, y); `inside`: its inverse, over the rectangle (ax, ay, bx, by).
+    pub safe modifier func fillShadow(mask: ShadowMask, x: int, y: int, w: int, h: int, inside: bool, ax: int, ay: int, bx: int, by: int): void {
+        let mx = x - mask.margin;
+        let my = y - mask.margin;
+        let fullW = w + 2 * mask.margin;
+        let fullH = h + 2 * mask.margin;
+        var px0 = mx;
+        var py0 = my;
+        var px1 = mx + fullW;
+        var py1 = my + fullH;
+        if (inside) {
+            px0 = ax;
+            py0 = ay;
+            px1 = bx;
+            py1 = by;
+        }
+        px0 = if (px0 > self.x0) { px0 } else { self.x0 };
+        py0 = if (py0 > self.y0) { py0 } else { self.y0 };
+        px1 = if (px1 < self.x1) { px1 } else { self.x1 };
+        py1 = if (py1 < self.y1) { py1 } else { self.y1 };
+        if (px1 <= px0 or py1 <= py0) {
+            return;
+        }
+        self.raster.begin(self.x0, self.y0, self.x1, self.y1);
+        # The columns that are alike, as device px.
+        let same0 = mx + mask.cutX;
+        let same1 = if (fullW > mask.width) { mx + fullW - mask.cutX } else { same0 };
+        var r = py0;
+        while (r < py1) {
+            var row = r - my;
+            if (row < 0 or row >= fullH) {
+                self.span(r, px0, px1, 255);
+                r = r + 1;
+                continue;
+            }
+            if (row >= fullH - mask.cutY and fullH > mask.height) {
+                row = row - (fullH - mask.height);
+            } else if (row > mask.cutY and fullH > mask.height) {
+                row = mask.cutY;
+            }
+            let base = row * mask.width;
+            if (inside) {
+                self.solidPart(r, px0, px1, mx - 1000000000, mx, 255);
+                self.solidPart(r, px0, px1, mx + fullW, mx + fullW + 1000000000, 255);
+            }
+            self.shadowPart(r, px0, px1, mx, same0, mask, base - mx, inside);
+            if (same1 > same0) {
+                let c = mask.cover[base + mask.cutX];
+                self.solidPart(r, px0, px1, same0, same1, if (inside) { 255 - c } else { c });
+                self.shadowPart(r, px0, px1, same1, mx + fullW, mask, base - mx - (fullW - mask.width), inside);
+            } else {
+                self.shadowPart(r, px0, px1, same0, mx + fullW, mask, base - mx, inside);
+            }
+            r = r + 1;
+        }
+    }
+
+    safe modifier func solidPart(y: int, x0: int, x1: int, a: int, b: int, c: int): void {
+        let lo = if (a > x0) { a } else { x0 };
+        let hi = if (b < x1) { b } else { x1 };
+        if (hi > lo and c > 0) {
+            self.span(y, lo, hi, c);
+        }
+    }
+
+    safe modifier func shadowPart(y: int, x0: int, x1: int, a: int, b: int, mask: ShadowMask, base: int, inside: bool): void {
+        let lo = if (a > x0) { a } else { x0 };
+        let hi = if (b < x1) { b } else { x1 };
+        if (hi <= lo) {
+            return;
+        }
+        var x = lo;
+        while (x < hi) {
+            let c = mask.cover[base + x];
+            self.raster.cover[x - self.x0] = if (inside) { 255 - c } else { c };
+            x = x + 1;
+        }
+        self.span(y, lo, hi, -1);
+    }
+
+    ## Draws [x0, x1) of the row y, which lies in the clip rectangle, with the coverage c; -1: it stands in the raster's `cover`.
+    pub safe modifier func span(y: int, x0: int, x1: int, c: int): void {
+        if (self.mask < 0) {
+            self.put(y, x0, x1, c);
+            return;
+        }
+        let mask = self.masks[self.mask];
+        let r = y - mask.top;
+        if (r < 0 or r + 1 >= mask.rows.len()) {
+            return;
+        }
+        var i = mask.rows[r];
+        let end = mask.rows[r + 1];
+        while (i < end and mask.starts[i] < x1) {
+            let a = if (mask.starts[i] > x0) { mask.starts[i] } else { x0 };
+            let b = if (mask.ends[i] < x1) { mask.ends[i] } else { x1 };
+            if (b > a) {
+                let k = mask.covers[i];
+                if (k == 255) {
+                    self.put(y, a, b, c);
+                } else if (k >= 0 and c >= 0) {
+                    self.put(y, a, b, (k * c + 127) // 255);
+                } else {
+                    var x = a;
+                    let from_ = -1 - k - mask.starts[i];
+                    let left = self.raster.left;
+                    while (x < b) {
+                        let there = if (k < 0) { mask.cover[from_ + x] } else { k };
+                        let here = if (c < 0) { self.raster.cover[x - left] } else { c };
+                        self.raster.cover[x - left] = if (there == 255) { here } else { (there * here + 127) // 255 };
+                        x = x + 1;
+                    }
+                    self.put(y, a, b, -1);
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    safe modifier func put(y: int, x0: int, x1: int, c: int): void {
+        if (c == 0) {
+            return;
+        }
+        let n = x1 - x0;
+        let at = (y - self.originY) * self.target.width + x0 - self.originX;
+        if (self.paint == PAINT_COLOR and self.op == OP_OVER) {
+            if (c < 0) {
+                blendCover(edits: self.target.bitmap.pixels, at, self.raster.cover, x0 - self.raster.left, n, self.color);
+                return;
+            }
+            let color = if (c == 255) { self.color } else { scalePixel(self.color, c) };
+            if ((color >> 24) == 255) {
+                fillRow(edits: self.target.bitmap.pixels, at, n, color);
+            } else {
+                blendSolid(edits: self.target.bitmap.pixels, at, n, color);
+            }
+            return;
+        }
+        if (self.paint == PAINT_SHADER) {
+            self.putShader(y, x0, n, at, c);
+            return;
+        }
+        if (self.paint == PAINT_CLIP) {
+            let made = self.making;
+            made.starts.push(x0);
+            made.ends.push(x1);
+            if (c >= 0) {
+                made.covers.push(c);
+                return;
+            }
+            made.covers.push(-1 - made.cover.len());
+            var i = x0 - self.raster.left;
+            let end = i + n;
+            while (i < end) {
+                made.cover.push(self.raster.cover[i]);
+                i = i + 1;
+            }
+            return;
+        }
+        # A colour with an operation.
+        var i = 0;
+        while (i < n) {
+            let k = if (c < 0) { self.raster.cover[x0 - self.raster.left + i] } else { c };
+            self.target.bitmap.pixels[at + i] = composite(self.op, self.color, self.target.bitmap.pixels[at + i] as int, k) as uint32;
+            i = i + 1;
+        }
+    }
+
+    safe modifier func putShader(y: int, x: int, count: int, place: int, c: int): void {
+        var x0 = x;
+        var n = count;
+        var at = place;
+        let covAt = x0 - self.raster.left;
+        if (self.shader.kind == SHADE_PIXELS) {
+            # Outside its picture there is nothing.
+            let b = self.shader.bitmap;
+            let row = y - self.shader.y;
+            if (row < 0 or row >= b.height) {
+                return;
+            }
+            var skip = 0;
+            if (x0 < self.shader.x) {
+                skip = self.shader.x - x0;
+            }
+            if (x0 + n > self.shader.x + b.width) {
+                n = self.shader.x + b.width - x0;
+            }
+            n = n - skip;
+            x0 = x0 + skip;
+            at = at + skip;
+            if (n <= 0) {
+                return;
+            }
+let from_ = row * b.width + x0 - self.shader.x;
+            if (self.op == OP_OVER and c >= 0) {
+                blendBitmap(edits: self.target.bitmap, at, b, from_, n, (self.shader.alpha * c + 127) // 255);
+                return;
+            }
+            self.shader.load(from_, n);
+            putPixels(edits: self.target.bitmap.pixels, at, self.shader.out, 0, self.raster.cover, covAt + skip, n, c, self.shader.alpha, self.op);
+            return;
+        }
+        self.shader.row(x0, y, n);
+        if (self.shader.even and self.op == OP_OVER and c >= 0) {
+            let color = scalePixel(self.shader.out[0] as int, (self.shader.alpha * c + 127) // 255);
+            if ((color >> 24) == 255) {
+                fillRow(edits: self.target.bitmap.pixels, at, n, color);
+            } else {
+                blendSolid(edits: self.target.bitmap.pixels, at, n, color);
+            }
+            return;
+        }
+        putPixels(edits: self.target.bitmap.pixels, at, self.shader.out, 0, self.raster.cover, covAt, n, c, self.shader.alpha, self.op);
+    }
+
+    # ---- Layers ----
+
+    ## What follows is drawn on a surface of its own that covers the clip, until `popLayer` puts it down.
+    pub safe modifier func pushLayer(alpha: int, op: int): void {
+        self.saveClip();
+        let w = self.x1 - self.x0;
+        let h = self.y1 - self.y0;
+        self.layers.push(LayerState(originX = self.originX, originY = self.originY, clips = self.clips.len(), alpha = alpha, op = op,
+            width = w, height = h));
+        self.targets.push(self.target);
+        self.target = self.takeSurface(w, h);
+        self.originX = self.x0;
+        self.originY = self.y0;
+        self.mask = -1;
+        self.op = OP_OVER;
+    }
+
+    safe modifier func takeSurface(w: int, h: int): Surface {
+        var i = 0;
+        while (i < self.spare.len()) {
+            if (self.spare[i].width >= w and self.spare[i].height >= h) {
+                let s = self.spare[i];
+                self.spare.remove(i);
+                s.erase(w, h);
+                return s;
+            }
+            i = i + 1;
+        }
+        return Surface(w, h);
+    }
+
+    pub safe modifier func popLayer(): void {
+        if (self.layers.len() == 0) {
+            return;
+        }
+        let l = self.layers.pop();
+        while (self.clips.len() > l.clips) {
+            self.clips.pop();
+        }
+        let done = self.target;
+        let x = self.originX;
+        let y = self.originY;
+        self.target = self.targets.pop();
+        self.originX = l.originX;
+        self.originY = l.originY;
+        self.restoreClip();
+        self.shader.pixels(done.bitmap, x, y, l.alpha);
+        self.useShader();
+        self.op = l.op;
+        self.fillRect(x, y, x + l.width, y + l.height);
+        self.op = OP_OVER;
+        self.useColor(0);
+        if (self.spare.len() >= 4) {
+            self.spare.remove(0);
+        }
+        self.spare.push(done);
+    }
+
+    pub func layerDepth(): int { return self.layers.len(); }
+}
+
+## Not a method: a list of this object that goes to one of its own methods is copied.
+func putPixels(edits px: list[uint32], at: int, src: list[uint32], from_: int, cover: list[int], covAt: int, n: int, c: int, alpha: int,
+        op: int): void {
+    if (op == OP_OVER) {
+        if (c < 0) {
+            blendRowCover(edits: px, at, src, from_, cover, covAt, n, alpha);
+        } else {
+            blendRow(edits: px, at, src, from_, n, (alpha * c + 127) // 255);
+        }
+        return;
+    }
+    if (c < 0) {
+        compositeRowCover(edits: px, at, src, from_, cover, covAt, n, alpha, op);
+    } else {
+        compositeRow(edits: px, at, src, from_, n, (alpha * c + 127) // 255, op);
+    }
+}
+
+pub func roundPx(v: float): int {
+    let r = floor(v + 0.5);
+    if (r > 1.0e9) {
+        return 1000000000;
+    }
+    if (r < -1.0e9) {
+        return -1000000000;
+    }
+    if (r == r) {
+        return r as int;
+    }
+    return 0;
+}
