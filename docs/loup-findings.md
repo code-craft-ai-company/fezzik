@@ -61,3 +61,6 @@ can still look right. Write `let m = g(x)?; f(m)`. Shown by `docs/loup-findings/
 module. Name it first: `let f = self.f; list.push(f);`. Shown by `docs/loup-findings/pushed_inherited_field.txt`.
 
 Reported by the author of `fezzik.style`, not reproduced by a small program: on the bootstrap interpreter `x with (a = true, b = if …)` gave 0.
+
+Natively, `runtime.entropy()` and `io.fs` handles need `loup build . --runtime libos` (Linux only; reported by the author of `fezzik.engine`), and
+`system.env.get` has no implementation: use `runtime.env("NAME")`. macOS and Windows need entropy by `extern native` (getentropy, BCryptGenRandom).
