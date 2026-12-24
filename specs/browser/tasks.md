@@ -80,6 +80,9 @@ Waits on the web server program's TLS, HTTP/2, gzip and DNS rows (design §3.3).
 - [ ] br.54 The accessibility tree on all three (`fezzik.access`: Linux tried; macOS and Windows never run; not yet joined to engine and shell).
 - [ ] br.55 An outside security review. Then Requirement 6.5's host limit is lifted, platform by platform.
 - [ ] br.56 Installable, signed packages and updates.
+- [ ] br.57 Memory that does not grow with use, in spite of the known leaks of native Loup: `tools/soak` loads, relayouts, scrolls, runs scripts and
+  closes pages again and again in one native process. Gate: after a warm-up, growth for each operation stays under the budget written there.
+  A page process (br.51) gives everything back when its last page closes, so it comes before other work on the application.
 
 ## Phase 6 — The wider platform (Requirement 8)
 

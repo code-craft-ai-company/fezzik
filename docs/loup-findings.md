@@ -67,7 +67,7 @@ Natively, `runtime.entropy()` and `io.fs` handles need `loup build . --runtime l
 
 Bytes leak natively, with both compilers, about eight bytes for each byte: `let m = bytesFromInts(list); return m;` loses the list, and so does
 `Some(bytes)` or `Ok(bytes)` (200 values of 100 KB: 156 MB instead of 13). `return bytesFromInts(localList);` is clean. Measured with
-`docs/loup-findings/bytes_in_option.loup` (W=direct, copied or some). Perhaps loup#3050. `fezzik.base.bytes` now uses the clean form. For large
+`docs/loup-findings/bytes_in_option.loup` (W=direct, copied or some). This is loup#4078 (open). `fezzik.base.bytes` now uses the clean form. For large
 values, hand out an object that holds the bytes, or a plain `bytes` with a flag beside it, if measuring shows that this is clean.
 
 A call after `*` in a list, `[*f(x), y]`, takes its element type from any function of the name `f` in the program: with `list[int]` here and
@@ -77,7 +77,7 @@ A call after `*` in a list, `[*f(x), y]`, takes its element type from any functi
 ## Leaks in native builds, and the shapes that are clean
 
 Found with the tests and a page loader of net, tls and compress; each measured under valgrind with both compilers, which agree. Fifty loads of
-one page of 110 KB over https in one process, none from the cache: 194 MB before, 15 MB now (one load: 13 MB). In hot code:
+one page of 110 KB over https in one process, none from the cache, own compiler, peak memory: 194 MB before, 14.5 MB now (one load: 14.1 MB). In hot code:
 
 - A list that a function is given is lost when that function, or one that it passes the list on to, takes a slice of it or adds to it with `+`,
   even on a branch that is not run. Reading it and pushing its values is clean (`fezzik.tls.wire.partOf`).
@@ -94,6 +94,11 @@ one page of 110 KB over https in one process, none from the cache: 194 MB before
 - A method called through an interface loses its answer when that is a list, bytes, a struct, an enum, a tuple, a `Result` or `Option[bytes]`
   (loup#2161, loup#1477). Clean: numbers, strings, objects, and an `Option` of an object, a struct, a string or a list.
 - With Loup's own compiler `option ?? makeStruct()` loses the struct (near loup#3622).
+- Bytes set as an element of a list (`self.words[i] = b;`) are lost, and so is a struct set from another element (`rows[k] = rows[k - 1];`) and
+  each part of `x.slice(0, i) + [r] + x.slice(j, n)`. Objects in lists are clean.
+- `match d.decode(p) { Ok(b0) => { var b = b0; … } … }` loses the object; `Ok(b) => { … }` is clean. `let b = d.decode(p).unwrap();` in a loop
+  loses it too.
+- `return Ok(self.run(p));` loses the object when `run` is abstract; `let f = self.run(p); return Ok(f);` is clean.
 
 ## More from net, tls, dom, svg and wasm
 
@@ -114,3 +119,7 @@ Reported by the author of `fezzik.access`, not reduced to small programs: native
 
 `--runtime libos` cannot build a window: it does not define the C functions that loup.ui's Linux backends use (malloc, mmap, memfd_create, poll,
 sendmsg, …; found by the author of `fezzik.engine`). So Fezzik is built by the libc route, and uses neither `runtime.entropy()` nor `io.fs` handles.
+
+Loup's tracker has over 200 open issues that mention leaks (2026-12-24); most are of values inside Option, Result, tuples, structs and closures. Look
+there before reducing a new one. First measure here, valgrind on the native tests of the own compiler, bytes lost of bytes allocated: css 385 KB of
+1.5 MB, dom 232 KB of 1.0 MB, net 124 KB of 1.4 MB, url 14 KB of 0.4 MB.
