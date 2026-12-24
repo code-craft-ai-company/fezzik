@@ -3,7 +3,7 @@
 Joins the parts into pages: loads, runs, lays out, paints and takes input. A library for whoever embeds pages: the browser in `app/`, later a
 platform for desktop applications. It has no way to the host but the `Embedder` it is given.
 
-    let engine = Engine(embedder);                      # HostEmbedder(random, disk, network) is one for this machine: derive from it
+    let engine = Engine(embedder);                      # HostEmbedder(random, disk, zone, network) is one for this machine: derive from it
     engine.addLanguage(language);                       # scripts: each language is a ScriptLanguage
     let page = engine.newPage(PageOptions());
     page.setView(800, 600, 1.0);

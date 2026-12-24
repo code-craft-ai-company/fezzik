@@ -46,7 +46,7 @@ def main():
             if names:
                 imports.append("from %s import (%s);" % (module, ", ".join("%s as %s_%s" % (n, module, n) for n in names)))
                 calls += [(module, n) for n in names]
-        elif f.is_file() and f.suffix == ".loup":
+        elif f.is_file() and f.suffix in (".loup", ".lphc"):
             shutil.copy(f, src / f.name)
         elif f.is_dir() and f.name != "native":
             os.symlink(f, src / f.name)

@@ -77,7 +77,7 @@ A call after `*` in a list, `[*f(x), y]`, takes its element type from any functi
 ## Leaks in native builds, and the shapes that are clean
 
 Found with the tests and a page loader of net, tls and compress; each measured under valgrind with both compilers, which agree. Fifty loads of
-one page of 110 KB over https in one process, none from the cache, own compiler, peak memory: 194 MB before, 14.5 MB now (one load: 14.1 MB). In hot code:
+one page of 110 KB over https in one process, none from the cache, own compiler, peak memory: 194 MB before, 15 MB now (one load: 14.4 MB). In hot code:
 
 - A list that a function is given is lost when that function, or one that it passes the list on to, takes a slice of it or adds to it with `+`,
   even on a branch that is not run. Reading it and pushing its values is clean (`fezzik.tls.wire.partOf`).

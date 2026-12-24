@@ -100,6 +100,11 @@ test262) come when the parts stand together.
 
 What it does, its public functions with one line each, "Not yet", and the sources. Under a page.
 
+## File names
+
+The extension states the mode (maintainer, 2026-12-24): `.lphc` for what is only ever compiled (`@mode(host.native)`: `extern native`, raw memory,
+an app's main); `.loup` only for a module that is meant to be dual, compiled or scripted (`@mode(host.dual)`); `.lpscr` for scripts and tests.
+
 ## Building fast
 
 A native build spends most of its time in link-time optimisation. While working, set `LOUP_NATIVE_LTO=off` (and `LOUP_NATIVE_CODEGEN_UNITS=2`);
