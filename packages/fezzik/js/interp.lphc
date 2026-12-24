@@ -16,11 +16,11 @@ from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, OB
     wrap32, JsThrow, JsStop);
 from fezzik.js.heap import (KIND_SHIFT, SIZE_MASK, K_DATA, K_ENV, K_SYMBOL);
 from fezzik.js.bigint import (Big, bigAdd, bigSub, bigMul, bigDivMod, bigPow, bigShift, bigBits, bigNeg, bigOfInt, bigIsZero, bigToFloat);
-from fezzik.js.objects import (Desc, SHAPE, SLOTS, ELEMS, LEN, D0, D1, D2, D3, D4, D5, O_ARRAY, O_FUNCTION, O_NATIVE, O_ARGUMENTS, O_PROMISE,
+from fezzik.js.objects import (Desc, SHAPE, SLOTS, ELEMS, LEN, D0, D1, D2, D3, D4, D5, O_OBJECT, O_ARRAY, O_FUNCTION, O_NATIVE, O_ARGUMENTS, O_PROMISE,
     O_GENERATOR, O_ITERATOR, O_REGEXP, O_BOUND, O_TYPED, O_PROXY, F_CALL, F_CTOR, F_LAZY, F_CLASS, F_PROTO, F_NOEXT, F_SPARSE, F_SLOW, F_EXOTIC,
     F_LENGTH_FIXED, S_PROTO, S_COUNT, S_TABLE, S_DICT, S_NOCACHE, A_WRITE, A_ENUM, A_CONF, A_ALL, A_HIDDEN, H_VALUE, H_WRITE, H_ENUM, H_CONF, H_GET, H_SET,
     HINT_DEFAULT, I_OBJECT, I_FUNCTION, I_ARRAY, I_ARRAY_SHAPE, I_ARRAY_VALUES, I_ARRAY_ITERATOR, I_ASYNC_FROM_SYNC, I_REFERENCE_ERROR, I_SYNTAX_ERROR,
-    I_LEXICAL, I_GLOBAL, I_GLOBAL_THIS, I_GENERATOR, I_ASYNC_GENERATOR, I_THROWER, I_EVAL, I_RANGE_ERROR);
+    I_TYPED, I_TYPED_LENGTH, I_LEXICAL, I_GLOBAL, I_GLOBAL_THIS, I_GENERATOR, I_ASYNC_GENERATOR, I_THROWER, I_EVAL, I_RANGE_ERROR);
 from fezzik.js.machine import (JsMachine, FR_PC, FR_FP, FR_CODE, FR_DST, FR_ARGC, FR_FLAGS, FR_TARGET, FR_CO, FR_RETURN, FR_SP, FR_SIZE, FLAG_ENTRY,
     FLAG_NEW, FLAG_RESUMED, E_PARENT, E_NAMES, E_OBJECT, E_SLOTS, CO_START, CO_YIELD, CO_RUNNING, CO_DONE, CO_GENERATOR, CO_ASYNC, CO_ASYNC_GENERATOR,
     CO_MODULE, SEND_NEXT, SEND_THROW, SEND_RETURN, EVENT_RETURN, EVENT_YIELD, EVENT_AWAIT, EVENT_YIELD_RESULT, C_FIELDS, C_UNIT, C_START, C_END,
@@ -64,9 +64,9 @@ pub abstract class Interp : JsMachine {
     pub abstract func tick(): void;
     ## `localeCompare` and Intl.Collator.
     pub abstract func compareTexts(x: int, y: int, locales: int, options: int): int;
-    pub abstract func localeNumber(f: float, locales: int, options: int): string;
+    pub abstract func localeNumber(f: float, locales: int, options: int): int;
     ## what: 0 date and time, 1 date, 2 time.
-    pub abstract func localeDate(t: float, locales: int, options: int, what: int): string;
+    pub abstract func localeDate(t: float, locales: int, options: int, what: int): int;
     ## Whether the own properties of an exotic object come before what its traps answer.
     pub abstract func ownFirst(o: int): bool;
     pub abstract func newRegExp(source: int, flags: int): int;
@@ -383,7 +383,7 @@ pub abstract class Interp : JsMachine {
                             } else if (v >= STR_BASE and v < SYM_BASE) {
                                 m.st[fp + ((w >> 8) & 0xFFFF)] = m.mem[(v & ADDR) + 1] - INT_BIAS;
                             } else {
-                                m.st[fp + ((w >> 8) & 0xFFFF)] = m.getV(v, m.kLength);
+                                m.st[fp + ((w >> 8) & 0xFFFF)] = m.lengthValue(v);
                             }
                             pc = pc + 3;
                         }
@@ -1409,6 +1409,22 @@ pub abstract class Interp : JsMachine {
         }
     }
 
+    # `v.length`. A typed array has it from a getter two prototypes up, and loops ask for it at every turn: when that getter is the
+    # engine's own and nothing stands before it, it need not be called.
+    func lengthValue(v: int): int {
+        if (isObj(v) and self.kind(v) == O_TYPED and self.mem[(self.word(v, SHAPE) & ADDR) + S_COUNT] == 0) {
+            let near = self.mem[(self.word(v, SHAPE) & ADDR) + S_PROTO];
+            let far = if (isObj(near)) { self.mem[(self.word(near, SHAPE) & ADDR) + S_PROTO] } else { NULL };
+            if (isObj(far) and far == self.intrinsic(I_TYPED) and self.kind(near) == O_OBJECT and !self.has_(near, F_LAZY | F_EXOTIC)
+                and !self.has_(far, F_LAZY) and self.slotOf(near, self.kLength) == 0) {
+                let i = self.slotOf(far, self.kLength);
+                let g = if (i > 0) { self.mem[(self.word(far, SLOTS) & ADDR) + i] } else { UNDEF };
+                if (isCell(g) and self.mem[(g & ADDR) + 1] == self.intrinsic(I_TYPED_LENGTH)) { return ofNum(if (self.viewLost(v)) { 0 } else { self.viewLength(v) }); }
+            }
+        }
+        return self.getV(v, self.kLength);
+    }
+
     func getIndexed(o: int, k: int): int {
         if (isNullish(o)) {
             return throwTypeIn(self, "Cannot read properties of " + (if (o == NULL) { "null" } else { "undefined" }) + " (reading '" + showIn(self, k) + "')");
@@ -1731,14 +1747,17 @@ pub abstract class Interp : JsMachine {
     }
 
     ## Calls f on each value that something iterable gives, until it answers false; then, and when it throws, the iterator is closed.
-    pub func iterate(o: int, f: fn(int): bool): void {
+    pub func iterate(o: int, f: fn(int): bool): void { self.iterateBy(o, UNDEF, f); }
+
+    ## The same with the method that makes the iterator, when the caller has read it already; UNDEF: it is read here.
+    pub func iterateBy(o: int, maker: int, f: fn(int): bool): void {
         let r = self.sp;
         let m = self;
         self.room(r + 8);
         for (var i = 0; i < 4; i = i + 1) { self.st[r + i] = UNDEF; }
         safe { m.sp = r + 4; }
         try {
-            self.getIterator(r, o);
+            if (maker == UNDEF or self.iteratesPlainly(o)) { self.getIterator(r, o); } else { self.iteratorFrom(r, self.call0(maker, o)); }
             while (self.iterNext(r + 3, r)) {
                 safe {
                     m.steps = m.steps - 1;
