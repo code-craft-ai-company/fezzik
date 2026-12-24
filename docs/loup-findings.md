@@ -164,6 +164,11 @@ there before reducing a new one. First measure here, valgrind on the native test
 - **A socket in a class field ends the program natively** (own compiler, libc): `self.stream.write(data)` with `stream: TcpSocket` counts references
   of the socket as if its value were an address, as soon as any class of the program has a method `write` that gives a field a new object. SIGSEGV.
   `docs/loup-findings/socket_field.lphc`. `let s = self.stream; s.write(data)` is right.
+- **A program's only class of a name takes the place of the prelude's interface of that name** (bootstrap compiler; Loup's own does it right). A private
+  `class Index` in one module, and a class in another that says `implements Index[int, int]`, which never imports it: "type 'Index' expects 0 type
+  argument(s)" and E_OPERATOR_MISSING. `docs/loup-findings/prelude_interface_name.lphc` with `_a`. It fails at build time, never silently. So no type of
+  Fezzik is called like an interface of the prelude (`Index`, `IndexSet`, …). No issue found (2026-12-24); near are loup#2587 (closed, an imported
+  class `Result`) and loup#2585 (closed, types named like built-in ones). Not filed.
 - Memory of loup-llvm: for the app without JavaScript (408 modules) it stays under 2.9 GB until the end and then takes 7.6 GB within ten seconds,
   while it writes the `.ll` of 274 MB. It looks like the whole text being joined in memory; written in pieces the build would need less than half.
 - loup.ui on macOS and Windows refuses to run its loop inside a handler (`UiError.Reentrant`); only Linux can wait there, as `confirm()` needs.
