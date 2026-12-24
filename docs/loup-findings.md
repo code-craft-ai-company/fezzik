@@ -51,3 +51,8 @@ Also met natively: `list + [classObject]` crashed; `==` on enums that hold `byte
 
 A list or bytes field is freed twice when `f(p.field)` is the last use of a `p` that came out of a `Result` or an enum (found by the author of
 `fezzik.ipc`): `match (make()) { Ok(p) => { let n = count(p.items); return n; } … }`. Name the field first: `let items = p.items;`.
+
+`f(g(x)?)` frees the unwrapped value before `f` runs, with both compilers (checked with valgrind on the bootstrap compiler's program). The output
+can still look right. Write `let m = g(x)?; f(m)`. Shown by `docs/loup-findings/unwrapped_argument.loup`. No issue found in Loup's tracker.
+
+`debug.assert`'s `expectEq` makes a native build describe every class in reach, and fails for some (loup#587). Use `expect(a == b)` in tests.

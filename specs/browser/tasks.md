@@ -72,7 +72,7 @@ Waits on the web server program's TLS, HTTP/2, gzip and DNS rows (design §3.3).
 
 ## Phase 5 — Safe to use (Requirement 6, 7)
 
-- [ ] br.50 `fezzik.ipc`: declared messages, generated validators, shared memory. Gate: a fuzz target for every message.
+- [ ] br.50 `fezzik.ipc`: declared messages, generated validators, shared memory (done; not yet used by the engine; fuzzing beyond one changed byte is open). Gate: a fuzz target for every message.
 - [ ] br.51 The process split of design §7.
 - [ ] br.52 `fezzik.sandbox` on all three. Gate: a hostile renderer program that tries files, sockets, processes and devices,
   and fails at each.

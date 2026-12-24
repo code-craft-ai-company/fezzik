@@ -34,8 +34,9 @@ which nobody can change any more. Whoever has one closes it. `take` copies, and 
 
 ## Checked
 
-`tests/`: each message there and back, cut at every byte, lengthened, and changed at every byte in three ways; the order of asks and answers; the stream. The same over
-real sockets and memfd in a native build on Linux, clean under valgrind. `tools/demo`: a browser, a sandboxed page process, 20 shared pictures of 1280 × 720 there
+`tests/`: each message there and back, cut at every byte, lengthened, and changed at every byte in three ways; the order of asks and answers; the stream. Interpreted, and
+native with both compilers (`tools/native_test.py`, `--own`). `tools/native`: each message, big bodies and wrong memory over real sockets and memfd on Linux.
+Both are clean under valgrind. `tools/demo`: a browser, a sandboxed page process, 20 shared pictures of 1280 × 720 there
 and back in about 0.2 s without LTO; and a page process that lies and is cut off. **macOS (arm64) and Windows have never run**: they type-check.
 
 ## What a native Loup program can do today
@@ -50,6 +51,8 @@ To ask of Loup (each has a way around here):
 1. **A list or bytes field is freed twice** in a native build when `f(p.field)` is the last use of a `p` that came out of a `Result` or an enum:
    `match (make()) { Ok(p) => { let n = count(p.items); return n; } … }`. Ours: `let items = p.items; count(items)`. **It matters to users of this package**:
    name a message's list or bytes field before passing it on.
+   So is what `?` unwraps as an argument: `encodeToPage(decodeToPage(p)?)` reads freed memory. `let m = decodeToPage(p)?; encodeToPage(m)` is right.
+   And one `expectEq` keeps a program with `Packet` in it from building (loup#587); compare with `==` inside `expect`.
 2. A bulk copy between an address and a `list[uint32]` or `bytes`; a loop over each pixel or byte does it now.
 3. Variadic C functions: on arm64 macOS their arguments go on the stack, so `fcntl` and `shm_open` are declared with six numbers too many.
 4. A destructor that costs nothing where there is none: descriptors and mappings are closed by hand.

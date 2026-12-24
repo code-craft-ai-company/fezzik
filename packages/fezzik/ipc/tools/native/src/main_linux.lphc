@@ -1,0 +1,148 @@
+@mode(host.native)
+
+# The Linux transport with real sockets and memfd, which no interpreter can call: every message there and back, and what may go wrong with
+# descriptors and memory. Ends with 0 when all went as it should. tests/ has what needs no system.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.ipc.linux import (LinuxMemorySource, linuxPair);
+from fezzik.ipc.messages import (messagesOfFromNetwork, messagesOfFromPage, messagesOfFromService, messagesOfToNetwork, messagesOfToPage, messagesOfToService);
+from fezzik.ipc.tests.round_trip import (DIRECTIONS, again, packets);
+from fezzik.ipc.transport import (Packet);
+from fezzik.ipc.wire import (Reader, Writer);
+
+class Tally {
+    pub var bad: int;
+    pub var good: int;
+    pub func constructor() {
+        self.bad = 0;
+        self.good = 0;
+    }
+    pub safe modifier func check(right: bool, what: string): void {
+        if (right) {
+            self.good = self.good + 1;
+            return;
+        }
+        self.bad = self.bad + 1;
+        println("BAD: " + what);
+    }
+}
+
+func limitsOf(direction: string): list[int] {
+    if (direction == "ToPage") { return messagesOfToPage().limits; }
+    if (direction == "FromPage") { return messagesOfFromPage().limits; }
+    if (direction == "ToNetwork") { return messagesOfToNetwork().limits; }
+    if (direction == "FromNetwork") { return messagesOfFromNetwork().limits; }
+    if (direction == "ToService") { return messagesOfToService().limits; }
+    return messagesOfFromService().limits;
+}
+
+safe func everyMessage(edits t: Tally, direction: string): void {
+    let (a, b) = linuxPair().unwrap();
+    b.expect(limitsOf(direction));
+    for (p in packets(LinuxMemorySource(), direction)) {
+        let name = i"{$ direction $} {$ p.kind $}";
+        let body = p.body;
+        let handles = p.handles;
+        let whole = body.toList();
+        # The channels in the samples are of one process only.
+        var isLocal = false;
+        for (h in handles) { if (h.descriptor() < 0) { isLocal = true; } }
+        if (isLocal) { continue; }
+        a.send(p).unwrap();
+        t.check(b.wait(1000), name + " came");
+        match (b.receive()) {
+            Ok(found) => {
+                match (found) {
+                    Some(q) => {
+                        let itsBody = q.body;
+                        let itsHandles = q.handles;
+                        t.check(itsBody.toList() == whole and itsHandles.length() == handles.length(), name + " as it was");
+                        match (again(direction, q)) {
+                            Ok(r) => {
+                                let back = r.body;
+                                t.check(back.toList() == whole, name + " decoded and encoded again");
+                            }
+                            Err(e) => { t.check(false, name + ": " + e); }
+                        }
+                    }
+                    None => { t.check(false, name + " is not there"); }
+                }
+            }
+            Err(e) => { t.check(false, name + ": " + e); }
+        }
+    }
+    a.close();
+    t.check(b.wait(1000) and b.receive().is_err(), direction + ": the end is seen");
+    b.close();
+}
+
+## A channel sent through a channel, and then more bytes through it than a socket holds.
+safe func channelInChannel(edits t: Tally): void {
+    let (a, b) = linuxPair().unwrap();
+    let (c, d) = linuxPair().unwrap();
+    b.expect([0, 100]);
+    d.expect([0, 20000000]);
+    let w = Writer();
+    w.channel(c);
+    let sent = w.done("channel", 1).unwrap();
+    a.send(sent).unwrap();
+    t.check(b.wait(1000), "the channel came");
+    let r = Reader(b.receive().unwrap()!);
+    let e = r.channel()!;
+    t.check(r.done() == "", "the channel is read");
+    var big: list[int] = [];
+    for (i in 0..1500000) { big.push(i % 251); }
+    e.send(Packet(1, 0, false, copiedBytes(big), [])).unwrap();
+    var came = false;
+    var rounds = 0;
+    while (!came and rounds < 10000) {
+        rounds = rounds + 1;
+        match (d.receive()) {
+            Ok(found) => {
+                match (found) {
+                    Some(p) => {
+                        let body = p.body;
+                        came = true;
+                        t.check(body.toList() == big, "1.5 MB came as they were");
+                    }
+                    None => { e.wait(0); }
+                }
+            }
+            Err(why) => { rounds = 10000; }
+        }
+    }
+    t.check(came, "1.5 MB came");
+    a.close();
+    b.close();
+    d.close();
+    e.close();
+}
+
+safe func wrongMemory(edits t: Tally): void {
+    let m = LinuxMemorySource().make(100).unwrap();
+    t.check(m.handle().unwrap().memory(true).is_err(), "memory that is not frozen is refused as bytes to read");
+    let w = Writer();
+    w.number(10, 1, 32767, 2);
+    w.number(10, 1, 32767, 2);
+    let small = w.done("picture", 1).unwrap();
+    let body = small.body;
+    let r = Reader(Packet(1, 0, false, body, [m.handle().unwrap()]));
+    t.check(r.picture().is_none() and r.done() != "", "memory too small for its picture is refused");
+    m.close();
+    let (f, g) = linuxPair().unwrap();
+    t.check(g.handle().unwrap().memory(false).is_err(), "a socket is refused as memory");
+    # `handle` has given the socket away.
+    t.check(f.send(Packet(1, 0, false, b"abc", [])).is_err(), "sending to nobody is an error");
+    f.close();
+}
+
+func main(): int {
+    let t = Tally();
+    safe {
+        for (direction in DIRECTIONS) { everyMessage(edits: t, direction); }
+        channelInChannel(edits: t);
+        wrongMemory(edits: t);
+    }
+    println(i"{$ t.good $} right, {$ t.bad $} wrong");
+    return if (t.bad == 0) { 0 } else { 1 };
+}

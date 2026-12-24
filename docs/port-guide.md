@@ -81,6 +81,8 @@ What ships is compiled, so compile where possible (maintainer, 2026-12-24): a pa
     tools/native_test.py --own <package>          # the same with Loup's own compiler, which Fezzik ships with
     tools/t <package>                             # the interpreter: for a quick look, and to tell whose fault a failure is
 
+Native traps that valgrind alone shows are at the end of `docs/loup-findings.md`: read them.
+
 What works on the interpreter and not natively is a fault of the compiler or of ours. Write it down in `docs/loup-findings.md` and go
 round it. Never put a large bytes literal or list in the source: a native build turns it into one store per element. Use a text and
 decode it at run time.
