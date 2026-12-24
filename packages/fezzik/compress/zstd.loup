@@ -1,0 +1,566 @@
+@mode(host.dual)
+
+# Zstandard (RFC 8878), without dictionaries. The names of the parts are the RFC's.
+
+class ZstdError : Exception {}
+
+const BLOCK_MAX: int = 131072;
+
+# An FSE decoding table: for each state its symbol, the bits to read and the base to add them to.
+final class FseTable {
+    pub var log: int = 0;
+    pub var symbol: list[int] = [];
+    pub var bits: list[int] = [];
+    pub var base: list[int] = [];
+    pub var ready: bool = false;
+
+    # RFC 8878, 4.1.1: `counts` are the normalized counts, -1 meaning "less than one".
+    pub safe modifier func build(counts: list[int], log: int): void {
+        let size = 1 << log;
+        self.log = log;
+        self.symbol.clear();
+        self.bits.clear();
+        self.base.clear();
+        for (i in 0..size) {
+            self.symbol.push(0);
+            self.bits.push(0);
+            self.base.push(0);
+        }
+        var next: list[int] = [];
+        var high = size;
+        for ((s, c) in counts.enumerate()) {
+            if (c < 0) {
+                high = high - 1;
+                self.symbol[high] = s;
+                next.push(1);
+            } else {
+                next.push(c);
+            }
+        }
+        let step = (size >> 1) + (size >> 3) + 3;
+        var at = 0;
+        for ((s, c) in counts.enumerate()) {
+            var k = 0;
+            while (k < c) {
+                self.symbol[at] = s;
+                do {
+                    at = (at + step) & (size - 1);
+                } while (at >= high);
+                k = k + 1;
+            }
+        }
+        if (at != 0) { throw ZstdError("zstd: damaged FSE table"); }
+        for (i in 0..size) {
+            let s = self.symbol[i];
+            let x = next[s];
+            next[s] = x + 1;
+            var lead = 0;
+            while ((x >> (lead + 1)) > 0) {
+                lead = lead + 1;
+            }
+            self.bits[i] = log - lead;
+            self.base[i] = (x << (log - lead)) - size;
+        }
+        self.ready = true;
+    }
+
+    pub safe modifier func rle(symbol: int): void {
+        self.log = 0;
+        self.symbol = [symbol];
+        self.bits = [0];
+        self.base = [0];
+        self.ready = true;
+    }
+}
+
+# Reads a bit stream backwards from its end, as FSE and Huffman streams are.
+final class BackBits {
+    let src: bytes;
+    var start: int = 0;
+    # Bits left; below 0 after reading too far, where zeros come.
+    pub var left: int = 0;
+    var acc: int = 0;
+    # The accumulator holds the `n` bits below `left`.
+    var n: int = 0;
+    var at: int = 0;
+
+    pub func constructor(src: bytes) {
+        self.src = src;
+    }
+
+    pub safe modifier func open(start: int, end: int): void {
+        if (end <= start or end > self.src.len()) { throw ZstdError("zstd: empty bit stream"); }
+        let last = self.src[end - 1] as int;
+        if (last == 0) { throw ZstdError("zstd: damaged bit stream"); }
+        var high = 7;
+        while ((last >> high) == 0) {
+            high = high - 1;
+        }
+        self.start = start;
+        self.at = end - 1;
+        self.acc = last & ((1 << high) - 1);
+        self.n = high;
+        self.left = (end - 1 - start) * 8 + high;
+    }
+
+    # The next k (at most 32) bits without using them up.
+    pub safe modifier func peek(k: int): int {
+        while (self.n < k) {
+            self.at = self.at - 1;
+            let b = if (self.at >= self.start) { self.src[self.at] as int } else { 0 };
+            self.acc = (self.acc << 8) | b;
+            self.n = self.n + 8;
+        }
+        return self.acc >> (self.n - k);
+    }
+
+    pub safe modifier func skip(k: int): void {
+        self.n = self.n - k;
+        self.acc = self.acc & ((1 << self.n) - 1);
+        self.left = self.left - k;
+    }
+
+    pub safe modifier func read(k: int): int {
+        if (k == 0) { return 0; }
+        let v = self.peek(k);
+        self.skip(k);
+        return v;
+    }
+}
+
+final class Unzstd {
+    let src: bytes;
+    let limit: int;
+    var at: int = 0;
+    pub var out: list[int] = [];
+    var frameAt: int = 0;
+    # The Huffman table: symbol * 16 + bits, by the next `hufLog` bits.
+    var huf: list[int] = [];
+    var hufLog: int = 0;
+    let ll: FseTable;
+    let of: FseTable;
+    let ml: FseTable;
+    var reps: list[int];
+    var literals: list[int] = [];
+    let llBase: list[int];
+    let llBits: list[int];
+    let mlBase: list[int];
+    let mlBits: list[int];
+
+    pub func constructor(src: bytes, limit: int) {
+        self.src = src;
+        self.limit = limit;
+        self.ll = FseTable();
+        self.of = FseTable();
+        self.ml = FseTable();
+        self.reps = [1, 4, 8];
+        self.llBase = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048,
+            4096, 8192, 16384, 32768, 65536];
+        self.llBits = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        self.mlBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+            35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539];
+        self.mlBits = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    }
+
+    safe modifier func number(size: int): int {
+        if (self.at + size > self.src.len()) { throw ZstdError("the data ends too early"); }
+        var v = 0;
+        for (i in 0..size) {
+            v = v | ((self.src[self.at + i] as int) << (8 * i));
+        }
+        self.at = self.at + size;
+        return v;
+    }
+
+    pub safe modifier func run(): void {
+        var frames = 0;
+        while (self.at < self.src.len()) {
+            let magic = self.number(4);
+            if ((magic & 0xFFFFFFF0) == 0x184D2A50) {
+                let size = self.number(4);
+                if (size > self.src.len() - self.at) { throw ZstdError("the data ends too early"); }
+                self.at = self.at + size;
+                continue;
+            }
+            if (magic != 0xFD2FB528) { throw ZstdError("zstd: not a Zstandard frame"); }
+            self.frame();
+            frames = frames + 1;
+        }
+        if (frames == 0) { throw ZstdError("the data ends too early"); }
+    }
+
+    safe modifier func frame(): void {
+        let desc = self.number(1);
+        if ((desc & 8) != 0) { throw ZstdError("zstd: unknown frame"); }
+        let single = (desc & 32) != 0;
+        if (!single) { self.number(1); }
+        let dictBytes = [0, 1, 2, 4][desc & 3];
+        if (self.number(dictBytes) != 0) { throw ZstdError("zstd: needs a dictionary"); }
+        let sizeFlag = desc >> 6;
+        let sizeBytes = if (sizeFlag == 0) { if (single) { 1 } else { 0 } } else { 1 << sizeFlag };
+        if (sizeBytes == 8) {
+            self.number(4);
+            self.number(4);
+        } else {
+            let size = self.number(sizeBytes) + (if (sizeBytes == 2) { 256 } else { 0 });
+            if (size > self.limit - self.out.len()) { throw ZstdError("too much output"); }
+        }
+        self.frameAt = self.out.len();
+        self.reps = [1, 4, 8];
+        self.hufLog = 0;
+        self.ll.ready = false;
+        self.of.ready = false;
+        self.ml.ready = false;
+        while (true) {
+            let h = self.number(3);
+            let size = h >> 3;
+            let kind = (h >> 1) & 3;
+            if (size > BLOCK_MAX) { throw ZstdError("zstd: block too large"); }
+            if (kind < 2 and size > self.limit - self.out.len()) { throw ZstdError("too much output"); }
+            if (kind != 1 and size > self.src.len() - self.at) { throw ZstdError("the data ends too early"); }
+            if (kind == 0) {
+                for (i in 0..size) {
+                    self.out.push(self.src[self.at + i] as int);
+                }
+                self.at = self.at + size;
+            } else if (kind == 1) {
+                let b = self.number(1);
+                for (i in 0..size) {
+                    self.out.push(b);
+                }
+            } else if (kind == 2) {
+                let end = self.at + size;
+                self.block(end);
+                self.at = end;
+            } else {
+                throw ZstdError("zstd: unknown block");
+            }
+            if ((h & 1) != 0) { break; }
+        }
+        if ((desc & 4) != 0) { self.number(4); }
+    }
+
+    safe modifier func block(end: int): void {
+        self.readLiterals(end);
+        if (self.at >= end) { throw ZstdError("zstd: damaged block"); }
+        var count = self.number(1);
+        if (count >= 255) {
+            count = self.number(2) + 0x7F00;
+        } else if (count >= 128) {
+            count = ((count - 128) << 8) + self.number(1);
+        }
+        if (count == 0) {
+            self.copyLiterals(0, self.literals.len());
+            return;
+        }
+        let modes = self.number(1);
+        self.table(edits: self.ll, modes >> 6, 0, end);
+        self.table(edits: self.of, (modes >> 4) & 3, 1, end);
+        self.table(edits: self.ml, (modes >> 2) & 3, 2, end);
+        let b = BackBits(self.src);
+        b.open(self.at, end);
+        var sl = b.read(self.ll.log);
+        var so = b.read(self.of.log);
+        var sm = b.read(self.ml.log);
+        var lit = 0;
+        var i = 0;
+        while (i < count) {
+            let ofCode = self.of.symbol[so];
+            let mlCode = self.ml.symbol[sm];
+            let llCode = self.ll.symbol[sl];
+            if (ofCode > 31 or mlCode > 52 or llCode > 35) { throw ZstdError("zstd: damaged sequence"); }
+            let ofValue = (1 << ofCode) + b.read(ofCode);
+            let matchLen = self.mlBase[mlCode] + b.read(self.mlBits[mlCode]);
+            let litLen = self.llBase[llCode] + b.read(self.llBits[llCode]);
+            let distance = self.offset(ofValue, litLen);
+            i = i + 1;
+            if (i < count) {
+                sl = self.ll.base[sl] + b.read(self.ll.bits[sl]);
+                sm = self.ml.base[sm] + b.read(self.ml.bits[sm]);
+                so = self.of.base[so] + b.read(self.of.bits[so]);
+            }
+            if (b.left < 0) { throw ZstdError("zstd: damaged sequences"); }
+            if (lit + litLen > self.literals.len()) { throw ZstdError("zstd: damaged sequence"); }
+            self.copyLiterals(lit, lit + litLen);
+            lit = lit + litLen;
+            var p = self.out.len() - distance;
+            if (distance <= 0 or p < self.frameAt) { throw ZstdError("zstd: offset too far back"); }
+            if (matchLen > self.limit - self.out.len()) { throw ZstdError("too much output"); }
+            let stop = p + matchLen;
+            while (p < stop) {
+                self.out.push(self.out[p]);
+                p = p + 1;
+            }
+        }
+        if (b.left != 0) { throw ZstdError("zstd: damaged sequences"); }
+        self.copyLiterals(lit, self.literals.len());
+    }
+
+    # RFC 8878, 3.1.1.5: the three last offsets.
+    safe modifier func offset(value: int, litLen: int): int {
+        if (value > 3) {
+            self.reps[2] = self.reps[1];
+            self.reps[1] = self.reps[0];
+            self.reps[0] = value - 3;
+            return value - 3;
+        }
+        let k = if (litLen == 0) { value } else { value - 1 };
+        if (k == 0) { return self.reps[0]; }
+        let d = if (k == 3) { self.reps[0] - 1 } else { self.reps[k] };
+        if (k > 1) { self.reps[2] = self.reps[1]; }
+        self.reps[1] = self.reps[0];
+        self.reps[0] = d;
+        return d;
+    }
+
+    safe modifier func copyLiterals(from1: int, to: int): void {
+        if (to - from1 > self.limit - self.out.len()) { throw ZstdError("too much output"); }
+        var i = from1;
+        while (i < to) {
+            self.out.push(self.literals[i]);
+            i = i + 1;
+        }
+    }
+
+    safe modifier func table(edits t: FseTable, mode: int, which: int, end: int): void {
+        if (mode == 0) {
+            if (which == 0) {
+                t.build([4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1], 6);
+            } else if (which == 1) {
+                t.build([1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1], 5);
+            } else {
+                t.build([1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1], 6);
+            }
+        } else if (mode == 1) {
+            t.rle(self.number(1));
+        } else if (mode == 2) {
+            self.describe(edits: t, if (which == 1) { 8 } else { 9 }, end);
+        } else if (!t.ready) {
+            throw ZstdError("zstd: no table to repeat");
+        }
+    }
+
+    # RFC 8878, 4.1.1: reads a table's description.
+    safe modifier func describe(edits t: FseTable, maxLog: int, end: int): void {
+        var acc = 0;
+        var n = 0;
+        var at = self.at;
+        acc = self.src[at] as int;
+        n = 8;
+        at = at + 1;
+        let log = (acc & 15) + 5;
+        acc = acc >> 4;
+        n = n - 4;
+        if (log > maxLog) { throw ZstdError("zstd: FSE table too large"); }
+        var counts: list[int] = [];
+        var remaining = (1 << log) + 1;
+        while (remaining > 1) {
+            while (n < 24 and at < end) {
+                acc = acc | ((self.src[at] as int) << n);
+                n = n + 8;
+                at = at + 1;
+            }
+            var bits = 0;
+            while ((remaining >> bits) > 0) {
+                bits = bits + 1;
+            }
+            let low = (1 << bits) - 1 - remaining;
+            var v = acc & ((1 << (bits - 1)) - 1);
+            if (v < low) {
+                acc = acc >> (bits - 1);
+                n = n - bits + 1;
+            } else {
+                v = acc & ((1 << bits) - 1);
+                if (v >= (1 << (bits - 1))) { v = v - low; }
+                acc = acc >> bits;
+                n = n - bits;
+            }
+            let c = v - 1;
+            counts.push(c);
+            remaining = remaining - (if (c < 0) { 1 } else { c });
+            if (c == 0) {
+                while (true) {
+                    if (n < 2 and at < end) {
+                        acc = acc | ((self.src[at] as int) << n);
+                        n = n + 8;
+                        at = at + 1;
+                    }
+                    let run = acc & 3;
+                    acc = acc >> 2;
+                    n = n - 2;
+                    for (i in 0..run) {
+                        counts.push(0);
+                    }
+                    if (run < 3) { break; }
+                    if (counts.len() > 256) { throw ZstdError("zstd: damaged FSE table"); }
+                }
+            }
+            if (n < 0 or counts.len() > 256) { throw ZstdError("zstd: damaged FSE table"); }
+        }
+        if (remaining != 1) { throw ZstdError("zstd: damaged FSE table"); }
+        self.at = at - n / 8;
+        t.build(counts, log);
+    }
+
+    safe modifier func readLiterals(end: int): void {
+        let first = self.number(1);
+        let kind = first & 3;
+        let format = (first >> 2) & 3;
+        self.literals.clear();
+        if (kind < 2) {
+            var size = first >> 3;
+            if (format == 1) {
+                size = (first >> 4) + (self.number(1) << 4);
+            } else if (format == 3) {
+                size = (first >> 4) + (self.number(2) << 4);
+            }
+            if (size > BLOCK_MAX) { throw ZstdError("zstd: block too large"); }
+            if (kind == 1) {
+                let b = self.number(1);
+                for (i in 0..size) {
+                    self.literals.push(b);
+                }
+                return;
+            }
+            if (size > end - self.at) { throw ZstdError("zstd: damaged block"); }
+            for (i in 0..size) {
+                self.literals.push(self.src[self.at + i] as int);
+            }
+            self.at = self.at + size;
+            return;
+        }
+        var bits = 10;
+        var h = (first >> 4) + (self.number(2) << 4);
+        if (format == 2) {
+            bits = 14;
+            h = h + (self.number(1) << 20);
+        } else if (format == 3) {
+            bits = 18;
+            h = h + (self.number(2) << 20);
+        }
+        let size = h & ((1 << bits) - 1);
+        let packed = h >> bits;
+        let stop = self.at + packed;
+        if (size > BLOCK_MAX or stop > end) { throw ZstdError("zstd: damaged literals"); }
+        if (kind == 2) {
+            self.huffmanTable(stop);
+        } else if (self.hufLog == 0) {
+            throw ZstdError("zstd: no Huffman table to repeat");
+        }
+        if (format == 0) {
+            self.stream(self.at, stop, size);
+        } else {
+            let a = self.number(2);
+            let b = self.number(2);
+            let c = self.number(2);
+            let each = (size + 3) / 4;
+            let from1 = self.at;
+            self.stream(from1, from1 + a, each);
+            self.stream(from1 + a, from1 + a + b, each);
+            self.stream(from1 + a + b, from1 + a + b + c, each);
+            self.stream(from1 + a + b + c, stop, size - 3 * each);
+        }
+        self.at = stop;
+    }
+
+    safe modifier func stream(start: int, end: int, size: int): void {
+        if (size < 0 or end > self.src.len()) { throw ZstdError("zstd: damaged literals"); }
+        let b = BackBits(self.src);
+        b.open(start, end);
+        let log = self.hufLog;
+        var i = 0;
+        while (i < size) {
+            let e = self.huf[b.peek(log)];
+            b.skip(e & 15);
+            self.literals.push(e >> 4);
+            i = i + 1;
+        }
+        if (b.left != 0) { throw ZstdError("zstd: damaged literals"); }
+    }
+
+    # RFC 8878, 4.2.1: the weights, direct or as an FSE stream of two states.
+    safe modifier func huffmanTable(end: int): void {
+        let head = self.number(1);
+        var weights: list[int] = [];
+        if (head >= 128) {
+            let count = head - 127;
+            for (i in 0..count) {
+                let b = self.src[self.at + i / 2] as int;
+                weights.push(if (i % 2 == 0) { b >> 4 } else { b & 15 });
+            }
+            self.at = self.at + (count + 1) / 2;
+        } else {
+            let stop = self.at + head;
+            if (stop > end) { throw ZstdError("zstd: damaged Huffman table"); }
+            let t = FseTable();
+            self.describe(edits: t, 6, stop);
+            let b = BackBits(self.src);
+            b.open(self.at, stop);
+            var s1 = b.read(t.log);
+            var s2 = b.read(t.log);
+            while (true) {
+                weights.push(t.symbol[s1]);
+                s1 = t.base[s1] + b.read(t.bits[s1]);
+                if (b.left < 0) {
+                    weights.push(t.symbol[s2]);
+                    break;
+                }
+                weights.push(t.symbol[s2]);
+                s2 = t.base[s2] + b.read(t.bits[s2]);
+                if (b.left < 0) {
+                    weights.push(t.symbol[s1]);
+                    break;
+                }
+                if (weights.len() > 255) { throw ZstdError("zstd: damaged Huffman table"); }
+            }
+            self.at = stop;
+        }
+        if (weights.len() > 255) { throw ZstdError("zstd: damaged Huffman table"); }
+        var sum = 0;
+        for (w in weights) {
+            if (w > 12) { throw ZstdError("zstd: damaged Huffman table"); }
+            if (w > 0) { sum = sum + (1 << (w - 1)); }
+        }
+        if (sum == 0) { throw ZstdError("zstd: damaged Huffman table"); }
+        var log = 0;
+        while ((1 << log) <= sum) {
+            log = log + 1;
+        }
+        if (log > 11) { throw ZstdError("zstd: Huffman table too large"); }
+        # The last weight is what fills the table.
+        let rest = (1 << log) - sum;
+        var last = 1;
+        while ((1 << (last - 1)) < rest) {
+            last = last + 1;
+        }
+        if ((1 << (last - 1)) != rest) { throw ZstdError("zstd: damaged Huffman table"); }
+        weights.push(last);
+        self.huf.clear();
+        self.hufLog = log;
+        for (w in 1..log + 1) {
+            for ((s, x) in weights.enumerate()) {
+                if (x == w) {
+                    for (k in 0..(1 << (w - 1))) {
+                        self.huf.push(s * 16 + log + 1 - w);
+                    }
+                }
+            }
+        }
+        if (self.huf.len() != (1 << log)) { throw ZstdError("zstd: damaged Huffman table"); }
+    }
+}
+
+## A file of Zstandard frames; their contents follow each other.
+pub func unzstd(data: bytes, limit: int): Result[bytes, string] {
+    try {
+        let z = Unzstd(data, limit);
+        safe { z.run(); }
+        return Ok(bytesFromInts(z.out));
+    } catch (ZstdError as e) {
+        return Err(e.message);
+    } catch (Exception as e) {
+        return Err("zstd: damaged data");
+    }
+}

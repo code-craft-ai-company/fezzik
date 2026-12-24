@@ -1,0 +1,501 @@
+@mode(host.dual)
+
+# Brotli (RFC 7932). The names are the RFC's.
+
+from fezzik.compress.brotli_data import (brotliWords, brotliWordBits, brotliAffixes, brotliTransforms, brotliContexts);
+from fezzik.compress.huffman import (HuffmanTable);
+
+class BrotliError : Exception {}
+
+# One of the three categories of block types: literals, commands, distances.
+final class BlockKind {
+    pub var types: int = 1;
+    pub var current: int = 0;
+    pub var previous: int = 1;
+    pub var left: int = 0;
+    pub let typeCode: HuffmanTable;
+    pub let countCode: HuffmanTable;
+
+    pub func constructor() {
+        self.typeCode = HuffmanTable();
+        self.countCode = HuffmanTable();
+    }
+}
+
+final class Unbrotli {
+    let src: bytes;
+    let limit: int;
+    var at: int = 0;
+    var acc: int = 0;
+    var n: int = 0;
+    pub var out: list[int] = [];
+    let transforms: list[int];
+    let affixes: list[bytes];
+    let wordBits: list[int];
+    # The dictionary's words of each length, once they were needed.
+    var words: list[bytes];
+    let contexts: list[int];
+    let insBase: list[int];
+    let insBits: list[int];
+    let copyBase: list[int];
+    let copyBits: list[int];
+    let countBase: list[int];
+    let countBits: list[int];
+    var lens: list[int];
+    var map: list[int] = [];
+
+    pub func constructor(src: bytes, limit: int) {
+        self.src = src;
+        self.limit = limit;
+        self.transforms = brotliTransforms();
+        self.affixes = brotliAffixes();
+        self.wordBits = brotliWordBits();
+        self.words = [b"" for i in 0..25];
+        self.contexts = brotliContexts();
+        self.insBase = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
+        self.insBits = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
+        self.copyBase = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
+        self.copyBits = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
+        self.countBase = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
+        self.countBits = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24];
+        self.lens = [0 for i in 0..1200];
+    }
+
+    # At least 49 bits, or all that are left; zeros follow the end, and `n` falls below 0 when they were used.
+    safe modifier func refill(): void {
+        while (self.n <= 48 and self.at < self.src.len()) {
+            self.acc = self.acc | ((self.src[self.at] as int) << self.n);
+            self.at = self.at + 1;
+            self.n = self.n + 8;
+        }
+    }
+
+    safe modifier func bits(k: int): int {
+        if (self.n < k) {
+            self.refill();
+            if (self.n < k) { throw BrotliError("the data ends too early"); }
+        }
+        let v = self.acc & ((1 << k) - 1);
+        self.acc = self.acc >> k;
+        self.n = self.n - k;
+        return v;
+    }
+
+    safe modifier func symbol(t: HuffmanTable): int {
+        if (self.n < 15) { self.refill(); }
+        let e = t.find(self.acc);
+        let l = e & 31;
+        if (l > self.n) { throw BrotliError("the data ends too early"); }
+        self.acc = self.acc >> l;
+        self.n = self.n - l;
+        return e >> 5;
+    }
+
+    # 1 .. 256, section 9.2.
+    safe modifier func smallCount(): int {
+        if (self.bits(1) == 0) { return 1; }
+        let k = self.bits(3);
+        return 1 + (1 << k) + self.bits(k);
+    }
+
+    pub safe modifier func run(): void {
+        var windowBits = 16;
+        if (self.bits(1) == 1) {
+            let a = self.bits(3);
+            if (a != 0) {
+                windowBits = 17 + a;
+            } else {
+                let b = self.bits(3);
+                if (b == 1) { throw BrotliError("brotli: unknown window size"); }
+                windowBits = if (b == 0) { 17 } else { 8 + b };
+            }
+        }
+        let window = (1 << windowBits) - 16;
+        # The last four distances, the last one first.
+        var ring: list[int] = [4, 11, 15, 16];
+        while (true) {
+            let last = self.bits(1) == 1;
+            if (last and self.bits(1) == 1) { return; }
+            let nibbles = self.bits(2) + 4;
+            if (nibbles == 7) {
+                if (last or self.bits(1) != 0) { throw BrotliError("brotli: damaged header"); }
+                let k = self.bits(2);
+                var skip = 0;
+                for (i in 0..k) {
+                    skip = skip | (self.bits(8) << (8 * i));
+                }
+                if (k > 0) {
+                    if ((skip >> (8 * (k - 1))) == 0) { throw BrotliError("brotli: damaged header"); }
+                    skip = skip + 1;
+                }
+                self.align();
+                if (skip > self.src.len() - self.at) { throw BrotliError("the data ends too early"); }
+                self.at = self.at + skip;
+                continue;
+            }
+            let size = self.bits(4 * nibbles) + 1;
+            if (nibbles > 4 and ((size - 1) >> (4 * nibbles - 4)) == 0) { throw BrotliError("brotli: damaged header"); }
+            if (size > self.limit - self.out.len()) { throw BrotliError("too much output"); }
+            if (!last and self.bits(1) == 1) {
+                self.align();
+                if (size > self.src.len() - self.at) { throw BrotliError("the data ends too early"); }
+                for (i in 0..size) {
+                    self.out.push(self.src[self.at + i] as int);
+                }
+                self.at = self.at + size;
+                continue;
+            }
+            self.metaBlock(size, window, edits: ring);
+            if (last) { return; }
+        }
+    }
+
+    # To the next whole byte; the bytes in the accumulator go back.
+    safe modifier func align(): void {
+        if (self.bits(self.n % 8) != 0) { throw BrotliError("brotli: damaged padding"); }
+        self.at = self.at - self.n / 8;
+        self.acc = 0;
+        self.n = 0;
+    }
+
+    safe modifier func blockCount(k: BlockKind): int {
+        let s = self.symbol(k.countCode);
+        return self.countBase[s] + self.bits(self.countBits[s]);
+    }
+
+    safe modifier func blockKind(): BlockKind {
+        let k = BlockKind();
+        k.types = self.smallCount();
+        if (k.types == 1) {
+            k.left = 1 << 40;
+            return k;
+        }
+        self.code(edits: k.typeCode, k.types + 2);
+        self.code(edits: k.countCode, 26);
+        k.left = self.blockCount(k);
+        return k;
+    }
+
+    safe modifier func nextBlock(edits k: BlockKind): void {
+        let s = self.symbol(k.typeCode);
+        var t = s - 2;
+        if (s == 0) {
+            t = k.previous;
+        } else if (s == 1) {
+            t = (k.current + 1) % k.types;
+        }
+        k.previous = k.current;
+        k.current = t;
+        k.left = self.blockCount(k);
+    }
+
+    safe modifier func metaBlock(size: int, window: int, edits ring: list[int]): void {
+        let lk = self.blockKind();
+        let ck = self.blockKind();
+        let dk = self.blockKind();
+        let postfix = self.bits(2);
+        let direct = self.bits(4) << postfix;
+        var modes: list[int] = [];
+        for (i in 0..lk.types) {
+            modes.push(self.bits(2) * 512);
+        }
+        let litTrees = self.contextMap(64 * lk.types);
+        let litMap = self.map;
+        let distTrees = self.contextMap(4 * dk.types);
+        let distMap = self.map;
+        let lits = self.codes(litTrees, 256);
+        let commands = self.codes(ck.types, 704);
+        let dists = self.codes(distTrees, 16 + direct + (48 << postfix));
+        let insOff = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
+        let copyOff = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
+        let end = self.out.len() + size;
+        var produced = self.out.len();
+        var p1 = if (produced > 0) { self.out[produced - 1] } else { 0 };
+        var p2 = if (produced > 1) { self.out[produced - 2] } else { 0 };
+        while (produced < end) {
+            if (ck.left == 0) { self.nextBlock(edits: ck); }
+            ck.left = ck.left - 1;
+            let cmd = self.symbol(commands[ck.current]);
+            let cell = cmd >> 6;
+            let ins = insOff[cell] + ((cmd >> 3) & 7);
+            let copy = copyOff[cell] + (cmd & 7);
+            var insert = self.insBase[ins] + self.bits(self.insBits[ins]);
+            let length = self.copyBase[copy] + self.bits(self.copyBits[copy]);
+            if (insert > end - produced) { throw BrotliError("brotli: damaged data"); }
+            produced = produced + insert;
+            while (insert > 0) {
+                if (lk.left == 0) { self.nextBlock(edits: lk); }
+                var run = if (insert < lk.left) { insert } else { lk.left };
+                insert = insert - run;
+                lk.left = lk.left - run;
+                let mode = modes[lk.current];
+                let mapAt = 64 * lk.current;
+                while (run > 0) {
+                    let context = self.contexts[mode + p1] | self.contexts[mode + 256 + p2];
+                    p2 = p1;
+                    p1 = self.symbol(lits[litMap[mapAt + context]]);
+                    self.out.push(p1);
+                    run = run - 1;
+                }
+            }
+            if (produced == end) { return; }
+            var code = 0;
+            if (cmd >= 128) {
+                if (dk.left == 0) { self.nextBlock(edits: dk); }
+                dk.left = dk.left - 1;
+                let context = if (length > 4) { 3 } else { length - 2 };
+                code = self.symbol(dists[distMap[4 * dk.current + context]]);
+            }
+            var distance = 0;
+            if (code < 4) {
+                distance = ring[code];
+            } else if (code < 16) {
+                let from1 = if (code < 10) { code - 4 } else { code - 10 };
+                let delta = if (from1 % 2 == 0) { -(from1 / 2 + 1) } else { from1 / 2 + 1 };
+                distance = ring[if (code < 10) { 0 } else { 1 }] + delta;
+                if (distance <= 0) { throw BrotliError("brotli: damaged distance"); }
+            } else if (code < 16 + direct) {
+                distance = code - 15;
+            } else {
+                let c = code - direct - 16;
+                let h = c >> postfix;
+                let k = 1 + (c >> (postfix + 1));
+                let offset = ((2 + (h & 1)) << k) - 4;
+                distance = ((offset + self.bits(k)) << postfix) + (c & ((1 << postfix) - 1)) + direct + 1;
+            }
+            let most = if (produced < window) { produced } else { window };
+            if (distance > most) {
+                self.word(length, distance - most - 1);
+                if (self.out.len() > end) { throw BrotliError("brotli: damaged data"); }
+                produced = self.out.len();
+            } else {
+                if (code != 0) {
+                    ring[3] = ring[2];
+                    ring[2] = ring[1];
+                    ring[1] = ring[0];
+                    ring[0] = distance;
+                }
+                if (length > end - produced) { throw BrotliError("brotli: damaged data"); }
+                var p = produced - distance;
+                let stop = p + length;
+                while (p < stop) {
+                    self.out.push(self.out[p]);
+                    p = p + 1;
+                }
+                produced = produced + length;
+            }
+            p1 = self.out[produced - 1];
+            p2 = if (produced > 1) { self.out[produced - 2] } else { 0 };
+        }
+    }
+
+    # Section 8: a word of the static dictionary, transformed.
+    safe modifier func word(length: int, id: int): void {
+        if (length < 4 or length > 24) { throw BrotliError("brotli: damaged distance"); }
+        let k = self.wordBits[length];
+        let which = id >> k;
+        if (which > 120) { throw BrotliError("brotli: damaged distance"); }
+        if (self.words[length].len() == 0) { self.words[length] = brotliWords(length); }
+        let t = self.transforms[which];
+        for (b in self.affixes[t >> 16]) {
+            self.out.push(b as int);
+        }
+        let kind = (t >> 8) & 255;
+        var from1 = (id & ((1 << k) - 1)) * length;
+        var to = from1 + length;
+        if (kind >= 12) {
+            from1 = from1 + kind - 11;
+        } else if (kind < 10) {
+            to = to - kind;
+        }
+        let start = self.out.len();
+        while (from1 < to) {
+            self.out.push(self.words[length][from1] as int);
+            from1 = from1 + 1;
+        }
+        if (kind == 10 or kind == 11) {
+            let stop = self.out.len();
+            var p = start;
+            while (p < stop) {
+                let c = self.out[p];
+                if (c < 0xC0) {
+                    if (c >= 97 and c <= 122) { self.out[p] = c - 32; }
+                    p = p + 1;
+                } else if (c < 0xE0) {
+                    if (p + 1 < stop) { self.out[p + 1] = self.out[p + 1] ^ 32; }
+                    p = p + 2;
+                } else {
+                    if (p + 2 < stop) { self.out[p + 2] = self.out[p + 2] ^ 5; }
+                    p = p + 3;
+                }
+                if (kind == 10) { break; }
+            }
+        }
+        for (b in self.affixes[t & 255]) {
+            self.out.push(b as int);
+        }
+    }
+
+    # Section 7.3: leaves the map in `map` and answers how many codes it names.
+    safe modifier func contextMap(size: int): int {
+        let trees = self.smallCount();
+        self.map = [0 for i in 0..size];
+        if (trees == 1) { return 1; }
+        let runs = if (self.bits(1) == 1) { self.bits(4) + 1 } else { 0 };
+        let t = HuffmanTable();
+        self.code(edits: t, trees + runs);
+        var i = 0;
+        while (i < size) {
+            let s = self.symbol(t);
+            if (s == 0) {
+                i = i + 1;
+            } else if (s <= runs) {
+                i = i + (1 << s) + self.bits(s);
+                if (i > size) { throw BrotliError("brotli: damaged context map"); }
+            } else {
+                self.map[i] = s - runs;
+                i = i + 1;
+            }
+        }
+        if (self.bits(1) == 1) {
+            var front: list[int] = [k for k in 0..256];
+            i = 0;
+            while (i < size) {
+                var k = self.map[i];
+                let v = front[k];
+                self.map[i] = v;
+                while (k > 0) {
+                    front[k] = front[k - 1];
+                    k = k - 1;
+                }
+                front[0] = v;
+                i = i + 1;
+            }
+        }
+        return trees;
+    }
+
+    safe modifier func codes(count: int, alphabet: int): list[HuffmanTable] {
+        var out: list[HuffmanTable] = [];
+        for (i in 0..count) {
+            let t = HuffmanTable();
+            self.code(edits: t, alphabet);
+            out.push(t);
+        }
+        return out;
+    }
+
+    # Section 3.4 and 3.5: a prefix code.
+    safe modifier func code(edits t: HuffmanTable, alphabet: int): void {
+        for (i in 0..alphabet) {
+            self.lens[i] = 0;
+        }
+        let skip = self.bits(2);
+        if (skip == 1) {
+            var width = 0;
+            while ((alphabet - 1) >> width > 0) {
+                width = width + 1;
+            }
+            let count = self.bits(2) + 1;
+            var symbols: list[int] = [];
+            for (i in 0..count) {
+                let s = self.bits(width);
+                if (s >= alphabet or symbols.contains(s)) { throw BrotliError("brotli: damaged prefix code"); }
+                symbols.push(s);
+            }
+            if (count == 1) {
+                t.single(symbols[0]);
+                return;
+            }
+            var shape = [1, 1];
+            if (count == 3) {
+                shape = [1, 2, 2];
+            } else if (count == 4) {
+                shape = if (self.bits(1) == 1) { [1, 2, 3, 3] } else { [2, 2, 2, 2] };
+            }
+            for (i in 0..count) {
+                self.lens[symbols[i]] = shape[i];
+            }
+            t.build(self.lens, 0, alphabet, 8);
+            return;
+        }
+        let order = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let valueBits = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4];
+        let values = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5];
+        var cl: list[int] = [0 for i in 0..18];
+        var space = 32;
+        var used = 0;
+        var only = 0;
+        var i = skip;
+        while (i < 18 and space > 0) {
+            if (self.n < 4) { self.refill(); }
+            let b = self.acc & 15;
+            self.bits(valueBits[b]);
+            let l = values[b];
+            cl[order[i]] = l;
+            if (l > 0) {
+                space = space - (32 >> l);
+                used = used + 1;
+                only = order[i];
+            }
+            i = i + 1;
+        }
+        let ct = HuffmanTable();
+        if (used == 1) {
+            ct.single(only);
+        } else if (space != 0) {
+            throw BrotliError("brotli: damaged prefix code");
+        } else {
+            ct.build(cl, 0, 18, 5);
+        }
+        var s = 0;
+        var room = 32768;
+        var previous = 8;
+        var repeat = 0;
+        var repeated = 0;
+        while (s < alphabet and room > 0) {
+            let l = self.symbol(ct);
+            if (l < 16) {
+                repeat = 0;
+                self.lens[s] = l;
+                s = s + 1;
+                if (l > 0) {
+                    previous = l;
+                    room = room - (32768 >> l);
+                }
+                continue;
+            }
+            let extra = l - 14;
+            let value = if (l == 16) { previous } else { 0 };
+            if (value != repeated) {
+                repeat = 0;
+                repeated = value;
+            }
+            let old = repeat;
+            if (repeat > 0) { repeat = (repeat - 2) << extra; }
+            repeat = repeat + self.bits(extra) + 3;
+            let more = repeat - old;
+            if (more > alphabet - s) { throw BrotliError("brotli: damaged prefix code"); }
+            for (k in 0..more) {
+                self.lens[s] = value;
+                s = s + 1;
+            }
+            if (value > 0) { room = room - more * (32768 >> value); }
+        }
+        if (room != 0) { throw BrotliError("brotli: damaged prefix code"); }
+        t.build(self.lens, 0, alphabet, 8);
+    }
+}
+
+## A Brotli stream, as HTTP's `br` and WOFF2 have it.
+pub func unbrotli(data: bytes, limit: int): Result[bytes, string] {
+    try {
+        let b = Unbrotli(data, limit);
+        safe { b.run(); }
+        return Ok(bytesFromInts(b.out));
+    } catch (BrotliError as e) {
+        return Err(e.message);
+    } catch (Exception as e) {
+        return Err("brotli: damaged data");
+    }
+}

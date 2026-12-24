@@ -1,0 +1,420 @@
+@mode(host.dual)
+
+# Compression to DEFLATE (RFC 1951), zlib and gzip: hash chains, greedy matches, and for each block the cheaper of the fixed
+# and a Huffman code of its own.
+
+from fezzik.compress.checksum import (crc32, adler32);
+
+const HASH_SIZE: int = 32768;
+const WINDOW: int = 32768;
+const CHAIN: int = 24;
+const GOOD: int = 64;
+const BLOCK_TOKENS: int = 32768;
+
+final class Deflater {
+    let src: bytes;
+    pub var out: list[int] = [];
+    var acc: int = 0;
+    var n: int = 0;
+    # A literal, or 512 * distance + length + 256 - 3 for a match; distances are at least 1.
+    var tokens: list[int] = [];
+    var litFreq: list[int];
+    var distFreq: list[int];
+    # The symbol of each match length, and of each distance (up to 256 directly, beyond by its upper bits).
+    var lenSym: list[int];
+    var distSym: list[int];
+    let lenBase: list[int];
+    let lenBits: list[int];
+    let distBase: list[int];
+    let distBits: list[int];
+
+    pub func constructor(src: bytes) {
+        self.src = src;
+        self.litFreq = [0 for i in 0..288];
+        self.distFreq = [0 for i in 0..32];
+        self.lenBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+        self.lenBits = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+        self.distBase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+            8193, 12289, 16385, 24577];
+        self.distBits = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+        self.lenSym = [0 for i in 0..256];
+        self.distSym = [0 for i in 0..512];
+        for (s in 0..29) {
+            for (i in 0..(1 << self.lenBits[s])) {
+                let l = self.lenBase[s] + i - 3;
+                if (l < 256) { self.lenSym[l] = s; }
+            }
+        }
+        for (s in 0..30) {
+            let from1 = self.distBase[s] - 1;
+            let count = 1 << self.distBits[s];
+            if (from1 < 256) {
+                for (i in 0..count) {
+                    self.distSym[from1 + i] = s;
+                }
+            } else {
+                for (i in 0..(count >> 7)) {
+                    self.distSym[256 + (from1 >> 7) + i] = s;
+                }
+            }
+        }
+    }
+
+    func distanceSymbol(d: int): int {
+        return if (d <= 256) { self.distSym[d - 1] } else { self.distSym[256 + ((d - 1) >> 7)] };
+    }
+
+    safe modifier func put(value: int, bits: int): void {
+        self.acc = self.acc | (value << self.n);
+        self.n = self.n + bits;
+        while (self.n >= 8) {
+            self.out.push(self.acc & 255);
+            self.acc = self.acc >> 8;
+            self.n = self.n - 8;
+        }
+    }
+
+    pub safe modifier func run(): void {
+        let size = self.src.len();
+        var head: list[int] = [-1 for i in 0..HASH_SIZE];
+        var prev: list[int] = [-1 for i in 0..WINDOW];
+        var at = 0;
+        while (at < size) {
+            var best = 0;
+            var bestAt = 0;
+            if (at + 3 <= size) {
+                let a = self.src[at] as int;
+                let b = self.src[at + 1] as int;
+                let c = self.src[at + 2] as int;
+                let h = ((a << 10) ^ (b << 5) ^ c) & (HASH_SIZE - 1);
+                var p = head[h];
+                let most = if (size - at < 258) { size - at } else { 258 };
+                var tries = CHAIN;
+                while (p >= 0 and at - p <= WINDOW and tries > 0) {
+                    if (best == 0 or self.src[p + best] == self.src[at + best]) {
+                        var l = 0;
+                        while (l < most and self.src[p + l] == self.src[at + l]) {
+                            l = l + 1;
+                        }
+                        if (l > best) {
+                            best = l;
+                            bestAt = p;
+                            if (l >= GOOD or l == most) { break; }
+                        }
+                    }
+                    let q = prev[p & (WINDOW - 1)];
+                    if (q >= p) { break; }
+                    p = q;
+                    tries = tries - 1;
+                }
+                prev[at & (WINDOW - 1)] = head[h];
+                head[h] = at;
+            }
+            if (best >= 3) {
+                self.tokens.push((at - bestAt) * 512 + best + 253);
+                self.litFreq[257 + self.lenSym[best - 3]] = self.litFreq[257 + self.lenSym[best - 3]] + 1;
+                let ds = self.distanceSymbol(at - bestAt);
+                self.distFreq[ds] = self.distFreq[ds] + 1;
+                let end = at + best;
+                at = at + 1;
+                while (at < end) {
+                    if (at + 3 <= size) {
+                        let h = (((self.src[at] as int) << 10) ^ ((self.src[at + 1] as int) << 5) ^ (self.src[at + 2] as int)) & (HASH_SIZE - 1);
+                        prev[at & (WINDOW - 1)] = head[h];
+                        head[h] = at;
+                    }
+                    at = at + 1;
+                }
+            } else {
+                let c = self.src[at] as int;
+                self.tokens.push(c);
+                self.litFreq[c] = self.litFreq[c] + 1;
+                at = at + 1;
+            }
+            if (self.tokens.len() >= BLOCK_TOKENS and at < size) { self.block(false); }
+        }
+        self.block(true);
+        if (self.n > 0) { self.put(0, 8 - self.n); }
+    }
+
+    safe modifier func block(last: bool): void {
+        self.litFreq[256] = 1;
+        var used = 0;
+        for (i in 0..30) {
+            if (self.distFreq[i] > 0) { used = used + 1; }
+        }
+        if (used == 0) { self.distFreq[0] = 1; }
+        var lit = codeLengths(self.litFreq, 286, 15);
+        var dist = codeLengths(self.distFreq, 30, 15);
+        var hlit = 286;
+        while (hlit > 257 and lit[hlit - 1] == 0) {
+            hlit = hlit - 1;
+        }
+        var hdist = 30;
+        while (hdist > 1 and dist[hdist - 1] == 0) {
+            hdist = hdist - 1;
+        }
+        # The lengths of the lengths: runs as symbol + 32 * (extra bits' value).
+        var runs: list[int] = [];
+        var clFreq: list[int] = [0 for i in 0..19];
+        var all: list[int] = [];
+        for (s in 0..hlit) {
+            all.push(lit[s]);
+        }
+        for (s in 0..hdist) {
+            all.push(dist[s]);
+        }
+        var i = 0;
+        while (i < all.len()) {
+            let v = all[i];
+            var count = 1;
+            while (i + count < all.len() and all[i + count] == v) {
+                count = count + 1;
+            }
+            i = i + count;
+            if (v != 0) {
+                runs.push(v);
+                clFreq[v] = clFreq[v] + 1;
+                count = count - 1;
+            }
+            while (count >= 3) {
+                var symbol = 16;
+                var most = 6;
+                var least = 3;
+                if (v == 0 and count > 10) {
+                    symbol = 18;
+                    most = 138;
+                    least = 11;
+                } else if (v == 0) {
+                    symbol = 17;
+                    most = 10;
+                }
+                let k = if (count < most) { count } else { most };
+                runs.push(symbol + 32 * (k - least));
+                clFreq[symbol] = clFreq[symbol] + 1;
+                count = count - k;
+            }
+            while (count > 0) {
+                runs.push(v);
+                clFreq[v] = clFreq[v] + 1;
+                count = count - 1;
+            }
+        }
+        let cl = codeLengths(clFreq, 19, 7);
+        let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        var hclen = 19;
+        while (hclen > 4 and cl[order[hclen - 1]] == 0) {
+            hclen = hclen - 1;
+        }
+        var own = 14 + 3 * hclen + clFreq[16] * 2 + clFreq[17] * 3 + clFreq[18] * 7;
+        for (s in 0..19) {
+            own = own + clFreq[s] * cl[s];
+        }
+        var fixed = 0;
+        let fixedLit: list[int] = [if (s < 144) { 8 } else if (s < 256) { 9 } else if (s < 280) { 7 } else { 8 } for s in 0..288];
+        for (s in 0..286) {
+            own = own + self.litFreq[s] * lit[s];
+            fixed = fixed + self.litFreq[s] * fixedLit[s];
+        }
+        for (s in 0..30) {
+            own = own + self.distFreq[s] * dist[s];
+            fixed = fixed + self.distFreq[s] * 5;
+        }
+        self.put(if (last) { 1 } else { 0 }, 1);
+        if (fixed <= own) {
+            self.put(1, 2);
+            lit = fixedLit;
+            dist = [5 for s in 0..30];
+        } else {
+            self.put(2, 2);
+            self.put(hlit - 257, 5);
+            self.put(hdist - 1, 5);
+            self.put(hclen - 4, 4);
+            for (k in 0..hclen) {
+                self.put(cl[order[k]], 3);
+            }
+            let codes = codesOf(cl);
+            for (r in runs) {
+                let s = r & 31;
+                self.put(codes[s], cl[s]);
+                if (s == 16) {
+                    self.put(r >> 5, 2);
+                } else if (s == 17) {
+                    self.put(r >> 5, 3);
+                } else if (s == 18) {
+                    self.put(r >> 5, 7);
+                }
+            }
+        }
+        let litCodes = codesOf(lit);
+        let distCodes = codesOf(dist);
+        for (t in self.tokens) {
+            if (t < 256) {
+                self.put(litCodes[t], lit[t]);
+                continue;
+            }
+            let l = (t & 511) - 256;
+            let ls = self.lenSym[l];
+            self.put(litCodes[257 + ls], lit[257 + ls]);
+            self.put(l + 3 - self.lenBase[ls], self.lenBits[ls]);
+            let d = t >> 9;
+            let ds = self.distanceSymbol(d);
+            self.put(distCodes[ds], dist[ds]);
+            self.put(d - self.distBase[ds], self.distBits[ds]);
+        }
+        self.put(litCodes[256], lit[256]);
+        self.tokens.clear();
+        for (s in 0..288) {
+            self.litFreq[s] = 0;
+        }
+        for (s in 0..32) {
+            self.distFreq[s] = 0;
+        }
+    }
+}
+
+# Insertion: there are never more than 286.
+func sortSmall(edits xs: list[int]): void {
+    for (i in 1..xs.len()) {
+        let v = xs[i];
+        var k = i;
+        while (k > 0 and xs[k - 1] > v) {
+            xs[k] = xs[k - 1];
+            k = k - 1;
+        }
+        xs[k] = v;
+    }
+}
+
+# Huffman code lengths of at most `most` for the symbols 0 .. n - 1 with these counts; 0 for a count of 0.
+func codeLengths(freq: list[int], n: int, most: int): list[int] {
+    var lens: list[int] = [0 for i in 0..n];
+    var order: list[int] = [];
+    for (i in 0..n) {
+        if (freq[i] > 0) { order.push(freq[i] * 1024 + i); }
+    }
+    let m = order.len();
+    if (m == 0) { return lens; }
+    sortSmall(edits: order);
+    if (m == 1) {
+        lens[order[0] & 1023] = 1;
+        return lens;
+    }
+    # Leaves 0 .. m - 1 and inner nodes m .. 2m - 2, both by rising weight.
+    var weight: list[int] = [o >> 10 for o in order];
+    var parent: list[int] = [0 for i in 0..2 * m];
+    var leaf = 0;
+    var inner = m;
+    while (weight.len() < 2 * m - 1) {
+        var sum = 0;
+        for (k in 0..2) {
+            var pick = inner;
+            if (leaf < m and (inner >= weight.len() or weight[leaf] <= weight[inner])) {
+                pick = leaf;
+                leaf = leaf + 1;
+            } else {
+                inner = inner + 1;
+            }
+            sum = sum + weight[pick];
+            parent[pick] = weight.len();
+        }
+        weight.push(sum);
+    }
+    var depth: list[int] = [0 for i in 0..2 * m];
+    var count: list[int] = [0 for i in 0..most + 1];
+    var i = 2 * m - 3;
+    while (i >= 0) {
+        depth[i] = depth[parent[i]] + 1;
+        if (i < m) {
+            let d = if (depth[i] < most) { depth[i] } else { most };
+            count[d] = count[d] + 1;
+        }
+        i = i - 1;
+    }
+    # Codes cut to `most` may need too much room: lengthen the longest shorter ones until all fit.
+    var total = 0;
+    for (l in 1..most + 1) {
+        total = total + (count[l] << (most - l));
+    }
+    while (total > (1 << most)) {
+        count[most] = count[most] - 1;
+        var l = most - 1;
+        while (count[l] == 0) {
+            l = l - 1;
+        }
+        count[l] = count[l] - 1;
+        count[l + 1] = count[l + 1] + 2;
+        total = total - 1;
+    }
+    var at = 0;
+    var l = most;
+    while (l > 0) {
+        for (k in 0..count[l]) {
+            lens[order[at] & 1023] = l;
+            at = at + 1;
+        }
+        l = l - 1;
+    }
+    return lens;
+}
+
+# The canonical codes, their bits turned round for writing lowest first.
+func codesOf(lens: list[int]): list[int] {
+    var count: list[int] = [0 for i in 0..17];
+    for (l in lens) {
+        count[l] = count[l] + 1;
+    }
+    count[0] = 0;
+    var next: list[int] = [0];
+    var code = 0;
+    for (l in 1..16) {
+        code = (code + count[l - 1]) << 1;
+        next.push(code);
+    }
+    var out: list[int] = [];
+    for (l in lens) {
+        var r = 0;
+        if (l > 0) {
+            var c = next[l];
+            next[l] = c + 1;
+            for (k in 0..l) {
+                r = (r << 1) | (c & 1);
+                c = c >> 1;
+            }
+        }
+        out.push(r);
+    }
+    return out;
+}
+
+func compress(data: bytes, start: list[int]): list[int] {
+    let d = Deflater(data);
+    safe {
+        d.out = start;
+        d.run();
+    }
+    return d.out;
+}
+
+pub func deflateRaw(data: bytes): bytes { return bytesFromInts(compress(data, [])); }
+
+pub func zlibCompress(data: bytes): bytes {
+    var out = compress(data, [0x78, 0x9C]);
+    let a = adler32(data);
+    for (k in 0..4) {
+        out.push((a >> (24 - 8 * k)) & 255);
+    }
+    return bytesFromInts(out);
+}
+
+pub func gzip(data: bytes): bytes {
+    var out = compress(data, [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]);
+    let c = crc32(data);
+    for (k in 0..4) {
+        out.push((c >> (8 * k)) & 255);
+    }
+    for (k in 0..4) {
+        out.push((data.len() >> (8 * k)) & 255);
+    }
+    return bytesFromInts(out);
+}
