@@ -1,0 +1,244 @@
+@mode(host.dual)
+
+# How the engine's requests leave it: `file:`, the embedder's schemes, the network session of a partition, and the embedder's look at every
+# request and every hop, with the document's CSP.
+
+from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, RequestDecision);
+from fezzik.engine.policy import (DocumentPolicy);
+from fezzik.engine.storage import (Storage);
+from fezzik.net.connect import (Connection, Connector);
+from fezzik.net.fetch import (NetworkSession);
+from fezzik.net.loader import (Loader, SchemeHandler);
+from fezzik.net.types import (Header, InterceptAction, LoadObserver, Request, RequestInterceptor, Response, makeResponse, networkError);
+from fezzik.tls.certs import (TrustStore);
+from fezzik.tls.host import (Clock, Entropy);
+from fezzik.url.percent import (percentDecode);
+from fezzik.url.url import (Url, hostOf, parseUrl);
+
+class NoSockets implements Connector {
+    pub func constructor() {}
+    pub func connect(host: string, port: int): Connection { throw IoError("There is no network here."); }
+}
+
+class EmbedderClock implements Clock {
+    let embedder: Embedder;
+    pub func constructor(embedder: Embedder) { self.embedder = embedder; }
+    pub func unixMillis(): int { return self.embedder.now() as int; }
+}
+
+class EmbedderEntropy implements Entropy {
+    let embedder: Embedder;
+    pub func constructor(embedder: Embedder) { self.embedder = embedder; }
+    pub func random(n: int): list[int] {
+        match (self.embedder.entropy(n)) {
+            Some(b) => { return b.toList(); }
+            None => { throw IoError("The system gives no random numbers."); }
+        }
+    }
+}
+
+## The MIME type that a file's name promises; "" when it says nothing.
+pub func mimeOfPath(path: string): string {
+    let dot = path.lastIndexOf(".");
+    if (dot < 0) { return ""; }
+    return match path.slice(dot + 1).toLowerCase() {
+        "html" => "text/html",
+        "htm" => "text/html",
+        "xhtml" => "application/xhtml+xml",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "mjs" => "text/javascript",
+        "json" => "application/json",
+        "txt" => "text/plain",
+        "xml" => "text/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        "lpweb" => "text/loup",
+        "loup" => "text/loup",
+        _ => "",
+    };
+}
+
+class FileScheme implements SchemeHandler {
+    let embedder: Embedder;
+    pub func constructor(embedder: Embedder) { self.embedder = embedder; }
+
+    pub func load(request: Request): Response {
+        match (parseUrl(request.url, None)) {
+            Some(url) => {
+                var path = "";
+                try {
+                    path = percentDecode(url.path).decode();
+                } catch (Exception as e) {
+                    return networkError("The path is not UTF-8.");
+                }
+                # "/C:/x" on Windows
+                if (path.length() > 2) { if (path.slice(2, 3) == ":") { path = path.slice(1); } }
+                match (self.embedder.readFile(path)) {
+                    Ok(data) => {
+                        var answer = makeResponse(200, mimeOfPath(path), data);
+                        answer.kind = "basic";
+                        return answer;
+                    }
+                    Err(why) => { return networkError(why); }
+                }
+            }
+            None => { return networkError("The address is not valid."); }
+        }
+    }
+}
+
+func pairsOf(headers: list[Header]): list[(string, string)] {
+    var out: list[(string, string)] = [];
+    for (h in headers) { out.push((h.name, h.value)); }
+    return out;
+}
+
+func headersOf(pairs: list[(string, string)]): list[Header] {
+    var out: list[Header] = [];
+    for ((n, v) in pairs) { out.push(Header(name = n, value = v)); }
+    return out;
+}
+
+func responseOf(a: Answer): Response {
+    return Response(status = a.status, statusText = if (a.status == 200) { "OK" } else { "" }, headers = headersOf(a.headers), body = a.body, kind = "basic");
+}
+
+func outgoing(page: int, r: Request): OutgoingRequest {
+    return OutgoingRequest(page, r.origin, r.destination, r.method, r.url, pairsOf(r.headers), r.body);
+}
+
+# The embedder's own scheme.
+class OwnScheme implements SchemeHandler {
+    let embedder: Embedder;
+    let gate: Gate;
+    pub func constructor(embedder: Embedder, gate: Gate) {
+        self.embedder = embedder;
+        self.gate = gate;
+    }
+
+    pub func load(request: Request): Response {
+        match (self.embedder.serve(outgoing(self.gate.page, request))) {
+            Some(a) => { return responseOf(a); }
+            None => { return networkError("Nothing is there."); }
+        }
+    }
+}
+
+# Between a request and its way out.
+class Gate implements RequestInterceptor {
+    let embedder: Embedder;
+    pub var page: int;
+    ## Whose request it is; None for the engine's own and the user's.
+    pub var policy: DocumentPolicy?;
+    pub var nonce: string;
+    pub var parserInserted: bool;
+    pub var hops: int;
+
+    pub func constructor(embedder: Embedder) {
+        self.embedder = embedder;
+        self.page = -1;
+        self.policy = None;
+        self.nonce = "";
+        self.parserInserted = true;
+        self.hops = 0;
+    }
+
+    pub safe modifier func begin(page: int, policy: DocumentPolicy?, nonce: string, parserInserted: bool): void {
+        self.page = page;
+        self.policy = policy;
+        self.nonce = nonce;
+        self.parserInserted = parserInserted;
+        self.hops = 0;
+    }
+
+    pub safe modifier func intercept(request: Request): InterceptAction {
+        let redirected = self.hops > 0;
+        self.hops = self.hops + 1;
+        match (self.policy) {
+            Some(p) => {
+                match (parseUrl(request.url, None)) {
+                    Some(url) => {
+                        let why = p.blocks(url, request.destination, self.nonce, self.parserInserted, redirected);
+                        if (why != "") { return InterceptAction.Refuse(reason = "Blocked: " + why + "."); }
+                    }
+                    None => { return InterceptAction.Refuse(reason = "The address is not valid."); }
+                }
+            }
+            None => {}
+        }
+        let out = outgoing(self.page, request);
+        let url = out.url;
+        let method = out.method;
+        let headers = out.headers;
+        match (self.embedder.onRequest(out)) {
+            RequestDecision.Proceed => {
+                if (out.url == url and out.method == method and out.headers == headers and out.body == request.body) { return InterceptAction.Proceed; }
+                var other = request;
+                other.url = out.url;
+                other.method = out.method;
+                other.headers = headersOf(out.headers);
+                other.body = out.body;
+                return InterceptAction.Change(request = other);
+            }
+            RequestDecision.AnswerWith(a) => { return InterceptAction.Answer(response = responseOf(a)); }
+            RequestDecision.Refuse(reason) => { return InterceptAction.Refuse(reason = reason); }
+        }
+    }
+
+    pub func received(request: Request, response: Response): Response { return response; }
+}
+
+## What the pages of one partition share.
+pub class Partition {
+    pub let name: string;
+    pub let loader: Loader;
+    pub let session: NetworkSession;
+    pub let storage: Storage;
+    let gate: Gate;
+    let embedder: Embedder;
+
+    pub func constructor(name: string, embedder: Embedder) {
+        self.name = name;
+        self.embedder = embedder;
+        self.session = embedder.session(name) ??
+            NetworkSession(NoSockets(), TrustStore(), EmbedderClock(embedder), EmbedderEntropy(embedder));
+        self.loader = Loader(self.session);
+        self.storage = Storage(name, embedder);
+        self.gate = Gate(embedder);
+        safe {
+            self.loader.setInterceptor(self.gate);
+            self.loader.registerScheme("file", FileScheme(embedder));
+        }
+    }
+
+    ## Loads, and waits for the answer. `policy` is of the document that asks.
+    pub safe func load(request: Request, page: int, policy: DocumentPolicy?, nonce: string, parserInserted: bool, observer: LoadObserver): Response {
+        self.gate.begin(page, policy, nonce, parserInserted);
+        let colon = request.url.indexOf(":");
+        if (colon > 0) {
+            let scheme = request.url.slice(0, colon).toLowerCase();
+            if (!self.loader.handles(scheme) and self.embedder.ownsScheme(scheme)) { self.loader.registerScheme(scheme, OwnScheme(self.embedder, self.gate)); }
+        }
+        return self.loader.loadWith(request, observer);
+    }
+}
+
+## The origin of an address, with those of the embedder's schemes that have one.
+pub func originOfUrl(url: Url, embedder: Embedder): string {
+    let plain = url.origin();
+    if (plain != "null" or hostOf(url) == "") { return plain; }
+    return if (embedder.isStandardScheme(url.scheme)) { url.tupleOrigin() } else { plain };
+}

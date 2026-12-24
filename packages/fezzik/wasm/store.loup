@@ -1,0 +1,690 @@
+@mode(host.dual)
+
+# A store: everything that instances share, and the loop that runs their code.
+#
+# The code of all instances stands in one list, with the addresses of the store in it, so that a call needs to know nothing of instances.
+# A function's frame is a window of `st` from `fp` on. The arguments of a call are already where the called function has its first
+# locals, and its results come to the same place. `fr` has one word for each caller: where to go on (40 bits), its `fp` (22), and
+# whether the word before is the number of its memory; -1 stands for a call from outside, at which `run` ends.
+# Traps are exceptions of Loup inside of the store and values outside. Exceptions of WebAssembly are looked for frame by frame.
+
+from fezzik.wasm.memory import (WasmMemory, WasmTrapped);
+from fezzik.wasm.module import (WasmModule, ExternType);
+from fezzik.wasm.values import (WasmValue, WasmTrap, WasmExtern, HostFunction, StepControl, WasmLimits, valueType, lowOf, highOf, valueOf, TRAP_RUNTIME,
+    TRAP_STACK, TRAP_EXCEPTION, TRAP_STOPPED, TRAP_LIMIT);
+from fezzik.wasm.vectors import (Vectors);
+from fezzik.wasm.compile import (C_CATCH, C_CATCH_REF, C_ALL, C_ALL_REF, C_DELEGATE, C_OLD, C_OLD_ALL);
+from fezzik.wasm.numbers import (M32, SIGN, NAN64, NAN32, floatOf, bitsOf, float32Of, bits32, wrap, below, shru, divu, remu, rotl32, rotl64, bits,
+    unary64, unary32, binary64, binary32, floatOfUnsigned, bits32OfInt, convertible, toInteger, saturate, CONVERT_OK, CONVERT_NAN);
+IMPORTS
+
+const FLAG: int = 0x4000000000000000;
+const NEST: int = 100;
+
+pub class WasmTable {
+    pub let elementType: int;
+    pub let max: int;
+    pub var items: list[int] = [];
+
+    pub func constructor(elementType: int, max: int) {
+        self.elementType = elementType;
+        self.max = max;
+        self.items = [];
+    }
+
+    pub safe modifier func extend(n: int, v: int): void {
+        for (i in 0..n) { self.items.push(v); }
+    }
+}
+
+## Bytes of a module that an instance can still copy from.
+class DataSegment {
+    let data: bytes;
+    let start: int;
+    var length: int;
+    func constructor(data: bytes, start: int, length: int) {
+        self.data = data;
+        self.start = start;
+        self.length = length;
+    }
+}
+
+pub class WasmStore : Vectors {
+    pub let limits: WasmLimits;
+    var control: Option[StepControl] = None;
+    var steps: int = 0;
+
+    pub let code: list[int] = [];
+    # Functions: where the code starts, or -1 - number in `hosts`; the type; the memory.
+    let fstart: list[int] = [];
+    let ftype: list[int] = [];
+    let fmem: list[int] = [];
+    let hosts: list[HostFunction] = [];
+    # Types, each once.
+    let sigs: dict[string, int] = {};
+    let sigParams: list[list[int]] = [];
+    let sigResults: list[list[int]] = [];
+
+    ## Memory 0 stands for none.
+    let memories: list[WasmMemory] = [];
+    let tables: list[WasmTable] = [];
+    # A global has its number of slots from its address on.
+    let globals: list[int] = [];
+    let globalTypes: dict[int, int] = {};
+    let globalMutable: dict[int, bool] = {};
+    let tags: list[int] = [];
+    let datas: list[DataSegment] = [];
+    let elems: list[list[int]] = [];
+
+    # Bodies in the order of their code: the start; the first of their regions and how many, see compile.loup.
+    let bodyStarts: list[int] = [];
+    let bodyTries: list[int] = [];
+    let bodyRegions: list[int] = [];
+    let ranges: list[int] = [];
+
+    var fr: list[int] = [];
+    # The first free slot, for calls from outside.
+    var sp: int = 0;
+    var nest: int = 0;
+    # Where `unwind` found a handler.
+    var foundFp: int = 0;
+    var foundMem: int = 0;
+    var usedPages: int = 0;
+    var usedElements: int = 0;
+    # Exceptions: the tag and the slots of its values. They go away when no code runs, unless a table or global may have one.
+    var exns: list[list[int]] = [];
+    var exnKept: bool = false;
+    # A trap that is on its way through Loup's code.
+    var trap: Option[WasmTrap] = None;
+
+    pub func constructor(limits: WasmLimits) {
+        super();
+        self.limits = limits;
+        self.steps = limits.steps;
+        self.memories.push(WasmMemory(0, 0));
+        for (i in 0..1024) { self.st.push(0); }
+    }
+
+    pub safe func setControl(c: StepControl): void {
+        let s = self;
+        s.control = Some(c);
+    }
+
+    # ---- Making and looking at things ----
+
+    pub func typeId(params: list[int], results: list[int]): int {
+        let key = i"{$ params $}{$ results $}";
+        match self.sigs.get(key) {
+            Some(n) => { return n; }
+            None => {}
+        }
+        let n = self.sigParams.len();
+        self.sigs[key] = n;
+        self.sigParams.push(params);
+        self.sigResults.push(results);
+        return n;
+    }
+
+    pub func hostFunction(params: list[int], results: list[int], f: HostFunction): WasmExtern {
+        self.hosts.push(f);
+        return WasmExtern(kind = K_FUNC, address = self.addFunction(-self.hosts.len(), self.typeId(params, results), 0));
+    }
+
+    pub func addFunction(start: int, type_: int, memory: int): int {
+        self.fstart.push(start);
+        self.ftype.push(type_);
+        self.fmem.push(memory);
+        return self.fstart.len() - 1;
+    }
+
+    pub safe func newMemory(pages: int, max: int): Result[WasmExtern, WasmTrap] {
+        let s = self;
+        if (pages < 0 or pages > MAX_PAGES or pages > self.limits.pages - self.usedPages) {
+            return Err(WasmTrap(kind = TRAP_LIMIT, message = "could not allocate memory"));
+        }
+        s.usedPages = s.usedPages + pages;
+        self.memories.push(WasmMemory(pages, max));
+        return Ok(WasmExtern(kind = K_MEMORY, address = self.memories.len() - 1));
+    }
+
+    pub func memory(address: int): WasmMemory { return self.memories[address]; }
+
+    ## The pages there were, or -1 when the memory cannot have so many more.
+    pub safe func growMemory(address: int, delta: int): int {
+        let s = self;
+        let m = self.memories[address];
+        let old = m.pages();
+        if (delta < 0 or delta > MAX_PAGES - old or (m.max >= 0 and delta > m.max - old) or delta > self.limits.pages - self.usedPages) { return -1; }
+        s.usedPages = s.usedPages + delta;
+        m.setPages(old + delta);
+        return old;
+    }
+
+    pub func newTable(elementType: int, min: int, max: int, init: int): Result[WasmExtern, WasmTrap] {
+        self.tables.push(WasmTable(elementType, max));
+        let t = self.tables.len() - 1;
+        if (min > 10000000 or self.growTable(t, min, init) < 0) { return Err(WasmTrap(kind = TRAP_LIMIT, message = "could not allocate table")); }
+        return Ok(WasmExtern(kind = K_TABLE, address = t));
+    }
+
+    pub func table(address: int): WasmTable { return self.tables[address]; }
+
+    ## The length there was, or -1.
+    pub safe func growTable(address: int, delta: int, init: int): int {
+        let s = self;
+        let t = self.tables[address];
+        let old = t.items.len();
+        if (delta < 0 or delta > 10000000 - old or (t.max >= 0 and delta > t.max - old) or delta > self.limits.elements - self.usedElements) { return -1; }
+        s.usedElements = s.usedElements + delta;
+        if (t.elementType == T_EXNREF) { s.exnKept = true; }
+        t.extend(delta, init);
+        return old;
+    }
+
+    pub func newGlobal(v: WasmValue, mutable: bool): WasmExtern { return self.addGlobal(valueType(v), mutable, lowOf(v), highOf(v)); }
+
+    pub safe func addGlobal(t: int, mutable: bool, low: int, high: int): WasmExtern {
+        let s = self;
+        let a = self.globals.len();
+        self.globals.push(low);
+        if (t == T_V128) { self.globals.push(high); }
+        self.globalTypes[a] = t;
+        self.globalMutable[a] = mutable;
+        if (t == T_EXNREF) { s.exnKept = true; }
+        return WasmExtern(kind = K_GLOBAL, address = a);
+    }
+
+    pub func globalValue(address: int): WasmValue {
+        let t = self.globalTypes[address];
+        return valueOf(t, self.globals[address], if (t == T_V128) { self.globals[address + 1] } else { 0 });
+    }
+
+    ## False when the global is immutable or of another type.
+    pub func setGlobal(address: int, v: WasmValue): bool {
+        if (!self.globalMutable[address] or self.globalTypes[address] != valueType(v)) { return false; }
+        self.globals[address] = lowOf(v);
+        if (valueType(v) == T_V128) { self.globals[address + 1] = highOf(v); }
+        return true;
+    }
+
+    pub func newTag(params: list[int]): WasmExtern {
+        self.tags.push(self.typeId(params, []));
+        return WasmExtern(kind = K_TAG, address = self.tags.len() - 1);
+    }
+
+    ## What an extern is like now: the least size of a memory or table is the size it has.
+    pub func describe(e: WasmExtern): ExternType {
+        let a = e.address;
+        if (e.kind == K_FUNC) { return ExternType(kind = K_FUNC, params = self.sigParams[self.ftype[a]], results = self.sigResults[self.ftype[a]]); }
+        if (e.kind == K_TAG) { return ExternType(kind = K_TAG, params = self.sigParams[self.tags[a]]); }
+        if (e.kind == K_MEMORY) { return ExternType(kind = K_MEMORY, min = self.memories[a].pages(), max = self.memories[a].max); }
+        if (e.kind == K_TABLE) {
+            let t = self.tables[a];
+            return ExternType(kind = K_TABLE, valueType = t.elementType, min = t.items.len(), max = t.max);
+        }
+        return ExternType(kind = K_GLOBAL, valueType = self.globalTypes[a], mutable = self.globalMutable[a]);
+    }
+
+    ## An exception that a host function can answer as its trap, and code can catch.
+    pub safe func throwing(tag: WasmExtern, values: list[WasmValue]): WasmTrap {
+        var e = [tag.address];
+        let types = self.sigParams[self.tags[tag.address]];
+        for (i in 0..types.len()) {
+            e.push(lowOf(values[i]));
+            if (types[i] == T_V128) { e.push(highOf(values[i])); }
+        }
+        return self.trapOf(self.keep(e));
+    }
+
+    func trapOf(exn: int): WasmTrap { return WasmTrap(kind = TRAP_EXCEPTION, message = "uncaught WebAssembly exception", exception = exn); }
+
+    safe func keep(e: list[int]): int {
+        let s = self;
+        if (self.exns.len() > 1000000) { s.fault(TRAP_LIMIT, "too many exceptions"); }
+        self.exns.push(e);
+        return self.exns.len();
+    }
+
+    ## The tag and the values of an exception, by its reference. To be asked before the store is called again.
+    pub func exceptionTag(exn: int): WasmExtern { return WasmExtern(kind = K_TAG, address = self.exns[exn - 1][0]); }
+
+    pub func exceptionValues(exn: int): list[WasmValue] {
+        let e = self.exns[exn - 1];
+        let types = self.sigParams[self.tags[e[0]]];
+        return self.valuesFrom(types, e, 1);
+    }
+
+    func valuesFrom(types: list[int], slots: list[int], at: int): list[WasmValue] {
+        var out: list[WasmValue] = [];
+        var a = at;
+        for (t in types) {
+            out.push(valueOf(t, slots[a], if (t == T_V128) { slots[a + 1] } else { 0 }));
+            a = a + slotsOf(t);
+        }
+        return out;
+    }
+
+    # ---- For `WasmInstance` ----
+
+    ## Takes a module's code in and answers where it begins; `finish` puts the addresses into it.
+    pub func addCode(m: WasmModule, tags: list[int]): int {
+        let base = self.code.len();
+        for (w in m.code) { self.code.push(w); }
+        for (i in 0..m.starts.len()) {
+            self.bodyStarts.push(base + m.starts[i]);
+            self.bodyTries.push(self.ranges.len());
+            self.bodyRegions.push(m.tries[i * 2 + 1]);
+            var r = m.tries[i * 2];
+            for (n in 0..m.tries[i * 2 + 1]) {
+                let clauses = m.tryRanges[r + 3];
+                for (k in 0..4) { self.ranges.push(m.tryRanges[r + k]); }
+                r = r + 4;
+                for (c in 0..clauses) {
+                    let kind = m.tryRanges[r];
+                    self.ranges.push(kind);
+                    self.ranges.push(if (kind == C_CATCH or kind == C_CATCH_REF or kind == C_OLD) { tags[m.tryRanges[r + 1]] } else { -1 });
+                    self.ranges.push(m.tryRanges[r + 2]);
+                    self.ranges.push(m.tryRanges[r + 3]);
+                    r = r + 4;
+                }
+            }
+        }
+        return base;
+    }
+
+    pub func hasRoomFor(m: WasmModule): bool { return self.code.len() + m.code.len() <= self.limits.code and self.globals.len() + m.globalTypes.len() * 2 < 2000000 and self.fstart.len() + m.funcTypes.len() < 2000000; }
+
+    ## Puts addresses, by R_* and index, in the place of a module's indices.
+    pub func link(m: WasmModule, base: int, maps: list[list[int]]): void {
+        for (var i = 0; i < m.relocs.len(); i = i + 2) {
+            let at = base + m.relocs[i];
+            let kind = m.relocs[i + 1];
+            let w = self.code[at];
+            if (kind <= R_TAG) {
+                let x = w >> 42;
+                var low = w & 0x3FFFFFFFFFF;
+                if (kind == R_FUNC and x < m.importedFuncs) {
+                    if ((low & 1023) == O_CALL) { low = low - O_CALL + O_CALLX; }
+                    if ((low & 1023) == O_TAIL) { low = low - O_TAIL + O_TAILX; }
+                }
+                self.code[at] = low | (maps[kind][x] << 42);
+            } else if (kind == R_TABLE_HIGH) {
+                self.code[at] = (w & M32) | (maps[R_TABLE][w >> 32] << 32);
+            } else {
+                self.code[at] = (w & bnot M32) | maps[kind][w & M32];
+            }
+        }
+    }
+
+    pub func addData(m: WasmModule, i: int): int {
+        self.datas.push(DataSegment(m.data, m.dataStarts[i], m.dataEnds[i] - m.dataStarts[i]));
+        return self.datas.len() - 1;
+    }
+
+    pub func addElements(items: list[int]): int {
+        self.elems.push(items);
+        return self.elems.len() - 1;
+    }
+
+    pub safe func initMemory(memory: int, segment: int, at: int, from_: int, n: int): void {
+        let d = self.datas[segment];
+        let m = self.memories[memory];
+        if (from_ + n > d.length) { m.touch(m.size + 1); }
+        m.touch(at + n);
+        m.write(at, d.data, d.start + from_, n);
+    }
+
+    pub safe func initTable(table: int, segment: int, at: int, from_: int, n: int): void {
+        let s = self;
+        let t = self.tables[table];
+        if (from_ + n > self.elems[segment].len() or at + n > t.items.len()) { s.fault(TRAP_RUNTIME, "out of bounds table access"); }
+        for (i in 0..n) { t.items[at + i] = self.elems[segment][from_ + i]; }
+    }
+
+    pub safe func dropData(segment: int): void {
+        let d = self.datas[segment];
+        d.length = 0;
+    }
+    pub func dropElements(segment: int): void { self.elems[segment] = []; }
+
+    # ---- Calls from outside ----
+
+    pub func funcOf(ref: int): WasmExtern { return WasmExtern(kind = K_FUNC, address = ref - 1); }
+
+    pub safe func invoke(f: WasmExtern, args: list[WasmValue]): Result[list[WasmValue], WasmTrap] {
+        let s = self;
+        let params = self.sigParams[self.ftype[f.address]];
+        let results = self.sigResults[self.ftype[f.address]];
+        if (args.len() != params.len()) { return Err(WasmTrap(kind = TRAP_LIMIT, message = "wrong number of arguments")); }
+        for (i in 0..args.len()) {
+            if (valueType(args[i]) != params[i]) { return Err(WasmTrap(kind = TRAP_LIMIT, message = "wrong type of an argument")); }
+        }
+        if (self.nest >= NEST) { return Err(WasmTrap(kind = TRAP_STACK, message = "call stack exhausted")); }
+        let sp = self.sp;
+        let depth = self.fr.len();
+        s.nest = s.nest + 1;
+        var out: Result[list[WasmValue], WasmTrap] = Ok([]);
+        try {
+            s.room(sp + 2 * (args.len() + results.len()) + 2);
+            var a = sp;
+            for (v in args) {
+                self.st[a] = lowOf(v);
+                if (valueType(v) == T_V128) { self.st[a + 1] = highOf(v); }
+                a = a + slotsOf(valueType(v));
+            }
+            s.fr.push(-1);
+            s.run(f.address, sp);
+            out = Ok(self.valuesFrom(results, self.st, sp));
+        } catch (WasmTrapped as e) {
+            let known = self.trap;
+            s.trap = None;
+            out = match known {
+                Some(t) => Err(t),
+                None => Err(WasmTrap(kind = e.code, message = e.message)),
+            };
+        }
+        while (self.fr.len() > depth) { s.fr.pop(); }
+        s.sp = sp;
+        s.nest = s.nest - 1;
+        if (self.nest == 0 and !self.exnKept and self.exns.len() > 1000) { s.exns = [self.exns[self.exns.len() - 1]]; }
+        return out;
+    }
+
+    ## Ends the code that runs with a trap.
+    pub safe modifier func fault(kind: int, message: string): void { throw WasmTrapped(kind, message); }
+
+    safe modifier func stop(t: WasmTrap): void {
+        self.trap = Some(t);
+        throw WasmTrapped(t.kind, t.message);
+    }
+
+    safe modifier func room(n: int): void {
+        if (n > self.limits.stack) { self.fault(TRAP_STACK, "call stack exhausted"); }
+        if (n <= self.st.len()) { return; }
+        let want = if (n < self.st.len() * 2) { self.st.len() * 2 } else { n };
+        while (self.st.len() < want) { self.st.push(0); }
+    }
+
+    safe modifier func refill(): int {
+        let more = match self.control {
+            Some(c) => c.more(),
+            None => self.limits.steps,
+        };
+        if (more <= 0) { self.fault(TRAP_STOPPED, "stopped"); }
+        return more;
+    }
+
+    ## Calls a host function whose arguments stand at `at`. Answers -1, or where the code goes on that caught its exception.
+    safe modifier func callHost(f: int, at: int, pc: int, fp: int): int {
+        let params = self.sigParams[self.ftype[f]];
+        let results = self.sigResults[self.ftype[f]];
+        var used = 0;
+        for (t in params) { used = used + slotsOf(t); }
+        self.room(at + used + 2 * results.len());
+        self.sp = at + used;
+        let args = self.valuesFrom(params, self.st, at);
+        match self.hosts[-1 - self.fstart[f]].call(args) {
+            Ok(values) => {
+                if (values.len() != results.len()) { self.fault(TRAP_RUNTIME, "a host function answered the wrong number of values"); }
+                var a = at;
+                for (i in 0..values.len()) {
+                    if (valueType(values[i]) != results[i]) { self.fault(TRAP_RUNTIME, "a host function answered a value of the wrong type"); }
+                    self.st[a] = lowOf(values[i]);
+                    if (results[i] == T_V128) { self.st[a + 1] = highOf(values[i]); }
+                    a = a + slotsOf(results[i]);
+                }
+            }
+            Err(t) => {
+                if (t.kind != TRAP_EXCEPTION) { self.stop(t); }
+                return self.unwind(t.exception, pc, fp);
+            }
+        }
+        return -1;
+    }
+
+    ## Looks for what catches an exception thrown at pc in the frame fp, and leaves the frames above it. `foundFp`, `foundMem` (-1: as now).
+    safe modifier func unwind(exn: int, pc0: int, fp0: int): int {
+        var pc = pc0;
+        var fp = fp0;
+        self.foundMem = -1;
+        let e = self.exns[exn - 1];
+        while (true) {
+            var low = 0;
+            var high = self.bodyStarts.len();
+            while (high - low > 1) {
+                let mid = (low + high) / 2;
+                if (self.bodyStarts[mid] <= pc) { low = mid; } else { high = mid; }
+            }
+            let start = self.bodyStarts[low];
+            let at = pc - start;
+            var r = self.bodyTries[low];
+            var limit = 1000000000;
+            for (n in 0..self.bodyRegions[low]) {
+                let clauses = self.ranges[r + 3];
+                if (at >= self.ranges[r] and at < self.ranges[r + 1] and self.ranges[r + 2] <= limit) {
+                    for (c in 0..clauses) {
+                        let q = r + 4 + c * 4;
+                        let kind = self.ranges[q];
+                        if (kind == C_DELEGATE) {
+                            limit = self.ranges[q + 3];
+                        } else if (self.ranges[q + 1] < 0 or self.ranges[q + 1] == e[0]) {
+                            var a = fp + self.ranges[q + 3];
+                            if (kind >= C_OLD) {
+                                self.st[a] = exn;
+                                a = a + 1;
+                            }
+                            if (kind != C_ALL and kind != C_ALL_REF and kind != C_OLD_ALL) {
+                                for (i in 1..e.len()) { self.st[a + i - 1] = e[i]; }
+                                a = a + e.len() - 1;
+                            }
+                            if (kind == C_CATCH_REF or kind == C_ALL_REF) { self.st[a] = exn; }
+                            self.foundFp = fp;
+                            return start + self.ranges[q + 2];
+                        }
+                    }
+                }
+                r = r + 4 + clauses * 4;
+            }
+            let w = self.fr.pop();
+            if (w < 0) { break; }
+            if ((w & FLAG) != 0) { self.foundMem = self.fr.pop(); }
+            pc = (w & 0xFFFFFFFFFF) - 1;
+            fp = (w >> 40) & 0x3FFFFF;
+        }
+        self.stop(self.trapOf(exn));
+        return -1;
+    }
+
+    # ---- Operations that are too long for the loop ----
+
+    func integerFault(b: int): void {
+        let s = self;
+        safe { s.fault(TRAP_RUNTIME, if (b == 0) { "integer divide by zero" } else { "integer overflow" }); }
+    }
+
+    func convert(op: int, v: int): int {
+        if (op < 0xB2 or op >= 256) {
+            let wide = (op >= 0xAE and op < 256) or op >= 260;
+            let double = if (op >= 256) { (op & 2) != 0 } else if (wide) { op >= 0xB0 } else { op >= 0xAA };
+            let unsigned = (op & 1) != 0;
+            let f = if (double) { floatOf(v) } else { float32Of(v) };
+            if (op >= 256) { return saturate(f, unsigned, wide); }
+            let c = convertible(f, unsigned, wide);
+            if (c != CONVERT_OK) {
+                let s = self;
+                safe { s.fault(TRAP_RUNTIME, if (c == CONVERT_NAN) { "invalid conversion to integer" } else { "integer overflow" }); }
+            }
+            return toInteger(f, unsigned, wide);
+        }
+        return match op {
+            0xB2 => bits32(v as float),
+            0xB3 => bits32((v & M32) as float),
+            0xB4 => bits32OfInt(v, false),
+            0xB5 => bits32OfInt(v, true),
+            0xB6 => {
+                let f = floatOf(v);
+                if (f != f) { NAN32 } else { bits32(f) }
+            }
+            0xB8 => bitsOf((v & M32) as float),
+            0xBA => bitsOf(floatOfUnsigned(v)),
+            _ => {
+                let f = float32Of(v);
+                if (f != f) { NAN64 } else { bitsOf(f) }
+            }
+        };
+    }
+
+    safe modifier func bulk(op: int, a: int, extra: int, table: int, memory: int): void {
+        let x = self.st[a] & M32;
+        let y = self.st[a + 1];
+        let n = self.st[a + 2] & M32;
+        let m = self.memories[memory];
+        if (op == O_MFILL) {
+            m.fill(x, y, n);
+        } else if (op == O_MCOPY) {
+            m.copy(x, m, y & M32, n);
+        } else if (op == O_MINIT) {
+            self.initMemory(memory, extra, x, y & M32, n);
+        } else if (op == O_TINIT) {
+            self.initTable(extra >> 32, extra & M32, x, y & M32, n);
+        } else if (op == O_TFILL) {
+            let t = self.tables[table];
+            if (x + n > t.items.len()) { self.fault(TRAP_RUNTIME, "out of bounds table access"); }
+            for (i in 0..n) { t.items[x + i] = y; }
+        } else {
+            let to = self.tables[extra >> 32];
+            let src = self.tables[table];
+            let from_ = y & M32;
+            if (x + n > to.items.len() or from_ + n > src.items.len()) { self.fault(TRAP_RUNTIME, "out of bounds table access"); }
+            if (x <= from_) {
+                for (i in 0..n) { to.items[x + i] = src.items[from_ + i]; }
+            } else {
+                for (var i = n - 1; i >= 0; i = i - 1) { to.items[x + i] = src.items[from_ + i]; }
+            }
+        }
+        self.steps = self.steps - (n >> 6);
+    }
+
+    # The function that an entry of a table holds, when it has the type.
+    safe modifier func indirect(table: int, index: int, type_: int): int {
+        let t = self.tables[table];
+        let i = index & M32;
+        if (i >= t.items.len()) { self.fault(TRAP_RUNTIME, "undefined element"); }
+        let f = t.items[i] - 1;
+        if (f < 0) { self.fault(TRAP_RUNTIME, "uninitialized element"); }
+        if (self.ftype[f] != type_) { self.fault(TRAP_RUNTIME, "indirect call type mismatch"); }
+        return f;
+    }
+
+    # ---- The loop ----
+
+    ## Runs function f, whose arguments stand at fp0, after -1 went to `fr`.
+    @overflowWrapping
+    safe modifier func run(f: int, fp0: int): void {
+        var pc = 0;
+        var fp = fp0;
+        var memory = 0;
+        var mem = self.memories[0];
+        var steps = self.steps;
+        var room = self.st.len();
+        var depth = self.fr.len();
+        let deepest = self.limits.depth;
+        # A call that is to be made after the `match`: of `callee`, whose arguments stand at `next`.
+        var callee = f;
+        var next = fp0;
+        var tail = true;
+        while (true) {
+            if (callee >= 0) {
+                steps = steps - 1;
+                let target = self.fstart[callee];
+                if (target < 0) {
+                    self.steps = steps;
+                    let caught = self.callHost(callee, next, pc - 1, fp);
+                    steps = self.steps;
+                    room = self.st.len();
+                    if (caught >= 0) {
+                        pc = caught;
+                        fp = self.foundFp;
+                        depth = self.fr.len();
+                        if (self.foundMem >= 0) {
+                            memory = self.foundMem;
+                            mem = self.memories[memory];
+                        }
+                    } else if (tail) {
+                        var n = 0;
+                        for (t in self.sigResults[self.ftype[callee]]) { n = n + slotsOf(t); }
+                        for (i in 0..n) { self.st[fp + i] = self.st[next + i]; }
+                        let w = self.fr.pop();
+                        depth = depth - 1;
+                        if (w < 0) {
+                            self.steps = steps;
+                            return;
+                        }
+                        if ((w & FLAG) != 0) {
+                            memory = self.fr.pop();
+                            depth = depth - 1;
+                            mem = self.memories[memory];
+                        }
+                        pc = w & 0xFFFFFFFFFF;
+                        fp = (w >> 40) & 0x3FFFFF;
+                    }
+                } else {
+                    let h = self.code[target];
+                    let params = (h >> 20) & 0xFFFFF;
+                    let other = self.fmem[callee];
+                    if (tail) {
+                        if (next != fp) {
+                            for (i in 0..params) { self.st[fp + i] = self.st[next + i]; }
+                            next = fp;
+                        }
+                        if (other != memory and pc != 0) {
+                            # The caller's memory has to come back when this returns.
+                            let w = self.fr.pop();
+                            if (w >= 0 and (w & FLAG) == 0) {
+                                self.fr.push(memory);
+                                self.fr.push(w | FLAG);
+                                depth = depth + 1;
+                            } else {
+                                self.fr.push(w);
+                            }
+                        }
+                    } else {
+                        if (other != memory) {
+                            self.fr.push(memory);
+                            self.fr.push(pc | (fp << 40) | FLAG);
+                            depth = depth + 2;
+                        } else {
+                            self.fr.push(pc | (fp << 40));
+                            depth = depth + 1;
+                        }
+                        if (depth > deepest) { self.fault(TRAP_STACK, "call stack exhausted"); }
+                    }
+                    if (other != memory) {
+                        memory = other;
+                        mem = self.memories[memory];
+                    }
+                    let top = next + (h & 0xFFFFF);
+                    if (top > room) {
+                        self.room(top);
+                        room = self.st.len();
+                    }
+                    let locals = h >> 40;
+                    for (var i = params; i < locals; i = i + 1) { self.st[next + i] = 0; }
+                    steps = steps - ((locals - params) >> 3);
+                    fp = next;
+                    pc = target + 1;
+                }
+                callee = -1;
+                tail = false;
+            }
+            if (steps < 0) { steps = self.refill(); }
+            let w = self.code[pc];
+            pc = pc + 1;
+            let a = fp + ((w >> 10) & 0xFFFF);
+            match (w & 1023) {
+LOOP
+                _ => { self.fault(TRAP_RUNTIME, "bad code"); }
+            }
+        }
+    }
+}

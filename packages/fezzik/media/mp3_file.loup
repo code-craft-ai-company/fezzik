@@ -1,0 +1,164 @@
+@mode(host.dual)
+
+# An MP3 file: perhaps an ID3v2 tag, then frames, the first of which may tell how many there are (Xing, Info, VBRI).
+
+from fezzik.media.file import (Input, MediaError, MediaFile, Packet, SECOND, Track, scale);
+from fezzik.media.mp3 import (Mp3Header, mp3Header);
+
+# The decoder's own delay in samples.
+const DECODER_DELAY: int = 529;
+# Bytes that may lie between two frames.
+const GAP_MAX: int = 0x20000;
+
+## The first byte after an ID3v2 tag, if there is one.
+pub func afterId3(input: Input): int {
+    if (!input.isAt(0, b"ID3")) { return 0; }
+    var size = 0;
+    for (i in 6..10) {
+        size = (size << 7) | (input.need(i) & 127);
+    }
+    return size + 10 + (if ((input.need(5) & 16) != 0) { 10 } else { 0 });
+}
+
+func headerAt(input: Input, at: int): Mp3Header {
+    if (input.byte(at) != 0xFF or (input.byte(at + 1) & 0xE0) != 0xE0 or input.byte(at + 3) < 0) { return Mp3Header(); }
+    return mp3Header(input.be(at, 4));
+}
+
+## Where the next frame starts: a header that another one like it follows, or that ends the file. -1: there is none.
+pub func findFrame(input: Input, start: int, most: int): int {
+    for (p in start..start + most) {
+        let b = input.byte(p);
+        if (b < 0) { return -1; }
+        if (b != 0xFF) { continue; }
+        let h = headerAt(input, p);
+        if (h.size == 0) { continue; }
+        let after = p + h.size;
+        if (input.byte(after) < 0) { return p; }
+        let g = headerAt(input, after);
+        if (g.size > 0 and g.rate == h.rate and g.first == h.first) { return p; }
+    }
+    return -1;
+}
+
+pub final class Mp3File : MediaFile {
+    # The places of all frames that were passed, from the first with sound on.
+    var frames: list[int] = [];
+    var at: int = 0;
+    # The number of the next frame.
+    var number: int = 0;
+    let head: Mp3Header;
+    # Samples before the sound and after it.
+    var delay: int = DECODER_DELAY;
+    var padding: int = 0;
+    var count: int = -1;
+
+    pub safe func constructor(input: Input, start: int) {
+        super(input);
+        self.container = "mp3";
+        let first = findFrame(input, start, GAP_MAX);
+        if (first < 0) { throw MediaError("no MP3 frames"); }
+        let h = headerAt(input, first);
+        self.head = h;
+        self.at = first;
+        let t = Track(0);
+        safe {
+            t.kind = "audio";
+            t.codec = "mp3";
+            t.rate = h.rate;
+            t.channels = h.channels;
+        }
+        # The tag lies behind the side information.
+        let side = if (h.first) { if (h.channels == 1) { 17 } else { 32 } } else if (h.channels == 1) { 9 } else { 17 };
+        let tag = first + 4 + side;
+        if (input.isAt(tag, b"Xing") or input.isAt(tag, b"Info")) {
+            self.at = first + h.size;
+            let flags = input.be(tag + 4, 4);
+            var p = tag + 8;
+            if ((flags & 1) != 0) {
+                self.count = input.be(p, 4);
+                p = p + 4;
+            }
+            p = p + (if ((flags & 2) != 0) { 4 } else { 0 }) + (if ((flags & 4) != 0) { 100 } else { 0 }) + (if ((flags & 8) != 0) { 4 } else { 0 });
+            # LAME's part: the encoder's delay and padding, 12 bits each.
+            if (p + 24 <= first + h.size) {
+                let v = input.be(p + 21, 3);
+                if (v != 0) {
+                    self.delay = DECODER_DELAY + (v >> 12);
+                    self.padding = (v & 0xFFF) - DECODER_DELAY;
+                    if (self.padding < 0) { self.padding = 0; }
+                }
+            }
+        } else if (input.isAt(first + 36, b"VBRI")) {
+            self.at = first + h.size;
+            self.count = input.be(first + 50, 4);
+        }
+        self.frames.push(self.at);
+        if (self.count > 0) {
+            self.duration = scale(self.count * h.samples - self.delay - self.padding, SECOND, h.rate);
+        } else if (input.source.size() > 0) {
+            self.duration = (input.source.size() - first) * 8000 / h.kbps;
+        }
+        safe { t.duration = self.duration; }
+        self.tracks.push(t);
+    }
+
+    # The place after the frame at `at`, or the next frame that can be found.
+    func follow(at: int): int {
+        let h = headerAt(self.input, at);
+        if (h.size > 0) { return at + h.size; }
+        return at + 1;
+    }
+
+    pub safe modifier override func next(track: int): Option[Packet] {
+        let input = self.input;
+        var h = headerAt(input, self.at);
+        if (h.size == 0) {
+            if (input.byte(self.at) < 0) { return None; }
+            let p = findFrame(input, self.at, GAP_MAX);
+            if (p < 0) { return None; }
+            self.at = p;
+            h = headerAt(input, p);
+        }
+        # A last frame that is cut off is left out.
+        if (self.at + h.size > input.end()) { return None; }
+        let d = input.bytes(self.at, h.size);
+        let k = self.number;
+        if (k == self.frames.len()) { self.frames.push(self.at); }
+        self.at = self.at + h.size;
+        self.number = k + 1;
+        let p = Packet(0, scale(k * h.samples - self.delay, SECOND, h.rate), scale(h.samples, SECOND, h.rate), true, d);
+        if (k + 1 == self.count) { safe { p.trim = self.padding; } }
+        return Some(p);
+    }
+
+    pub safe modifier override func find(track: int, us: int): int {
+        # Frames lean on data in the ones before them, so the search ends some frames early; a player drops what is too early.
+        var want = (scale(us, self.head.rate, SECOND) + self.delay) / self.head.samples - 10;
+        if (want < 0) { want = 0; }
+        try {
+            while (self.frames.len() <= want) {
+                let n = self.frames.len() - 1;
+                var p = self.follow(self.frames[n]);
+                if (headerAt(self.input, p).size == 0) { p = findFrame(self.input, p, GAP_MAX); }
+                if (p < 0 or self.input.byte(p) < 0) { break; }
+                self.frames.push(p);
+            }
+        } catch (MediaError as e) {
+            # Not loaded up to there; with an even bit rate the place can be told.
+            if (self.count > 0 and self.input.source.size() < 0) { throw e; }
+            let p = findFrame(self.input, self.frames[0] + want * self.head.samples * self.head.kbps / 8 * 1000 / self.head.rate, GAP_MAX);
+            if (p < 0) { throw e; }
+            self.at = p;
+            self.number = want + 1000000000;
+        }
+        if (self.number < 1000000000) {
+            if (want >= self.frames.len()) { want = self.frames.len() - 1; }
+            self.at = self.frames[want];
+            self.number = want;
+        } else {
+            self.number = want;
+        }
+        return scale(want * self.head.samples - self.delay, SECOND, self.head.rate);
+    }
+}

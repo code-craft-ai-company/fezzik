@@ -1,0 +1,261 @@
+@mode(host.native)
+
+# Windows on Linux: a Wayland client in Loup (loup.ui's), without GTK and without a C library of its own. The loop sleeps until the
+# display, the session bus or a view's own time wakes it. A program needs the "ui.desktop" grant.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (DeviceRect);
+from loup.ui.core.ui import (Ui);
+from loup.ui.core.frame import (DamageSet, damageNone);
+from loup.ui.backend.contract import (Backend, FrameInputs, inputCount);
+from loup.ui.backend.common.frameclient import (FrameClient);
+from loup.ui.backend.common.damage import (SurfaceDamage, surfaceAdd);
+from loup.ui.backend.wayland.client import (WlClient, WlOs, wlWindowRow, wlWindowsOpen, wlFrameReady, wlRepeatDeadline, wlPresent, wlFlush);
+from loup.ui.backend.wayland.backend import (WlConfig, WlRun, wlAcquire, wlOpen, wlBackend, wlRunClient, wlWaitOnce, wlUseHosts, wlDropHosts);
+from loup.ui.backend.dbus.conn import (DbusOs);
+from loup.ui.backend.dbus.filechooser import (fileChooserAvailable);
+from loup.ui.backend.linux.dbus import (dbusLinuxOpen);
+from loup.ui.backend.linux.session import (LinuxSession, linuxSessionOpen, linuxSessionAttach, linuxSessionPump, linuxSessionDialogs,
+    linuxSessionClose);
+from fezzik.shell.view import (PxRect, SCALE_ONE, MOD_CTRL);
+from fezzik.shell.window import (Shell, ShellWindow);
+from fezzik.shell.driver import (Driver, errorText, firstAsked);
+
+const MAX_WINDOWS: int = 16;
+const NS_PER_MS: int = 1000000;
+## The least time between two frames of a window that showed nothing new, ms.
+const PACE_MS: int = 8;
+## How often a window is served whose frames the compositor does not ask for: a hidden one.
+const HIDDEN_MS: int = 250;
+## The longest sleep.
+const SLEEP_MS: int = 1000;
+## How long the loop goes on turning after a use of the clipboard, whose bytes move a piece a turn.
+const CLIP_MS: int = 2000;
+
+## A shell whose windows `runShell` shows. Windows may be opened before and while it runs.
+pub func openShell(appId: string): Result[Shell, string] {
+    return Ok(Shell(appId, MAX_WINDOWS, MOD_CTRL));
+}
+
+# What the loop knows of a window, by its row in the client.
+struct Row {
+    var place: int = 0;
+    var width: int = 0;
+    var height: int = 0;
+    var last: int = 0;
+}
+
+func least(a: int, b: int): int {
+    return if (a < b) { a } else { b };
+}
+
+# Brings the windows' sizes in line with the display's, which may have changed without an event for them.
+safe func fit(edits c: WlClient, driver: Driver, edits rows: list[Row]): void {
+    for (w in driver.shell.windows) {
+        let wi = wlWindowRow(c, driver.placeOf(w));
+        if (wi < 0 or c.wins[wi].pool == 0) {
+            continue;
+        }
+        let k = c.wins[wi].scale;
+        w.resizeInput(c.wins[wi].width * k, c.wins[wi].height * k, k * SCALE_ONE);
+        # a new buffer is empty, also when the window's own size is the old one
+        if (rows[wi].place != c.wins[wi].ctx or rows[wi].width != c.wins[wi].bufW or rows[wi].height != c.wins[wi].bufH) {
+            rows[wi] = Row(place = c.wins[wi].ctx, width = c.wins[wi].bufW, height = c.wins[wi].bufH, last = 0);
+            w.exposeInput();
+        }
+    }
+}
+
+# Paints and presents every window that is due.
+safe func frames(edits c: WlClient, os: WlOs, driver: Driver, edits rows: list[Row], now: int): Result[void, UiError] {
+    let b = wlBackend();
+    unique let none = SurfaceDamage();
+    for (w in driver.shell.windows) {
+        let place = driver.placeOf(w);
+        let wi = wlWindowRow(c, place);
+        if (wi < 0 or c.wins[wi].pool == 0) {
+            continue;
+        }
+        let ready = wlFrameReady(c, wi);
+        if (now - rows[wi].last >= (if (ready) { PACE_MS } else { HIDDEN_MS }) and w.due(now)) {
+            rows[wi].last = now;
+            let changed = w.frame(now);
+            driver.show(w, changed, b);
+            let ox = c.wins[wi].insetLeft * c.wins[wi].scale;
+            let oy = c.wins[wi].insetTop * c.wins[wi].scale;
+            for (r in changed) {
+                surfaceAdd(edits: c.wins[wi].unsent, DeviceRect(x0 = r.x + ox, y0 = r.y + oy, x1 = r.x + r.w + ox, y1 = r.y + r.h + oy),
+                    c.wins[wi].bufW, c.wins[wi].bufH, 0);
+            }
+        }
+        # a present that finds every buffer in use keeps the damage for the next turn
+        if (ready and c.wins[wi].unsent.count > 0) {
+            wlPresent(edits: c, wi, os, none)?;
+        }
+    }
+    return wlFlush(edits: c, os);
+}
+
+# How long nothing is to be done, ms.
+func idle(reads c: WlClient, driver: Driver, reads rows: list[Row], nowNs: int): int {
+    let now = nowNs // NS_PER_MS;
+    var wait = SLEEP_MS;
+    for (w in driver.shell.windows) {
+        let wi = wlWindowRow(c, driver.placeOf(w));
+        if (wi < 0 or c.wins[wi].pool == 0) {
+            continue;
+        }
+        let ready = wlFrameReady(c, wi);
+        let pace = rows[wi].last + (if (ready) { PACE_MS } else { HIDDEN_MS }) - now;
+        var at = -1;
+        if (w.due(now)) {
+            at = pace;
+        } else if (w.nextWish() >= 0) {
+            at = w.nextWish() - now;
+            if (at < pace) {
+                at = pace;
+            }
+        }
+        if (ready and c.wins[wi].unsent.count > 0 and (at < 0 or at > PACE_MS)) {
+            at = PACE_MS;
+        }
+        if (at >= 0) {
+            wait = least(wait, at);
+        } else if (w.due(now)) {
+            return 0;
+        }
+    }
+    let again = wlRepeatDeadline(c);
+    if (again >= 0) {
+        wait = least(wait, if (again > nowNs) { (again - nowNs + NS_PER_MS - 1) // NS_PER_MS } else { 0 });
+    }
+    return wait;
+}
+
+func rowNeedsPaint(reads c: WlClient): bool {
+    var k = 0;
+    while (k < MAX_WINDOWS) {
+        if (c.wins[k].open and c.wins[k].decorDirty and c.wins[k].pool != 0 and wlFrameReady(c, k)) {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+safe func turns(edits c: WlClient, os: WlOs, clock: fn(): int, given: Driver, edits session: LinuxSession,
+        bus: Option[DbusOs]): Result[void, UiError] {
+    unique var ui = Ui();
+    unique var pending = FrameInputs();
+    unique var run = WlRun();
+    var rows: list[Row] = [];
+    var k = 0;
+    while (k < MAX_WINDOWS) {
+        rows.push(Row());
+        k = k + 1;
+    }
+    let driver = given;
+    let shell = driver.shell;
+    let client = FrameClient(frame = func(reads fi: FrameInputs, now: int): Result[DamageSet, UiError] {
+        safe {
+            driver.feed(fi, wlBackend());
+        }
+        return Ok(damageNone());
+    }, withUi = false);
+    var served = -1;
+    var busyTo = 0;
+    while (true) {
+        match bus {
+            Some(d) => {
+                # without the bus there are no dialogs, and a prompt asks for the path
+                match linuxSessionPump(edits: session, edits: c.watch, d, edits: pending, clock()) {
+                    Ok(v) => {
+                        shell.fileDialogs = fileChooserAvailable(session.dialogs);
+                    }
+                    Err(e) => {
+                        shell.fileDialogs = false;
+                    }
+                }
+            }
+            None => {}
+        }
+        driver.serve(wlBackend());
+        let now = clock() // NS_PER_MS;
+        if (driver.served != served) {
+            served = driver.served;
+            busyTo = now + CLIP_MS;
+        }
+        let repeatAt = wlRepeatDeadline(c);
+        # a turn of the backend: it takes the calls made since the last one, reads the inputs and hands them on
+        if (c.evCount > 0 or inputCount(pending) > 0 or now < busyTo or driver.waits() or rowNeedsPaint(c)
+                or (repeatAt >= 0 and repeatAt <= clock())) {
+            wlRunClient(edits: c, edits: ui, edits: pending, edits: run, 1, false, client)?;
+            driver.serve(wlBackend());
+        }
+        if (shell.windows.length() == 0) {
+            # the last window's closing reaches the display with one more turn
+            wlRunClient(edits: c, edits: ui, edits: pending, edits: run, 1, false, client)?;
+            return wlFlush(edits: c, os);
+        }
+        fit(edits: c, driver, edits: rows);
+        frames(edits: c, os, driver, edits: rows, clock() // NS_PER_MS)?;
+        if (c.evCount == 0 and inputCount(pending) == 0 and shell.requests.length() == 0) {
+            var wait = idle(c, driver, rows, clock());
+            if (clock() // NS_PER_MS < busyTo or driver.waits()) {
+                wait = least(wait, PACE_MS);
+            }
+            wlWaitOnce(edits: c, wait)?;
+        }
+    }
+    return Ok(());
+}
+
+## Shows the shell's windows until the last one closes.
+pub safe func runShell(shell: Shell): Result[void, string] {
+    let first = firstAsked(shell);
+    if (first.is_none()) {
+        return Ok(());
+    }
+    let ask = first.unwrap();
+    let sys = match wlAcquire() {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(errorText(e));
+        }
+    };
+    unique var c = WlClient();
+    match wlOpen(sys, edits: c, WlConfig(width = ask.a, height = ask.b, title = ask.text, appId = shell.appId)) {
+        Ok(v) => {}
+        Err(e) => {
+            return Err(errorText(e));
+        }
+    }
+    unique var session = LinuxSession();
+    var bus: Option[DbusOs] = None;
+    match dbusLinuxOpen(runtime.ui.desktop()) {
+        Ok(d) => {
+            if (linuxSessionOpen(edits: session, d, shell.appId).is_ok() and linuxSessionAttach(edits: session, edits: c.watch).is_ok()
+                    and wlUseHosts(None, Some(linuxSessionDialogs())).is_ok()) {
+                bus = Some(d);
+            }
+        }
+        Err(e) => {}
+    }
+    let os = sys.os;
+    let r = turns(edits: c, os(), sys.now, Driver(shell), edits: session, bus);
+    match bus {
+        Some(d) => {
+            wlDropHosts();
+            linuxSessionClose(edits: session, edits: c.watch, d);
+        }
+        None => {}
+    }
+    match r {
+        Ok(v) => {
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(errorText(e));
+        }
+    }
+}

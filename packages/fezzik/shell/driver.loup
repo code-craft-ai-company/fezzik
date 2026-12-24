@@ -1,0 +1,625 @@
+@mode(host.dual)
+
+# Between a loup.ui backend and the shell: its input events become calls of the windows, the shell's requests become calls of its hosts,
+# and what changed in a window goes into the window's memory. The platform modules own the loop; this has no clock and does not wait.
+
+from loup.ui.error import (UiError);
+from loup.ui.fixed import (Fixed, Size, Rect, DeviceRect);
+from loup.ui.mem import (TextArena, TextRef, TextByteSource);
+from loup.ui.paint.tile import (Tile);
+from loup.ui.text_host import (sourceOf);
+from loup.ui.core.frame import (DamageSet, damageNone, damageAdd, damageFinish);
+from loup.ui.backend.contract import (Backend, FrameInputs, InputEvent, WheelUnit, WindowState, CursorShape, DialogKind, DialogOutcome,
+    DialogSpec, ImePurpose, PayloadHeader, inputCount, inputRecord, inputEvent, BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_MIDDLE,
+    BUTTON_BACK);
+from fezzik.shell.view import (MouseInput, WheelInput, KeyInput, PxRect, pxRect, SCALE_ONE, MOUSE_MOVE, MOUSE_DOWN, MOUSE_UP, MOUSE_LEAVE,
+    BUTTON_LEFT, BUTTON_RIGHT, BUTTON_BACK as SIDE_BACK, BUTTON_FORWARD as SIDE_FORWARD, BUTTON_MIDDLE as WHEEL_BUTTON, MOD_SHIFT);
+from fezzik.shell.keys import (domKey, domCode);
+from fezzik.shell.window import (Shell, ShellWindow, ShellRequest, FileFilter, STATE_NORMAL, STATE_MINIMIZED, STATE_MAXIMIZED,
+    STATE_FULLSCREEN, ASK_OPEN, ASK_CLOSE, ASK_TITLE, ASK_SIZE, ASK_STATE, ASK_CURSOR, ASK_COPY, ASK_PASTE, ASK_FILE, ASK_CARET, FILE_OPEN,
+    FILE_OPEN_MANY, FILE_SAVE);
+
+## The kind of plain text in loup.ui's clipboard, as a number and as a bit.
+const KIND_TEXT: int = 0;
+const KINDS_TEXT: int = 1;
+## A detent of a wheel in CSS px, by the lines the platform counts: three times 16 and a little, what browsers scroll.
+const LINE_PX: int = 53;
+const SPAN: int = 4096;
+const FIXED_ONE: int = 4294967296;
+
+pub func textOf(src: TextByteSource): string {
+    let at = src.byteAt;
+    var out: list[int] = [];
+    var i = 0;
+    while (i < src.length) {
+        out.push(at(i));
+        i = i + 1;
+    }
+    return bytesFromInts(out).decode();
+}
+
+## The answer of a file dialog: paths, each ended by a NUL.
+pub func pathsOf(src: TextByteSource): list[string] {
+    let at = src.byteAt;
+    var out: list[string] = [];
+    var one: list[int] = [];
+    var i = 0;
+    while (i < src.length) {
+        let b = at(i);
+        if (b == 0) {
+            if (one.length() > 0) {
+                out.push(bytesFromInts(one).decode());
+            }
+            one = [];
+        } else {
+            one.push(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+func filterSource(filters: list[FileFilter]): TextByteSource {
+    var out = "";
+    for (f in filters) {
+        out = out + f.name + "\0";
+        for (p in f.patterns) {
+            out = out + p + "\0";
+        }
+        out = out + "\0";
+    }
+    return sourceOf(out);
+}
+
+## A CSS cursor name as the nearest shape there is.
+pub func cursorShape(name: string): CursorShape {
+    return match name {
+        "text" => CursorShape.Text,
+        "vertical-text" => CursorShape.Text,
+        "pointer" => CursorShape.Pointer,
+        "grab" => CursorShape.Grab,
+        "grabbing" => CursorShape.Grabbing,
+        "ew-resize" => CursorShape.ResizeEW,
+        "e-resize" => CursorShape.ResizeEW,
+        "w-resize" => CursorShape.ResizeEW,
+        "col-resize" => CursorShape.ResizeEW,
+        "ns-resize" => CursorShape.ResizeNS,
+        "n-resize" => CursorShape.ResizeNS,
+        "s-resize" => CursorShape.ResizeNS,
+        "row-resize" => CursorShape.ResizeNS,
+        "nesw-resize" => CursorShape.ResizeNESW,
+        "ne-resize" => CursorShape.ResizeNESW,
+        "sw-resize" => CursorShape.ResizeNESW,
+        "nwse-resize" => CursorShape.ResizeNWSE,
+        "nw-resize" => CursorShape.ResizeNWSE,
+        "se-resize" => CursorShape.ResizeNWSE,
+        "move" => CursorShape.Move,
+        "all-scroll" => CursorShape.Move,
+        "not-allowed" => CursorShape.NotAllowed,
+        "no-drop" => CursorShape.NotAllowed,
+        "wait" => CursorShape.Wait,
+        "progress" => CursorShape.Progress,
+        "crosshair" => CursorShape.Crosshair,
+        "cell" => CursorShape.Crosshair,
+        "help" => CursorShape.Help,
+        "none" => CursorShape.None,
+        _ => CursorShape.Default,
+    };
+}
+
+func buttonOf(bit: int): int {
+    if (bit == BUTTON_PRIMARY) {
+        return BUTTON_LEFT;
+    }
+    if (bit == BUTTON_SECONDARY) {
+        return BUTTON_RIGHT;
+    }
+    if (bit == BUTTON_MIDDLE) {
+        return WHEEL_BUTTON;
+    }
+    return if (bit == BUTTON_BACK) { SIDE_BACK } else { SIDE_FORWARD };
+}
+
+func stateOf(s: WindowState): int {
+    return match s {
+        WindowState.Normal => STATE_NORMAL,
+        WindowState.Minimized => STATE_MINIMIZED,
+        WindowState.Maximized => STATE_MAXIMIZED,
+        WindowState.Fullscreen => STATE_FULLSCREEN,
+    };
+}
+
+## A length in DIU as device px.
+func pxOf(v: Fixed, scale: int): int {
+    return (v.toRaw() * scale / SCALE_ONE) >> 32;
+}
+
+func diuOf(v: int, scale: int): Fixed {
+    return Fixed.fromRaw(v * FIXED_ONE * SCALE_ONE / scale);
+}
+
+## The scale a backend reports, counting 64 to 1. A backend that says nothing yet has 1.
+pub func scaleOf(raw: int): int {
+    let s = raw * SCALE_ONE >> 32;
+    return if (s < 8) { SCALE_ONE } else { s };
+}
+
+pub class Driver {
+    pub let shell: Shell;
+    ## The backend's window of each shell window, by its number.
+    var places: dict[int, int];
+    ## The first window is open when the loop begins: it gets this number, the others what the backend gives.
+    var firstTaken: bool;
+    # The window the records belong to, and what is held down.
+    var current: int;
+    var mods: int;
+    var buttons: int;
+    # The text that a used key typed is dropped.
+    var dropText: bool;
+    var copied: string;
+    # The answers that are awaited, by the backend's request.
+    var pastes: dict[int, int];
+    var files: dict[int, int];
+    var imeOn: bool;
+    ## Counts what was asked of the backend, for a loop that must turn once more then.
+    pub var served: int;
+
+    pub func constructor(shell: Shell) {
+        self.shell = shell;
+        self.places = {};
+        self.firstTaken = false;
+        self.current = 1;
+        self.mods = 0;
+        self.buttons = 0;
+        self.dropText = false;
+        self.copied = "";
+        self.pastes = {};
+        self.files = {};
+        self.imeOn = false;
+        self.served = 0;
+    }
+
+    ## The backend's number of a window; 0: it has none.
+    pub func placeOf(w: ShellWindow): int {
+        return self.places.get(w.id) ?? 0;
+    }
+
+    pub func windowAt(place: int): Option[ShellWindow] {
+        for (w in self.shell.windows) {
+            if (self.placeOf(w) == place) {
+                return Some(w);
+            }
+        }
+        return None;
+    }
+
+    ## Whether an answer is still to come: a loop that must be turned for it has to go on turning.
+    pub func waits(): bool {
+        return self.pastes.length() > 0;
+    }
+
+    # ----- input
+
+    ## Hands the records of a frame to the windows. A record without a window's mark before it is that of the window the frame names,
+    ## which is the first one where it names none.
+    pub safe modifier func feed(reads fi: FrameInputs, b: Backend): void {
+        self.current = if (fi.window > 0) { fi.window } else { 1 };
+        let n = inputCount(fi);
+        var i = 0;
+        while (i < n) {
+            var typed = "";
+            if (i + 1 < n) {
+                match inputEvent(fi, inputRecord(fi, i + 1)) {
+                    InputEvent.Text(s) => {
+                        typed = textOf(s);
+                    }
+                    _ => {}
+                }
+            }
+            self.one(inputEvent(fi, inputRecord(fi, i)), typed, b);
+            i = i + 1;
+        }
+    }
+
+    safe modifier func one(e: InputEvent, typed: string, b: Backend): void {
+        # what belongs to no window
+        match e {
+            InputEvent.Window(ctx) => {
+                self.current = ctx;
+                return;
+            }
+            InputEvent.ClipboardData(req, kind, src, schema) => {
+                match self.pastes.get(req) {
+                    Some(id) => {
+                        self.pastes.remove(req);
+                        self.shell.answer(id, [textOf(src)]);
+                    }
+                    None => {}
+                }
+                return;
+            }
+            InputEvent.ClipboardRender(req, kind) => {
+                self.render(req, kind, b);
+                return;
+            }
+            InputEvent.DialogResult(req, outcome) => {
+                match self.files.get(req) {
+                    Some(id) => {
+                        self.files.remove(req);
+                        match outcome {
+                            DialogOutcome.Answered(src) => {
+                                self.shell.answer(id, pathsOf(src));
+                            }
+                            DialogOutcome.Cancelled => {
+                                self.shell.answer(id, []);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                return;
+            }
+            _ => {}
+        }
+        match self.windowAt(self.current) {
+            Some(w) => {
+                self.windowEvent(edits: w, e, typed);
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func windowEvent(edits w: ShellWindow, e: InputEvent, typed: string): void {
+        let k = w.scale;
+        match e {
+            InputEvent.PointerMove(p, held, kind) => {
+                self.buttons = held;
+                w.mouseInput(MouseInput(kind = MOUSE_MOVE, x = pxOf(p.x, k), y = pxOf(p.y, k), buttons = held, mods = self.mods));
+            }
+            InputEvent.PointerButton(p, bit, down, clicks) => {
+                self.buttons = if (down) { self.buttons | bit } else { self.buttons & (bnot bit) };
+                w.mouseInput(MouseInput(kind = if (down) { MOUSE_DOWN } else { MOUSE_UP }, x = pxOf(p.x, k), y = pxOf(p.y, k),
+                    button = buttonOf(bit), buttons = self.buttons, clicks = clicks, mods = self.mods));
+            }
+            InputEvent.PointerLeave => {
+                w.mouseInput(MouseInput(kind = MOUSE_LEAVE, x = -1, y = -1, buttons = self.buttons, mods = self.mods));
+            }
+            InputEvent.Wheel(delta, unit, p) => {
+                let step = match unit {
+                    WheelUnit.Line => LINE_PX,
+                    WheelUnit.Px => 1,
+                };
+                w.wheelInput(WheelInput(x = pxOf(p.x, k), y = pxOf(p.y, k), dx = pxOf(delta.x, k * step), dy = pxOf(delta.y, k * step),
+                    mods = self.mods));
+            }
+            InputEvent.KeyDown(code, mods, again) => {
+                self.mods = mods & 15;
+                self.dropText = w.keyInput(KeyInput(down = true, key = domKey(code, typed, (mods & MOD_SHIFT) != 0), code = domCode(code),
+                    mods = self.mods, repeat = again));
+            }
+            InputEvent.KeyUp(code, mods) => {
+                self.mods = mods & 15;
+                w.keyInput(KeyInput(down = false, key = domKey(code, "", (mods & MOD_SHIFT) != 0), code = domCode(code), mods = self.mods));
+            }
+            InputEvent.Text(src) => {
+                let s = textOf(src);
+                if (not self.dropText and s != "" and s.byteAt(0) >= 32 and s.byteAt(0) != 127) {
+                    w.textInput(s);
+                }
+                self.dropText = false;
+            }
+            InputEvent.Preedit(src, caret, spans) => {
+                w.preeditInput(textOf(src), caret);
+            }
+            InputEvent.Commit(src) => {
+                w.preeditInput("", 0);
+                w.textInput(textOf(src));
+            }
+            InputEvent.WindowResized(size) => {
+                w.resizeInput(pxOf(size.width, k), pxOf(size.height, k), k);
+            }
+            InputEvent.ScaleChanged(s) => {
+                let to = scaleOf(s.toRaw());
+                w.resizeInput(w.width * to // k, w.height * to // k, to);
+            }
+            InputEvent.WindowStateChanged(s) => {
+                w.stateInput(stateOf(s));
+            }
+            InputEvent.CloseRequested => {
+                w.closeInput();
+            }
+            InputEvent.FocusIn => {
+                w.focusInput(true);
+            }
+            InputEvent.FocusOut => {
+                self.mods = 0;
+                self.buttons = 0;
+                w.focusInput(false);
+            }
+            _ => {}
+        }
+    }
+
+    safe modifier func render(req: int, kind: int, b: Backend): void {
+        self.served = self.served + 1;
+        match b.clipboard {
+            Some(clip) => {
+                let back = clip.provideBack;
+                unique let arena = TextArena();
+                if (kind == KIND_TEXT) {
+                    match arena.add(sourceOf(self.copied)) {
+                        Ok(r) => {
+                            back(b.ctx, req, kind, arena, Some(r));
+                            return;
+                        }
+                        Err(e) => {}
+                    }
+                }
+                back(b.ctx, req, kind, arena, None);
+            }
+            None => {}
+        }
+    }
+
+    # ----- requests
+
+    ## Serves what the windows asked for.
+    pub safe modifier func serve(b: Backend): void {
+        var rounds = 0;
+        while (self.shell.requests.length() > 0 and rounds < 100) {
+            for (r in self.shell.takeRequests()) {
+                self.served = self.served + 1;
+                self.serveOne(r, b);
+            }
+            rounds = rounds + 1;
+        }
+    }
+
+    safe modifier func open(r: ShellRequest, b: Backend): void {
+        match self.shell.window(r.window) {
+            Some(w) => {
+                let f = b.display.info;
+                var scale = SCALE_ONE;
+                var place = 1;
+                if (self.firstTaken) {
+                    place = 0;
+                    let make = b.window.open;
+                    match make(b.ctx, None, Size(width = Fixed.from(r.a), height = Fixed.from(r.b))) {
+                        Ok(id) => {
+                            place = id;
+                        }
+                        Err(e) => {}
+                    }
+                }
+                self.firstTaken = true;
+                if (place == 0) {
+                    # the platform would not: the window is gone before it was seen
+                    w.close();
+                    return;
+                }
+                self.places[w.id] = place;
+                scale = scaleOf(f(place).scale.toRaw());
+                w.resizeInput(r.a * scale // SCALE_ONE, r.b * scale // SCALE_ONE, scale);
+                if (r.text != "") {
+                    self.title(place, r.text, b);
+                }
+            }
+            None => {}
+        }
+    }
+
+    func title(place: int, s: string, b: Backend): void {
+        safe {
+            unique let arena = TextArena();
+            match arena.add(sourceOf(s)) {
+                Ok(t) => {
+                    let set = b.window.setTitle;
+                    set(place, arena, t);
+                }
+                Err(e) => {}
+            }
+        }
+    }
+
+    safe modifier func serveOne(r: ShellRequest, b: Backend): void {
+        if (r.kind == ASK_OPEN) {
+            self.open(r, b);
+            return;
+        }
+        let place = self.places.get(r.window) ?? 0;
+        if (place == 0) {
+            if (r.kind == ASK_PASTE or r.kind == ASK_FILE) {
+                self.shell.answer(r.id, []);
+            }
+            return;
+        }
+        if (r.kind == ASK_CLOSE) {
+            self.places.remove(r.window);
+            let f = b.window.close;
+            f(place);
+        } else if (r.kind == ASK_TITLE) {
+            self.title(place, r.text, b);
+        } else if (r.kind == ASK_SIZE) {
+            let f = b.window.requestSize;
+            f(place, Size(width = Fixed.from(r.a), height = Fixed.from(r.b)));
+        } else if (r.kind == ASK_STATE) {
+            let f = b.window.setState;
+            f(place, if (r.a == STATE_MINIMIZED) { WindowState.Minimized } else if (r.a == STATE_MAXIMIZED) { WindowState.Maximized }
+                else if (r.a == STATE_FULLSCREEN) { WindowState.Fullscreen } else { WindowState.Normal });
+        } else if (r.kind == ASK_CURSOR) {
+            match b.cursor {
+                Some(c) => {
+                    let f = c.setShape;
+                    f(place, cursorShape(r.text));
+                }
+                None => {}
+            }
+        } else if (r.kind == ASK_COPY) {
+            self.copied = r.text;
+            match b.clipboard {
+                Some(c) => {
+                    let f = c.offer;
+                    f(place, PayloadHeader(kinds = KINDS_TEXT, count = 1, mark = 0));
+                }
+                None => {}
+            }
+        } else if (r.kind == ASK_PASTE) {
+            match b.clipboard {
+                Some(c) => {
+                    let f = c.request;
+                    match f(place, KIND_TEXT) {
+                        Ok(req) => {
+                            self.pastes[req] = r.id;
+                            return;
+                        }
+                        Err(e) => {}
+                    }
+                }
+                None => {}
+            }
+            self.shell.answer(r.id, [self.copied]);
+        } else if (r.kind == ASK_FILE) {
+            match b.dialog {
+                Some(d) => {
+                    let f = d.request;
+                    let kind = if (r.a == FILE_OPEN) { DialogKind.OpenFile } else if (r.a == FILE_OPEN_MANY) { DialogKind.OpenFiles }
+                        else if (r.a == FILE_SAVE) { DialogKind.SaveFile } else { DialogKind.OpenDirectory };
+                    match f(place, kind, DialogSpec(title = sourceOf(r.text), message = sourceOf(""), folder = sourceOf(r.folder),
+                            name = sourceOf(r.name), filters = filterSource(r.filters))) {
+                        Ok(req) => {
+                            self.files[req] = r.id;
+                            return;
+                        }
+                        Err(e) => {}
+                    }
+                }
+                None => {}
+            }
+            self.shell.answer(r.id, []);
+        } else if (r.kind == ASK_CARET) {
+            self.caret(r, place, b);
+        }
+    }
+
+    safe modifier func caret(r: ShellRequest, place: int, b: Backend): void {
+        match b.ime {
+            Some(ime) => {
+                let on = r.a != 0;
+                if (on != self.imeOn) {
+                    self.imeOn = on;
+                    let f = ime.enable;
+                    f(place, on, ImePurpose.Text);
+                }
+                if (on) {
+                    let scale = match self.shell.window(r.window) {
+                        Some(w) => w.scale,
+                        None => SCALE_ONE,
+                    };
+                    let f = ime.setCaretRect;
+                    f(place, Rect.of(diuOf(r.box.x, scale), diuOf(r.box.y, scale), diuOf(r.box.w, scale), diuOf(r.box.h, scale)));
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ----- pixels
+
+    ## Puts the rectangles of a window into its memory: one copy into `Tile`, one out of it.
+    pub safe func show(w: ShellWindow, changed: list[PxRect], b: Backend): void {
+        let place = self.placeOf(w);
+        if (place == 0) {
+            return;
+        }
+        let store = b.surface.storeSpan;
+        unique var tile = Tile();
+        for (r in changed) {
+            for (k in w.blocks(r)) {
+                match k.source {
+                    Some(s) => {
+                        let px = s.bitmap.pixels;
+                        var y = 0;
+                        while (y < k.rect.h) {
+                            var done = 0;
+                            while (done < k.rect.w) {
+                                let count = if (k.rect.w - done > SPAN) { SPAN } else { k.rect.w - done };
+                                let at = k.at + y * s.width + done;
+                                var i = 0;
+                                while (i < count) {
+                                    tile.px[i] = px[at + i] as int;
+                                    i = i + 1;
+                                }
+                                store(place, k.rect.y + y, k.rect.x + done, tile, 0, count);
+                                done = done + count;
+                            }
+                            y = y + 1;
+                        }
+                    }
+                    None => {
+                        var i = 0;
+                        while (i < SPAN) {
+                            tile.px[i] = w.background;
+                            i = i + 1;
+                        }
+                        var y = 0;
+                        while (y < k.rect.h) {
+                            var done = 0;
+                            while (done < k.rect.w) {
+                                let count = if (k.rect.w - done > SPAN) { SPAN } else { k.rect.w - done };
+                                store(place, k.rect.y + y, k.rect.x + done, tile, 0, count);
+                                done = done + count;
+                            }
+                            y = y + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ## A frame of the only window, for the platforms that have one: input, requests, painting; answers the damage. Err: the last window
+    ## has closed.
+    pub safe modifier func frame(reads fi: FrameInputs, nowMs: int, b: Backend): Result[DamageSet, UiError] {
+        self.serve(b);
+        self.feed(fi, b);
+        self.serve(b);
+        if (self.shell.windows.length() == 0) {
+            return Err(UiError.Disconnected);
+        }
+        var d = damageNone();
+        for (w in self.shell.windows) {
+            let changed = w.frame(nowMs);
+            self.show(w, changed, b);
+            let all = DeviceRect(x0 = 0, y0 = 0, x1 = w.width, y1 = w.height);
+            for (r in changed) {
+                damageAdd(edits: d, DeviceRect(x0 = r.x, y0 = r.y, x1 = r.x + r.w, y1 = r.y + r.h), all);
+            }
+        }
+        damageFinish(edits: d);
+        self.serve(b);
+        return Ok(d);
+    }
+}
+
+## A sentence for the end of a program that could not show its windows.
+pub func errorText(e: UiError): string {
+    return match e {
+        UiError.NoDisplay => "there is no display to show a window on",
+        UiError.Disconnected => "the connection to the display was lost",
+        UiError.Protocol => "the display server broke off with a protocol error",
+        UiError.Unsupported => "the display lacks something that windows need",
+        UiError.Denied => "the system refused to open a window",
+        UiError.HostFailure => "the system failed to open or draw a window",
+        _ => "the window system failed",
+    };
+}
+
+## Title and CSS px of the first window that waits to be opened, for the platforms whose loop starts with a window.
+pub func firstAsked(shell: Shell): Option[ShellRequest] {
+    for (r in shell.requests) {
+        if (r.kind == ASK_OPEN and shell.window(r.window).is_some()) {
+            return Some(r);
+        }
+    }
+    return None;
+}

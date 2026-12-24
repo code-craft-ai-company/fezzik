@@ -1,0 +1,568 @@
+@mode(host.dual)
+
+# Structured clone as text: what goes between pages, worlds and the embedder. The text is JSON, so an embedder may write and read plain
+# data with any JSON library. What JSON has no word for is an object with the one key "$" first:
+#
+#     {"$":"undefined"}  {"$":"number","v":"NaN"}  {"$":"bigint","v":"12"}  {"$":"date","v":1700000000000}
+#     {"$":"regexp","v":"a+","flags":"g"}  {"$":"map","v":[[key, value], …]}  {"$":"set","v":[…]}
+#     {"$":"bytes","v":"base64"}  {"$":"view","type":"Uint8Array","v":buffer,"offset":0,"length":4}
+#     {"$":"error","name":"TypeError","message":"…","stack":"…"}  {"$":"object","v":[["$", …], …]} for an object with a key "$"
+#     {"$":"box","v":…} for a boxed string, number or boolean  {"$":"hole"} in a list
+#     {"$":"ref","v":n} for the n-th object, map, set, list, … of the text again, counted from 0 in the order in which they begin
+#
+# `CloneData` is the same as a flat tree, which the bindings of each language build and read.
+
+from fezzik.dom.syntax import (bytesCut);
+from fezzik.encoding.pack import (pushUtf8);
+from fezzik.url.base64 import (decodeBase64, encodeBase64);
+
+pub const CLONE_UNDEFINED: int = 0;
+pub const CLONE_NULL: int = 1;
+pub const CLONE_BOOL: int = 2;
+pub const CLONE_NUMBER: int = 3;
+pub const CLONE_BIGINT: int = 4;
+pub const CLONE_STRING: int = 5;
+pub const CLONE_LIST: int = 6;
+## `names` go with `parts`.
+pub const CLONE_OBJECT: int = 7;
+## Keys and values in turn.
+pub const CLONE_MAP: int = 8;
+pub const CLONE_SET: int = 9;
+pub const CLONE_DATE: int = 10;
+## `text` and in `names` the flags.
+pub const CLONE_REGEXP: int = 11;
+pub const CLONE_BYTES: int = 12;
+## A typed array or DataView: `text` is its name, `parts` the buffer, `names` offset and length as text.
+pub const CLONE_VIEW: int = 13;
+## `names`: name, message, stack.
+pub const CLONE_ERROR: int = 14;
+## Another place of node `number`.
+pub const CLONE_REF: int = 15;
+## One part.
+pub const CLONE_BOX: int = 16;
+pub const CLONE_HOLE: int = 17;
+
+# Values in one another; a deeper text is refused.
+const DEEPEST: int = 200;
+const MOST_NODES: int = 5000000;
+
+pub class CloneData {
+    pub var kind: list[int];
+    ## CLONE_BOOL: 0 or 1.
+    pub var number: list[float];
+    pub var text: list[string];
+    pub var parts: list[list[int]];
+    pub var names: list[list[string]];
+    pub var data: list[bytes];
+    ## The whole value.
+    pub var root: int;
+
+    pub func constructor() {
+        self.kind = [];
+        self.number = [];
+        self.text = [];
+        self.parts = [];
+        self.names = [];
+        self.data = [];
+        self.root = 0;
+    }
+
+    pub safe modifier func add(kind: int, number: float, text: string): int {
+        self.kind.push(kind);
+        self.number.push(number);
+        self.text.push(text);
+        self.parts.push([]);
+        self.names.push([]);
+        self.data.push(b"");
+        return self.kind.length() - 1;
+    }
+
+    pub safe modifier func undefined(): int { return self.add(CLONE_UNDEFINED, 0.0, ""); }
+    pub safe modifier func null_(): int { return self.add(CLONE_NULL, 0.0, ""); }
+    pub safe modifier func bool_(v: bool): int { return self.add(CLONE_BOOL, if (v) { 1.0 } else { 0.0 }, ""); }
+    pub safe modifier func number_(v: float): int { return self.add(CLONE_NUMBER, v, ""); }
+    pub safe modifier func string_(v: string): int { return self.add(CLONE_STRING, 0.0, v); }
+    pub safe modifier func bytes_(v: bytes): int {
+        let n = self.add(CLONE_BYTES, 0.0, "");
+        self.data[n] = v;
+        return n;
+    }
+    ## A list, an object, a map or a set: `part` and `named` fill it.
+    pub safe modifier func holder(kind: int): int { return self.add(kind, 0.0, ""); }
+    pub safe modifier func part(holder: int, value: int): void { self.parts[holder].push(value); }
+    pub safe modifier func named(holder: int, name: string, value: int): void {
+        self.names[holder].push(name);
+        self.parts[holder].push(value);
+    }
+    pub safe modifier func name(holder: int, name: string): void { self.names[holder].push(name); }
+    ## The value `node` again.
+    pub safe modifier func ref(node: int): int { return self.add(CLONE_REF, node as float, ""); }
+    pub safe modifier func setRoot(node: int): void { self.root = node; }
+
+    ## A property of an object, or -1.
+    pub func get(object: int, name: string): int {
+        if (self.kind[object] != CLONE_OBJECT) { return -1; }
+        for ((i, n) in self.names[object].enumerate()) { if (n == name) { return self.parts[object][i]; } }
+        return -1;
+    }
+
+    # Whether a kind has a number that a ref can name.
+    func counts(kind: int): bool { return kind >= CLONE_LIST and kind != CLONE_REF and kind != CLONE_HOLE; }
+
+    pub func toText(): string {
+        var out: list[string] = [];
+        if (self.kind.length() == 0) { return "{\"$\":\"undefined\"}"; }
+        var order: dict[int, int] = {};
+        self.write(edits: out, edits: order, self.root, 0);
+        return out.join("");
+    }
+
+    func write(edits out: list[string], edits order: dict[int, int], n: int, depth: int): void {
+        let k = self.kind[n];
+        if (depth > DEEPEST) {
+            out.push("null");
+            return;
+        }
+        if (self.counts(k)) { order[n] = order.len(); }
+        match (k) {
+            CLONE_NULL => { out.push("null"); }
+            CLONE_BOOL => { out.push(if (self.number[n] != 0.0) { "true" } else { "false" }); }
+            CLONE_NUMBER => { out.push(numberJson(self.number[n])); }
+            CLONE_BIGINT => { out.push("{\"$\":\"bigint\",\"v\":" + quoted(self.text[n]) + "}"); }
+            CLONE_STRING => { out.push(quoted(self.text[n])); }
+            CLONE_LIST => {
+                out.push("[");
+                self.writeParts(edits: out, edits: order, n, depth);
+                out.push("]");
+            }
+            CLONE_SET => {
+                out.push("{\"$\":\"set\",\"v\":[");
+                self.writeParts(edits: out, edits: order, n, depth);
+                out.push("]}");
+            }
+            CLONE_OBJECT => {
+                let hidden = self.names[n].contains("$");
+                out.push(if (hidden) { "{\"$\":\"object\",\"v\":[" } else { "{" });
+                for ((i, name) in self.names[n].enumerate()) {
+                    if (i > 0) { out.push(","); }
+                    out.push((if (hidden) { "[" } else { "" }) + quoted(name) + (if (hidden) { "," } else { ":" }));
+                    self.write(edits: out, edits: order, self.parts[n][i], depth + 1);
+                    if (hidden) { out.push("]"); }
+                }
+                out.push(if (hidden) { "]}" } else { "}" });
+            }
+            CLONE_MAP => {
+                out.push("{\"$\":\"map\",\"v\":[");
+                for (var i = 0; i + 1 < self.parts[n].length(); i = i + 2) {
+                    out.push(if (i > 0) { ",[" } else { "[" });
+                    self.write(edits: out, edits: order, self.parts[n][i], depth + 1);
+                    out.push(",");
+                    self.write(edits: out, edits: order, self.parts[n][i + 1], depth + 1);
+                    out.push("]");
+                }
+                out.push("]}");
+            }
+            CLONE_DATE => { out.push("{\"$\":\"date\",\"v\":" + numberJson(self.number[n]) + "}"); }
+            CLONE_REGEXP => {
+                out.push("{\"$\":\"regexp\",\"v\":" + quoted(self.text[n]) + ",\"flags\":" + quoted(self.nameAt(n, 0)) + "}");
+            }
+            CLONE_BYTES => { out.push("{\"$\":\"bytes\",\"v\":\"" + encodeBase64(self.data[n]) + "\"}"); }
+            CLONE_VIEW => {
+                out.push("{\"$\":\"view\",\"type\":" + quoted(self.text[n]) + ",\"v\":");
+                self.write(edits: out, edits: order, self.parts[n][0], depth + 1);
+                out.push(",\"offset\":" + self.nameAt(n, 0) + ",\"length\":" + self.nameAt(n, 1) + "}");
+            }
+            CLONE_ERROR => {
+                out.push("{\"$\":\"error\",\"name\":" + quoted(self.nameAt(n, 0)) + ",\"message\":" + quoted(self.nameAt(n, 1)) +
+                    ",\"stack\":" + quoted(self.nameAt(n, 2)) + "}");
+            }
+            CLONE_REF => {
+                match (order.get(self.number[n] as int)) {
+                    Some(at) => { out.push("{\"$\":\"ref\",\"v\":" + at.to_string() + "}"); }
+                    None => { out.push("null"); }
+                }
+            }
+            CLONE_BOX => {
+                out.push("{\"$\":\"box\",\"v\":");
+                self.write(edits: out, edits: order, self.parts[n][0], depth + 1);
+                out.push("}");
+            }
+            CLONE_HOLE => { out.push("{\"$\":\"hole\"}"); }
+            _ => { out.push("{\"$\":\"undefined\"}"); }
+        }
+    }
+
+    func nameAt(n: int, i: int): string { return if (i < self.names[n].length()) { self.names[n][i] } else { "" }; }
+
+    func writeParts(edits out: list[string], edits order: dict[int, int], n: int, depth: int): void {
+        for ((i, p) in self.parts[n].enumerate()) {
+            if (i > 0) { out.push(","); }
+            self.write(edits: out, edits: order, p, depth + 1);
+        }
+    }
+}
+
+func numberJson(v: float): string {
+    if (v != v) { return "{\"$\":\"number\",\"v\":\"NaN\"}"; }
+    if (v > 1.7976931348623157e308) { return "{\"$\":\"number\",\"v\":\"Infinity\"}"; }
+    if (v < -1.7976931348623157e308) { return "{\"$\":\"number\",\"v\":\"-Infinity\"}"; }
+    if (v == 0.0) { return if (1.0 / v < 0.0) { "{\"$\":\"number\",\"v\":\"-0\"}" } else { "0" }; }
+    if (v > -9.0e15 and v < 9.0e15) {
+        let whole = v as int;
+        if ((whole as float) == v) { return whole.to_string(); }
+    }
+    return v.to_string();
+}
+
+## Text as a JSON string.
+pub func quoted(s: string): string {
+    var plain = true;
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c < 32 or c == 34 or c == 92) {
+            plain = false;
+            break;
+        }
+    }
+    if (plain) { return "\"" + s + "\""; }
+    var out: list[string] = ["\""];
+    for (ch in s.chars()) {
+        let c = ch.byteAt(0) as int;
+        if (ch == "\"") { out.push("\\\""); }
+        else if (ch == "\\") { out.push("\\\\"); }
+        else if (c == 10) { out.push("\\n"); }
+        else if (c < 32) {
+            let digits = "0123456789abcdef";
+            out.push("\\u00" + digits.slice(c / 16, c / 16 + 1) + digits.slice(c % 16, c % 16 + 1));
+        } else { out.push(ch); }
+    }
+    out.push("\"");
+    return out.join("");
+}
+
+class CloneReader {
+    let s: string;
+    let end: int;
+    var at: int;
+    pub let out: CloneData;
+    # The nodes that a ref can name, in order.
+    var order: list[int];
+    pub var problem: string;
+
+    pub func constructor(s: string) {
+        self.s = s;
+        self.end = s.byteLength();
+        self.at = 0;
+        self.out = CloneData();
+        self.order = [];
+        self.problem = "";
+    }
+
+    safe modifier func fail(why: string): int {
+        if (self.problem == "") { self.problem = why + " at " + self.at.to_string(); }
+        self.at = self.end;
+        return -1;
+    }
+
+    safe modifier func skip(): int {
+        while (self.at < self.end) {
+            let c = self.s.byteAt(self.at) as int;
+            if (c != 32 and c != 10 and c != 13 and c != 9) { return c; }
+            self.at = self.at + 1;
+        }
+        return -1;
+    }
+
+    safe modifier func take(c: int): bool {
+        if (self.skip() != c) { return false; }
+        self.at = self.at + 1;
+        return true;
+    }
+
+    pub safe modifier func whole(): void {
+        let n = self.value(0);
+        if (self.problem == "" and self.skip() >= 0) { let bad = self.fail("something after the value"); }
+        self.out.setRoot(if (n < 0) { 0 } else { n });
+    }
+
+    safe modifier func word(w: string): bool {
+        if (self.at + w.byteLength() > self.end) { return false; }
+        for (var i = 0; i < w.byteLength(); i = i + 1) { if (self.s.byteAt(self.at + i) != w.byteAt(i)) { return false; } }
+        self.at = self.at + w.byteLength();
+        return true;
+    }
+
+    safe modifier func value(depth: int): int {
+        if (depth > DEEPEST) { return self.fail("too deep"); }
+        if (self.out.kind.length() > MOST_NODES) { return self.fail("too large"); }
+        let c = self.skip();
+        if (c == 34) { return self.out.string_(self.text()); }
+        if (c == 123) { return self.object(depth); }
+        if (c == 91) {
+            self.at = self.at + 1;
+            let n = self.out.holder(CLONE_LIST);
+            self.order.push(n);
+            self.items(n, depth);
+            return n;
+        }
+        if (c == 116) { if (self.word("true")) { return self.out.bool_(true); } }
+        if (c == 102) { if (self.word("false")) { return self.out.bool_(false); } }
+        if (c == 110) { if (self.word("null")) { return self.out.null_(); } }
+        if (c == 45 or (c >= 48 and c <= 57)) {
+            let from_ = self.at;
+            while (self.at < self.end) {
+                let d = self.s.byteAt(self.at) as int;
+                if ((d < 48 or d > 57) and d != 45 and d != 43 and d != 46 and d != 101 and d != 69) { break; }
+                self.at = self.at + 1;
+            }
+            try {
+                return self.out.number_(float.parse(bytesCut(self.s, from_, self.at)));
+            } catch (Exception as e) {
+                return self.fail("a bad number");
+            }
+        }
+        return self.fail("no value");
+    }
+
+    # The items of a list up to its end.
+    safe modifier func items(n: int, depth: int): void {
+        if (self.take(93)) { return; }
+        while (self.problem == "") {
+            let v = self.value(depth + 1);
+            if (v < 0) { return; }
+            self.out.part(n, v);
+            if (self.take(93)) { return; }
+            if (!self.take(44)) {
+                let bad = self.fail("a list without an end");
+                return;
+            }
+        }
+    }
+
+    safe modifier func text(): string {
+        self.at = self.at + 1;
+        let from_ = self.at;
+        while (self.at < self.end) {
+            let c = self.s.byteAt(self.at) as int;
+            if (c == 34) {
+                self.at = self.at + 1;
+                return bytesCut(self.s, from_, self.at - 1);
+            }
+            if (c == 92) { break; }
+            self.at = self.at + 1;
+        }
+        var out: list[int] = [];
+        for (var i = from_; i < self.at; i = i + 1) { out.push(self.s.byteAt(i) as int); }
+        while (self.at < self.end) {
+            let c = self.s.byteAt(self.at) as int;
+            self.at = self.at + 1;
+            if (c == 34) { return bytesFromInts(out).decode(); }
+            if (c != 92) {
+                out.push(c);
+                continue;
+            }
+            if (self.at >= self.end) { break; }
+            let e = self.s.byteAt(self.at) as int;
+            self.at = self.at + 1;
+            match (e) {
+                110 => { out.push(10); }
+                116 => { out.push(9); }
+                114 => { out.push(13); }
+                98 => { out.push(8); }
+                102 => { out.push(12); }
+                117 => {
+                    var u = self.hex();
+                    if (u >= 0xD800 and u < 0xDC00 and self.at + 5 < self.end) {
+                        if ((self.s.byteAt(self.at) as int) == 92 and (self.s.byteAt(self.at + 1) as int) == 117) {
+                            self.at = self.at + 2;
+                            let low = self.hex();
+                            u = if (low >= 0xDC00 and low < 0xE000) { 0x10000 + (u - 0xD800) * 1024 + low - 0xDC00 } else { 0xFFFD };
+                        }
+                    }
+                    if (u < 0 or (u >= 0xD800 and u < 0xE000)) { u = 0xFFFD; }
+                    pushUtf8(edits: out, u);
+                }
+                _ => { out.push(e); }
+            }
+        }
+        let bad = self.fail("a text without an end");
+        return "";
+    }
+
+    safe modifier func hex(): int {
+        var v = 0;
+        for (i in 0..4) {
+            if (self.at >= self.end) { return -1; }
+            let c = self.s.byteAt(self.at) as int;
+            let d = if (c >= 48 and c <= 57) { c - 48 } else if (c >= 97 and c <= 102) { c - 87 } else if (c >= 65 and c <= 70) { c - 55 } else { -1 };
+            if (d < 0) { return -1; }
+            v = v * 16 + d;
+            self.at = self.at + 1;
+        }
+        return v;
+    }
+
+    safe modifier func object(depth: int): int {
+        self.at = self.at + 1;
+        let n = self.out.holder(CLONE_OBJECT);
+        let place = self.order.length();
+        self.order.push(n);
+        if (self.take(125)) { return n; }
+        while (self.problem == "") {
+            if (self.skip() != 34) { return self.fail("no name"); }
+            let name = self.text();
+            if (!self.take(58)) { return self.fail("no colon"); }
+            if (name == "$" and self.out.names[n].length() == 0) {
+                # not an object after all
+                self.order = self.order.slice(0, place);
+                return self.special(n, depth);
+            }
+            let v = self.value(depth + 1);
+            if (v < 0) { return -1; }
+            self.out.named(n, name, v);
+            if (self.take(125)) { return n; }
+            if (!self.take(44)) { return self.fail("an object without an end"); }
+        }
+        return -1;
+    }
+
+    # What stands after `{"$":`. Its node is `n`.
+    safe modifier func special(n: int, depth: int): int {
+        if (self.skip() != 34) { return self.fail("no kind"); }
+        let what = self.text();
+        let kind = match what {
+            "undefined" => CLONE_UNDEFINED,
+            "number" => CLONE_NUMBER,
+            "bigint" => CLONE_BIGINT,
+            "date" => CLONE_DATE,
+            "regexp" => CLONE_REGEXP,
+            "map" => CLONE_MAP,
+            "set" => CLONE_SET,
+            "bytes" => CLONE_BYTES,
+            "view" => CLONE_VIEW,
+            "error" => CLONE_ERROR,
+            "object" => CLONE_OBJECT,
+            "box" => CLONE_BOX,
+            "hole" => CLONE_HOLE,
+            "ref" => CLONE_REF,
+            _ => -1,
+        };
+        if (kind < 0) { return self.fail("an unknown kind"); }
+        self.out.kind[n] = kind;
+        if (kind >= CLONE_LIST and kind != CLONE_REF and kind != CLONE_HOLE) { self.order.push(n); }
+        var strings: dict[string, string] = {};
+        while (self.take(44)) {
+            if (self.skip() != 34) { return self.fail("no name"); }
+            let name = self.text();
+            if (!self.take(58)) { return self.fail("no colon"); }
+            let c = self.skip();
+            if (name == "v" and (kind == CLONE_SET or kind == CLONE_MAP or kind == CLONE_OBJECT)) {
+                if (!self.take(91)) { return self.fail("no list"); }
+                if (kind == CLONE_SET) {
+                    self.items(n, depth);
+                    continue;
+                }
+                if (self.take(93)) { continue; }
+                while (self.problem == "") {
+                    if (!self.take(91)) { return self.fail("no pair"); }
+                    if (kind == CLONE_OBJECT) {
+                        if (self.skip() != 34) { return self.fail("no name"); }
+                        self.out.name(n, self.text());
+                    } else {
+                        let key = self.value(depth + 1);
+                        if (key < 0) { return -1; }
+                        self.out.part(n, key);
+                    }
+                    if (!self.take(44)) { return self.fail("no pair"); }
+                    let v = self.value(depth + 1);
+                    if (v < 0) { return -1; }
+                    self.out.part(n, v);
+                    if (!self.take(93)) { return self.fail("no pair"); }
+                    if (self.take(93)) { break; }
+                    if (!self.take(44)) { return self.fail("a list without an end"); }
+                }
+                continue;
+            }
+            if (name == "v" and (kind == CLONE_BOX or kind == CLONE_VIEW)) {
+                let v = self.value(depth + 1);
+                if (v < 0) { return -1; }
+                self.out.part(n, v);
+                continue;
+            }
+            if (c == 34) {
+                strings[name] = self.text();
+                continue;
+            }
+            let v = self.value(depth + 1);
+            if (v < 0) { return -1; }
+            if (self.out.kind[v] == CLONE_NUMBER) {
+                if (name == "v") { self.out.number[n] = self.out.number[v]; }
+                strings[name] = ((if (self.out.number[v] > 9.0e15 or self.out.number[v] < 0.0) { 0.0 } else { self.out.number[v] }) as int).to_string();
+            }
+        }
+        if (!self.take(125)) { return self.fail("an object without an end"); }
+        let v = strings.get("v") ?? "";
+        match (kind) {
+            CLONE_NUMBER => {
+                self.out.number[n] = if (v == "Infinity") { 1.0e308 * 10.0 } else if (v == "-Infinity") { -1.0e308 * 10.0 } else if (v == "-0") { -0.0 }
+                    else { (1.0e308 * 10.0) - (1.0e308 * 10.0) };
+            }
+            CLONE_BIGINT => { self.out.text[n] = v; }
+            CLONE_REGEXP => {
+                self.out.text[n] = v;
+                self.out.name(n, strings.get("flags") ?? "");
+            }
+            CLONE_BYTES => {
+                match (decodeBase64(bytesOf(v))) {
+                    Some(b) => { self.out.data[n] = b; }
+                    None => { return self.fail("bad base64"); }
+                }
+            }
+            CLONE_VIEW => {
+                if (self.out.parts[n].length() != 1) { return self.fail("a view without a buffer"); }
+                self.out.text[n] = strings.get("type") ?? "Uint8Array";
+                self.out.name(n, strings.get("offset") ?? "0");
+                self.out.name(n, strings.get("length") ?? "0");
+            }
+            CLONE_BOX => { if (self.out.parts[n].length() != 1) { return self.fail("a box without a value"); } }
+            CLONE_ERROR => {
+                self.out.name(n, strings.get("name") ?? "Error");
+                self.out.name(n, strings.get("message") ?? "");
+                self.out.name(n, strings.get("stack") ?? "");
+            }
+            CLONE_REF => {
+                let to = self.out.number[n] as int;
+                if (to < 0 or to >= self.order.length()) { return self.fail("a reference to nothing"); }
+                self.out.number[n] = self.order[to] as float;
+            }
+            _ => {}
+        }
+        return n;
+    }
+}
+
+## Reads a clone, or any JSON. Err for a text that is none: a message from outside may be anything.
+pub safe func parseClone(text: string): Result[CloneData, string] {
+    let r = CloneReader(text);
+    r.whole();
+    if (r.problem != "") { return Err(r.problem); }
+    return Ok(r.out);
+}
+
+## The clone of a text.
+pub func cloneOfText(s: string): string { return quoted(s); }
+
+## The text in a clone that is a string; else the clone as it is.
+pub safe func textOfClone(clone: string): string {
+    match (parseClone(clone)) {
+        Ok(d) => { return if (d.kind[d.root] == CLONE_STRING) { d.text[d.root] } else { clone }; }
+        Err(e) => { return clone; }
+    }
+}
+
+## Text as UTF-8.
+pub func bytesOf(s: string): bytes {
+    var out: list[int] = [];
+    for (var i = 0; i < s.byteLength(); i = i + 1) { out.push(s.byteAt(i) as int); }
+    return bytesFromInts(out);
+}

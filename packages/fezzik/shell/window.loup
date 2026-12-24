@@ -1,0 +1,1029 @@
+@mode(host.dual)
+
+# Windows and what stands in them. Nothing here touches the platform: what a window wants of it goes into `Shell.requests`, which the
+# platform's loop (`driver`, `headless`) serves between frames, and what happens comes in through the methods that end in `Input`.
+
+from fezzik.paint.surface import (Surface);
+from fezzik.shell.view import (PageView, PxRect, MouseInput, WheelInput, KeyInput, pxRect, inRect, SCALE_ONE, MOUSE_DOWN,
+    MOUSE_LEAVE);
+from fezzik.shell.draw import (TextPainter);
+from fezzik.shell.dialogs import (DialogView, MenuView, MenuItem, DIALOG_ALERT, DIALOG_CONFIRM, DIALOG_PROMPT);
+
+pub const STATE_NORMAL: int = 0;
+pub const STATE_MINIMIZED: int = 1;
+pub const STATE_MAXIMIZED: int = 2;
+pub const STATE_FULLSCREEN: int = 3;
+
+pub const ASK_OPEN: int = 0;
+pub const ASK_CLOSE: int = 1;
+pub const ASK_TITLE: int = 2;
+pub const ASK_SIZE: int = 3;
+pub const ASK_STATE: int = 4;
+pub const ASK_CURSOR: int = 5;
+pub const ASK_COPY: int = 6;
+pub const ASK_PASTE: int = 7;
+pub const ASK_FILE: int = 8;
+pub const ASK_CARET: int = 9;
+
+pub const FILE_OPEN: int = 0;
+pub const FILE_OPEN_MANY: int = 1;
+pub const FILE_SAVE: int = 2;
+pub const FILE_FOLDER: int = 3;
+
+## A page may ask for dialogs without end: past this many at once, a dialog answers "cancelled" at once.
+const MAX_DIALOGS: int = 16;
+
+pub struct FileFilter {
+    pub name: string;
+    ## "*.html", …
+    pub patterns: list[string];
+}
+
+## What a window asks of the platform.
+pub struct ShellRequest {
+    pub kind: int;
+    pub window: int;
+    ## ASK_OPEN, ASK_SIZE: CSS px. ASK_STATE: `a`. ASK_FILE: `a` is FILE_*. ASK_CARET: `box`, `a` 0 when there is none.
+    pub a: int = 0;
+    pub b: int = 0;
+    ## ASK_PASTE, ASK_FILE: the number to answer with.
+    pub id: int = 0;
+    ## A title, a cursor, a text to copy.
+    pub text: string = "";
+    pub box: PxRect = pxRect(0, 0, 0, 0);
+    pub folder: string = "";
+    pub name: string = "";
+    pub filters: list[FileFilter] = [];
+}
+
+## Who fills a window. Its methods may call the window's.
+pub interface WindowOwner {
+    ## The window has this size now (device px; a scale counts 64 to 1): place the panes. Comes before the first frame.
+    func resized(width: int, height: int, scale: int): void;
+    ## The user wants to close the window: true lets it close.
+    func closing(): bool {
+        return true;
+    }
+    ## A key before the view with the focus has it: true uses it up.
+    func accelerator(e: KeyInput): bool {
+        return false;
+    }
+}
+
+# A view in a window.
+class Pane {
+    pub let id: int;
+    pub let view: PageView;
+    pub var rect: PxRect;
+    pub var surface: Surface;
+    pub var visible: bool;
+    pub var modal: bool;
+    ## A menu: a press beside it takes it away.
+    pub var light: bool;
+    ## What the view must bring up to date.
+    pub var lost: bool;
+    pub var sized: bool;
+    pub var wish: int;
+
+    pub func constructor(id: int, view: PageView, rect: PxRect) {
+        self.id = id;
+        self.view = view;
+        self.rect = rect;
+        self.surface = Surface(0, 0);
+        self.visible = true;
+        self.modal = false;
+        self.light = false;
+        self.lost = true;
+        self.sized = false;
+        self.wish = 0;
+    }
+}
+
+func cutRect(r: PxRect, w: int, h: int): PxRect {
+    let x0 = if (r.x < 0) { 0 } else { r.x };
+    let y0 = if (r.y < 0) { 0 } else { r.y };
+    let x1 = if (r.x + r.w > w) { w } else { r.x + r.w };
+    let y1 = if (r.y + r.h > h) { h } else { r.y + r.h };
+    return pxRect(x0, y0, if (x1 > x0) { x1 - x0 } else { 0 }, if (y1 > y0) { y1 - y0 } else { 0 });
+}
+
+func holds(a: PxRect, b: PxRect): bool {
+    return b.x >= a.x and b.y >= a.y and b.x + b.w <= a.x + a.w and b.y + b.h <= a.y + a.h;
+}
+
+## A part of a window's picture: the pixels of `source` from index `at` on, whose rows are source.width apart; None: the window's
+## background.
+pub class Block {
+    pub let rect: PxRect;
+    pub let source: Option[Surface];
+    pub let at: int;
+
+    pub func constructor(rect: PxRect, source: Option[Surface], at: int) {
+        self.rect = rect;
+        self.source = source;
+        self.at = at;
+    }
+}
+
+pub class ShellWindow {
+    pub let id: int;
+    ## Device px. 0 until the platform has opened the window.
+    pub var width: int;
+    pub var height: int;
+    pub var scale: int;
+    pub var state: int;
+    pub var focused: bool;
+    pub var isOpen: bool;
+    ## What shows where no pane is: 0xAARRGGBB.
+    pub var background: int;
+    let shell: Shell;
+    var owner: Option[WindowOwner];
+    var panes: list[Pane];
+    var nextPane: int;
+    # Pane numbers; -1 none.
+    var focusedPane: int;
+    var hovered: int;
+    var captured: int;
+    # Rectangles that must be shown again though no view changed.
+    var bare: list[PxRect];
+    var touched: bool;
+    var shownTitle: string;
+    var ownTitle: bool;
+    var shownCursor: string;
+    var shownCaret: Option[PxRect];
+    # The dialogs that are open, and how to cancel each.
+    var dialogPanes: list[int];
+    var cancels: list[fn(): void];
+    # Where each belongs in the window as it now is.
+    var places: list[fn(): PxRect];
+
+    pub func constructor(shell: Shell, id: int, title: string) {
+        self.id = id;
+        self.width = 0;
+        self.height = 0;
+        self.scale = SCALE_ONE;
+        self.state = STATE_NORMAL;
+        self.focused = true;
+        self.isOpen = true;
+        self.background = 4294967295;
+        self.shell = shell;
+        self.owner = None;
+        self.panes = [];
+        self.nextPane = 1;
+        self.focusedPane = -1;
+        self.hovered = -1;
+        self.captured = -1;
+        self.bare = [];
+        self.touched = true;
+        self.shownTitle = title;
+        self.ownTitle = title != "";
+        self.shownCursor = "default";
+        self.shownCaret = None;
+        self.dialogPanes = [];
+        self.cancels = [];
+        self.places = [];
+    }
+
+    # ----- panes
+
+    pub safe modifier func setOwner(shares o: WindowOwner): void {
+        self.owner = Some(o);
+        if (self.width > 0) {
+            o.resized(self.width, self.height, self.scale);
+        }
+    }
+
+    ## Puts a view above the others and answers its number. The first one gets the keys.
+    pub safe modifier func addPane(shares view: PageView, rect: PxRect): int {
+        let p = Pane(self.nextPane, view, rect);
+        self.nextPane = self.nextPane + 1;
+        # dialogs stay on top
+        var ordered: list[Pane] = [];
+        var put = false;
+        for (q in self.panes) {
+            if (q.modal and not put) {
+                ordered.push(p);
+                put = true;
+            }
+            ordered.push(q);
+        }
+        if (not put) {
+            ordered.push(p);
+        }
+        self.panes = ordered;
+        self.bare.push(rect);
+        if (self.focusedPane < 0) {
+            self.focusPane(p.id);
+        }
+        return p.id;
+    }
+
+    func pane(id: int): Option[Pane] {
+        for (p in self.panes) {
+            if (p.id == id) {
+                return Some(p);
+            }
+        }
+        return None;
+    }
+
+    pub safe modifier func placePane(id: int, rect: PxRect): void {
+        match self.pane(id) {
+            Some(p) => {
+                if (p.rect == rect) {
+                    return;
+                }
+                if (p.visible) {
+                    self.bare.push(p.rect);
+                    self.bare.push(rect);
+                }
+                if (p.rect.w != rect.w or p.rect.h != rect.h) {
+                    p.sized = false;
+                }
+                p.rect = rect;
+            }
+            None => {}
+        }
+    }
+
+    pub func paneRect(id: int): PxRect {
+        match self.pane(id) {
+            Some(p) => {
+                return p.rect;
+            }
+            None => {
+                return pxRect(0, 0, 0, 0);
+            }
+        }
+    }
+
+    ## A hidden pane is neither painted nor ticked.
+    pub safe modifier func showPane(id: int, on: bool): void {
+        match self.pane(id) {
+            Some(p) => {
+                if (p.visible != on) {
+                    p.visible = on;
+                    self.bare.push(p.rect);
+                    self.touched = true;
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func removePane(id: int): void {
+        var left: list[Pane] = [];
+        for (p in self.panes) {
+            if (p.id == id) {
+                self.bare.push(p.rect);
+            } else {
+                left.push(p);
+            }
+        }
+        self.panes = left;
+        if (self.hovered == id) {
+            self.hovered = -1;
+        }
+        if (self.captured == id) {
+            self.captured = -1;
+        }
+        if (self.focusedPane == id) {
+            self.focusedPane = -1;
+        }
+        self.touched = true;
+    }
+
+    ## Gives a pane the keys.
+    pub safe modifier func focusPane(id: int): void {
+        if (id == self.focusedPane) {
+            return;
+        }
+        let old = self.pane(self.focusedPane);
+        self.focusedPane = id;
+        match old {
+            Some(p) => {
+                p.view.focus(false);
+            }
+            None => {}
+        }
+        match self.pane(id) {
+            Some(p) => {
+                p.view.focus(self.focused);
+            }
+            None => {}
+        }
+        self.touched = true;
+    }
+
+    pub func focusedPaneId(): int {
+        return self.focusedPane;
+    }
+
+    ## Something changed that no input told the views of: the next frame asks them to tick and paint.
+    pub safe modifier func redraw(): void {
+        self.touched = true;
+    }
+
+    # ----- the window itself
+
+    ## A title of the window's own; without one it shows that of the pane with the focus.
+    pub safe modifier func setTitle(title: string): void {
+        self.ownTitle = true;
+        self.showTitle(title);
+    }
+
+    safe modifier func showTitle(title: string): void {
+        let t = if (title.length() > 300) { title.slice(0, 300) } else { title };
+        if (t != self.shownTitle) {
+            self.shownTitle = t;
+            self.shell.ask(ShellRequest(kind = ASK_TITLE, window = self.id, text = t));
+        }
+    }
+
+    pub func title(): string {
+        return self.shownTitle;
+    }
+
+    ## STATE_*
+    pub safe modifier func setState(state: int): void {
+        self.shell.ask(ShellRequest(kind = ASK_STATE, window = self.id, a = state));
+    }
+
+    ## The inner size wanted, in CSS px.
+    pub safe modifier func requestSize(width: int, height: int): void {
+        self.shell.ask(ShellRequest(kind = ASK_SIZE, window = self.id, a = width, b = height));
+    }
+
+    ## Closes the window; its owner is not asked. Open dialogs are cancelled.
+    pub safe modifier func close(): void {
+        if (not self.isOpen) {
+            return;
+        }
+        self.isOpen = false;
+        let open = self.cancels;
+        self.cancels = [];
+        self.places = [];
+        self.dialogPanes = [];
+        for (c in open) {
+            c();
+        }
+        self.panes = [];
+        self.owner = None;
+        self.shell.closed(self.id);
+    }
+
+    # ----- the clipboard and dialogs
+
+    pub safe modifier func copyText(text: string): void {
+        self.shell.ask(ShellRequest(kind = ASK_COPY, window = self.id, text = text));
+    }
+
+    ## `done` gets "" when the clipboard holds no text.
+    pub safe modifier func pasteText(shares done: fn(string): void): void {
+        let id = self.shell.expect(shares: func(answers: list[string]): void {
+            done(if (answers.length() == 0) { "" } else { answers[0] });
+        });
+        self.shell.ask(ShellRequest(kind = ASK_PASTE, window = self.id, id = id));
+        self.touched = true;
+    }
+
+    # Puts a modal pane on top. `cancel` ends the dialog as if the user had.
+    safe modifier func pushDialog(shares view: PageView, shares place: fn(): PxRect, light: bool, shares cancel: fn(): void): int {
+        let rect = place();
+        let p = Pane(self.nextPane, view, rect);
+        self.nextPane = self.nextPane + 1;
+        p.modal = true;
+        p.light = light;
+        self.panes.push(p);
+        self.bare.push(rect);
+        self.dialogPanes.push(p.id);
+        self.cancels.push(cancel);
+        self.places.push(place);
+        self.captured = -1;
+        self.touched = true;
+        return p.id;
+    }
+
+    # False: the dialog had ended before.
+    safe modifier func popDialog(view: int): bool {
+        var k = 0;
+        while (k < self.dialogPanes.length()) {
+            if (self.dialogPanes[k] == view) {
+                self.dialogPanes.remove(k);
+                self.cancels.remove(k);
+                self.places.remove(k);
+                self.removePane(view);
+                return true;
+            }
+            k = k + 1;
+        }
+        return not self.isOpen;
+    }
+
+    func centred(size: PxRect): PxRect {
+        let x = (self.width - size.w) / 2;
+        let y = (self.height - size.h) / 3;
+        return pxRect(if (x < 0) { 0 } else { x }, if (y < 0) { 0 } else { y }, size.w, size.h);
+    }
+
+    safe modifier func openDialog(kind: int, message: string, initial: string, shares done: fn(bool, string): void): void {
+        if (not self.isOpen or self.dialogPanes.length() >= MAX_DIALOGS) {
+            done(false, "");
+            return;
+        }
+        let number = self.nextPane;
+        let me = self;
+        let end = func(ok: bool, text: string): void {
+            safe {
+                if (me.popDialog(number)) {
+                    done(ok, text);
+                }
+            }
+        };
+        let view = DialogView(self.shell.painter, kind, message, initial, self.shell.command, end, func(s: string): void {
+            safe {
+                me.copyText(s);
+            }
+        }, func(answer: fn(string): void): void {
+            safe {
+                me.pasteText(shares: answer);
+            }
+        });
+        self.pushDialog(shares: view, shares: func(): PxRect {
+            safe {
+                return me.centred(view.measure(me.width, me.scale));
+            }
+        }, false, shares: func(): void {
+            end(false, "");
+        });
+    }
+
+    pub safe modifier func alert(message: string, shares done: fn(): void): void {
+        self.openDialog(DIALOG_ALERT, message, "", shares: func(ok: bool, text: string): void {
+            done();
+        });
+    }
+
+    pub safe modifier func confirm(message: string, shares done: fn(bool): void): void {
+        self.openDialog(DIALOG_CONFIRM, message, "", shares: func(ok: bool, text: string): void {
+            done(ok);
+        });
+    }
+
+    ## None: cancelled.
+    pub safe modifier func prompt(message: string, initial: string, shares done: fn(Option[string]): void): void {
+        self.openDialog(DIALOG_PROMPT, message, initial, shares: func(ok: bool, text: string): void {
+            done(if (ok) { Some(text) } else { None });
+        });
+    }
+
+    safe modifier func fileDialog(kind: int, title: string, folder: string, name: string, filters: list[FileFilter],
+            shares done: fn(list[string]): void): void {
+        if (self.shell.fileDialogs) {
+            let id = self.shell.expect(shares: done);
+            self.shell.ask(ShellRequest(kind = ASK_FILE, window = self.id, a = kind, id = id, text = title, folder = folder, name = name,
+                filters = filters));
+            return;
+        }
+        let start = if (folder == "" or folder.endsWith("/")) { folder + name } else { folder + "/" + name };
+        self.prompt(title, start, shares: func(answer: Option[string]): void {
+            match answer {
+                Some(path) => {
+                    done(if (path == "") { [] } else { [path] });
+                }
+                None => {
+                    done([]);
+                }
+            }
+        });
+    }
+
+    ## `done` gets the chosen paths: none when cancelled. `folder` "" is the platform's choice.
+    pub safe modifier func openFile(title: string, folder: string, filters: list[FileFilter], shares done: fn(list[string]): void): void {
+        self.fileDialog(FILE_OPEN, title, folder, "", filters, shares: done);
+    }
+
+    pub safe modifier func openFiles(title: string, folder: string, filters: list[FileFilter], shares done: fn(list[string]): void): void {
+        self.fileDialog(FILE_OPEN_MANY, title, folder, "", filters, shares: done);
+    }
+
+    pub safe modifier func saveFile(title: string, folder: string, name: string, filters: list[FileFilter],
+            shares done: fn(list[string]): void): void {
+        self.fileDialog(FILE_SAVE, title, folder, name, filters, shares: done);
+    }
+
+    pub safe modifier func openFolder(title: string, folder: string, shares done: fn(list[string]): void): void {
+        self.fileDialog(FILE_FOLDER, title, folder, "", [], shares: done);
+    }
+
+    ## A menu with its top left at (x, y), device px of the window, or as near as it fits. `done` gets the item's id, -1 for none.
+    pub safe modifier func showMenu(items: list[MenuItem], x: int, y: int, shares done: fn(int): void): void {
+        if (not self.isOpen or items.length() == 0 or self.dialogPanes.length() >= MAX_DIALOGS) {
+            done(-1);
+            return;
+        }
+        let number = self.nextPane;
+        let me = self;
+        let end = func(id: int): void {
+            safe {
+                if (me.popDialog(number)) {
+                    done(id);
+                }
+            }
+        };
+        let view = MenuView(self.shell.painter, items, end);
+        self.pushDialog(shares: view, shares: func(): PxRect {
+            safe {
+                let size = view.measure(me.scale);
+                let left = if (x + size.w > me.width) { me.width - size.w } else { x };
+                let top = if (y + size.h > me.height) { me.height - size.h } else { y };
+                return pxRect(if (left < 0) { 0 } else { left }, if (top < 0) { 0 } else { top }, size.w, size.h);
+            }
+        }, true, shares: func(): void {
+            end(-1);
+        });
+    }
+
+    # ----- input, from the platform
+
+    # The pane that has all input to itself, if one has.
+    func modalPane(): Option[Pane] {
+        let n = self.panes.length();
+        if (n > 0 and self.panes[n - 1].modal) {
+            return Some(self.panes[n - 1]);
+        }
+        return None;
+    }
+
+    func paneAt(x: int, y: int): Option[Pane] {
+        var k = self.panes.length() - 1;
+        while (k >= 0) {
+            let p = self.panes[k];
+            if (p.visible and inRect(p.rect, x, y)) {
+                return Some(p);
+            }
+            if (p.modal) {
+                return None;
+            }
+            k = k - 1;
+        }
+        return None;
+    }
+
+    pub safe modifier func resizeInput(width: int, height: int, scale: int): void {
+        if (width == self.width and height == self.height and scale == self.scale) {
+            return;
+        }
+        if (scale != self.scale) {
+            for (p in self.panes) {
+                p.sized = false;
+            }
+        }
+        self.width = width;
+        self.height = height;
+        self.scale = scale;
+        self.bare = [pxRect(0, 0, width, height)];
+        self.touched = true;
+        match self.owner {
+            Some(o) => {
+                o.resized(width, height, scale);
+            }
+            None => {
+                # a window without an owner: its first pane fills it
+                if (self.panes.length() > 0 and not self.panes[0].modal) {
+                    self.placePane(self.panes[0].id, pxRect(0, 0, width, height));
+                }
+            }
+        }
+        var k = 0;
+        while (k < self.dialogPanes.length()) {
+            let place = self.places[k];
+            self.placePane(self.dialogPanes[k], place());
+            k = k + 1;
+        }
+    }
+
+    ## The window's memory is new: all of it must be shown again, though no view changed.
+    pub safe modifier func exposeInput(): void {
+        self.bare = [pxRect(0, 0, self.width, self.height)];
+    }
+
+    pub safe modifier func stateInput(state: int): void {
+        self.state = state;
+        self.touched = true;
+    }
+
+    pub safe modifier func focusInput(on: bool): void {
+        if (on == self.focused) {
+            return;
+        }
+        self.focused = on;
+        self.touched = true;
+        match self.pane(self.focusedPane) {
+            Some(p) => {
+                p.view.focus(on);
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func closeInput(): void {
+        var yes = true;
+        match self.owner {
+            Some(o) => {
+                yes = o.closing();
+            }
+            None => {}
+        }
+        self.touched = true;
+        if (yes) {
+            self.close();
+        }
+    }
+
+    safe modifier func hover(to: int, e: MouseInput): void {
+        if (to == self.hovered) {
+            return;
+        }
+        let old = self.pane(self.hovered);
+        self.hovered = to;
+        match old {
+            Some(p) => {
+                p.view.mouse(MouseInput(kind = MOUSE_LEAVE, x = e.x - p.rect.x, y = e.y - p.rect.y, buttons = e.buttons, mods = e.mods));
+            }
+            None => {}
+        }
+    }
+
+    ## Positions of the window. While a button is held, the pane it was pressed in has the mouse.
+    pub safe modifier func mouseInput(e: MouseInput): void {
+        self.touched = true;
+        if (e.kind == MOUSE_LEAVE) {
+            if (self.captured < 0) {
+                self.hover(-1, e);
+            }
+            return;
+        }
+        var to: Option[Pane] = None;
+        if (self.captured >= 0) {
+            to = self.pane(self.captured);
+        } else {
+            to = self.paneAt(e.x, e.y);
+        }
+        match to {
+            Some(p) => {
+                self.hover(p.id, e);
+                if (e.kind == MOUSE_DOWN) {
+                    self.captured = p.id;
+                    if (not p.modal) {
+                        self.focusPane(p.id);
+                    }
+                } else if (e.buttons == 0) {
+                    self.captured = -1;
+                }
+                p.view.mouse(MouseInput(kind = e.kind, x = e.x - p.rect.x, y = e.y - p.rect.y, button = e.button, buttons = e.buttons,
+                    clicks = e.clicks, mods = e.mods));
+            }
+            None => {
+                self.hover(-1, e);
+                if (e.buttons == 0) {
+                    self.captured = -1;
+                }
+                match self.modalPane() {
+                    Some(m) => {
+                        if (e.kind == MOUSE_DOWN and m.light) {
+                            let c = self.cancels[self.cancels.length() - 1];
+                            c();
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    pub safe modifier func wheelInput(e: WheelInput): void {
+        self.touched = true;
+        match self.paneAt(e.x, e.y) {
+            Some(p) => {
+                p.view.wheel(WheelInput(x = e.x - p.rect.x, y = e.y - p.rect.y, dx = e.dx, dy = e.dy, mods = e.mods));
+            }
+            None => {}
+        }
+    }
+
+    func keyPane(): Option[Pane] {
+        match self.modalPane() {
+            Some(m) => {
+                return Some(m);
+            }
+            None => {
+                return self.pane(self.focusedPane);
+            }
+        }
+    }
+
+    ## True: used up; the text the key types must not follow.
+    pub safe modifier func keyInput(e: KeyInput): bool {
+        self.touched = true;
+        if (self.modalPane().is_none()) {
+            match self.owner {
+                Some(o) => {
+                    if (o.accelerator(e)) {
+                        return true;
+                    }
+                }
+                None => {}
+            }
+        }
+        match self.keyPane() {
+            Some(p) => {
+                return p.view.key(e);
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+
+    pub safe modifier func textInput(s: string): void {
+        self.touched = true;
+        match self.keyPane() {
+            Some(p) => {
+                p.view.text(s);
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func preeditInput(s: string, caret: int): void {
+        self.touched = true;
+        match self.keyPane() {
+            Some(p) => {
+                p.view.preedit(s, caret);
+            }
+            None => {}
+        }
+    }
+
+    # ----- frames
+
+    ## Whether a frame at `now` (ms) has something to do.
+    pub func due(now: int): bool {
+        if (self.touched or self.bare.length() > 0) {
+            return true;
+        }
+        let w = self.nextWish();
+        return w >= 0 and w <= now;
+    }
+
+    ## The earliest time a view wants to be called; -1: none does.
+    pub func nextWish(): int {
+        var first = -1;
+        for (p in self.panes) {
+            if (p.visible and p.wish >= 0 and (first < 0 or p.wish < first)) {
+                first = p.wish;
+            }
+        }
+        return first;
+    }
+
+    ## Ticks the views, lets them paint, and answers what of the window must be shown again.
+    pub safe modifier func frame(now: int): list[PxRect] {
+        if (self.width <= 0 or self.height <= 0 or not self.due(now)) {
+            return [];
+        }
+        let all = self.touched;
+        self.touched = false;
+        for (p in self.panes) {
+            if (p.visible and not p.sized) {
+                p.sized = true;
+                p.lost = true;
+                p.wish = now;
+                p.surface = Surface(p.rect.w, p.rect.h);
+                p.view.resize(p.rect.w, p.rect.h, self.scale);
+            }
+        }
+        for (p in self.panes) {
+            if (p.visible and (all or (p.wish >= 0 and p.wish <= now))) {
+                p.wish = p.view.tick(now);
+                # a wish for now is one for the next frame
+                if (p.wish >= 0 and p.wish <= now) {
+                    p.wish = now + 1;
+                }
+                self.paintPane(edits: p);
+            } else if (p.visible and p.lost) {
+                self.paintPane(edits: p);
+            }
+        }
+        let shown = self.bare;
+        self.bare = [];
+        self.tellPlatform();
+        var out: list[PxRect] = [];
+        for (r in shown) {
+            let c = cutRect(r, self.width, self.height);
+            if (c.w > 0 and c.h > 0) {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    safe modifier func paintPane(edits p: Pane): void {
+        if (p.rect.w <= 0 or p.rect.h <= 0) {
+            return;
+        }
+        let whole = pxRect(0, 0, p.rect.w, p.rect.h);
+        let dirty: list[PxRect] = if (p.lost) { [whole] } else { [] };
+        let had = p.lost;
+        p.lost = false;
+        let s = p.surface;
+        let changed = p.view.paint(edits: s, dirty);
+        if (had) {
+            self.bare.push(p.rect);
+            return;
+        }
+        for (r in changed) {
+            let c = cutRect(r, p.rect.w, p.rect.h);
+            if (c.w > 0 and c.h > 0) {
+                self.bare.push(pxRect(p.rect.x + c.x, p.rect.y + c.y, c.w, c.h));
+            }
+        }
+    }
+
+    # The title, the cursor and the caret, when they changed.
+    safe modifier func tellPlatform(): void {
+        if (not self.isOpen) {
+            return;
+        }
+        if (not self.ownTitle) {
+            match self.pane(self.focusedPane) {
+                Some(p) => {
+                    self.showTitle(p.view.title());
+                }
+                None => {}
+            }
+        }
+        var cursor = "default";
+        match self.pane(self.hovered) {
+            Some(p) => {
+                cursor = p.view.cursor();
+            }
+            None => {}
+        }
+        if (cursor != self.shownCursor) {
+            self.shownCursor = cursor;
+            self.shell.ask(ShellRequest(kind = ASK_CURSOR, window = self.id, text = cursor));
+        }
+        var caret: Option[PxRect] = None;
+        match self.keyPane() {
+            Some(p) => {
+                match p.view.caret() {
+                    Some(r) => {
+                        caret = Some(pxRect(r.x + p.rect.x, r.y + p.rect.y, r.w, r.h));
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        if (caret != self.shownCaret) {
+            self.shownCaret = caret;
+            match caret {
+                Some(r) => {
+                    self.shell.ask(ShellRequest(kind = ASK_CARET, window = self.id, a = 1, box = r));
+                }
+                None => {
+                    self.shell.ask(ShellRequest(kind = ASK_CARET, window = self.id));
+                }
+            }
+        }
+    }
+
+    ## What makes up `r`, from the bottom to the top: later blocks cover earlier ones.
+    pub func blocks(r: PxRect): list[Block] {
+        # what lies under a pane that covers all of r needs no work
+        var first = self.panes.length() - 1;
+        while (first >= 0) {
+            let p = self.panes[first];
+            if (p.visible and p.sized and holds(p.rect, r)) {
+                break;
+            }
+            first = first - 1;
+        }
+        var out: list[Block] = [];
+        if (first < 0) {
+            out.push(Block(r, None, 0));
+            first = 0;
+        }
+        var k = first;
+        while (k < self.panes.length()) {
+            let p = self.panes[k];
+            if (p.visible and p.sized) {
+                let c = cutRect(pxRect(r.x - p.rect.x, r.y - p.rect.y, r.w, r.h), p.surface.width, p.surface.height);
+                if (c.w > 0 and c.h > 0) {
+                    out.push(Block(pxRect(c.x + p.rect.x, c.y + p.rect.y, c.w, c.h), Some(p.surface),
+                        c.y * p.surface.width + c.x));
+                }
+            }
+            k = k + 1;
+        }
+        return out;
+    }
+}
+
+pub class Shell {
+    ## The program's name to the desktop: "fezzik".
+    pub let appId: string;
+    ## How many windows the platform can show at once.
+    pub var maxWindows: int;
+    ## Whether ASK_FILE is served; else a prompt asks for the path.
+    pub var fileDialogs: bool;
+    ## The modifier of commands: MOD_CTRL, MOD_META on macOS.
+    pub var command: int;
+    pub var windows: list[ShellWindow];
+    ## What the platform has not served yet, oldest first.
+    pub var requests: list[ShellRequest];
+    pub let painter: TextPainter;
+    var nextWindow: int;
+    var nextAnswer: int;
+    var waiting: dict[int, fn(list[string]): void];
+
+    pub func constructor(appId: string, maxWindows: int, command: int) {
+        self.appId = appId;
+        self.maxWindows = maxWindows;
+        self.fileDialogs = false;
+        self.command = command;
+        self.windows = [];
+        self.requests = [];
+        self.painter = TextPainter();
+        self.nextWindow = 1;
+        self.nextAnswer = 1;
+        self.waiting = {};
+    }
+
+    ## A new window of width x height CSS px, None when the platform has no more. It shows once the shell runs. A title "" follows the
+    ## pane with the focus.
+    pub safe modifier func openWindow(title: string, width: int, height: int): Option[ShellWindow] {
+        if (self.windows.length() >= self.maxWindows) {
+            return None;
+        }
+        let w = ShellWindow(self, self.nextWindow, title);
+        self.nextWindow = self.nextWindow + 1;
+        self.windows.push(w);
+        self.ask(ShellRequest(kind = ASK_OPEN, window = w.id, a = width, b = height, text = title));
+        return Some(w);
+    }
+
+    pub func window(id: int): Option[ShellWindow] {
+        for (w in self.windows) {
+            if (w.id == id) {
+                return Some(w);
+            }
+        }
+        return None;
+    }
+
+    pub safe modifier func ask(r: ShellRequest): void {
+        self.requests.push(r);
+    }
+
+    ## The requests so far; the list is empty then.
+    pub safe modifier func takeRequests(): list[ShellRequest] {
+        let r = self.requests;
+        self.requests = [];
+        return r;
+    }
+
+    ## Keeps `done` for the answer with the number that this gives.
+    pub safe modifier func expect(shares done: fn(list[string]): void): int {
+        let id = self.nextAnswer;
+        self.nextAnswer = id + 1;
+        self.waiting[id] = done;
+        return id;
+    }
+
+    pub safe modifier func answer(id: int, values: list[string]): void {
+        match self.waiting.get(id) {
+            Some(f) => {
+                self.waiting.remove(id);
+                f(values);
+                for (w in self.windows) {
+                    w.redraw();
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func closed(id: int): void {
+        var left: list[ShellWindow] = [];
+        for (w in self.windows) {
+            if (w.id != id) {
+                left.push(w);
+            }
+        }
+        self.windows = left;
+        self.ask(ShellRequest(kind = ASK_CLOSE, window = id));
+    }
+}

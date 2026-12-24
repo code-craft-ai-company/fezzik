@@ -1,0 +1,303 @@
+@mode(host.dual)
+
+# What a page's compiled program may reach. Loup's interpreter checks its permission set at `runtime.fs()` and the like, but not
+# at every door: execShell, execReplace, exit, readLine and the environment are open to every program (README.md, "Wanted in
+# Loup"). In a browser process that would give a page the computer. So the program is changed before it runs: a call of a host
+# function that is not on the list below throws CapabilityError instead, `runtime` may only be used directly and for the methods
+# listed, print goes to the page's console, and loops and calls count their steps so that a page can be stopped.
+
+from compiler.ir.mir import (MirModule, MirFunction, MirInstruction, BasicBlock, Terminator);
+from compiler.ir.common import (ConstValue, MirRegister, TypeRef);
+from compiler.ir.validate import (_instruction_uses, _terminator_uses);
+from fezzik.guest.wrap import (FN_PRINT, FN_PRINT_ERROR, FN_DENIED, FN_EXIT);
+
+## The name that the step counter is called by, and the host function that it stands for.
+pub const STEP_NAME: string = "__fz_step";
+pub const STEP_BUILTIN: string = "web_timer_clear";
+## The timer number that no page has: WebPage.timer_clear counts a step for it.
+pub const STEP_LOOP: int = -7001;
+pub const STEP_CALL: int = -7002;
+
+# Host functions by the name behind their @builtin, free for every page. All others with a prefix of HOST_PREFIXES are refused.
+const OPEN_HOST: list[string] = [
+    "clock_ns", "clock_res_ns", "host_env_os", "host_env_platform", "host_env_arch", "host_executor_worker_count",
+    "host_sync_can_wait", "host_sync_new", "host_sync_free", "host_hash_sha256", "host_control_cancel", "host_control_next",
+    "host_str", "host_repr", "host_render", "host_render_context", "host_panic", "host_convert_bigint", "host_convert_decimal"
+];
+const OPEN_FAMILIES: list[string] = ["web_", "host_text_", "host_buffer_", "host_collections_", "host_json_", "host_interchange_"];
+const HOST_PREFIXES: list[string] = ["host_", "__loup_system_", "__loup_th_", "mem_", "volatile_", "io_", "sleep_", "clock_", "sync_", "spawn"];
+
+# Interpreter functions reached by their own name.
+const CLOSED_NAMES: list[string] = [
+    "exit", "execShell", "__loup_system_proc_system", "execReplace", "__loup_system_proc_exec", "__loup_system_io_read_line",
+    "executablePath", "__loup_system_exe_path", "spawnWorker", "spawnBlocking", "sync_thread_spawn", "sync_thread_spawn_with",
+    "sync_thread_sleep", "sync_threadpool_create", "sync_threadpool_create_hw"
+];
+# Methods of `runtime` that ask the permission set themselves, or give nothing of the computer.
+const OPEN_RUNTIME: list[string] = [
+    "fs", "net", "proc", "ui", "debug", "entropy", "interop", "compiler", "compile", "has", "capabilities", "clock", "args",
+    "executor"
+];
+
+const STRAY: string = "keep `runtime` or hand it on: call its methods directly";
+
+## What a page may do beyond a page's own rights.
+pub class Rights {
+    ## Loup's permission names, for the interpreter.
+    pub let names: list[string];
+    let files: bool;
+    let processes: bool;
+
+    pub func constructor(grants: list[string]) {
+        self.names = grants;
+        self.files = grants.contains("fs");
+        self.processes = grants.contains("proc");
+    }
+
+    # May the host function `host` be called?
+    func allowsHost(host: string): bool {
+        if (CLOSED_NAMES.contains(host)) {
+            return self.processes and host != "exit" and not host.starts_with("sync_") and not host.starts_with("spawn");
+        }
+        for (f in OPEN_FAMILIES) {
+            if (host.starts_with(f)) {
+                return true;
+            }
+        }
+        if (OPEN_HOST.contains(host)) {
+            return true;
+        }
+        for (p in HOST_PREFIXES) {
+            if (host.starts_with(p)) {
+                if (host.starts_with("host_fs")) {
+                    return self.files;
+                }
+                if (host.starts_with("host_env_") or host.starts_with("host_process_") or host == "io_read_line") {
+                    return self.processes;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    func allowsRuntime(method: string): bool {
+        return OPEN_RUNTIME.contains(method) or (method == "env" and self.processes);
+    }
+}
+
+## "" when the program may run after the change, else why it may not.
+pub safe func guardProgram(module: MirModule, aliases: dict[string, string], rights: Rights, limits: bool): string {
+    for (f in module.functions) {
+        let why = guardFunction(edits: f, aliases, rights, limits);
+        if (why != "") {
+            return why;
+        }
+    }
+    return "";
+}
+
+# A register of its own for each new value: MIR registers of a function are numbered from 0 to register_count - 1.
+safe func newRegister(edits f: MirFunction): MirRegister {
+    let r = MirRegister(f.register_count);
+    f.register_count = f.register_count + 1;
+    return r;
+}
+
+safe func guardFunction(edits f: MirFunction, aliases: dict[string, string], rights: Rights, limits: bool): string {
+    let runtimeOnly = strayRuntime(f, rights);
+    var heads: dict[int, bool] = {};
+    if (limits) {
+        heads = loopHeads(f);
+    }
+    # Never assigned, so it holds no function: the interpreter looks into a call's callee register.
+    var nothing: Option[MirRegister] = None;
+    var index = 0;
+    let blocks = f.blocks;
+    for (b in blocks) {
+        var out: list[MirInstruction] = [];
+        var changed = false;
+        if (limits and (index == 0 or heads.containsKey(index))) {
+            if (nothing == None) {
+                nothing = Some(newRegister(edits: f));
+            }
+            let kind = newRegister(edits: f);
+            out.push(MirInstruction.Const(kind, ConstValue.Int(if (index == 0) { STEP_CALL } else { STEP_LOOP }), f.span));
+            out.push(MirInstruction.Call(None, nothing.unwrap(), Some(STEP_NAME), [kind], f.span, false));
+            changed = true;
+        }
+        for (ins in b.instructions) {
+            match ins {
+                MirInstruction.Call(dest, callee, name, args, span, tail) => {
+                    if (name == None) {
+                        out.push(ins);
+                        continue;
+                    }
+                    let called = name.unwrap();
+                    if ((called == "println" or called == "print" or called == "printErr") and args.len() == 1) {
+                        # `str` at the call's own register, where the interpreter finds how to show the value.
+                        let shown = if (dest == None) { newRegister(edits: f) } else { dest.unwrap() };
+                        out.push(MirInstruction.Call(Some(shown), callee, Some("str"), args, span, false));
+                        var line = shown;
+                        if (called != "print") {
+                            let end = newRegister(edits: f);
+                            line = newRegister(edits: f);
+                            out.push(MirInstruction.Const(end, ConstValue.String("\n"), span));
+                            out.push(MirInstruction.CallVirtual(Some(line), shown, "op_+", [end], span));
+                        }
+                        let sink = if (called == "printErr") { FN_PRINT_ERROR } else { FN_PRINT };
+                        out.push(MirInstruction.Call(dest, callee, Some(sink), [line], span, false));
+                        changed = true;
+                        continue;
+                    }
+                    if (called == "exit" and args.len() == 1) {
+                        out.push(MirInstruction.Call(dest, callee, Some(FN_EXIT), args, span, false));
+                        changed = true;
+                        continue;
+                    }
+                    let host = aliases.get(called) ?? called;
+                    if (rights.allowsHost(host) and rights.allowsHost(called)) {
+                        out.push(ins);
+                        continue;
+                    }
+                    let what = newRegister(edits: f);
+                    out.push(MirInstruction.Const(what, ConstValue.String("the host function '" + called + "'"), span));
+                    out.push(MirInstruction.Call(dest, callee, Some(FN_DENIED), [what], span, false));
+                    changed = true;
+                }
+                MirInstruction.LoadRuntimeRoot(reg, span) => {
+                    if (not runtimeOnly.containsKey(reg.value)) {
+                        out.push(ins);
+                        continue;
+                    }
+                    let what = newRegister(edits: f);
+                    let to = newRegister(edits: f);
+                    out.push(MirInstruction.Const(what, ConstValue.String(runtimeOnly[reg.value]), span));
+                    out.push(MirInstruction.Call(Some(reg), to, Some(FN_DENIED), [what], span, false));
+                    changed = true;
+                }
+                MirInstruction.NewEnum(_, kind, _, _, _) => {
+                    # The interpreter's own marker of a capability: an enum of the script's with that name would be one.
+                    match kind {
+                        TypeRef.Named(n) => {
+                            if (n == "__cap") {
+                                return "an enum may not be named '__cap'";
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.push(ins);
+                }
+                _ => {
+                    out.push(ins);
+                }
+            }
+        }
+        if (changed) {
+            b.instructions = out;
+        }
+        index = index + 1;
+    }
+    return "";
+}
+
+# Positions of the blocks that a jump from the same place or further on goes to: every cycle has one.
+func loopHeads(f: MirFunction): dict[int, bool] {
+    var at: dict[int, int] = {};
+    var i = 0;
+    for (b in f.blocks) {
+        at[b.id.value] = i;
+        i = i + 1;
+    }
+    var out: dict[int, bool] = {};
+    i = 0;
+    for (b in f.blocks) {
+        for (t in targets(b.terminator)) {
+            let p = at.get(t) ?? 0;
+            if (p <= i) {
+                out[p] = true;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+func targets(t: Terminator): list[int] {
+    match t {
+        Terminator.Branch(to, _) => {
+            return [to.value];
+        }
+        Terminator.CondBranch(_, a, b, _) => {
+            return [a.value, b.value];
+        }
+        Terminator.Switch(_, cases, other, _) => {
+            var out: list[int] = [other.value];
+            for (c in cases) {
+                out.push(c.1.value);
+            }
+            return out;
+        }
+        _ => {
+            return [];
+        }
+    }
+}
+
+# Registers that hold `runtime` and are used for more than calling an open method on it, with what to say.
+func strayRuntime(f: MirFunction, rights: Rights): dict[int, string] {
+    var roots: dict[int, bool] = {};
+    for (b in f.blocks) {
+        for (ins in b.instructions) {
+            match ins {
+                MirInstruction.LoadRuntimeRoot(reg, _) => {
+                    roots[reg.value] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    var out: dict[int, string] = {};
+    if (roots.len() == 0) {
+        return out;
+    }
+    for (b in f.blocks) {
+        for (ins in b.instructions) {
+            match ins {
+                MirInstruction.LoadRuntimeRoot(_, _) => {}
+                MirInstruction.CallVirtual(_, on, method, args, _) => {
+                    if (roots.containsKey(on.value) and not rights.allowsRuntime(method)) {
+                        out[on.value] = "runtime." + method;
+                    }
+                    for (a in args) {
+                        if (roots.containsKey(a.value)) {
+                            out[a.value] = STRAY;
+                        }
+                    }
+                }
+                MirInstruction.Retain(_, _) => {}
+                MirInstruction.Release(_, _) => {}
+                _ => {
+                    for (r in _instruction_uses(ins)) {
+                        if (roots.containsKey(r.value)) {
+                            out[r.value] = STRAY;
+                        }
+                    }
+                }
+            }
+        }
+        for (r in _terminator_uses(b.terminator)) {
+            if (roots.containsKey(r.value)) {
+                out[r.value] = STRAY;
+            }
+        }
+        for (phi in b.phi_nodes) {
+            for (e in phi.entries) {
+                if (roots.containsKey(e.1.value)) {
+                    out[e.1.value] = STRAY;
+                }
+            }
+        }
+    }
+    return out;
+}

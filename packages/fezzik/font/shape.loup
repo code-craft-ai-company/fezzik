@@ -1,0 +1,1059 @@
+@mode(host.dual)
+
+# Text shaping: from characters to placed glyphs of one font. After HarfBuzz ("Old MIT" licence, see README.md): its order of
+# work, default features, normalisation, joining and fallbacks.
+
+from fezzik.base.path import (Path);
+from fezzik.font.face import (FontFace);
+from fezzik.font.otl import (
+    Engine, Glyph, CLASS_BASE, CLASS_MARK, IGNORE_PLAIN, IGNORE_ZWNJ, IGNORE_ZWJ, IGNORE_HIDDEN);
+from fezzik.font.plan import (
+    Plan, PlanBuilder, Stage, HOOK_NONE, GLOBAL, MANUAL_ZWNJ, MANUAL_ZWJ, FALLBACK);
+from fezzik.font.indic import (
+    IndicShaper, isIndic, addIndicFeatures, indicSyllables, HOOK_INDIC_INITIAL, HOOK_INDIC_FINAL);
+from fezzik.font.use import (
+    addKhmerFeatures, khmerSyllables, reorderKhmer, addMyanmarFeatures, myanmarSyllables, reorderMyanmar, addUseFeatures,
+    useSyllables, recordRphf, recordPref, reorderUse, forgetSubstitutions, HOOK_KHMER, HOOK_MYANMAR, HOOK_USE_RPHF,
+    HOOK_USE_PREF, HOOK_USE_REORDER, HOOK_FORGET_SUBSTITUTIONS);
+from fezzik.font.unicode import (
+    generalCategory, isMark, isLetter, isDefaultIgnorable, combiningClass, joiningType, scriptRuns, scriptTag, mirrorOf,
+    decomposeOnce, composePair, graphemeBreaks);
+from fezzik.font.unicode_data import (GC_MN, GC_ND, JOIN_U, JOIN_L, JOIN_R, JOIN_D, JOIN_C, JOIN_T);
+
+const KIND_DEFAULT: int = 0;
+const KIND_ARABIC: int = 1;
+const KIND_HEBREW: int = 2;
+const KIND_THAI: int = 3;
+const KIND_HANGUL: int = 4;
+const KIND_INDIC: int = 5;
+const KIND_KHMER: int = 6;
+const KIND_MYANMAR: int = 7;
+const KIND_USE: int = 8;
+
+const ZERO_NONE: int = 0;
+const ZERO_EARLY: int = 1;
+const ZERO_LATE: int = 2;
+
+# Longer runs of marks stay unsorted, as in HarfBuzz.
+const MAX_MARKS: int = 32;
+
+## Placed glyphs in visual order, in font units with y up.
+pub class ShapedText {
+    pub let glyphs: list[int];
+    pub let advances: list[int];
+    pub let xOffsets: list[int];
+    pub let yOffsets: list[int];
+    ## The index of the first character of each glyph's cluster.
+    pub let clusters: list[int];
+
+    pub func constructor() {
+        self.glyphs = [];
+        self.advances = [];
+        self.xOffsets = [];
+        self.yOffsets = [];
+        self.clusters = [];
+    }
+}
+
+# The plan for a script of a font, with how its script is shaped.
+class ScriptPlan {
+    pub let plan: Plan;
+    pub let kind: int;
+    pub let script: string;
+
+    pub func constructor(plan: Plan, kind: int, script: string) {
+        self.plan = plan;
+        self.kind = kind;
+        self.script = script;
+    }
+}
+
+## Shapes text with one font, keeping what it found out about the font.
+pub class Shaper {
+    pub let face: FontFace;
+    let plans: dict[string, ScriptPlan];
+    let spaceGlyph: int;
+
+    pub func constructor(face: FontFace) {
+        self.face = face;
+        self.plans = {};
+        self.spaceGlyph = face.glyphOf(32);
+    }
+
+    ## Shapes text of one direction. `features` are OpenType tags with a value, "liga=0"; `language` is an OpenType
+    ## language system tag of 4 characters or "".
+    pub safe modifier func shape(text: list[int], rtl: bool, features: list[string], language: string): ShapedText {
+        let out = ShapedText();
+        let n = text.length();
+        if (n == 0) { return out; }
+        let scripts = scriptRuns(text);
+        let breaks = graphemeBreaks(text);
+        var clusters: list[int] = [];
+        var first = 0;
+        for (i in 0..n) {
+            clusters.push(first);
+            if (breaks[i] == 1) { first = i + 1; }
+        }
+        var ends: list[int] = [];
+        for (i in 1..n) {
+            if (scripts[i] != scripts[i - 1]) { ends.push(i); }
+        }
+        ends.push(n);
+        for (k in 0..ends.length()) {
+            var r = k;
+            if (rtl) { r = ends.length() - 1 - k; }
+            var start = 0;
+            if (r > 0) { start = ends[r - 1]; }
+            self.shapeRun(text, clusters, start, ends[r], scriptTag(scripts[start]), rtl, features, language, edits: out);
+        }
+        return out;
+    }
+
+    safe modifier func planFor(tag: string, rtl: bool, features: list[string], language: string): ScriptPlan {
+        let direction = if (rtl) { "r" } else { "l" };
+        let key = tag + direction + language + "/" + features.join(",");
+        match (self.plans.get(key)) {
+            Some(p) => { return p; },
+            None => {},
+        }
+        let p = makePlan(self.face, tag, rtl, features, language);
+        if (self.plans.length() > 200) { self.plans.clear(); }
+        self.plans[key] = p;
+        return p;
+    }
+
+    safe modifier func shapeRun(text: list[int], clusters: list[int], start: int, end: int, tag: string, rtl: bool,
+            features: list[string], language: string, edits out: ShapedText): void {
+        # Text runs in the direction of its script; when asked for the other one, its clusters are turned around first.
+        var native = isRtlScript(tag);
+        if (native and not rtl) {
+            var number = false;
+            var letter = false;
+            for (i in start..end) {
+                if (isLetter(text[i])) { letter = true; }
+                if (generalCategory(text[i]) == GC_ND or (text[i] >= 127462 and text[i] <= 127487)) { number = true; }
+            }
+            if (number and not letter) { native = false; }
+        }
+        let chosen = self.planFor(tag, native, features, language);
+        let plan = chosen.plan;
+        var glyphs: list[Glyph] = [];
+        var i = start;
+        while (i < end) {
+            glyphs.push(Glyph(text[i], 0, clusters[i]));
+            i += 1;
+        }
+        if (native != rtl) { glyphs = turnedAround(glyphs); }
+        if (chosen.kind == KIND_THAI) { glyphs = splitSaraAm(glyphs); }
+        if (chosen.kind == KIND_HANGUL) { glyphs = composeHangul(self.face, plan, glyphs); }
+        let rtlm = plan.mask("rtlm");
+        for (g in glyphs) {
+            if (not rtl) { break; }
+            let m = mirrorOf(g.cp);
+            if (m != g.cp and self.face.glyphOf(m) != 0) { g.cp = m; } else { g.mask = g.mask | rtlm; }
+        }
+        glyphs = normalize(self.face, plan, chosen.kind, glyphs);
+        let e = Engine(self.face, native, glyphs);
+        let hasGpos = self.face.file.table("GPOS") != 0;
+        let gposKern = plan.positions("kern");
+        let kernTable = not gposKern and self.face.file.table("kern") != 0;
+        let placesMarks = not hasGpos and (chosen.kind <= KIND_THAI);
+
+        self.setMasks(edits: e, plan, chosen.kind, chosen.script, native);
+        for (g in e.glyphs) {
+            var other = CLASS_BASE;
+            if (generalCategory(g.cp) == GC_MN and g.ignorable == 0) { other = CLASS_MARK; }
+            e.classify(edits: g, other);
+        }
+        self.substitute(edits: e, plan, chosen);
+
+        # Positions.
+        for (g in e.glyphs) {
+            g.advance = self.face.advance(g.id);
+            if (g.id == self.spaceGlyph and g.id != 0 and g.cp != 32) { g.advance = spaceWidth(self.face, g.cp, g.advance); }
+        }
+        let turned = not hasGpos and not native;
+        var zero = ZERO_LATE;
+        if (chosen.kind == KIND_HANGUL or chosen.kind == KIND_INDIC or chosen.kind == KIND_KHMER) { zero = ZERO_NONE; }
+        if (chosen.kind == KIND_MYANMAR or chosen.kind == KIND_USE) { zero = ZERO_EARLY; }
+        if (zero == ZERO_EARLY) { flattenMarks(edits: e, turned); }
+        # The Hebrew of a font that places marks only for other scripts is better placed by hand.
+        let gpos = self.face.file.table("GPOS");
+        for (s in plan.positionings) {
+            for (l in s.lookups) {
+                e.applyLookup(gpos, true, l.index, l.mask, l.value, l.autoZwnj, l.autoZwj, l.perSyllable);
+            }
+        }
+        if (kernTable and plan.mask("kern") != 0) { e.applyKernTable(plan.mask("kern")); }
+        if (zero == ZERO_LATE) { flattenMarks(edits: e, turned); }
+        for (g in e.glyphs) {
+            if (g.ignorable != 0) {
+                g.advance = 0;
+                g.x = 0;
+            }
+        }
+        e.resolveAttachments();
+        if (placesMarks) { placeMarks(edits: e); }
+
+        var k = 0;
+        let count = e.glyphs.length();
+        while (k < count) {
+            var g = e.glyphs[k];
+            if (native) { g = e.glyphs[count - 1 - k]; }
+            k += 1;
+            var id = g.id;
+            if (g.ignorable != 0) {
+                if (self.spaceGlyph == 0) { continue; }
+                id = self.spaceGlyph;
+            }
+            out.glyphs.push(id);
+            out.advances.push(g.advance);
+            out.xOffsets.push(g.x);
+            out.yOffsets.push(g.y);
+            out.clusters.push(g.cluster);
+        }
+    }
+
+    # What the features that do not go for all glyphs apply to, and the syllables.
+    safe func setMasks(edits e: Engine, plan: Plan, kind: int, script: string, rtl: bool): void {
+        markFractions(edits: e.glyphs, plan, rtl);
+        if (kind == KIND_ARABIC or (kind == KIND_USE and joinsLikeArabic(script))) {
+            joinLetters(edits: e.glyphs, plan, script == "mong");
+        }
+        if (kind == KIND_HANGUL) {
+            let calt = plan.mask("calt");
+            for (g in e.glyphs) {
+                var tag = "";
+                if (g.category == 1) { tag = "ljmo"; }
+                if (g.category == 2) { tag = "vjmo"; }
+                if (g.category == 3) { tag = "tjmo"; }
+                if (tag != "") { g.mask = g.mask | plan.mask(tag); } else { g.mask = g.mask | calt; }
+            }
+        }
+        if (kind == KIND_INDIC) { indicSyllables(edits: e); }
+        if (kind == KIND_KHMER) { khmerSyllables(edits: e); }
+        if (kind == KIND_MYANMAR) { myanmarSyllables(edits: e); }
+        if (kind == KIND_USE) { useSyllables(edits: e, plan, joinsLikeArabic(script)); }
+    }
+
+    safe func substitute(edits e: Engine, plan: Plan, chosen: ScriptPlan): void {
+        let gsub = self.face.file.table("GSUB");
+        let indic = IndicShaper(e, plan, chosen.script);
+        for (s in plan.substitutions) {
+            for (l in s.lookups) {
+                e.applyLookup(gsub, false, l.index, l.mask, l.value, l.autoZwnj, l.autoZwj, l.perSyllable);
+            }
+            let h = s.hook;
+            if (h == HOOK_INDIC_INITIAL) {
+                indic.initial(edits: e);
+            } else if (h == HOOK_INDIC_FINAL) {
+                indic.reorder(edits: e);
+            } else if (h == HOOK_KHMER) {
+                reorderKhmer(edits: e, plan);
+            } else if (h == HOOK_MYANMAR) {
+                reorderMyanmar(edits: e);
+            } else if (h == HOOK_FORGET_SUBSTITUTIONS) {
+                forgetSubstitutions(edits: e);
+            } else if (h == HOOK_USE_RPHF) {
+                recordRphf(edits: e, plan);
+            } else if (h == HOOK_USE_PREF) {
+                recordPref(edits: e);
+            } else if (h == HOOK_USE_REORDER) {
+                reorderUse(edits: e);
+            }
+        }
+    }
+}
+
+# ---- Plans ----
+
+safe func makePlan(face: FontFace, tag: string, rtl: bool, features: list[string], language: string): ScriptPlan {
+    # The older tag of a script with two.
+    var script = tag;
+    var wanted = [tag];
+    let old = olderTag(tag);
+    if (old != "") {
+        if (tag != "mym2") { wanted = [tag.slice(0, 3) + "3", tag]; }
+        wanted.push(old);
+        script = old;
+    }
+    wanted.push("DFLT");
+    wanted.push("dflt");
+    wanted.push("latn");
+    # Which script the font has decides how to shape, so a first plan without features finds it.
+    let probe = PlanBuilder();
+    let found = probe.build(face, wanted, language).script;
+    let kind = kindOf(script, found);
+
+    let b = PlanBuilder();
+    b.add("rvrn", GLOBAL, 1);
+    b.pause(HOOK_NONE);
+    if (rtl) {
+        b.add("rtla", GLOBAL, 1);
+        b.add("rtlm", 0, 1);
+    } else {
+        b.add("ltra", GLOBAL, 1);
+        b.add("ltrm", GLOBAL, 1);
+    }
+    b.add("frac", 0, 1);
+    b.add("numr", 0, 1);
+    b.add("dnom", 0, 1);
+    if (kind == KIND_ARABIC) { addArabicFeatures(edits: b, script); }
+    if (kind == KIND_HANGUL) {
+        for (t in ["ljmo", "vjmo", "tjmo"]) { b.add(t, 0, 1); }
+    }
+    if (kind == KIND_INDIC) { addIndicFeatures(edits: b); }
+    if (kind == KIND_KHMER) { addKhmerFeatures(edits: b); }
+    if (kind == KIND_MYANMAR) { addMyanmarFeatures(edits: b); }
+    if (kind == KIND_USE) { addUseFeatures(edits: b); }
+    for (t in ["abvm", "blwm", "ccmp", "locl"]) { b.add(t, GLOBAL, 1); }
+    b.add("mark", GLOBAL | MANUAL_ZWNJ | MANUAL_ZWJ, 1);
+    b.add("mkmk", GLOBAL | MANUAL_ZWNJ | MANUAL_ZWJ, 1);
+    for (t in ["rlig", "calt", "clig", "curs", "dist"]) { b.add(t, GLOBAL, 1); }
+    b.add("kern", GLOBAL | FALLBACK, 1);
+    b.add("liga", GLOBAL, 1);
+    b.add("rclt", GLOBAL, 1);
+    for (f in features) {
+        let (t, value) = readFeature(f);
+        if (t != "") {
+            var flags = GLOBAL;
+            if (t == "kern") { flags = GLOBAL | FALLBACK; }
+            b.add(t, flags, value);
+        }
+    }
+    if (kind == KIND_INDIC or kind == KIND_KHMER) { b.add("liga", GLOBAL, 0); }
+    if (kind == KIND_KHMER) { b.add("clig", GLOBAL, 1); }
+    if (kind == KIND_HANGUL) { b.add("calt", 0, 1); }
+    return ScriptPlan(b.build(face, wanted, language), kind, script);
+}
+
+## A feature setting "liga=0" as its tag and value; the tag is "" when it is none.
+pub func readFeature(text: string): (string, int) {
+    if (text.byteLength() < 4) { return ("", 0); }
+    for (i in 0..4) {
+        if (text.byteAt(i) > 126 or text.byteAt(i) < 32) { return ("", 0); }
+    }
+    let tag = text.slice(0, 4);
+    if (text.byteLength() == 4) { return (tag, 1); }
+    if (text.byteAt(4) != 61 or text.byteLength() > 9) { return ("", 0); }
+    var v = 0;
+    for (i in 5..text.byteLength()) {
+        let c = text.byteAt(i);
+        if (c < 48 or c > 57) { return ("", 0); }
+        v = v * 10 + c - 48;
+    }
+    return (tag, v);
+}
+
+safe func addArabicFeatures(edits b: PlanBuilder, script: string): void {
+    let flags = GLOBAL | MANUAL_ZWJ;
+    b.add("ccmp", flags, 1);
+    b.add("locl", flags, 1);
+    b.pause(HOOK_NONE);
+    for (t in ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"]) {
+        b.add(t, MANUAL_ZWJ, 1);
+        b.pause(HOOK_NONE);
+    }
+    b.add("rlig", flags, 1);
+    if (script == "arab") { b.pause(HOOK_NONE); }
+    b.add("calt", flags, 1);
+    b.pause(HOOK_NONE);
+    b.add("liga", flags, 1);
+    b.add("clig", flags, 1);
+    b.add("mset", flags, 1);
+}
+
+func olderTag(tag: string): string {
+    match (tag) {
+        "dev2" => { return "deva"; },
+        "bng2" => { return "beng"; },
+        "gur2" => { return "guru"; },
+        "gjr2" => { return "gujr"; },
+        "ory2" => { return "orya"; },
+        "tml2" => { return "taml"; },
+        "tel2" => { return "telu"; },
+        "knd2" => { return "knda"; },
+        "mlm2" => { return "mlym"; },
+        "mym2" => { return "mymr"; },
+        _ => { return ""; },
+    }
+}
+
+func kindOf(script: string, found: string): int {
+    match (script) {
+        "arab" => { return KIND_ARABIC; },
+        "syrc" => { return if (found == "DFLT") { KIND_DEFAULT } else { KIND_ARABIC }; },
+        "hebr" => { return KIND_HEBREW; },
+        "thai" => { return KIND_THAI; },
+        "lao " => { return KIND_THAI; },
+        "hang" => { return KIND_HANGUL; },
+        "khmr" => { return KIND_KHMER; },
+        "mymr" => {
+            if (found == "mym2") { return KIND_MYANMAR; }
+            return KIND_DEFAULT;
+        },
+        _ => {},
+    }
+    let other = found == "DFLT" or found == "dflt" or found == "latn";
+    if (isIndic(script)) {
+        if (other) { return KIND_DEFAULT; }
+        if (found.byteAt(3) == 51) { return KIND_USE; }
+        return KIND_INDIC;
+    }
+    if (other and script != "mong" and script != "tibt") { return KIND_DEFAULT; }
+    match (script) {
+        "DFLT" => { return KIND_DEFAULT; },
+        "latn" => { return KIND_DEFAULT; },
+        "grek" => { return KIND_DEFAULT; },
+        "cyrl" => { return KIND_DEFAULT; },
+        "armn" => { return KIND_DEFAULT; },
+        "geor" => { return KIND_DEFAULT; },
+        "kana" => { return KIND_DEFAULT; },
+        "hani" => { return KIND_DEFAULT; },
+        "bopo" => { return KIND_DEFAULT; },
+        "ethi" => { return KIND_DEFAULT; },
+        "cher" => { return KIND_DEFAULT; },
+        "cans" => { return KIND_DEFAULT; },
+        "ogam" => { return KIND_DEFAULT; },
+        "runr" => { return KIND_DEFAULT; },
+        "brai" => { return KIND_DEFAULT; },
+        "copt" => { return KIND_DEFAULT; },
+        "glag" => { return KIND_DEFAULT; },
+        "goth" => { return KIND_DEFAULT; },
+        "samr" => { return KIND_DEFAULT; },
+        "yi  " => { return KIND_DEFAULT; },
+        "vai " => { return KIND_DEFAULT; },
+        "lisu" => { return KIND_DEFAULT; },
+        _ => { return KIND_USE; },
+    }
+}
+
+const RTL_SCRIPTS: string =
+    "arabhebrsyrcthaasamrmandnko adlmrohgsogosogdchrsyezielymhatrpalmnbatprtiphliphlparmisarbnarbavstphnxlydicprtkharorkhhungmanimendmercmerougrgara";
+
+func hasTag(list: string, tag: string): bool {
+    for (i in 0..list.byteLength() // 4) {
+        if (list.slice(i * 4, i * 4 + 4) == tag) { return true; }
+    }
+    return false;
+}
+
+pub func isRtlScript(tag: string): bool { return hasTag(RTL_SCRIPTS, tag); }
+
+func joinsLikeArabic(script: string): bool {
+    return hasTag("arabsyrcmongnko phagmandmaniphlpadlmrohgsogdchrsougr", script);
+}
+
+# ---- Before the font's lookups ----
+
+# The clusters in the opposite order, each with its characters in the order they had.
+func turnedAround(glyphs: list[Glyph]): list[Glyph] {
+    var out: list[Glyph] = [];
+    var end = glyphs.length();
+    while (end > 0) {
+        var start = end - 1;
+        while (start > 0 and glyphs[start - 1].cluster == glyphs[start].cluster) { start -= 1; }
+        for (i in start..end) { out.push(glyphs[i]); }
+        end = start;
+    }
+    return out;
+}
+
+# Thai and Lao SARA AM is a ring above and a vowel; the ring goes before the tone marks.
+safe func splitSaraAm(glyphs: list[Glyph]): list[Glyph] {
+    var out: list[Glyph] = [];
+    for (g in glyphs) {
+        if (g.cp != 3635 and g.cp != 3763) {
+            out.push(g);
+            continue;
+        }
+        let ring = Glyph(g.cp + 26, 0, g.cluster);
+        var at = out.length();
+        while (at > 0 and isToneAbove(out[at - 1].cp)) { at -= 1; }
+        out.push(ring);
+        var i = out.length() - 1;
+        while (i > at) {
+            out[i] = out[i - 1];
+            out[i - 1] = ring;
+            i -= 1;
+        }
+        if (at > 0) {
+            for (k in at..out.length()) { out[k].cluster = out[at - 1].cluster; }
+            g.cluster = out[at - 1].cluster;
+        }
+        g.cp = g.cp - 1;
+        out.push(g);
+    }
+    return out;
+}
+
+func isToneAbove(cp: int): bool {
+    let c = cp & (bnot 128);
+    return (c >= 3636 and c <= 3639) or (c >= 3655 and c <= 3662) or c == 3633 or c == 3643;
+}
+
+# Joins jamo to syllables where the font has them, else takes syllables apart and marks the jamo by category for ljmo, vjmo
+# and tjmo; puts tone marks first.
+safe func composeHangul(face: FontFace, plan: Plan, glyphs: list[Glyph]): list[Glyph] {
+    var out: list[Glyph] = [];
+    let n = glyphs.length();
+    var i = 0;
+    # Where the last syllable starts in `out`, if one ends there.
+    var syllable = -1;
+    while (i < n) {
+        let g = glyphs[i];
+        let u = g.cp;
+        if (u == 12334 or u == 12335) {
+            let wide = face.glyphOf(u) == 0 or face.advance(face.glyphOf(u)) != 0;
+            out.push(g);
+            if (syllable >= 0 and wide) {
+                var k = out.length() - 1;
+                g.cluster = out[syllable].cluster;
+                while (k > syllable) {
+                    out[k] = out[k - 1];
+                    out[k].cluster = g.cluster;
+                    k -= 1;
+                }
+                out[syllable] = g;
+            } else if (syllable < 0 and face.glyphOf(9676) != 0) {
+                let circle = Glyph(9676, 0, g.cluster);
+                if (wide) {
+                    out.push(circle);
+                } else {
+                    out[out.length() - 1] = circle;
+                    out.push(g);
+                }
+            }
+            syllable = -1;
+            i += 1;
+            continue;
+        }
+        syllable = -1;
+        var l = 0;
+        var v = 0;
+        var t = 0;
+        var used = 1;
+        if (((u >= 4352 and u <= 4447) or (u >= 43360 and u <= 43388)) and i + 1 < n and isVowelJamo(glyphs[i + 1].cp)) {
+            l = u;
+            v = glyphs[i + 1].cp;
+            used = 2;
+        } else if (u >= 44032 and u < 55204) {
+            l = 4352 + (u - 44032) // 588;
+            v = 4449 + ((u - 44032) % 588) // 28;
+            if ((u - 44032) % 28 != 0) { t = 4519 + (u - 44032) % 28; }
+        } else {
+            out.push(g);
+            i += 1;
+            continue;
+        }
+        let whole = used == 1;
+        if (t == 0 and i + used < n and isFinalJamo(glyphs[i + used].cp)) {
+            t = glyphs[i + used].cp;
+            used += 1;
+        }
+        syllable = out.length();
+        var s = 0;
+        if (l < 4371 and v >= 4449 and v < 4470 and (t == 0 or t < 4547)) {
+            s = 44032 + ((l - 4352) * 21 + v - 4449) * 28;
+            if (t != 0) { s += t - 4519; }
+        }
+        let apart = face.glyphOf(l) != 0 and face.glyphOf(v) != 0 and (t == 0 or face.glyphOf(t) != 0);
+        if ((s != 0 and face.glyphOf(s) != 0) or (whole and used == 1 and not apart)) {
+            g.cp = s;
+            out.push(g);
+        } else {
+            out.push(jamo(l, 1, g.cluster));
+            out.push(jamo(v, 2, g.cluster));
+            if (t != 0) { out.push(jamo(t, 3, g.cluster)); }
+        }
+        i += used;
+    }
+    return out;
+}
+
+func isVowelJamo(u: int): bool { return (u >= 4448 and u <= 4519) or (u >= 55216 and u <= 55238); }
+func isFinalJamo(u: int): bool { return (u >= 4520 and u <= 4607) or (u >= 55243 and u <= 55291); }
+
+safe func jamo(cp: int, category: int, cluster: int): Glyph {
+    let g = Glyph(cp, 0, cluster);
+    g.category = category;
+    return g;
+}
+
+# ---- Normalisation: to the characters that the font has ----
+
+# The combining class changed for the order in which fonts want marks; 0 for what is no mark.
+func markClass(cp: int): int {
+    if (cp < 768) { return 0; }
+    if (cp == 6752 or cp == 4038) { return 254; }
+    if (cp == 3897) { return 127; }
+    let c = combiningClass(cp);
+    if (c < 10 or c > 132) { return c; }
+    if (c <= 26) { return [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26][c - 10]; }
+    if (c <= 35) { return [28, 29, 30, 31, 32, 33, 27, 34, 35][c - 27]; }
+    if (c == 84) { return 4; }
+    if (c == 91) { return 5; }
+    if (c == 103) { return 3; }
+    if (c == 130) { return 132; }
+    if (c == 132) { return 131; }
+    return c;
+}
+
+func ignorableKind(cp: int): int {
+    if (cp < 173) { return 0; }
+    if (cp == 8204) { return IGNORE_ZWNJ; }
+    if (cp == 8205) { return IGNORE_ZWJ; }
+    if (cp == 847 or (cp >= 6155 and cp <= 6159 and cp != 6158) or (cp >= 917536 and cp <= 917631)) { return IGNORE_HIDDEN; }
+    if (cp == 4447 or cp == 4448 or cp == 12644 or cp == 65440 or (cp >= 113824 and cp <= 113827)) { return 0; }
+    if (isDefaultIgnorable(cp)) { return IGNORE_PLAIN; }
+    return 0;
+}
+
+safe func placed(cp: int, id: int, source: Glyph): Glyph {
+    let g = Glyph(cp, id, source.cluster);
+    g.mask = source.mask;
+    g.category = source.category;
+    g.position = markClass(cp);
+    g.ignorable = ignorableKind(cp);
+    return g;
+}
+
+func splitCharacter(cp: int, kind: int): list[int] {
+    if (kind == KIND_INDIC and (cp == 2353 or cp == 2524 or cp == 2525 or cp == 2964)) { return []; }
+    if (kind == KIND_KHMER and (cp == 6078 or cp == 6079 or cp == 6080 or cp == 6084 or cp == 6085)) { return [6081, cp]; }
+    if (cp >= 44032 and cp < 55204) { return []; }
+    return decomposeOnce(cp);
+}
+
+# Adds the parts of a character that the font has; false when it does not have them all.
+safe func pushParts(face: FontFace, cp: int, kind: int, shortest: bool, source: Glyph, depth: int, edits out: list[Glyph]): bool {
+    let parts = splitCharacter(cp, kind);
+    if (parts.length() == 0 or depth > 8) { return false; }
+    var last = 0;
+    if (parts.length() == 2) {
+        last = face.glyphOf(parts[1]);
+        if (last == 0) { return false; }
+    }
+    let first = face.glyphOf(parts[0]);
+    if (not (shortest and first != 0) and pushParts(face, parts[0], kind, shortest, source, depth + 1, edits: out)) {
+        if (last != 0) { out.push(placed(parts[1], last, source)); }
+        return true;
+    }
+    if (first == 0) { return false; }
+    out.push(placed(parts[0], first, source));
+    if (last != 0) { out.push(placed(parts[1], last, source)); }
+    return true;
+}
+
+safe func pushCharacter(face: FontFace, g: Glyph, kind: int, shortest: bool, edits out: list[Glyph]): void {
+    let id = face.glyphOf(g.cp);
+    if (id != 0 and (shortest or g.cp < 192)) {
+        out.push(placed(g.cp, id, g));
+        return;
+    }
+    if (pushParts(face, g.cp, kind, shortest, g, 0, edits: out)) { return; }
+    var use = id;
+    if (use == 0 and isWideSpace(g.cp)) { use = face.glyphOf(32); }
+    if (use == 0 and g.cp == 8209) { use = face.glyphOf(8208); }
+    out.push(placed(g.cp, use, g));
+}
+
+func isWideSpace(cp: int): bool {
+    return cp == 160 or (cp >= 8192 and cp <= 8202) or cp == 8239 or cp == 8287 or cp == 12288;
+}
+
+# The width of a space character that the font shows with its plain space.
+func spaceWidth(face: FontFace, cp: int, plain: int): int {
+    let em = face.unitsPerEm;
+    match (cp) {
+        8192 => { return em // 2; },
+        8194 => { return em // 2; },
+        8193 => { return em; },
+        8195 => { return em; },
+        8196 => { return em // 3; },
+        8197 => { return em // 4; },
+        8198 => { return em // 6; },
+        8199 => { return widthOr(face, 48, plain); },
+        8200 => { return widthOr(face, 46, plain); },
+        8201 => { return em // 5; },
+        8202 => { return em // 16; },
+        8239 => { return plain // 2; },
+        8287 => { return em * 4 // 18; },
+        12288 => { return em; },
+        _ => { return plain; },
+    }
+}
+
+func widthOr(face: FontFace, cp: int, other: int): int {
+    let g = face.glyphOf(cp);
+    if (g == 0) { return other; }
+    return face.advance(g);
+}
+
+func isSelector(cp: int): bool { return (cp >= 65024 and cp <= 65039) or (cp >= 917760 and cp <= 917999); }
+
+safe func normalize(face: FontFace, plan: Plan, kind: int, glyphs: list[Glyph]): list[Glyph] {
+    var parts: list[Glyph] = [];
+    let n = glyphs.length();
+    let quick = kind <= KIND_THAI;
+    var complex = false;
+    var i = 0;
+    while (i < n) {
+        let g = glyphs[i];
+        if (i + 1 < n and isSelector(glyphs[i + 1].cp)) {
+            let id = face.variantGlyph(g.cp, glyphs[i + 1].cp);
+            if (id != 0) {
+                parts.push(placed(g.cp, id, g));
+                i += 2;
+                continue;
+            }
+        }
+        # A character that marks follow is taken apart with them, and put together again below.
+        let mark = isMark(g.cp);
+        if (mark or (i + 1 < n and isMark(glyphs[i + 1].cp))) {
+            complex = true;
+            pushCharacter(face, g, kind, false, edits: parts);
+        } else {
+            pushCharacter(face, g, kind, quick, edits: parts);
+        }
+        i += 1;
+    }
+    if (not complex and quick) { return parts; }
+
+    # Marks in the order of their classes.
+    let count = parts.length();
+    i = 0;
+    while (i < count) {
+        if (parts[i].position == 0) {
+            i += 1;
+            continue;
+        }
+        var end = i + 1;
+        while (end < count and parts[end].position != 0) { end += 1; }
+        if (end - i <= MAX_MARKS) {
+            for (a in i + 1..end) {
+                let g = parts[a];
+                var b = a;
+                while (b > i and parts[b - 1].position > g.position) {
+                    parts[b] = parts[b - 1];
+                    b -= 1;
+                }
+                if (b < a) {
+                    parts[b] = g;
+                    joinClusters(edits: parts, b, a + 1);
+                }
+            }
+            if (kind == KIND_ARABIC) { orderArabicMarks(edits: parts, i, end); }
+            if (kind == KIND_HEBREW) { orderHebrewMarks(edits: parts, i, end); }
+        }
+        i = end;
+    }
+
+    # Base and mark become one character again where the font has it.
+    let gposMark = plan.positions("mark");
+    var out: list[Glyph] = [];
+    var starter = 0;
+    for (g in parts) {
+        if (out.length() > 0 and isMark(g.cp)) {
+            let last = out[out.length() - 1];
+            if (starter == out.length() - 1 or last.position < g.position) {
+                let base = out[starter];
+                let whole = composed(base.cp, g.cp, kind, gposMark);
+                var id = 0;
+                if (whole > 0) { id = face.glyphOf(whole); }
+                if (id != 0) {
+                    for (k in starter..out.length()) {
+                        if (g.cluster < out[k].cluster) { out[k].cluster = g.cluster; }
+                    }
+                    let one = placed(whole, id, base);
+                    out[starter] = one;
+                    continue;
+                }
+            }
+        }
+        out.push(g);
+        if (g.position == 0) { starter = out.length() - 1; }
+    }
+    # A grapheme joiner that has done its work of keeping marks apart is like any other invisible character.
+    for (k in 1..out.length()) {
+        if (out[k].cp == 847 and k + 1 < out.length()
+                and (out[k - 1].position == 0 or out[k - 1].position <= out[k + 1].position)) {
+            out[k].ignorable = IGNORE_PLAIN;
+        }
+    }
+    return out;
+}
+
+safe func joinClusters(edits glyphs: list[Glyph], start: int, end: int): void {
+    var c = glyphs[start].cluster;
+    for (i in start..end) {
+        if (glyphs[i].cluster < c) { c = glyphs[i].cluster; }
+    }
+    for (i in start..end) { glyphs[i].cluster = c; }
+}
+
+func composed(a: int, b: int, kind: int, gposMark: bool): int {
+    if (kind >= KIND_INDIC and isMark(a)) { return -1; }
+    if (kind == KIND_INDIC and a == 2479 and b == 2492) { return 2527; }
+    let c = composePair(a, b);
+    if (c > 0 or kind != KIND_HEBREW or gposMark) { return c; }
+    # Hebrew letters with points, which Unicode does not compose.
+    if (b == 1468 and a >= 1488 and a <= 1514) {
+        if (a == 1495 or a == 1501 or a == 1503 or a == 1506 or a == 1509) { return -1; }
+        return 64304 + a - 1488;
+    }
+    let pairs = [1497, 1460, 64285, 1522, 1463, 64287, 1488, 1463, 64302, 1488, 1464, 64303, 1493, 1465, 64331,
+        64298, 1468, 64300, 64299, 1468, 64301, 1489, 1471, 64332, 1499, 1471, 64333, 1508, 1471, 64334,
+        1513, 1473, 64298, 64329, 1473, 64300, 1513, 1474, 64299, 64329, 1474, 64301];
+    for (i in 0..pairs.length() // 3) {
+        if (pairs[i * 3] == a and pairs[i * 3 + 1] == b) { return pairs[i * 3 + 2]; }
+    }
+    return -1;
+}
+
+# Unicode technical report 53: certain marks go before the others of their class.
+safe func orderArabicMarks(edits glyphs: list[Glyph], first: int, end: int): void {
+    var start = first;
+    var i = first;
+    for (c in [220, 230]) {
+        while (i < end and glyphs[i].position < c) { i += 1; }
+        if (i == end) { return; }
+        if (glyphs[i].position > c) { continue; }
+        var j = i;
+        while (j < end and glyphs[j].position == c and isModifierMark(glyphs[j].cp)) { j += 1; }
+        if (i == j) { continue; }
+        joinClusters(edits: glyphs, start, j);
+        # The new class keeps the order for the composition below.
+        var k = i;
+        while (k < j) {
+            let g = glyphs[k];
+            var to = k;
+            while (to > start + k - i) {
+                glyphs[to] = glyphs[to - 1];
+                to -= 1;
+            }
+            glyphs[to] = g;
+            if (c == 220) { g.position = 25; } else { g.position = 26; }
+            k += 1;
+        }
+        start += j - i;
+        i = j;
+    }
+}
+
+func isModifierMark(cp: int): bool {
+    return cp == 1620 or cp == 1621 or cp == 1624 or cp == 1756 or cp == 1763 or cp == 1767 or cp == 1768
+        or cp == 2250 or cp == 2251 or cp == 2253 or cp == 2254 or cp == 2255 or cp == 2259 or cp == 2291;
+}
+
+safe func orderHebrewMarks(edits glyphs: list[Glyph], start: int, end: int): void {
+    for (i in start + 2..end) {
+        let a = glyphs[i - 2].position;
+        let b = glyphs[i - 1].position;
+        let c = glyphs[i].position;
+        if ((a == 20 or a == 21) and (b == 22 or b == 23) and (c == 25 or c == 220)) {
+            joinClusters(edits: glyphs, i - 1, i + 1);
+            let g = glyphs[i];
+            glyphs[i] = glyphs[i - 1];
+            glyphs[i - 1] = g;
+            return;
+        }
+    }
+}
+
+# ---- Masks ----
+
+# Digits before and after a fraction slash.
+safe func markFractions(edits glyphs: list[Glyph], plan: Plan, rtl: bool): void {
+    let frac = plan.mask("frac");
+    var before = frac | plan.mask("numr");
+    var after = frac | plan.mask("dnom");
+    if (frac == 0 and (plan.mask("numr") == 0 or plan.mask("dnom") == 0)) { return; }
+    if (rtl) {
+        let swap = before;
+        before = after;
+        after = swap;
+    }
+    for (i in 0..glyphs.length()) {
+        if (glyphs[i].cp != 8260) { continue; }
+        var start = i;
+        var end = i + 1;
+        while (start > 0 and generalCategory(glyphs[start - 1].cp) == GC_ND) { start -= 1; }
+        while (end < glyphs.length() and generalCategory(glyphs[end].cp) == GC_ND) { end += 1; }
+        if (start == i or end == i + 1) { continue; }
+        for (k in start..i) { glyphs[k].mask = glyphs[k].mask | before; }
+        glyphs[i].mask = glyphs[i].mask | frac;
+        for (k in i + 1..end) { glyphs[k].mask = glyphs[k].mask | after; }
+    }
+}
+
+const FORMS: list[string] = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"];
+# For each state and kind of letter (none, left, right, both, Alaph, Dalath or Rish): the form that the letter before takes,
+# that of this letter, the next state. Forms as in FORMS, 7 for none.
+const JOINING: string = "770702701702701706" + "770702701702725706" + "770702611613614616" + "770702411413414416"
+    + "770702501502525506" + "770702001002025006" + "770702701702735706";
+
+# Gives letters of Arabic and like scripts the features of the forms that their neighbours ask for.
+safe func joinLetters(edits glyphs: list[Glyph], plan: Plan, mongolian: bool): void {
+    var forms: list[int] = [];
+    var state = 0;
+    var before = -1;
+    for (i in 0..glyphs.length()) {
+        let cp = glyphs[i].cp;
+        forms.push(7);
+        let j = joiningType(cp);
+        if (j == JOIN_T) { continue; }
+        var column = 0;
+        if (j == JOIN_L) { column = 1; }
+        if (j == JOIN_R) { column = 2; }
+        if (j == JOIN_D or j == JOIN_C) { column = 3; }
+        if (cp == 1808) { column = 4; }
+        if (cp == 1813 or cp == 1814 or cp == 1834 or cp == 1839) { column = 5; }
+        let at = state * 18 + column * 3;
+        let earlier = JOINING.byteAt(at) - 48;
+        if (earlier != 7 and before >= 0) { forms[before] = earlier; }
+        forms[i] = JOINING.byteAt(at + 1) - 48;
+        before = i;
+        state = JOINING.byteAt(at + 2) - 48;
+    }
+    for (i in 0..glyphs.length()) {
+        let cp = glyphs[i].cp;
+        if (mongolian and i > 0 and cp >= 6155 and cp <= 6159 and cp != 6158) { forms[i] = forms[i - 1]; }
+        if (forms[i] < 7) { glyphs[i].mask = glyphs[i].mask | plan.mask(FORMS[forms[i]]); }
+    }
+}
+
+# ---- Marks without GPOS ----
+
+safe func flattenMarks(edits e: Engine, turned: bool): void {
+    for (g in e.glyphs) {
+        if (g.klass != CLASS_MARK) { continue; }
+        if (turned) { g.x = g.x - g.advance; }
+        g.advance = 0;
+    }
+}
+
+# Left, bottom, right and top of a glyph's outline; all 0 when it has none.
+func boundsOf(p: Path): (float, float, float, float) {
+    var x0 = 0.0;
+    var y0 = 0.0;
+    var x1 = 0.0;
+    var y1 = 0.0;
+    for (i in 0..p.points.length() // 2) {
+        let x = p.points[i * 2];
+        let y = p.points[i * 2 + 1];
+        if (i == 0 or x < x0) { x0 = x; }
+        if (i == 0 or x > x1) { x1 = x; }
+        if (i == 0 or y < y0) { y0 = y; }
+        if (i == 0 or y > y1) { y1 = y; }
+    }
+    return (x0, y0, x1, y1);
+}
+
+# Where a mark stands: a Unicode class such as 220 below, 230 above.
+func placeClass(cp: int, class1: int): int {
+    if (class1 >= 200) { return class1; }
+    if ((cp & (bnot 255)) == 3584 and class1 == 0) {
+        if (cp == 3633 or (cp >= 3636 and cp <= 3639) or cp == 3655 or (cp >= 3660 and cp <= 3662)) { return 232; }
+        if (cp == 3761 or (cp >= 3764 and cp <= 3767) or cp == 3771 or cp == 3788 or cp == 3789) { return 230; }
+        if (cp == 3772) { return 220; }
+    }
+    if (cp == 3642) { return 222; }
+    match (class1) {
+        10 => { return 232; },
+        11 => { return 228; },
+        12 => { return 0; },
+        13 => { return 214; },
+        14 => { return 228; },
+        26 => { return 230; },
+        30 => { return 220; },
+        33 => { return 220; },
+        3 => { return 222; },
+        107 => { return 232; },
+        118 => { return 220; },
+        122 => { return 230; },
+        129 => { return 220; },
+        132 => { return 230; },
+        131 => { return 220; },
+        _ => {},
+    }
+    if (class1 >= 15 and class1 <= 25) { return 220; }
+    if (class1 >= 27 and class1 <= 36) { return 230; }
+    return class1;
+}
+
+# Puts each mark above, below or beside its base by the boxes of the glyphs, stacking marks of one class.
+safe func placeMarks(edits e: Engine): void {
+    let gap = (e.face.unitsPerEm as float) / 16.0;
+    var base = -1;
+    var left = 0.0;
+    var width = 0.0;
+    var low = 0.0;
+    var high = 0.0;
+    var bottom = 0.0;
+    var top = 0.0;
+    var lastClass = 0;
+    # From the base to the pen before this glyph.
+    var back = 0;
+    for (i in 0..e.glyphs.length()) {
+        let g = e.glyphs[i];
+        if (not isMark(g.cp)) {
+            if (g.ignorable != 0) { continue; }
+            base = i;
+            let (x0, y0, x1, y1) = boundsOf(e.face.outline(g.id));
+            width = e.face.advance(g.id) as float;
+            low = y0 + (g.y as float);
+            high = y1 + (g.y as float);
+            back = 0;
+            if (not e.rtl) { back = -g.advance; }
+            lastClass = 0;
+            continue;
+        }
+        let c = placeClass(g.cp, markClass(g.cp));
+        if (base < 0 or c == 0) {
+            if (not e.rtl) { back -= g.advance; } else { back += g.advance; }
+            continue;
+        }
+        if (c != lastClass) {
+            lastClass = c;
+            bottom = low;
+            top = high;
+        }
+        let (x0, y0, x1, y1) = boundsOf(e.face.outline(g.id));
+        var x = left + (width - (x1 - x0)) / 2.0 - x0;
+        if (c == 200 or c == 218 or c == 228) { x = left - x0; }
+        if (c == 216 or c == 222 or c == 232) { x = left + width - (x1 - x0) - x0; }
+        if (c == 233 or c == 234) {
+            x = left - (x1 - x0) / 2.0 - x0;
+            if (not e.rtl) { x += width; }
+        }
+        var y = 0.0;
+        if (c == 233 or c == 218 or c == 220 or c == 222 or c == 200 or c == 202) {
+            if (c >= 218) { bottom -= gap; }
+            y = bottom - y1;
+            if (y > 0.0) {
+                bottom -= y;
+                y = 0.0;
+            }
+            bottom -= y1 - y0;
+        } else if (c == 234 or c == 228 or c == 230 or c == 232 or c == 214 or c == 216) {
+            if (c >= 228) { top += gap; }
+            y = top - y0;
+            if (y <= 0.0) {
+                let up = -y / 2.0;
+                top += up;
+                y += up;
+            }
+            top += y1 - y0;
+        }
+        g.x = roundUnits(x) + back;
+        g.y = roundUnits(y);
+        g.advance = 0;
+    }
+}
+
+func roundUnits(v: float): int {
+    if (v > 1000000.0 or v < -1000000.0) { return 0; }
+    if (v < 0.0) { return -((0.5 - v) as int); }
+    return (v + 0.5) as int;
+}

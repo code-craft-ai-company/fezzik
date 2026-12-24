@@ -1,0 +1,466 @@
+@mode(host.dual)
+
+# The traced heap: one list of words, cut into cells. A cell starts with a header word: its size in words, header included, in bits
+# 0 to 31, its kind in 32 to 39, flags in 40 to 55, the mark in 60. Its other words are values (value.loup) or plain non-negative
+# ints; so marking needs no knowledge of a kind, but for the raw ones, which hold no values, and the weak ones.
+# Cells do not move: an address is an identity and can be hashed.
+#
+# Collection happens only at the interpreter's safe points (`collectIfDue`). There every live value is in a register, a frame, a
+# root or a cell. Loup code in between, a built-in for instance, may hold values in its own variables: every new cell is noted in
+# `temps`, which are roots until the safe point of an interpreter loop that began before them.
+
+from fezzik.js.value import (UNDEF, HOLE, OBJ_BASE, PTR_END, ADDR, CELL_BASE, isPtr, isStr);
+
+# Kinds that are not objects.
+pub const K_FREE: int = 0;
+## Raw: [length, hash, units: four in a word].
+pub const K_STRING: int = 1;
+## [length, left, right]; when flat, right is UNDEF and left is the flat string.
+pub const K_ROPE: int = 2;
+## Raw: [sign (1 = negative), limbs of 30 bits, the lowest first].
+pub const K_BIGINT: int = 3;
+## [description, hash]
+pub const K_SYMBOL: int = 4;
+pub const K_DATA: int = 5;
+pub const K_RAW: int = 6;
+pub const K_SHAPE: int = 7;
+pub const K_ENV: int = 8;
+pub const K_TABLE: int = 9;
+## A table whose keys are weak, each value alive only while its key is.
+pub const K_WEAK_TABLE: int = 10;
+## [getter, setter]
+pub const K_ACCESSOR: int = 11;
+## [target], weak.
+pub const K_WEAK_CELL: int = 12;
+pub const K_MISC: int = 13;
+
+pub const KIND_SHIFT: int = 32;
+pub const SIZE_MASK: int = 0xFFFFFFFF;
+pub const MARK: int = 0x1000000000000000;
+
+# A table: insertion-ordered entries [key, value, extra] with a hash index once there are more than eight.
+pub const T_USED: int = 1;
+pub const T_LIVE: int = 2;
+pub const T_ENTRIES: int = 3;
+pub const T_INDEX: int = 4;
+## The next sequence number; Map and Set number their entries in `extra`, so that an iterator finds its place again.
+pub const T_SEQ: int = 5;
+
+const EXACT: int = 256;
+
+## The kind of the embedder's objects: O_HOST in objects.loup.
+const HOST_OBJECT: int = 41;
+
+pub abstract class Heap {
+    pub var mem: list[int] = [];
+    var freeHead: list[int] = [];
+    var runs: list[int] = [];
+    var cur: int = 0;
+    var curEnd: int = 0;
+    pub var temps: list[int] = [];
+    ## Words allocated since the last collection, and how many make one due.
+    pub var fresh: int = 0;
+    pub var due: int = 0;
+    ## The most words the heap may have.
+    pub var limitWords: int = 0;
+    pub var liveWords: int = 0;
+    pub var collections: int = 0;
+    var markStack: list[int] = [];
+    var weaks: list[int] = [];
+    var weakCells: list[int] = [];
+
+    pub abstract func traceRoots(): void;
+    ## After marking, before sweeping: drop what is not marked from weak lists of Loup's side.
+    pub abstract func dropDead(): void;
+    ## A cell of an object kind with the flag FINAL is swept.
+    pub abstract func finalize(a: int): void;
+    ## Raises the script's error for a full heap.
+    pub abstract func heapFull(): void;
+    ## Marks what a HOST_OBJECT holds beyond its own words.
+    pub abstract func traceHost(a: int): void;
+
+    pub func initHeap(limitWords: int): void {
+        let m = self;
+        safe {
+            m.mem = [2, 0];
+            m.freeHead = [];
+            for (var i = 0; i < EXACT; i = i + 1) { m.freeHead.push(0); }
+            m.limitWords = limitWords;
+            m.due = 2000000;
+        }
+    }
+
+    pub func alloc(kind: int, n: int): int {
+        var a = 0;
+        if (n < EXACT) { a = self.freeHead[n]; }
+        let m = self;
+        if (a != 0) {
+            m.freeHead[n] = m.mem[a + 1];
+        } else {
+            a = self.cur;
+            if (a + n > self.curEnd) { a = self.refill(n); }
+            safe { m.cur = a + n; }
+        }
+        for (var i = a + 1; i < a + n; i = i + 1) { m.mem[i] = 0; }
+        m.mem[a] = (kind << KIND_SHIFT) | n;
+        m.temps.push(a);
+        safe { m.fresh = m.fresh + n; }
+        return a;
+    }
+
+    func release(a: int, n: int): void {
+        if (n <= 0) { return; }
+        self.mem[a] = n;
+        if (n >= EXACT) {
+            self.runs.push(a);
+        } else if (n > 1) {
+            self.mem[a + 1] = self.freeHead[n];
+            self.freeHead[n] = a;
+        }
+    }
+
+    # A region of at least n words for `cur`.
+    func refill(n: int): int {
+        let m = self;
+        if (self.curEnd == self.mem.length() and self.curEnd > 0 and self.runs.is_empty()) { return self.extend(self.cur, n); }
+        self.release(self.cur, self.curEnd - self.cur);
+        safe {
+            m.cur = 0;
+            m.curEnd = 0;
+        }
+        var i = self.runs.length() - 1;
+        let stop = if (i > 40) { i - 40 } else { 0 };
+        while (i >= stop) {
+            let a = self.runs[i];
+            let size = self.mem[a] & SIZE_MASK;
+            if (size >= n) {
+                m.runs[i] = m.runs[m.runs.length() - 1];
+                m.runs.pop();
+                safe {
+                    m.cur = a;
+                    m.curEnd = a + size;
+                }
+                return a;
+            }
+            i = i - 1;
+        }
+        if (n <= 24) {
+            for (var k = EXACT - 1; k >= 48; k = k - 1) {
+                let a = self.freeHead[k];
+                if (a != 0) {
+                    m.freeHead[k] = m.mem[a + 1];
+                    safe {
+                        m.cur = a;
+                        m.curEnd = a + k;
+                    }
+                    return a;
+                }
+            }
+        }
+        return self.extend(self.mem.length(), n);
+    }
+
+    func extend(start: int, n: int): int {
+        let m = self;
+        let size = self.mem.length();
+        var grow = size / 2;
+        if (grow < 4096) { grow = 4096; }
+        if (grow > 1000000) { grow = 1000000; }
+        if (start + n > size + grow) { grow = start + n - size; }
+        if (size + grow > self.limitWords) {
+            if (start + n > self.limitWords) { self.heapFull(); }
+            grow = start + n - size;
+        }
+        for (var i = 0; i < grow; i = i + 1) { m.mem.push(0); }
+        safe {
+            m.cur = start;
+            m.curEnd = m.mem.length();
+        }
+        return start;
+    }
+
+    pub func raiseLimit(words: int): void {
+        let m = self;
+        safe { m.limitWords = m.limitWords + words; }
+    }
+
+    ## A cell of values: n of them, all `fill`.
+    pub func data(n: int, fill: int): int {
+        let a = self.alloc(K_DATA, n + 1);
+        if (fill != 0) {
+            for (var i = a + 1; i <= a + n; i = i + 1) { self.mem[i] = fill; }
+        }
+        return a;
+    }
+
+    pub func kindOf(a: int): int { return (self.mem[a] >> KIND_SHIFT) & 0xFF; }
+    pub func sizeOf(a: int): int { return self.mem[a] & SIZE_MASK; }
+
+    # ---- Collection ----
+
+    pub func mark(v: int): void {
+        if (v >= OBJ_BASE and v < PTR_END) {
+            let a = v & ADDR;
+            let h = self.mem[a];
+            if ((h & MARK) == 0) {
+                self.mem[a] = h | MARK;
+                self.markStack.push(a);
+            }
+        }
+    }
+
+    pub func markAll(vs: list[int]): void {
+        for (v in vs) { self.mark(v); }
+    }
+
+    pub func marked(a: int): bool { return (self.mem[a] & MARK) != 0; }
+    ## Whether a value will survive this collection.
+    pub func lives(v: int): bool { return !isPtr(v) or (self.mem[v & ADDR] & MARK) != 0; }
+
+    func drain(): void {
+        while (self.markStack.length() > 0) {
+            let a = self.markStack.pop();
+            let h = self.mem[a];
+            let kind = (h >> KIND_SHIFT) & 0xFF;
+            if (kind == K_STRING or kind == K_BIGINT or kind == K_RAW) { continue; }
+            if (kind == K_WEAK_TABLE) {
+                self.weaks.push(a);
+                let e = self.mem[a + T_ENTRIES] & ADDR;
+                self.mem[e] = self.mem[e] | MARK;
+                self.mark(self.mem[a + T_INDEX]);
+                continue;
+            }
+            if (kind == HOST_OBJECT) { self.traceHost(a); }
+            if (kind == K_WEAK_CELL) {
+                self.weakCells.push(a);
+                continue;
+            }
+            let end = a + (h & SIZE_MASK);
+            for (var i = a + 1; i < end; i = i + 1) {
+                let v = self.mem[i];
+                if (v < 0 and v >= OBJ_BASE and v < PTR_END) {
+                    let b = v & ADDR;
+                    let g = self.mem[b];
+                    if ((g & MARK) == 0) {
+                        self.mem[b] = g | MARK;
+                        self.markStack.push(b);
+                    }
+                }
+            }
+        }
+    }
+
+    ## Collects what cannot be reached. Only at a safe point; `keep` temps stay roots.
+    pub func collect(keep: int): void {
+        let m = self;
+        while (self.temps.length() > keep) { m.temps.pop(); }
+        if (self.curEnd > self.cur) { m.mem[self.cur] = self.curEnd - self.cur; }
+        safe {
+            m.cur = 0;
+            m.curEnd = 0;
+            m.weaks = [];
+            m.weakCells = [];
+        }
+        for (a in self.temps) { self.mark(a + CELL_BASE); }
+        self.traceRoots();
+        self.drain();
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var w = 0;
+            while (w < self.weaks.length()) {
+                if (self.markEphemerons(self.weaks[w])) { changed = true; }
+                w = w + 1;
+            }
+            self.drain();
+        }
+        for (t in self.weaks) { self.dropWeakKeys(t); }
+        for (c in self.weakCells) {
+            if (!self.lives(self.mem[c + 1])) { m.mem[c + 1] = HOLE; }
+        }
+        self.dropDead();
+        self.sweep();
+    }
+
+    func markEphemerons(t: int): bool {
+        let e = self.mem[t + T_ENTRIES] & ADDR;
+        let used = self.mem[t + T_USED];
+        var any = false;
+        for (var i = 0; i < used; i = i + 1) {
+            let k = self.mem[e + 1 + i * 3];
+            if (k == HOLE) { continue; }
+            let v = self.mem[e + 2 + i * 3];
+            if (isPtr(v) and self.lives(k) and !self.lives(v)) {
+                self.mark(v);
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    func dropWeakKeys(t: int): void {
+        let e = self.mem[t + T_ENTRIES] & ADDR;
+        let used = self.mem[t + T_USED];
+        for (var i = 0; i < used; i = i + 1) {
+            let k = self.mem[e + 1 + i * 3];
+            if (k != HOLE and !self.lives(k)) { self.tableRemove(t, i); }
+        }
+    }
+
+    func sweep(): void {
+        let m = self;
+        for (var i = 0; i < EXACT; i = i + 1) { m.freeHead[i] = 0; }
+        safe { m.runs = []; }
+        let end = self.mem.length();
+        var a = 2;
+        var run = 0;
+        var live = 0;
+        while (a < end) {
+            let h = self.mem[a];
+            let n = h & SIZE_MASK;
+            if ((h & MARK) != 0) {
+                m.mem[a] = h ^ MARK;
+                live = live + n;
+                if (run != 0) {
+                    self.release(run, a - run);
+                    run = 0;
+                }
+            } else {
+                if ((h & FINAL) != 0) { self.finalize(a); }
+                if (run == 0) { run = a; }
+            }
+            a = a + n;
+        }
+        if (run != 0) { self.release(run, end - run); }
+        safe {
+            m.liveWords = live;
+            m.fresh = 0;
+            m.collections = m.collections + 1;
+            m.due = if (live > 2000000) { live } else { 2000000 };
+            if (m.due > m.limitWords / 4) { m.due = m.limitWords / 4; }
+        }
+    }
+
+    # ---- Tables ----
+
+    pub func newTable(kind: int, cap: int): int {
+        let t = self.alloc(kind, 6);
+        self.tableRoom(t, cap);
+        return t;
+    }
+
+    # New entries and index for `cap` entries, without the removed ones.
+    func tableRoom(t: int, cap: int): void {
+        let e = self.alloc(K_DATA, 1 + cap * 3);
+        let used = self.mem[t + T_USED];
+        var n = 0;
+        if (used > 0) {
+            let old = self.mem[t + T_ENTRIES] & ADDR;
+            for (var i = 0; i < used; i = i + 1) {
+                let k = self.mem[old + 1 + i * 3];
+                if (k == HOLE) { continue; }
+                self.mem[e + 1 + n * 3] = k;
+                self.mem[e + 2 + n * 3] = self.mem[old + 2 + i * 3];
+                self.mem[e + 3 + n * 3] = self.mem[old + 3 + i * 3];
+                n = n + 1;
+            }
+        }
+        self.mem[t + T_ENTRIES] = e + CELL_BASE;
+        self.mem[t + T_USED] = n;
+        self.mem[t + T_LIVE] = n;
+        if (cap <= 8) {
+            self.mem[t + T_INDEX] = UNDEF;
+            return;
+        }
+        var size = 32;
+        while (size < cap * 2) { size = size * 2; }
+        let x = self.alloc(K_RAW, size + 1);
+        self.mem[t + T_INDEX] = x + CELL_BASE;
+        for (var i = 0; i < n; i = i + 1) { self.indexPut(x, size - 1, self.mem[e + 1 + i * 3], i); }
+    }
+
+    func indexPut(x: int, mask: int, key: int, i: int): void {
+        var h = self.hashOf(key) & mask;
+        while (self.mem[x + 1 + h] != 0) { h = (h + 1) & mask; }
+        self.mem[x + 1 + h] = i + 1;
+    }
+
+    ## Of a key that is compared by its bits; a string must be interned.
+    pub func hashOf(v: int): int {
+        if (isStr(v)) { return self.mem[(v & ADDR) + 2]; }
+        var h = (v ^ (v >> 29)) & 0xFFFFFFFF;
+        h = h * 0x9E3779B;
+        return (h ^ (h >> 17)) & 0xFFFFFFFFFFF;
+    }
+
+    ## The place of a key, or -1.
+    pub func tableFind(t: int, key: int): int {
+        let e = self.mem[t + T_ENTRIES] & ADDR;
+        let index = self.mem[t + T_INDEX];
+        if (index == UNDEF) {
+            let end = e + 1 + self.mem[t + T_USED] * 3;
+            for (var p = e + 1; p < end; p = p + 3) {
+                if (self.mem[p] == key) { return (p - e) / 3; }
+            }
+            return -1;
+        }
+        let x = index & ADDR;
+        let mask = (self.mem[x] & SIZE_MASK) - 2;
+        var h = self.hashOf(key) & mask;
+        while (true) {
+            let i = self.mem[x + 1 + h];
+            if (i == 0) { return -1; }
+            if (self.mem[e + i * 3 - 2] == key) { return i - 1; }
+            h = (h + 1) & mask;
+        }
+        return -1;
+    }
+
+    ## Adds a key that is not there.
+    pub func tableAdd(t: int, key: int, v: int, extra: int): int {
+        var e = self.mem[t + T_ENTRIES] & ADDR;
+        var i = self.mem[t + T_USED];
+        if (1 + (i + 1) * 3 > (self.mem[e] & SIZE_MASK)) {
+            let live = self.mem[t + T_LIVE];
+            self.tableRoom(t, if (live < 4) { 8 } else { live * 2 });
+            e = self.mem[t + T_ENTRIES] & ADDR;
+            i = self.mem[t + T_USED];
+        }
+        let p = e + 1 + i * 3;
+        self.mem[p] = key;
+        self.mem[p + 1] = v;
+        self.mem[p + 2] = extra;
+        self.mem[t + T_USED] = i + 1;
+        self.mem[t + T_LIVE] = self.mem[t + T_LIVE] + 1;
+        let index = self.mem[t + T_INDEX];
+        if (index != UNDEF) {
+            let x = index & ADDR;
+            self.indexPut(x, (self.mem[x] & SIZE_MASK) - 2, key, i);
+        }
+        return i;
+    }
+
+    pub func tableRemove(t: int, i: int): void {
+        let p = (self.mem[t + T_ENTRIES] & ADDR) + 1 + i * 3;
+        self.mem[p] = HOLE;
+        self.mem[p + 1] = UNDEF;
+        self.mem[t + T_LIVE] = self.mem[t + T_LIVE] - 1;
+    }
+
+    pub func tableClear(t: int): void {
+        self.mem[t + T_USED] = 0;
+        self.mem[t + T_LIVE] = 0;
+        self.tableRoom(t, 4);
+    }
+
+    pub func tableKey(t: int, i: int): int { return self.mem[(self.mem[t + T_ENTRIES] & ADDR) + 1 + i * 3]; }
+    pub func tableValue(t: int, i: int): int { return self.mem[(self.mem[t + T_ENTRIES] & ADDR) + 2 + i * 3]; }
+    pub func tableExtra(t: int, i: int): int { return self.mem[(self.mem[t + T_ENTRIES] & ADDR) + 3 + i * 3]; }
+    pub func tableSet(t: int, i: int, v: int): void { self.mem[(self.mem[t + T_ENTRIES] & ADDR) + 2 + i * 3] = v; }
+    pub func tableSetExtra(t: int, i: int, x: int): void { self.mem[(self.mem[t + T_ENTRIES] & ADDR) + 3 + i * 3] = x; }
+    pub func tableUsed(t: int): int { return self.mem[t + T_USED]; }
+    pub func tableLive(t: int): int { return self.mem[t + T_LIVE]; }
+}
+
+## In a header: `finalize` is called before the cell is freed.
+pub const FINAL: int = 0x0080000000000000;

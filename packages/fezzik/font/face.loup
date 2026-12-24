@@ -1,0 +1,687 @@
+@mode(host.dual)
+
+# A font: names, metrics, characters, advances, outlines.
+
+from fezzik.base.path import (Path);
+from fezzik.font.sfnt import (Sfnt, openSfnt);
+from fezzik.font.variations import (Axis, readAxes, normalizeAxes, storeDelta, mapIndex);
+from fezzik.font.glyf import (glyfOutline, glyfAdvanceDelta);
+from fezzik.font.cff import (CffTable, readCff, cffOutline);
+
+## The font number `index` of a font file (0 unless it is a collection).
+pub func parseFont(data: bytes, index: int): Result[FontFace, string] {
+    let file = match openSfnt(data, index) {
+        Ok(f) => f,
+        Err(e) => { return Err(e); },
+    };
+    if (file.tableLength("head") < 54 or file.tableLength("maxp") < 6) { return Err("a font without head or maxp"); }
+    let em = file.u16(file.table("head") + 18);
+    if (em < 16 or em > 16384) { return Err("bad units per em"); }
+    let glyphs = file.u16(file.table("maxp") + 4);
+    if (glyphs == 0) { return Err("a font without glyphs"); }
+    var cff: CffTable? = None;
+    if (file.table("glyf") == 0 or file.table("loca") == 0) {
+        match readCff(file, em) {
+            Ok(t) => { cff = Some(t); },
+            Err(e) => {
+                if (file.table("sbix") == 0 and file.table("CBDT") == 0) { return Err(e); }
+            },
+        }
+    }
+    return Ok(FontFace(file, em, glyphs, cff, []));
+}
+
+## A picture of a glyph: a PNG (or, from sbix, another image format) made for `ppem` px to the em; the offsets are of its
+## lower left corner from the glyph's origin, in its own pixels, y up.
+pub struct GlyphBitmap {
+    pub let data: bytes;
+    pub let ppem: int;
+    pub let x: int;
+    pub let y: int;
+}
+
+pub class FontFace {
+    pub let file: Sfnt;
+    pub let unitsPerEm: int;
+    pub let glyphCount: int;
+    ## Font units; descent and lineGap are positive.
+    pub let ascent: int;
+    pub let descent: int;
+    pub let lineGap: int;
+    pub let xHeight: int;
+    pub let capHeight: int;
+    ## The middle of the underline, y up.
+    pub let underlinePosition: int;
+    pub let underlineThickness: int;
+    pub let weight: int;
+    ## In percent: 100 is normal.
+    pub let stretch: int;
+    pub let italic: bool;
+    pub let monospaced: bool;
+    pub let axes: list[Axis];
+    ## Normalised coordinates of the axes, [] for the default instance.
+    pub let coords: list[float];
+    let cff: CffTable?;
+    let cmap: int;
+    let cmapFormat: int;
+    let symbol: bool;
+    let variants: int;
+    let longMetrics: int;
+    let hmtx: int;
+
+    pub func constructor(file: Sfnt, em: int, glyphs: int, cff: CffTable?, coords: list[float]) {
+        self.file = file;
+        self.unitsPerEm = em;
+        self.glyphCount = glyphs;
+        self.cff = cff;
+        self.coords = coords;
+        self.axes = readAxes(file);
+        let hhea = file.table("hhea");
+        let os2 = file.table("OS/2");
+        let head = file.table("head");
+        var up = file.i16(hhea + 4);
+        var down = -file.i16(hhea + 6);
+        var gap = file.i16(hhea + 8);
+        let selection = file.u16(os2 + 62);
+        if (hhea == 0) {
+            up = 0;
+            down = 0;
+            gap = 0;
+        }
+        if (os2 != 0 and ((selection & 128) != 0 or (up == 0 and down == 0))) {
+            up = file.i16(os2 + 68);
+            down = -file.i16(os2 + 70);
+            gap = file.i16(os2 + 72);
+            if (up == 0 and down == 0) {
+                up = file.u16(os2 + 74);
+                down = file.u16(os2 + 76);
+            }
+        }
+        if (up == 0 and down == 0) {
+            up = em * 4 // 5;
+            down = em - up;
+        }
+        if (gap < 0) { gap = 0; }
+        self.ascent = up + metricDelta(file, "hasc", coords);
+        self.descent = down - metricDelta(file, "hdsc", coords);
+        self.lineGap = gap + metricDelta(file, "hlgp", coords);
+        var x = 0;
+        var cap = 0;
+        if (os2 != 0 and file.u16(os2) >= 2 and file.tableLength("OS/2") >= 90) {
+            x = file.i16(os2 + 86) + metricDelta(file, "xhgt", coords);
+            cap = file.i16(os2 + 88) + metricDelta(file, "cpht", coords);
+        }
+        let (at, format, isSymbol, variants) = chooseCmap(file);
+        self.cmap = at;
+        self.cmapFormat = format;
+        self.symbol = isSymbol;
+        self.variants = variants;
+        if (x <= 0) { x = glyphTop(file, cff, coords, lookUp(file, at, format, 120)); }
+        if (cap <= 0) { cap = glyphTop(file, cff, coords, lookUp(file, at, format, 72)); }
+        if (x <= 0) { x = em // 2; }
+        if (cap <= 0) { cap = up; }
+        self.xHeight = x;
+        self.capHeight = cap;
+        let post = file.table("post");
+        var line = file.i16(post + 8) + metricDelta(file, "undo", coords);
+        var thick = file.i16(post + 10) + metricDelta(file, "unds", coords);
+        if (post == 0 or thick <= 0) {
+            thick = em // 20;
+            line = -(em // 10);
+        }
+        self.underlinePosition = line;
+        self.underlineThickness = thick;
+        self.monospaced = post != 0 and file.u32(post + 12) != 0;
+        let style = file.u16(head + 44);
+        var bold = 400;
+        if ((style & 1) != 0) { bold = 700; }
+        var slanted = (style & 2) != 0;
+        var wide = 100;
+        if (os2 != 0) {
+            let w = file.u16(os2 + 4);
+            if (w >= 1 and w <= 1000) { bold = w; }
+            if (w >= 1 and w <= 9) { bold = w * 100; }
+            slanted = (selection & 513) != 0;
+            wide = stretchOf(file.u16(os2 + 6));
+        }
+        self.weight = bold;
+        self.italic = slanted;
+        self.stretch = wide;
+        self.hmtx = file.table("hmtx");
+        self.longMetrics = file.u16(hhea + 34);
+    }
+
+    ## This font at chosen values of its axes, by their tags; axes that are not named have their defaults.
+    pub func withAxes(values: dict[string, float]): FontFace {
+        return FontFace(self.file, self.unitsPerEm, self.glyphCount, self.cff, normalizeAxes(self.file, self.axes, values));
+    }
+
+    pub func isVariable(): bool { return self.axes.length() > 0; }
+
+    ## The glyph of a character, 0 when the font has none.
+    pub func glyphOf(codePoint: int): int {
+        var g = lookUp(self.file, self.cmap, self.cmapFormat, codePoint);
+        if (g == 0 and self.symbol and codePoint < 256) { g = lookUp(self.file, self.cmap, self.cmapFormat, codePoint + 61440); }
+        if (g >= self.glyphCount) { return 0; }
+        return g;
+    }
+
+    ## The glyph of a character with a variation selector: 0 when the font does not know the pair.
+    pub func variantGlyph(codePoint: int, selector: int): int {
+        if (self.variants == 0) { return 0; }
+        let f = self.file;
+        let t = self.variants;
+        var lo = 0;
+        var hi = f.u32(t + 6) - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) // 2;
+            let at = t + 10 + mid * 11;
+            let s = f.u24(at);
+            if (s < selector) {
+                lo = mid + 1;
+            } else if (s > selector) {
+                hi = mid - 1;
+            } else {
+                if (f.u32(at + 3) != 0) {
+                    let plain = t + f.u32(at + 3);
+                    let i = lastAtMost(f, plain + 4, 4, f.u32(plain), codePoint);
+                    if (i >= 0) {
+                        let e = plain + 4 + i * 4;
+                        if (codePoint <= f.u24(e) + f.u8(e + 3)) { return self.glyphOf(codePoint); }
+                    }
+                }
+                if (f.u32(at + 7) != 0) {
+                    let special = t + f.u32(at + 7);
+                    let i = lastAtMost(f, special + 4, 5, f.u32(special), codePoint);
+                    if (i >= 0 and f.u24(special + 4 + i * 5) == codePoint) { return f.u16(special + 4 + i * 5 + 3); }
+                }
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    ## The horizontal advance in font units.
+    pub func advance(glyph: int): int {
+        let n = self.longMetrics;
+        if (self.hmtx == 0 or n == 0) { return self.unitsPerEm; }
+        var g = glyph;
+        if (g < 0) { return 0; }
+        if (g >= n) { g = n - 1; }
+        let a = self.file.u16(self.hmtx + g * 4);
+        if (self.coords.length() == 0) { return a; }
+        return a + self.advanceDelta(glyph);
+    }
+
+    func advanceDelta(glyph: int): int {
+        let f = self.file;
+        let t = f.table("HVAR");
+        if (t != 0) {
+            var map = f.u32(t + 8);
+            if (map != 0) { map += t; }
+            let i = mapIndex(f, map, glyph);
+            return roundUnits(storeDelta(f, t + f.u32(t + 4), i >> 16, i & 65535, self.coords));
+        }
+        if (f.table("gvar") != 0) { return roundUnits(glyfAdvanceDelta(f, glyph, self.coords)); }
+        return 0;
+    }
+
+    ## The vertical advance in font units.
+    pub func verticalAdvance(glyph: int): int {
+        let f = self.file;
+        let n = f.u16(f.table("vhea") + 34);
+        let t = f.table("vmtx");
+        if (f.table("vhea") == 0 or t == 0 or n == 0 or glyph < 0) { return self.ascent + self.descent; }
+        if (glyph >= n) { return f.u16(t + (n - 1) * 4); }
+        return f.u16(t + glyph * 4);
+    }
+
+    ## The outline in font units, y up.
+    pub func outline(glyph: int): Path {
+        if (glyph < 0 or glyph >= self.glyphCount) { return Path(); }
+        return outlineOf(self.file, self.cff, self.coords, glyph);
+    }
+
+    ## The pair of the `kern` table, 0 for none.
+    pub func kernPair(left: int, right: int): int { return kernValue(self.file, left, right); }
+
+    ## A name of the `name` table in English when it has one: 1 family, 2 style, 4 full, 6 PostScript, 16 and 17 the
+    ## typographic family and style. "" for none.
+    pub func name(id: int): string {
+        let all = namesOf(self.file, id);
+        if (all.length() == 0) { return ""; }
+        return all[0];
+    }
+
+    ## Every family name that the font has, in lower case.
+    pub func familyNames(): list[string] {
+        var out: list[string] = [];
+        for (id in [16, 1, 21]) {
+            for (n in namesOf(self.file, id)) {
+                let low = n.to_lowercase();
+                if (not out.contains(low)) { out.push(low); }
+            }
+        }
+        return out;
+    }
+
+    ## The layers of a colour glyph (COLR version 0): glyph, palette entry, … ; [] for a plain glyph. Entry 65535 is the
+    ## text's colour.
+    pub func colorLayers(glyph: int): list[int] {
+        let f = self.file;
+        let t = f.table("COLR");
+        var out: list[int] = [];
+        if (t == 0) { return out; }
+        let base = t + f.u32(t + 4);
+        var lo = 0;
+        var hi = f.u16(t + 2) - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) // 2;
+            let g = f.u16(base + mid * 6);
+            if (g == glyph) {
+                let layers = t + f.u32(t + 8) + f.u16(base + mid * 6 + 2) * 4;
+                var n = f.u16(base + mid * 6 + 4);
+                if (n > 1024) { n = 1024; }
+                for (k in 0..n) {
+                    out.push(f.u16(layers + k * 4));
+                    out.push(f.u16(layers + k * 4 + 2));
+                }
+                return out;
+            }
+            if (g < glyph) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return out;
+    }
+
+    ## A colour of a CPAL palette, 0xAARRGGBB; opaque black when there is none.
+    pub func paletteColor(palette: int, entry: int): int {
+        let f = self.file;
+        let t = f.table("CPAL");
+        if (t == 0 or palette < 0 or palette >= f.u16(t + 4) or entry >= f.u16(t + 2)) { return 4278190080; }
+        let at = t + f.u32(t + 8) + (f.u16(t + 12 + palette * 2) + entry) * 4;
+        return (f.u8(at + 3) << 24) | (f.u8(at + 2) << 16) | (f.u8(at + 1) << 8) | f.u8(at);
+    }
+
+    pub func hasBitmaps(): bool { return self.file.table("CBDT") != 0 or self.file.table("sbix") != 0; }
+
+    ## The picture of a glyph (CBDT or sbix) nearest to a size, preferring larger ones.
+    pub func bitmap(glyph: int, ppem: int): GlyphBitmap? {
+        if (self.file.table("sbix") != 0) { return sbixGlyph(self.file, self.glyphCount, glyph, ppem); }
+        if (self.file.table("CBLC") != 0) { return cbdtGlyph(self.file, glyph, ppem); }
+        return None;
+    }
+}
+
+func roundUnits(v: float): int {
+    if (not (v > -1.0e6 and v < 1.0e6)) { return 0; }
+    if (v >= 0.0) { return (v + 0.5) as int; }
+    return -((0.5 - v) as int);
+}
+
+func outlineOf(f: Sfnt, cff: CffTable?, coords: list[float], glyph: int): Path {
+    match (cff) {
+        Some(t) => {
+            safe { return cffOutline(t, glyph, coords); }
+        }
+        None => {
+            safe { return glyfOutline(f, glyph, coords); }
+        }
+    }
+}
+
+# The highest point of a glyph, 0 without one.
+func glyphTop(f: Sfnt, cff: CffTable?, coords: list[float], glyph: int): int {
+    if (glyph == 0) { return 0; }
+    let p = outlineOf(f, cff, coords, glyph).points;
+    var top = 0.0;
+    for (i in 0..p.length() // 2) {
+        if (p[i * 2 + 1] > top) { top = p[i * 2 + 1]; }
+    }
+    return roundUnits(top);
+}
+
+# usWidthClass as a percentage.
+func stretchOf(width: int): int {
+    let percents = [100, 50, 63, 75, 88, 100, 113, 125, 150, 200];
+    if (width < 1 or width > 9) { return 100; }
+    return percents[width];
+}
+
+# The MVAR change of a metric.
+func metricDelta(f: Sfnt, tag: string, coords: list[float]): int {
+    let t = f.table("MVAR");
+    if (t == 0 or coords.length() == 0) { return 0; }
+    let size = f.u16(t + 6);
+    let count = f.u16(t + 8);
+    if (size < 8 or count > 512) { return 0; }
+    for (i in 0..count) {
+        let at = t + 12 + i * size;
+        if (f.tag(at) == tag) {
+            return roundUnits(storeDelta(f, t + f.u16(t + 10), f.u16(at + 4), f.u16(at + 6), coords));
+        }
+    }
+    return 0;
+}
+
+# ---- Characters ----
+
+# The best character table: its offset, format, whether it is a symbol table, and the offset of the variation selectors'.
+func chooseCmap(f: Sfnt): (int, int, bool, int) {
+    let t = f.table("cmap");
+    if (t == 0) { return (0, 0, false, 0); }
+    var best = 0;
+    var bestRank = 0;
+    var symbol = false;
+    var variants = 0;
+    var count = f.u16(t + 2);
+    if (count > 256) { count = 256; }
+    for (i in 0..count) {
+        let platform = f.u16(t + 4 + i * 8);
+        let encoding = f.u16(t + 6 + i * 8);
+        let at = t + f.u32(t + 8 + i * 8);
+        let format = f.u16(at);
+        var rank = 0;
+        if (format == 14) {
+            if (platform == 0 and encoding == 5) { variants = at; }
+        } else if (format == 0 or format == 4 or format == 6 or format == 10 or format == 12 or format == 13) {
+            if ((platform == 3 and encoding == 10) or (platform == 0 and (encoding == 4 or encoding == 6))) {
+                rank = 5;
+            } else if (platform == 0) {
+                rank = 4;
+            } else if (platform == 3 and encoding == 1) {
+                rank = 3;
+            } else if (platform == 3 and encoding == 0) {
+                rank = 2;
+            } else if (platform == 1 and encoding == 0) {
+                rank = 1;
+            }
+        }
+        if (rank > bestRank) {
+            bestRank = rank;
+            best = at;
+            symbol = platform == 3 and encoding == 0;
+        }
+    }
+    if (best == 0) { return (0, 0, false, variants); }
+    return (best, f.u16(best), symbol, variants);
+}
+
+# The last of `count` records of `size` bytes whose first 24 bits are at most v, or -1.
+func lastAtMost(f: Sfnt, at: int, size: int, count: int, v: int): int {
+    var lo = 0;
+    var hi = count - 1;
+    while (lo <= hi) {
+        let mid = (lo + hi) // 2;
+        if (f.u24(at + mid * size) <= v) { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return hi;
+}
+
+func lookUp(f: Sfnt, t: int, format: int, cp: int): int {
+    if (t == 0 or cp < 0) { return 0; }
+    if (format == 4) {
+        if (cp > 65535) { return 0; }
+        let twice = f.u16(t + 6);
+        # The first segment that ends at or after cp.
+        var lo = 0;
+        var hi = twice // 2 - 1;
+        while (lo < hi) {
+            let mid = (lo + hi) // 2;
+            if (f.u16(t + 14 + mid * 2) >= cp) { hi = mid; } else { lo = mid + 1; }
+        }
+        let start = f.u16(t + 16 + twice + lo * 2);
+        if (cp < start or cp > f.u16(t + 14 + lo * 2)) { return 0; }
+        let delta = f.u16(t + 16 + twice * 2 + lo * 2);
+        let at = t + 16 + twice * 3 + lo * 2;
+        let range = f.u16(at);
+        if (range == 0) { return (cp + delta) & 65535; }
+        let g = f.u16(at + range + (cp - start) * 2);
+        if (g == 0) { return 0; }
+        return (g + delta) & 65535;
+    }
+    if (format == 12 or format == 13) {
+        var lo = 0;
+        var hi = f.u32(t + 12) - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) // 2;
+            let at = t + 16 + mid * 12;
+            let start = f.u32(at);
+            if (cp < start) {
+                hi = mid - 1;
+            } else if (cp > f.u32(at + 4)) {
+                lo = mid + 1;
+            } else {
+                if (format == 13) { return f.u32(at + 8); }
+                return f.u32(at + 8) + cp - start;
+            }
+        }
+        return 0;
+    }
+    if (format == 6) {
+        let first = f.u16(t + 6);
+        if (cp < first or cp >= first + f.u16(t + 8)) { return 0; }
+        return f.u16(t + 10 + (cp - first) * 2);
+    }
+    if (format == 10) {
+        let first = f.u32(t + 12);
+        if (cp < first or cp >= first + f.u32(t + 16)) { return 0; }
+        return f.u16(t + 20 + (cp - first) * 2);
+    }
+    if (format == 0 and cp < 256) { return f.u8(t + 6 + cp); }
+    return 0;
+}
+
+# ---- Kerning ----
+
+func kernValue(f: Sfnt, left: int, right: int): int {
+    let t = f.table("kern");
+    if (t == 0) { return 0; }
+    # Version 0 with 16-bit headers, or Apple's version 1.0 with 32-bit ones.
+    let apple = f.u32(t) == 65536;
+    var tables = f.u16(t + 2);
+    var at = t + 4;
+    if (apple) {
+        tables = f.u32(t + 4);
+        at = t + 8;
+    }
+    if (tables > 32) { tables = 32; }
+    let key = (left << 16) | right;
+    var sum = 0;
+    for (i in 0..tables) {
+        var length = f.u16(at + 2);
+        let coverage = f.u16(at + 4);
+        var usable = (coverage & 7) == 1 and (coverage >> 8) == 0;
+        var body = at + 6;
+        if (apple) {
+            length = f.u32(at);
+            usable = (coverage & 57599) == 0;
+            body = at + 8;
+        }
+        if (usable) {
+            var lo = 0;
+            var hi = f.u16(body) - 1;
+            while (lo <= hi) {
+                let mid = (lo + hi) // 2;
+                let k = f.u32(body + 8 + mid * 6);
+                if (k == key) {
+                    sum += f.i16(body + 8 + mid * 6 + 4);
+                    break;
+                }
+                if (k < key) { lo = mid + 1; } else { hi = mid - 1; }
+            }
+        }
+        if (length < 6) { break; }
+        at += length;
+    }
+    return sum;
+}
+
+# ---- Names ----
+
+# The names with an id, English ones first.
+func namesOf(f: Sfnt, id: int): list[string] {
+    var english: list[string] = [];
+    var others: list[string] = [];
+    let t = f.table("name");
+    if (t == 0) { return english; }
+    var count = f.u16(t + 2);
+    if (count > 2048) { count = 2048; }
+    let strings = t + f.u16(t + 4);
+    for (i in 0..count) {
+        let at = t + 6 + i * 12;
+        if (f.u16(at + 6) != id) { continue; }
+        let platform = f.u16(at);
+        let language = f.u16(at + 4);
+        let start = strings + f.u16(at + 10);
+        var length = f.u16(at + 8);
+        if (length > 1024) { length = 1024; }
+        var parts: list[string] = [];
+        if (platform == 1) {
+            for (k in 0..length) { parts.push(characterText(f.u8(start + k))); }
+        } else {
+            var k = 0;
+            while (k + 1 < length) {
+                var c = f.u16(start + k);
+                k += 2;
+                if (c >= 55296 and c < 56320 and k + 1 < length) {
+                    c = 65536 + ((c - 55296) << 10) + (f.u16(start + k) & 1023);
+                    k += 2;
+                }
+                parts.push(characterText(c));
+            }
+        }
+        let text = parts.join("").trim();
+        if (text == "") { continue; }
+        if ((platform == 3 and language == 1033) or (platform == 1 and language == 0)) {
+            english.push(text);
+        } else {
+            others.push(text);
+        }
+    }
+    for (o in others) { english.push(o); }
+    return english;
+}
+
+func characterText(c: int): string {
+    if (c == 0) { return ""; }
+    match char.of(c) {
+        Some(x) => { return x.toString(); }
+        None => { return "?"; }
+    }
+}
+
+# ---- Pictures ----
+
+func sbixGlyph(f: Sfnt, glyphs: int, glyph: int, ppem: int): GlyphBitmap? {
+    let t = f.table("sbix");
+    var strikes = f.u32(t + 4);
+    if (strikes > 256) { strikes = 256; }
+    var best = 0;
+    var bestSize = 0;
+    for (i in 0..strikes) {
+        let s = t + f.u32(t + 8 + i * 4);
+        let size = f.u16(s);
+        if (betterSize(size, bestSize, ppem)) {
+            best = s;
+            bestSize = size;
+        }
+    }
+    if (best == 0 or glyph < 0 or glyph >= glyphs) { return None; }
+    var g = glyph;
+    for (step in 0..2) {
+        let start = f.u32(best + 4 + g * 4);
+        let end = f.u32(best + 8 + g * 4);
+        let at = best + start;
+        if (end <= start + 8 or best + end > f.size) { return None; }
+        if (f.tag(at + 4) != "dupe") {
+            return Some(GlyphBitmap(data = f.data.slice(at + 8, best + end), ppem = bestSize, x = f.i16(at), y = f.i16(at + 2)));
+        }
+        g = f.u16(at + 8);
+        if (g >= glyphs) { return None; }
+    }
+    return None;
+}
+
+# Whether size a serves better than b for a wanted size.
+func betterSize(a: int, b: int, wanted: int): bool {
+    if (b == 0) { return a > 0; }
+    if (b < wanted) { return a > b; }
+    return a >= wanted and a < b;
+}
+
+func cbdtGlyph(f: Sfnt, glyph: int, ppem: int): GlyphBitmap? {
+    let t = f.table("CBLC");
+    let data = f.table("CBDT");
+    var sizes = f.u32(t + 4);
+    if (sizes > 256) { sizes = 256; }
+    var best = 0;
+    var bestSize = 0;
+    for (i in 0..sizes) {
+        let s = t + 8 + i * 48;
+        let size = f.u8(s + 45);
+        if (glyph >= f.u16(s + 40) and glyph <= f.u16(s + 42) and betterSize(size, bestSize, ppem)) {
+            best = s;
+            bestSize = size;
+        }
+    }
+    if (best == 0) { return None; }
+    let array = t + f.u32(best);
+    var tables = f.u32(best + 8);
+    if (tables > 65535) { tables = 65535; }
+    for (i in 0..tables) {
+        let first = f.u16(array + i * 8);
+        if (glyph < first or glyph > f.u16(array + i * 8 + 2)) { continue; }
+        let sub = array + f.u32(array + i * 8 + 4);
+        let format = f.u16(sub);
+        let picture = f.u16(sub + 2);
+        let k = glyph - first;
+        var start = 0;
+        var end = 0;
+        if (format == 1) {
+            start = f.u32(sub + 8 + k * 4);
+            end = f.u32(sub + 12 + k * 4);
+        } else if (format == 2) {
+            let size = f.u32(sub + 8);
+            start = k * size;
+            end = start + size;
+        } else if (format == 3) {
+            start = f.u16(sub + 8 + k * 2);
+            end = f.u16(sub + 10 + k * 2);
+        } else if (format == 4) {
+            var n = f.u32(sub + 8);
+            if (n > 65535) { n = 65535; }
+            for (m in 0..n) {
+                if (f.u16(sub + 12 + m * 4) == glyph) {
+                    start = f.u16(sub + 14 + m * 4);
+                    end = f.u16(sub + 18 + m * 4);
+                    break;
+                }
+            }
+        }
+        if (end <= start) { return None; }
+        let at = data + f.u32(sub + 4) + start;
+        # Small metrics (format 17), big ones (18), or those of the index subtable (19).
+        var x = 0;
+        var top = 0;
+        var height = 0;
+        var head = 4;
+        if (picture == 17 or picture == 18) {
+            height = f.u8(at);
+            x = f.u8(at + 2);
+            top = f.u8(at + 3);
+            head = if (picture == 17) { 9 } else { 12 };
+        } else if (picture == 19 and format == 2) {
+            height = f.u8(sub + 12);
+            x = f.u8(sub + 14);
+            top = f.u8(sub + 15);
+        } else if (picture != 19) {
+            return None;
+        }
+        if (x > 127) { x -= 256; }
+        if (top > 127) { top -= 256; }
+        let length = f.u32(at + head - 4);
+        if (length == 0 or at + head + length > f.size) { return None; }
+        return Some(GlyphBitmap(data = f.data.slice(at + head, at + head + length), ppem = bestSize, x = x, y = top - height));
+    }
+    return None;
+}

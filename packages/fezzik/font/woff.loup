@@ -1,0 +1,503 @@
+@mode(host.dual)
+
+# Web fonts: WOFF 1.0 and WOFF2 files to the OpenType fonts that they hold, after the W3C recommendations.
+
+from fezzik.compress.inflate import (unzlib);
+from fezzik.compress.brotli import (unbrotli);
+
+# The largest font that is unpacked; the largest fonts for Chinese have some 20 MB.
+const MAX_FONT: int = 40000000;
+
+const WOFF1: int = 2001684038;  # wOFF
+const WOFF2: int = 2001684018;  # wOF2
+const TTCF: int = 1953784678;
+
+# The tables that WOFF2 names by number.
+const KNOWN_TAGS: string = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtx"
+    + "BASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorx"
+    + "opbdproptrakZapfSilfGlatGlocFeatSill";
+
+## The OpenType font in a WOFF or WOFF2 file; a file that is one already comes back as it is.
+pub func unwrapWebFont(data: bytes): Result[bytes, string] {
+    if (data.length() < 12) { return Err("the font file is too short"); }
+    let kind = u32(data, 0);
+    if (kind == WOFF1) { return unwrap1(data); }
+    if (kind == WOFF2) { safe { return unwrap2(data); } }
+    return Ok(data);
+}
+
+func u8(d: bytes, at: int): int {
+    if (at < 0 or at >= d.length()) { return 0; }
+    return d[at] as int;
+}
+
+func u16(d: bytes, at: int): int { return (u8(d, at) << 8) | u8(d, at + 1); }
+func u32(d: bytes, at: int): int { return (u16(d, at) << 16) | u16(d, at + 2); }
+
+class Table {
+    pub let tag: int;
+    pub var data: bytes;
+    ## Its place in the font that is written.
+    pub var offset: int;
+
+    pub func constructor(tag: int, data: bytes) {
+        self.tag = tag;
+        self.data = data;
+        self.offset = 0;
+    }
+}
+
+safe func put16(edits out: list[int], v: int): void {
+    out.push((v >> 8) & 255);
+    out.push(v & 255);
+}
+
+safe func put32(edits out: list[int], v: int): void {
+    put16(edits: out, v >> 16);
+    put16(edits: out, v);
+}
+
+# Writes a font, or a collection when `collection`; each font lists its tables by number. Checksums stay 0: the reader does
+# not look at them.
+safe func writeFonts(flavors: list[int], fonts: list[list[int]], edits tables: list[Table], collection: bool): bytes {
+    var size = 0;
+    if (collection) { size = 12 + fonts.length() * 4; }
+    var starts: list[int] = [];
+    for (f in fonts) {
+        starts.push(size);
+        size += 12 + f.length() * 16;
+    }
+    for (i in 0..tables.length()) {
+        tables[i].offset = size;
+        size += (tables[i].data.length() + 3) & (bnot 3);
+    }
+    var out: list[int] = [];
+    if (collection) {
+        put32(edits: out, TTCF);
+        put32(edits: out, 65536);
+        put32(edits: out, fonts.length());
+        for (s in starts) { put32(edits: out, s); }
+    }
+    for (k in 0..fonts.length()) {
+        put32(edits: out, flavors[k]);
+        put16(edits: out, fonts[k].length());
+        for (z in 0..3) { put16(edits: out, 0); }
+        for (i in fonts[k]) {
+            put32(edits: out, tables[i].tag);
+            put32(edits: out, 0);
+            put32(edits: out, tables[i].offset);
+            put32(edits: out, tables[i].data.length());
+        }
+    }
+    for (t in tables) {
+        for (b in t.data) { out.push(b as int); }
+        while (out.length() % 4 != 0) { out.push(0); }
+    }
+    return bytesFromInts(out);
+}
+
+# ---- WOFF 1.0: each table in zlib ----
+
+func unwrap1(data: bytes): Result[bytes, string] {
+    let n = u16(data, 12);
+    if (n == 0 or n > 512) { return Err("bad table count in the WOFF file"); }
+    var tables: list[Table] = [];
+    var order: list[int] = [];
+    var total = 0;
+    for (i in 0..n) {
+        let at = 44 + i * 20;
+        let offset = u32(data, at + 4);
+        let packed = u32(data, at + 8);
+        let length = u32(data, at + 12);
+        total += length;
+        if (offset + packed > data.length() or packed > length or total > MAX_FONT) { return Err("bad table in the WOFF file"); }
+        var body = data.slice(offset, offset + packed);
+        if (packed < length) {
+            match (unzlib(body, length)) {
+                Ok(b) => { body = b; },
+                Err(e) => { return Err("bad table in the WOFF file: " + e); },
+            }
+            if (body.length() != length) { return Err("bad table length in the WOFF file"); }
+        }
+        order.push(i);
+        tables.push(Table(u32(data, at), body));
+    }
+    safe { return Ok(writeFonts([u32(data, 4)], [order], edits: tables, false)); }
+}
+
+# ---- WOFF2: all tables in one brotli stream, some of them transformed ----
+
+# Reads numbers from a part of the data; past the end it reads 0 and `bad` becomes true.
+class Reader {
+    let data: bytes;
+    pub var at: int;
+    pub let end: int;
+    pub var bad: bool;
+
+    pub func constructor(data: bytes, at: int, end: int) {
+        self.data = data;
+        self.at = at;
+        self.end = end;
+        self.bad = at > end or end > data.length();
+    }
+
+    pub safe modifier func byte(): int {
+        if (self.bad or self.at >= self.end) {
+            self.bad = true;
+            return 0;
+        }
+        self.at += 1;
+        return self.data[self.at - 1] as int;
+    }
+
+    pub safe modifier func word(): int {
+        let a = self.byte();
+        return (a << 8) | self.byte();
+    }
+
+    pub safe modifier func long(): int {
+        let a = self.word();
+        return (a << 16) | self.word();
+    }
+
+    pub func left(): int { return self.end - self.at; }
+
+    # A number in base 128, at most 5 bytes.
+    pub safe modifier func base128(): int {
+        var v = 0;
+        for (i in 0..5) {
+            let b = self.byte();
+            if (i == 0 and b == 128) { self.bad = true; }
+            v = (v << 7) | (b & 127);
+            if (b < 128) { return v; }
+        }
+        self.bad = true;
+        return 0;
+    }
+
+    # A number of 1 to 3 bytes.
+    pub safe modifier func short(): int {
+        let c = self.byte();
+        if (c == 253) { return self.word(); }
+        if (c == 254) { return self.byte() + 506; }
+        if (c == 255) { return self.byte() + 253; }
+        return c;
+    }
+}
+
+func tagNumber(s: string, at: int): int {
+    return (s.byteAt(at) << 24) | (s.byteAt(at + 1) << 16) | (s.byteAt(at + 2) << 8) | s.byteAt(at + 3);
+}
+
+safe func unwrap2(data: bytes): Result[bytes, string] {
+    let broken = "bad WOFF2 file";
+    let n = u16(data, 12);
+    if (n == 0 or n > 4096) { return Err(broken); }
+    var r = Reader(data, 48, data.length());
+    var tags: list[int] = [];
+    var transformed: list[bool] = [];
+    var lengths: list[int] = [];
+    var total = 0;
+    let glyf = tagNumber("glyf", 0);
+    let loca = tagNumber("loca", 0);
+    for (i in 0..n) {
+        let flags = r.byte();
+        var tag = 0;
+        if ((flags & 63) == 63) { tag = r.long(); } else { tag = tagNumber(KNOWN_TAGS, (flags & 63) * 4); }
+        let version = flags >> 6;
+        let changed = if (tag == glyf or tag == loca) { version == 0 } else { version != 0 };
+        var length = r.base128();
+        if (changed) { length = r.base128(); }
+        total += length;
+        if (r.bad or total > MAX_FONT) { return Err(broken); }
+        tags.push(tag);
+        transformed.push(changed);
+        lengths.push(length);
+    }
+    var flavors: list[int] = [];
+    var fonts: list[list[int]] = [];
+    let collection = u32(data, 4) == TTCF;
+    if (collection) {
+        let version = r.long();
+        let count = r.short();
+        if (count == 0 or count > 256) { return Err(broken); }
+        for (k in 0..count) {
+            let m = r.short();
+            flavors.push(r.long());
+            if (m == 0 or m > 512) { return Err(broken); }
+            var order: list[int] = [];
+            for (i in 0..m) {
+                let index = r.short();
+                if (index >= n or r.bad) { return Err(broken); }
+                order.push(index);
+            }
+            fonts.push(order);
+        }
+    } else {
+        flavors.push(u32(data, 4));
+        var order: list[int] = [];
+        for (i in 0..n) { order.push(i); }
+        fonts.push(order);
+    }
+    let packed = u32(data, 20);
+    if (r.bad or packed > data.length() - r.at) { return Err(broken); }
+    var body = data.slice(0, 0);
+    match (unbrotli(data.slice(r.at, r.at + packed), total)) {
+        Ok(b) => { body = b; },
+        Err(e) => { return Err(broken + ": " + e); },
+    }
+    if (body.length() < total) { return Err(broken); }
+    var tables: list[Table] = [];
+    var at = 0;
+    for (i in 0..n) {
+        tables.push(Table(tags[i], body.slice(at, at + lengths[i])));
+        at += lengths[i];
+    }
+    # Transformed glyphs come back with their locations; the left edges serve transformed metrics.
+    var written = 0;
+    for (order in fonts) {
+        let g = tableIn(tables, order, glyf);
+        let l = tableIn(tables, order, loca);
+        var edges: list[int] = [];
+        if (g >= 0 and l >= 0 and transformed[g] and transformed[l]) {
+            let glyphs = GlyphWriter(tables[g].data);
+            if (not glyphs.run(MAX_FONT - written)) { return Err("bad glyphs in the WOFF2 file"); }
+            tables[g].data = bytesFromInts(glyphs.out);
+            tables[l].data = bytesFromInts(glyphs.locations);
+            written += glyphs.out.length();
+            transformed[g] = false;
+            transformed[l] = false;
+            edges = glyphs.edges;
+            let h = tableIn(tables, order, tagNumber("head", 0));
+            if (h >= 0 and tables[h].data.length() >= 54) {
+                var head: list[int] = [];
+                for (b in tables[h].data) { head.push(b as int); }
+                head[50] = 0;
+                head[51] = 1;
+                tables[h].data = bytesFromInts(head);
+            }
+        }
+        let m = tableIn(tables, order, tagNumber("hmtx", 0));
+        let hhea = tableIn(tables, order, tagNumber("hhea", 0));
+        if (m >= 0 and hhea >= 0 and transformed[m]) {
+            let metrics = u16(tables[hhea].data, 34);
+            let fixed = plainMetrics(tables[m].data, metrics, edges);
+            if (fixed.length() == 0) { return Err("bad metrics in the WOFF2 file"); }
+            tables[m].data = bytesFromInts(fixed);
+            transformed[m] = false;
+        }
+    }
+    for (t in transformed) {
+        if (t) { return Err("unknown table transform in the WOFF2 file"); }
+    }
+    return Ok(writeFonts(flavors, fonts, edits: tables, collection));
+}
+
+func tableIn(tables: list[Table], order: list[int], tag: int): int {
+    for (i in order) {
+        if (tables[i].tag == tag) { return i; }
+    }
+    return -1;
+}
+
+# hmtx, where the left side bearings that equal the left edges are left out; [] when it is broken.
+safe func plainMetrics(data: bytes, metrics: int, edges: list[int]): list[int] {
+    let r = Reader(data, 0, data.length());
+    let flags = r.byte();
+    let n = edges.length();
+    if (n == 0 or metrics == 0 or metrics > n or (flags & 3) == 0) { return []; }
+    var advances: list[int] = [];
+    for (i in 0..metrics) { advances.push(r.word()); }
+    var out: list[int] = [];
+    for (i in 0..n) {
+        var edge = edges[i];
+        if (i < metrics) {
+            put16(edits: out, advances[i]);
+            if ((flags & 1) == 0) { edge = r.word(); }
+        } else if ((flags & 2) == 0) {
+            edge = r.word();
+        }
+        put16(edits: out, edge);
+    }
+    if (r.bad) { return []; }
+    return out;
+}
+
+# Writes the tables glyf and loca (with long offsets) from their transformed form.
+class GlyphWriter {
+    let data: bytes;
+    pub var out: list[int];
+    pub var locations: list[int];
+    ## The left edge of each glyph.
+    pub var edges: list[int];
+
+    pub func constructor(data: bytes) {
+        self.data = data;
+        self.out = [];
+        self.locations = [];
+        self.edges = [];
+    }
+
+    pub safe modifier func run(limit: int): bool {
+        let head = Reader(self.data, 0, self.data.length());
+        let reserved = head.word();
+        let options = head.word();
+        let n = head.word();
+        let format = head.word();
+        # Streams: contours, points, flags, glyphs, composites, boxes, instructions.
+        var streams: list[Reader] = [];
+        var sizes: list[int] = [];
+        for (i in 0..7) { sizes.push(head.long()); }
+        var at = head.at;
+        for (s in sizes) {
+            if (at + s > self.data.length()) { return false; }
+            streams.push(Reader(self.data, at, at + s));
+            at += s;
+        }
+        let overlaps = at;
+        let bitmap = streams[5].at;
+        streams[5].at = bitmap + ((n + 31) >> 5) * 4;
+        for (g in 0..n) {
+            put32(edits: self.locations, self.out.length());
+            if (self.out.length() > limit) { return false; }
+            let contours = streams[0].word();
+            let boxed = (u8(self.data, bitmap + (g >> 3)) & (128 >> (g & 7))) != 0;
+            if (streams[0].bad) { return false; }
+            if (contours == 0) {
+                if (boxed) { return false; }
+                self.edges.push(0);
+                continue;
+            }
+            put16(edits: self.out, contours);
+            let corner = self.out.length();
+            for (i in 0..4) {
+                var v = 0;
+                if (boxed) { v = streams[5].word(); }
+                put16(edits: self.out, v);
+            }
+            if (contours == 65535) {
+                if (not boxed or not self.composite(edits: streams)) { return false; }
+            } else {
+                let overlap = (options & 1) != 0 and (u8(self.data, overlaps + (g >> 3)) & (128 >> (g & 7))) != 0;
+                if (not self.simple(edits: streams, contours, corner, boxed, overlap)) { return false; }
+            }
+            self.edges.push((self.out[corner] << 8) | self.out[corner + 1]);
+            while (self.out.length() % 4 != 0) { self.out.push(0); }
+        }
+        put32(edits: self.locations, self.out.length());
+        return not (streams[1].bad or streams[2].bad or streams[3].bad or streams[4].bad or streams[5].bad or streams[6].bad);
+    }
+
+    safe modifier func composite(edits streams: list[Reader]): bool {
+        let c = streams[4];
+        var instructions = false;
+        while (true) {
+            let flags = c.word();
+            put16(edits: self.out, flags);
+            var size = 4;
+            if ((flags & 1) != 0) { size = 6; }
+            if ((flags & 8) != 0) { size += 2; }
+            if ((flags & 64) != 0) { size += 4; }
+            if ((flags & 128) != 0) { size += 8; }
+            for (i in 0..size) { self.out.push(c.byte()); }
+            if ((flags & 256) != 0) { instructions = true; }
+            if (c.bad) { return false; }
+            if ((flags & 32) == 0) { break; }
+        }
+        if (instructions) { return self.instructions(edits: streams); }
+        return true;
+    }
+
+    safe modifier func instructions(edits streams: list[Reader]): bool {
+        let n = streams[3].short();
+        if (n > streams[6].left()) { return false; }
+        put16(edits: self.out, n);
+        for (i in 0..n) { self.out.push(streams[6].byte()); }
+        return true;
+    }
+
+    safe modifier func simple(edits streams: list[Reader], contours: int, corner: int, boxed: bool, overlap: bool): bool {
+        var total = 0;
+        for (i in 0..contours) {
+            total += streams[1].short();
+            if (total > 65535 or streams[1].bad) { return false; }
+            put16(edits: self.out, total - 1);
+        }
+        if (total > streams[2].left()) { return false; }
+        var on: list[int] = [];
+        var xs: list[int] = [];
+        var ys: list[int] = [];
+        let g = streams[3];
+        for (i in 0..total) {
+            let raw = streams[2].byte();
+            on.push(1 - (raw >> 7));
+            let f = raw & 127;
+            let a = g.byte();
+            var dx = 0;
+            var dy = 0;
+            if (f < 10) {
+                dy = signed(f, ((f & 14) << 7) + a);
+            } else if (f < 20) {
+                dx = signed(f, (((f - 10) & 14) << 7) + a);
+            } else if (f < 84) {
+                let b = f - 20;
+                dx = signed(f, 1 + (b & 48) + (a >> 4));
+                dy = signed(f >> 1, 1 + ((b & 12) << 2) + (a & 15));
+            } else if (f < 120) {
+                let b = f - 84;
+                dx = signed(f, 1 + ((b // 12) << 8) + a);
+                dy = signed(f >> 1, 1 + (((b % 12) >> 2) << 8) + g.byte());
+            } else if (f < 124) {
+                let b = g.byte();
+                dx = signed(f, (a << 4) + (b >> 4));
+                dy = signed(f >> 1, ((b & 15) << 8) + g.byte());
+            } else {
+                dx = signed(f, (a << 8) + g.byte());
+                dy = signed(f >> 1, g.word());
+            }
+            xs.push(dx);
+            ys.push(dy);
+        }
+        if (g.bad or not self.instructions(edits: streams)) { return false; }
+        for (i in 0..total) {
+            var flags = on[i];
+            if (xs[i] == 0) { flags = flags | 16; }
+            if (ys[i] == 0) { flags = flags | 32; }
+            if (i == 0 and overlap) { flags = flags | 64; }
+            self.out.push(flags);
+        }
+        for (d in xs) {
+            if (d != 0) { put16(edits: self.out, d); }
+        }
+        for (d in ys) {
+            if (d != 0) { put16(edits: self.out, d); }
+        }
+        if (not boxed and total > 0) {
+            let (x0, x1) = extent(xs);
+            let (y0, y1) = extent(ys);
+            let edges = [x0, y0, x1, y1];
+            for (i in 0..4) {
+                self.out[corner + i * 2] = (edges[i] >> 8) & 255;
+                self.out[corner + i * 2 + 1] = edges[i] & 255;
+            }
+        }
+        return true;
+    }
+}
+
+func signed(flag: int, v: int): int {
+    if ((flag & 1) != 0) { return v; }
+    return -v;
+}
+
+func extent(deltas: list[int]): (int, int) {
+    var v = deltas[0];
+    var low = v;
+    var high = v;
+    for (i in 1..deltas.length()) {
+        v += deltas[i];
+        if (v < low) { low = v; }
+        if (v > high) { high = v; }
+    }
+    return (low, high);
+}

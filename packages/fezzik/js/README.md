@@ -29,3 +29,34 @@ Not yet in the front end: `using` declarations; decorators; `import defer` and `
 
 Sources of the front end: ECMAScript 2025 with Annex B. `regexp_unicode_data.loup` is made by `tooling/gen_unicode.py` from the Unicode Character Database 17.0
 (Unicode License V3).
+
+## Embedding
+
+`fezzik.js.engine`. The engine keeps nothing global and knows no DOM; all it asks of the outside goes through `JsHost`.
+
+A value is an `int`. `fezzik.js.value` has the tests (`isObj`, `isStr`, `isNum`, `isNullish`, …), the constants (`UNDEF`, `NULL`, `TRUE`, `FALSE`; `HOLE` means
+"none" and is never given to a script) and `ofInt`, `ofFloat`, `ofBool`, `numOf`. Strings and objects are made and read by the engine.
+
+| | |
+|---|---|
+| `JsEngine(host: JsHost, limits: JsLimits)` | `JsLimits {heapWords, steps, stack, nesting}`, all with defaults; `QuietHost()` is a host for tests |
+| `newRealm(): int`, `newRealmWith(globalClass, payload)` | a global object with all built-ins, or one of a host class; `globalOf(realm)`, `setGlobalThis(realm, o)`, `enterRealm(realm)` |
+| `evalScript(realm, source, name): JsResult` | `JsResult {ok, value, message, stack, stopped}` |
+| `evalModule(realm, url, source: Option[string]): JsResult` | the value is a promise for the namespace; `provideModule(url, source)` when the host said `ModuleSource.Later` |
+| `callFunction(f, this, args): JsResult`, `constructObject(f, args)` | |
+| `attempt_(realm, f: fn(): int): JsResult` | runs Loup code that uses the throwing functions below |
+| `runJobs()` | promise jobs, unhandled rejections, and, outside of all scripts, garbage collection |
+| `root(v): Root` | keeps v alive: `value()`, `set_(v)`, `release()`; or `addTracer(f)` with `mark(v)` |
+| `promiseState(p): (int, int)`, `newPromise()`, `resolvePromise(p, v)`, `rejectPromise(p, v)`, `whenSettled(p, f)` | states 0 pending, 1 fulfilled, 2 rejected |
+| `hostFunction(name, length, f): int`, `defineFunction(o, name, length, f)`, `defineAccessorOn(o, name, get, set)` | `f(engine, this, args: list[int]): int` |
+| `HostClass(engine, name, parent)` | `method`, `getter`, `setter`, `staticMethod`, `constant`, `symbolMethod(engine.sIterator, …)`; fields `construct`, `length`, `access: HostAccess` (indexed and named), `overrides`, `trace`, `finalizer`, `hidden` |
+| `defineClass(c): int`, `showClass(c)` | the second puts the constructor on the current realm's global object |
+| `newHostObject(class, payload)`, `newHostObjectFor(class, payload, newTarget)` | payload: any int; `payload(v, class)` reads it or throws "Illegal invocation"; `isInstance(v, class)` |
+
+These run in a host function or in `attempt_`; what a script throws passes through them as the Loup exception `JsThrow` (let it pass, or catch it and read and clear `thrown`):
+`str(text)`, `text(v)` (of a string value), `toText(v)`, `toNum`, `toFloat`, `toInt32`, `toBool`, `newObject()`, `arrayOf(values)`, `push(array, v)`,
+`listOf(iterable)`, `iterate(iterable, f)`, `key(name)`, `get(o, key)`, `put(o, key, v)`, `create(o, key, v)`, `ownKeys(o)`, `call(f, this, args)`, `isCallable(v)`,
+`throwType(message)`, `throwRange(message)`, `throwError(I_…, message)`, `throwValue(v)`, `show(v)`. An index `i` as a key is `indexKey(i)`.
+
+How long a value lives: everything made or returned since the last `runJobs()` that was called outside of all scripts is safe. What must live longer needs
+a `Root`, a tracer, or to be reachable from the global object. A host object lives while a script or a tracer reaches it: mark the wrappers that must keep their identity.
