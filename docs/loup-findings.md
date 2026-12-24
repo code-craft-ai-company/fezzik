@@ -19,6 +19,8 @@ filed there.
 
 ## Freed memory in native builds
 
+Filed there already: loup#3597.
+
 `bytesFromInts` is the identity in a native build, and two places forget to count the list that it hands on when the list is a field.
 Shown under valgrind, bootstrap compiler, commit in `LOUP_COMMIT`:
 
@@ -34,6 +36,6 @@ func g(n: int): Resp {
 ```
 
 `let r = bytesFromInts(b.out); return r;`, `Ok(bytesFromInts(b.out))` and a local list in place of the field are right. So: never
-`bytesFromInts(x.field)` straight in a `return` or in a constructor's argument; give it a name first.
+`bytesFromInts(x.field)` straight in a `return`, a constructor's argument or an assignment to a field; give it a name first.
 
 Also met natively: `list + [classObject]` crashed; `==` on enums that hold `bytes` is false; `map`, `filter`, `any` on class fields do not build.
