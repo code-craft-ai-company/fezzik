@@ -83,8 +83,9 @@ frame or page, write the right-hand column. The full list is in `docs/loup-findi
 | `f() == g()` on new objects | `let a = f(); a == b` |
 | a struct, list, tuple or enum answered through an interface (loup#2161, loup#1477) | an object of a final class |
 
-**Never trade a leak for freed memory.** `let x = self.f;`, where `f` is inherited and holds an object, is not counted: give the class that declares `f` a
-method that returns it. `tools/soak/borrowed` finds such places. Then measure:
+**Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
+`self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
+surely wrong, `--all` every use. Tests pass over this; valgrind does not. Then measure:
 
     tools/soak/run [OPERATION...]        # what each time leaves behind
     tools/soak/sites OPERATION...        # which functions lost it, and invalid reads and writes (valgrind)

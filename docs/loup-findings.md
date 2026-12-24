@@ -77,11 +77,14 @@ A call after `*` in a list, `[*f(x), y]`, takes its element type from any functi
 **`let x = self.f;` does not count the object when `f` is an inherited field** that holds a class object or an `Option` of one, with both compilers
 (valgrind). The same for `var x = …`, for `Some(self.f)`, for an element of an inherited list or dict (`self.list[i]`, `self.dict[k]`), and for
 `let x = o.f;` from outside. When `f` gets a new object while `x` is in use, by an inherited method, by one of the class's own or by a plain
-assignment, `x` is freed memory; the output can still look right. Strings, structs, enums and whole lists are counted, and so are fields that the
-class itself declares. Clean: a method of the class that declares `f` (`pub func now(): T { return self.f; }`), and handing the field straight on
-(`self.g = self.f`, `[self.f]`, `E.V(l = self.f)`, `f(self.f)`). `docs/loup-findings/inherited_object_field.lphc`. So a struct that becomes a class can
-break a subclass elsewhere: `tools/soak/borrowed` lists the places. Beside loup#4117, where the field holds a struct and is pushed onto a list: there a
-`let` first is right, here the `let` is the fault. loup#2432 is near by title.
+assignment, `x` is freed memory; the output can still look right. Strings, structs and whole lists are counted, and so are fields that the class itself
+declares. `docs/loup-findings/inherited_object_field.lphc`. An inherited field that holds an enum with an object in it fails in `self.g = self.f;`.
+**Do not trust that handing the field straight on is right.** `[self.f]`, `E.V(l = self.f)` and `f(self.f)` are in small programs; but
+`self.clip = ClipShape.Ellipse(…, x = self.posX, …)` in `fezzik.style` left `posX` freed, both compilers, and no small program of ours shows why. What
+was right everywhere: a method of the class that declares `f`, and its answer with a name: `let x = self.fNow();`. (Without the name,
+`E.V(l = self.fNow())` leaks.) So a struct that becomes a class can break a subclass elsewhere: `tools/soak/borrowed` lists the places that are surely
+wrong, `--all` every use. Beside loup#4117, where the field holds a struct and is pushed onto a list: there a `let` first is right, here the `let` is
+the fault. loup#2432 is near by title.
 
 ## Leaks in native builds, and the shapes that are clean
 
