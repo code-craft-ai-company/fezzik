@@ -13,3 +13,6 @@ filed there.
 - Native, speed: passing a list field to a method of the same object, or `a.pixels` as a read argument beside another list as `edits`, copies the
   whole list on every call. Pass the object and index inside.
 - Native: `list.reverse()` on a list of class objects does not build (E-BUILD-NATIVE).
+- `self` captured in some closures is None at run time; `let me = self` first.
+- Native builds reject `is_empty()` in many places; `length() == 0` works.
+- `loup.ui` on macOS and Windows: one window, no IME, no native file dialogs, no sleep when idle.

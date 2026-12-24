@@ -33,6 +33,10 @@ what `paint` said had changed. The price: `loup.ui`'s controls cannot be used, s
 | Input methods | yes | no | no |
 | Idle | waits for the next event or wish | 60 empty frames a second | 60 empty frames a second |
 
+Tried: Linux only, under a headless Sway: windows, keys, mouse, menus, dialogs, a new size and scale, closing; a window of 1280 x 800 that
+changes whole costs about 7 ms of processor time a frame. **macOS and Windows have only been type-checked, never run.** On Linux the portal's file
+dialogs, the clipboard and input methods have not been tried against a real desktop.
+
 Alerts, confirmations, prompts and menus are drawn in the window everywhere. The limits of macOS and Windows are those of their `loup.ui` backends.
 
 ## Not yet

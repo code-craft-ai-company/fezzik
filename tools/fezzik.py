@@ -208,6 +208,9 @@ def main():
     one = commands.add_parser("check")
     one.add_argument("packages", nargs="*")
     one.set_defaults(do=check)
+    # What follows `run` is the browser's, its options too.
+    if sys.argv[1:2] == ["run"] and sys.argv[2:] not in (["-h"], ["--help"]):
+        run_app(argparse.Namespace(arguments=sys.argv[2:]))
     options = parser.parse_args()
     options.do(options)
 
