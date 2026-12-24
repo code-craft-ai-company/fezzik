@@ -85,7 +85,7 @@ one page of 110 KB over https in one process, none from the cache, own compiler,
 - `for (x in b.toList())`, `let l = b.toList();` and `f(b.toList())` lose the list. Loop over the bytes: `for (x in b) { … x as int … }`.
 - `return Some(g(x));` loses a list or bytes; `let l = g(x); return Some(l);` is clean for a list and not for bytes. All of the above are shown by
   `docs/loup-findings/list_leaks.loup`. Related, not the same: loup#1108, loup#2629, loup#2578 (bytes are a `list[int]` that every step copies).
-- Bytes in an Option or a Result: an object that holds them is clean, straight, in both, and through an interface:
+- Bytes in an Option or a Result (loup#4078): an object that holds them is clean, straight, in both, and through an interface:
   `Result[Held, string]` with `fezzik.compress.held.Held`. Used by the decompressors (`gunzipHeld` and so on), the connections and media.
   `Ok(h.data)` out of such an object is clean too; `Some(h.data)` is not.
 - `let r: Result[…] = match k { "a" => f(x), … }; match r { … }` loses what is in it. `match` a function that returns from its branches.
