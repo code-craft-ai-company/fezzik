@@ -1,0 +1,161 @@
+@mode(host.native)
+
+# Runs the files that `list.txt` names (the first line is the directory of test-common.js) and writes for each a line
+# "FILE name passed failed skipped", with "FAIL suite: test: why" lines after it. Made and read by ../conformance.py.
+
+from fezzik.js.engine import (JsEngine, JsHost, JsLimits, JsResult);
+from fezzik.js.exotics import (E_UINT8);
+from fezzik.js.modules import (ModuleSource);
+from fezzik.js.value import (FALSE, NULL, TRUE, UNDEF, isObj, isStr, ofBool, ofInt);
+from io.fs import (exists, readText);
+from system.time import (monotonicNs, realtimeNs);
+
+# Joins and normalizes: "/a/b/../c.mjs".
+func joined(directory: string, name: string): string {
+    let whole = if (name.startsWith("/")) { name } else { directory + "/" + name };
+    var parts: list[string] = [];
+    for (p in whole.split("/")) {
+        if (p == "" or p == ".") { continue; }
+        if (p == "..") {
+            if (parts.length() > 0) { parts.pop(); }
+            continue;
+        }
+        parts.push(p);
+    }
+    var out = "";
+    for (p in parts) { out = out + "/" + p; }
+    return out;
+}
+
+func directoryOf(path: string): string { return joined(path, ".."); }
+
+class RunnerHost implements JsHost {
+    var seed: int = 12345;
+    ## When the file has had its time.
+    pub var until: int = 0;
+
+    pub func constructor() {}
+
+    pub func now(): float { return (realtimeNs() / 1000000) as float; }
+    pub func random(): float {
+        let m = self;
+        safe { m.seed = (m.seed * 1103515245 + 12345) & 0x3FFFFFFF; }
+        return self.seed as float / 1073741824.0;
+    }
+    pub func zoneOffset(ms: float): int { return 0; }
+    pub func log(level: string, text: string): void { }
+    pub func resolveModule(specifier: string, referrer: string): Option[string] {
+        if (specifier.startsWith("/") or specifier.startsWith(".")) { return Some(joined(directoryOf(referrer), specifier)); }
+        return None;
+    }
+    pub func loadModule(url: string): ModuleSource {
+        if (!exists(url)) { return ModuleSource.Failed(message = "Cannot find module " + url); }
+        let source = readText(url);
+        return if (url.endsWith(".json")) { ModuleSource.Json(text = source) } else { ModuleSource.Script(text = source) };
+    }
+    pub func promiseRejection(promise: int, reason: int, handled: bool): void { }
+    pub func uncaught(error: JsResult): void { }
+    pub func interrupted(): bool { return monotonicNs() > self.until; }
+}
+
+# The functions that Ladybird's runner gives its tests, as far as they mean something here, and a `jit` that never compiles.
+func giveFunctions(e: JsEngine, realm: int, path: string): void {
+    let g = e.globalOf(realm);
+    let first = func(args: list[int]): int { return if (args.length() > 0) { args[0] } else { UNDEF }; };
+    e.defineFunction(g, "canParseSource", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        return ofBool(m.problemOf(m.toText(first(args)), false) == None);
+    });
+    e.defineFunction(g, "gc", 0, func(m: JsEngine, t: int, args: list[int]): int {
+        m.collectSoon();
+        return UNDEF;
+    });
+    e.defineFunction(g, "gcYoung", 0, func(m: JsEngine, t: int, args: list[int]): int {
+        m.collectSoon();
+        return UNDEF;
+    });
+    e.defineFunction(g, "evaluateSource", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        return m.runScript(m.toText(first(args)), "evaluateSource", 1);
+    });
+    e.defineFunction(g, "evaluateModule", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        return m.importModule(joined(directoryOf(path), m.toText(first(args))));
+    });
+    let jobs = func(m: JsEngine, t: int, args: list[int]): int {
+        while (m.hasJobs()) { m.runJob(); }
+        return UNDEF;
+    };
+    e.defineFunction(g, "runQueuedPromiseJobs", 0, jobs);
+    e.defineFunction(g, "runAsyncWaitJobs", 0, jobs);
+    e.defineFunction(g, "detachArrayBuffer", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        m.detachBuffer(first(args));
+        return NULL;
+    });
+    e.defineFunction(g, "toUTF8Bytes", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        let made = m.evalScript(m.realm, "unescape(encodeURIComponent(" + (m.jsonOf(first(args)) ?? "''") + "))", "runner");
+        var out: list[int] = [];
+        for (u in m.unitsOf(made.value)) { out.push(u); }
+        return m.newTypedArray(E_UINT8, bytesFromInts(out));
+    });
+    let r = e.evalScript(realm, "globalThis.__reportTest__ = () => {}; globalThis.jit = { enabled: false, prepare() {}, compile() { return false; }, "
+        + "neverCompile() {}, exitCount() { return 0; }, discard() {}, discardCount() { return 0; }, isCompiled() { return false; }, forcesExits: false, "
+        + "inCompiledCode() { return false; }, exitSites() { return []; }, feedback() { return []; } };", "runner");
+    if (!r.ok) { println("ERROR " + r.stack); }
+}
+
+# Text with a line per result.
+const COLLECT: string = "(() => { let out = ''; for (const suite in __TestResults__) for (const name in __TestResults__[suite]) { "
+    + "const r = __TestResults__[suite][name]; out += r.result + ' ' + `${suite}: ${name}: ${r.details ?? ''}`.replace(/\\s+/g, ' ').slice(0, 400) + '\\n'; } return out; })()";
+
+func runFile(e: JsEngine, host: RunnerHost, common: string, directory: string, name: string): void {
+    let path = joined(directory, name);
+    println("BEGIN " + name);
+    let begun = monotonicNs();
+    safe { host.until = begun + 10000000000; }
+    let realm = e.newRealm();
+    giveFunctions(e, realm, path);
+    var passed = 0;
+    var failed = 0;
+    var skipped = 0;
+    let a = e.evalScript(realm, common, "test-common.js");
+    if (!a.ok) { println("FAIL harness: " + a.stack.replace("\n", " ")); }
+    let source = readText(path);
+    let r = e.evalScript(realm, source, path);
+    if (!r.ok) {
+        println("FAIL file: " + r.stack.replace("\n", " "));
+        failed = 1;
+    }
+    e.runJobs();
+    safe { host.until = monotonicNs() + 10000000000; }
+    let c = e.evalScript(realm, COLLECT, "runner");
+    if (c.ok) {
+        for (l in e.text(c.value).split("\n")) {
+            if (l == "") { continue; }
+            if (l.startsWith("pass ") or l.startsWith("xfail ")) { passed = passed + 1; }
+            else if (l.startsWith("skip ")) { skipped = skipped + 1; }
+            else {
+                failed = failed + 1;
+                println("FAIL " + l);
+            }
+        }
+    } else {
+        failed = failed + 1;
+        println("FAIL results: " + c.stack.replace("\n", " "));
+    }
+    println("FILE " + name + " " + passed.to_string() + " " + failed.to_string() + " " + skipped.to_string() + " "
+        + ((monotonicNs() - begun) / 1000000).to_string());
+    e.closeRealm(realm);
+    e.runJobs();
+}
+
+safe func main(): int {
+    let lines = readText("list.txt").split("\n");
+    let directory = lines[0];
+    let common = readText(directory + "/test-common.js");
+    let host = RunnerHost();
+    let e = JsEngine(host, JsLimits(steps = 20000000));
+    for (var i = 1; i < lines.length(); i = i + 1) {
+        if (lines[i] == "") { continue; }
+        runFile(e, host, common, directory, lines[i]);
+    }
+    println("END");
+    return 0;
+}

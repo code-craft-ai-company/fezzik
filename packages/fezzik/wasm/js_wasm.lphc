@@ -9,15 +9,16 @@
 from fezzik.js.bigint import (bigOfInt);
 from fezzik.js.builtins_typed import (detach, newBuffer);
 from fezzik.js.engine import (HostClass, JsEngine);
-from fezzik.js.exotics import (B_DETACHED, E_BIGINT64, elementSize);
+from fezzik.js.exotics import (ByteStore, B_DETACHED, E_BIGINT64, elementSize);
 from fezzik.js.objects import (A_ALL, A_CONF, A_ENUM, A_HIDDEN, D0, D1, D3, I_BUFFER, O_BUFFER, O_DATAVIEW, O_TYPED);
-from fezzik.js.value import (ADDR, FALSE, JsStop, JsThrow, NULL, TRUE, UNDEF, isNullish, isObj, isStr, ofBool, ofFloat, ofInt);
+from fezzik.js.value import (FALSE, JsStop, JsThrow, NULL, TRUE, UNDEF, isNullish, isObj, isStr, ofBool, ofFloat, ofInt);
 from fezzik.wasm.instance import (WasmInstance, instantiate);
+from fezzik.wasm.memory import (WasmMemory);
 from fezzik.wasm.module import (ExternType, WasmModule);
 from fezzik.wasm.ops import (K_FUNC, K_GLOBAL, K_MEMORY, K_TABLE, K_TAG, MAX_PAGES, PAGE, T_EXNREF, T_EXTERNREF, T_F32, T_F64, T_FUNCREF, T_I32, T_I64, T_V128, typeName);
 from fezzik.wasm.parser import (compileModule);
 from fezzik.wasm.store import (WasmStore);
-from fezzik.wasm.values import (HostFunction, StepControl, TRAP_EXCEPTION, TRAP_LIMIT, TRAP_LINK, TRAP_STACK, TRAP_STOPPED, WasmExtern, WasmLimits, WasmTrap, WasmValue,
+from fezzik.wasm.values import (WasmHostFunction, StepControl, TRAP_EXCEPTION, TRAP_LIMIT, TRAP_LINK, TRAP_STACK, TRAP_STOPPED, WasmExtern, WasmLimits, WasmTrap, WasmValue,
     defaultValue, hostError);
 
 const E_COMPILE: int = 0;
@@ -35,6 +36,32 @@ struct Shared {
     pub let growths: int;
 }
 
+# A memory as an ArrayBuffer sees it. The bytes at its end may not be there yet; they are 0.
+class MemoryBytes implements ByteStore {
+    let mem: WasmMemory;
+    pub func constructor(mem: WasmMemory) { self.mem = mem; }
+
+    @overflowWrapping
+    pub func loadBytes(at: int, size: int): int {
+        let mem = self.mem;
+        if (at + size <= mem.ready) { return mem.load(at, size); }
+        var v = 0;
+        for (var i = 0; i < size; i = i + 1) { v = v | (mem.byteAt(at + i) << (i << 3)); }
+        return v;
+    }
+
+    pub func storeBytes(at: int, size: int, v: int): void {
+        let mem = self.mem;
+        safe {
+            if (at + size > mem.ready) {
+                if (v == 0 and at >= mem.ready) { return; }
+                mem.touch(at + size);
+            }
+            mem.store(at, size, v);
+        }
+    }
+}
+
 class Thrown {
     pub let tag: int;
     pub let values: list[WasmValue];
@@ -46,7 +73,7 @@ class Thrown {
 }
 
 # Calls a script's function for a module.
-class ScriptFunction implements HostFunction {
+class ScriptFunction implements WasmHostFunction {
     let owner: JsWasm;
     let f: int;
     let results: list[int];
@@ -272,9 +299,8 @@ pub class JsWasm {
         var args: list[WasmValue] = [];
         for ((i, t) in type_.params.enumerate()) { args.push(self.toWasm(arg(a, i), t)); }
         for (t in type_.results) { if (t == T_V128 or t == T_EXNREF) { return vm.throwType("a function with " + typeName(t) + " cannot be called from JavaScript"); } }
-        self.takeIn();
         let r = self.store.invoke(WasmExtern(kind = K_FUNC, address = address), args);
-        self.giveOut();
+        self.dropStale();
         match r {
             Ok(vs) => {
                 if (vs.len() == 0) { return UNDEF; }
@@ -310,7 +336,7 @@ pub class JsWasm {
     pub func callScript(f: int, args: list[WasmValue], results: list[int]): Result[list[WasmValue], WasmTrap] {
         let vm = self.vm;
         let me = self;
-        self.giveOut();
+        self.dropStale();
         var out: Result[list[WasmValue], WasmTrap] = Ok([]);
         try {
             var values: list[int] = [];
@@ -338,7 +364,6 @@ pub class JsWasm {
             safe { me.stopped = true; }
             out = Err(hostError("stopped", 0));
         }
-        self.takeIn();
         return out;
     }
 
@@ -355,53 +380,23 @@ pub class JsWasm {
 
     # ---- The bytes of memories ----
 
-    # From the scripts' buffers into the memories.
-    safe func takeIn(): void {
-        let vm = self.vm;
-        for (x in self.seen) {
-            let mem = self.store.memory(x.address);
-            if (mem.growths != x.growths) { continue; }
-            let at = (vm.word(x.buffer, D0) & ADDR) + 1;
-            let n = mem.size >> 3;
-            var last = n;
-            let ready = mem.ready >> 3;
-            while (last > ready and vm.mem[at + last - 1] == 0) { last = last - 1; }
-            mem.touch(last << 3);
-            for (var i = 0; i < last; i = i + 1) { mem.words[i] = vm.mem[at + i]; }
-        }
-    }
-
-    # And back; the buffer of a memory that has grown is detached.
-    safe func giveOut(): void {
+    # Detaches the buffers of memories that have grown. (Else nothing is to do: the buffers show the memories' own bytes.)
+    safe func dropStale(): void {
         let me = self;
         let vm = self.vm;
         var kept: list[Shared] = [];
         for (x in self.seen) {
             let mem = self.store.memory(x.address);
-            if (mem.growths != x.growths) {
-                detach(vm, x.buffer);
-                continue;
-            }
-            self.fill(x);
-            kept.push(x);
+            if (mem.growths != x.growths) { detach(vm, x.buffer); } else { kept.push(x); }
         }
-        me.seen = kept;
-    }
-
-    func fill(x: Shared): void {
-        let vm = self.vm;
-        let mem = self.store.memory(x.address);
-        let at = (vm.word(x.buffer, D0) & ADDR) + 1;
-        let n = mem.ready >> 3;
-        for (var i = 0; i < n; i = i + 1) { vm.mem[at + i] = mem.words[i]; }
+        if (kept.len() != self.seen.len()) { me.seen = kept; }
     }
 
     func bufferOf(address: int): int {
         let me = self;
         for (x in self.seen) { if (x.address == address) { return x.buffer; } }
         let mem = self.store.memory(address);
-        let x = Shared(address = address, buffer = newBuffer(self.vm, mem.size, self.vm.intrinsic(I_BUFFER)), growths = mem.growths);
-        self.fill(x);
+        let x = Shared(address = address, buffer = self.vm.outsideBuffer(MemoryBytes(mem), mem.size), growths = mem.growths);
         safe { me.seen.push(x); }
         return x.buffer;
     }
@@ -458,9 +453,8 @@ pub class JsWasm {
                 None => { return self.throwOf(E_LINK, i"{$ what $} \"{$ want.name $}\": the value is not a {$ KINDS[want.descriptor.kind] $} of the right type"); }
             }
         }
-        self.takeIn();
         let made = instantiate(self.store, m, given);
-        self.giveOut();
+        self.dropStale();
         match made {
             Err(t) => { return self.raise(t); }
             Ok(x) => {
@@ -609,17 +603,15 @@ pub class JsWasm {
         c.method("grow", 1, func(e: JsEngine, t: int, a: list[int]): int {
             let address = e.payload(t, me.memoryClass);
             let delta = me.size(arg(a, 0), "WebAssembly.Memory.grow(): Argument 0", 4294967295, -2);
-            me.takeInNow();
             let old = me.store.growMemory(address, delta);
             if (old < 0) { return e.throwRange("WebAssembly.Memory.grow(): Maximum memory size exceeded"); }
-            me.giveOutNow();
+            me.dropStaleNow();
             return ofInt(old);
         });
         return self.vm.defineClass(c);
     }
 
-    func takeInNow(): void { safe { self.takeIn(); } }
-    func giveOutNow(): void { safe { self.giveOut(); } }
+    func dropStaleNow(): void { safe { self.dropStale(); } }
 
     func typeNamed(v: int, who: string): int {
         let name = self.vm.toText(v);

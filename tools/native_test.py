@@ -75,6 +75,8 @@ def main():
     built = subprocess.run(command, cwd=work, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     if built.returncode != 0 or not exe.exists():
+        lines = built.stdout.splitlines()
+        print("\n".join(x for x in lines if x.startswith("error"))[:6000])
         print(built.stdout[-4000:])
         print("Tests: %s did not build natively" % pkg)
         sys.exit(2)

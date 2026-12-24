@@ -13,7 +13,7 @@ Core 2.0 with 128-bit vectors, extended constant expressions, tail calls, and ex
 
 `fezzik.wasm.store` — `WasmStore(WasmLimits {pages, elements, stack, depth, code, steps})`: what instances share. Things have an address: `WasmExtern {kind, address}`.
 
-- `hostFunction(params, results, f: HostFunction)`, `newMemory(pages, max)`, `newTable(type, min, max, init)`, `newGlobal(value, mutable)`, `newTag(params)`; max -1: none.
+- `hostFunction(params, results, f: WasmHostFunction)`, `newMemory(pages, max)`, `newTable(type, min, max, init)`, `newGlobal(value, mutable)`, `newTag(params)`; max -1: none.
 - `memory(address): WasmMemory`, `growMemory`, `table(address)`, `growTable`, `globalValue`, `setGlobal`, `describe(extern): ExternType`.
 - `setControl(c: StepControl)`: asked for more steps when they are used up; 0 stops the code. Without it code may run for ever.
 - `throwing(tag, values): WasmTrap` for a host function that throws; `exceptionTag(t.exception)`, `exceptionValues(t.exception)`; `invoke(extern, args)`.
@@ -25,12 +25,12 @@ Core 2.0 with 128-bit vectors, extended constant expressions, tail calls, and ex
 `pages()`, `growths`. It is the memory itself: what the host writes the module sees.
 
 `fezzik.wasm.values` — `WasmValue` (`I32`, `I64`, `F32`, `F64`, `V128`, `FuncRef`, `ExternRef`, `ExnRef`), `WasmTrap {kind, message, exception, data}` with `TRAP_…`,
-`interface HostFunction {call(args)}`, `hostError(message, data)`.
+`interface WasmHostFunction {call(args)}`, `hostError(message, data)`.
 
 `fezzik.wasm.js_wasm` — `JsWasm(engine: JsEngine, limits: WasmLimits)`, one for an engine, and `install(realm)`: `validate`, `compile`, `instantiate`, `Module`, `Instance`,
 `Memory`, `Table`, `Global`, `Tag`, `Exception`, `JSTag`, `CompileError`, `LinkError`, `RuntimeError`.
 
-A host with native Loup functions gives them as `HostFunction`s; no script is needed for that.
+A host with native Loup functions gives them as `WasmHostFunction`s; no script is needed for that.
 
 ## Limits
 

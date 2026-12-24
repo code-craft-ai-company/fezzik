@@ -7,19 +7,24 @@
 # they need no copying. A native function is `fn(vm, this, a, n)` (see `Interp.native`): its n arguments are st[a] .. ; at least six places from `a` can be read, the
 # missing ones being undefined. What it holds in its own variables across calls of scripts is safe as heap.lphc says.
 
+from fezzik.js.exotics import (proxyTargetIn);
+from fezzik.js.heap import (markAllIn);
+from fezzik.js.objects import (arrayOfIn, callIn, keyIn, keyTextIn, newErrorIn, showIn, throwErrorIn);
+from fezzik.js.strings import (atomIn, strIn, textIn, throwRangeIn, throwTypeIn);
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, OBJ_BASE, STR_BASE, PTR_END, isInt, isObj, isStr, isSym, isCell, isPtr, isNullish,
     ofInt, intOf, ofBool, JsThrow, JsStop);
-from fezzik.js.heap import (KIND_SHIFT, SIZE_MASK, K_DATA, K_ENV, K_MISC);
-from fezzik.js.objects import (SHAPE, SLOTS, LEN, D0, D1, D2, D3, D4, D5, O_FUNCTION, O_NATIVE, O_ERROR, O_PROMISE, O_GENERATOR, O_ARRAY, O_BOUND, O_PROXY,
+from fezzik.js.heap import (KIND_SHIFT, SIZE_MASK, K_DATA, K_ENV, K_MISC, K_RAW, K_UNIT, FINAL);
+from fezzik.js.words import (Words);
+from fezzik.js.objects import (SHAPE, SLOTS, LEN, D0, D1, D2, D3, D4, D5, O_FUNCTION, O_NATIVE, O_ERROR, O_PROMISE, O_GENERATOR, O_ARRAY, O_BOUND, O_PROXY, O_BUFFER,
     F_CALL, F_CTOR, F_LAZY, F_CLASS, F_PROTO, A_HIDDEN, A_CONF, A_WRITE, A_ENUM, A_ALL, INTRINSICS, S_PROTO, S_COUNT,
     I_OBJECT, I_FUNCTION, I_GENERATOR, I_ASYNC_GENERATOR, I_GENERATOR_FUNCTION, I_ASYNC_GENERATOR_FUNCTION, I_ASYNC_FUNCTION, I_PROMISE, I_PROMISE_CTOR,
     I_PROMISE_THEN, I_ERROR, I_TYPE_ERROR, I_RANGE_ERROR, I_SYNTAX_ERROR);
 from fezzik.js.exotics import (Exotics);
 from fezzik.js.ast import (FN_STRICT, FN_ARROW, FN_ASYNC, FN_GENERATOR, FN_METHOD, FN_GETTER, FN_SETTER, FN_CONSTRUCTOR, FN_DERIVED, FN_FIELD, FN_STATIC_BLOCK);
-from fezzik.js.scope import (analyze);
-from fezzik.js.parser import (parseScript, ParseProblem);
-from fezzik.js.bytecode import (Unit, Code, SPECIAL_BASE, SPECIAL_DERIVED, X_YIELDSTAR);
-from fezzik.js.compiler import (Compiler);
+from fezzik.js.ast import (Ast);
+from fezzik.js.scope import (analyze, Scopes);
+from fezzik.js.bytecode import (Unit, Code, MOST_REGISTERS, MOST_CODE, SPECIAL_BASE, SPECIAL_DERIVED, X_YIELDSTAR);
+from fezzik.js.compiler import (JsCompiler);
 
 # Words of a frame's record in `fr`.
 ## Of a frame that waits for a call: the place of the call.
@@ -35,7 +40,9 @@ pub const FR_CO: int = 7;
 ## Where this frame goes on when a call returns.
 pub const FR_RETURN: int = 8;
 pub const FR_SP: int = 9;
-pub const FR_SIZE: int = 10;
+## The realm of its function.
+pub const FR_REALM: int = 10;
+pub const FR_SIZE: int = 11;
 
 pub const FLAG_ENTRY: int = 1;
 pub const FLAG_NEW: int = 2;
@@ -97,21 +104,45 @@ pub const C_END: int = 4;
 ## `next` of array iterators, as it was made.
 pub const I_ARRAY_NEXT: int = 73;
 
-pub abstract class Machine : Exotics {
-    pub var st: list[int] = [];
-    pub var fr: list[int] = [];
+## The places of `st` and `fr`.
+pub const STACK_WORDS: int = 262144;
+const LAST_FRAME: int = 131000;
+
+## A place in a source: its name, line and column; line 0 when it is not known. (Natively a tuple with a string in it is lost when it is
+## taken apart, an object is not.)
+pub class JsPlace {
+    pub let name: string;
+    pub let line: int;
+    pub let column: int;
+    pub func constructor(name: string, line: int, column: int) {
+        self.name = name;
+        self.line = line;
+        self.column = column;
+    }
+}
+
+pub abstract class JsMachine : Exotics {
+    pub let st: Words = Words(STACK_WORDS);
+    pub let fr: Words = Words(LAST_FRAME);
+    ## The places of `st` that have been made undefined.
+    var ready: int = 0;
     ## The record of the running frame in `fr`; -FR_SIZE when there is none.
-    pub var top: int = -10;
+    pub var top: int = -11;
     ## The first free place of `st`.
     pub var sp: int = 0;
-    pub var code: list[int] = [];
-    ## Four each: shape, slot + 1, holder or next shape, epoch.
-    pub var ic: list[int] = [];
+    # Compiled code stands in the heap: a K_RAW cell with the instructions and then the inline caches, four words each: shape,
+    # slot + 1, holder or next shape, epoch. A place in code is an index of `mem`.
     ## By function, four each: start, registers, parameters, FN_* flags + 0x100000 when it needs its arguments.
-    pub var info: list[int] = [];
+    pub let info: Words = Words(16777216);
     pub var codes: list[Code] = [];
     pub var units: list[Unit] = [];
-    pub var constants: list[int] = [];
+    # Places of `units` that are free, and runs of places of `codes`: first and count.
+    var freeUnits: list[int] = [];
+    # Free runs of `codes`: of fewer than 64 by their number, linked through `info`; pairs of place and number for the others.
+    var codeRuns: dict[int, int] = {};
+    var freeCodes: list[int] = [];
+    var noUnit: Option[Unit] = None;
+    pub var sourceBytes: int = 0;
 
     pub var nativeNames: list[int] = [];
     pub var nativeLengths: list[int] = [];
@@ -124,7 +155,7 @@ pub abstract class Machine : Exotics {
     pub var depth: int = 0;
     # The last SyntaxError and its place.
     var problem: int = HOLE;
-    var problemPlace: (string, int, int) = ("", 0, 0);
+    var problemPlace: JsPlace = JsPlace("", 0, 0);
     pub var maxDepth: int = 200;
     pub var maxStack: int = 400000;
     var jobs: list[int] = [];
@@ -134,6 +165,7 @@ pub abstract class Machine : Exotics {
     ## Targets that a WeakRef gave out, kept until the jobs are done.
     pub var kept: list[int] = [];
     pub var hostCallbacks: list[Option[fn(bool, int): void]] = [];
+    var freeCallbacks: list[int] = [];
 
     pub abstract func run(): int;
     pub abstract func runNative(number: int, t: int, a: int, n: int): int;
@@ -149,10 +181,9 @@ pub abstract class Machine : Exotics {
         for (var i = 0; i < self.sp; i = i + 1) { self.mark(self.st[i]); }
         for (var i = 0; i < self.top + FR_SIZE; i = i + 1) { self.mark(self.fr[i]); }
         for (var i = self.jobHead; i < self.jobs.length(); i = i + 1) { self.mark(self.jobs[i]); }
-        self.markAll(self.constants);
-        self.markAll(self.nativeNames);
-        self.markAll(self.roots);
-        self.markAll(self.kept);
+        markAllIn(self, self.nativeNames);
+        markAllIn(self, self.roots);
+        markAllIn(self, self.kept);
         self.mark(self.callee);
         self.mark(self.target);
         self.traceMore();
@@ -161,16 +192,90 @@ pub abstract class Machine : Exotics {
     pub override func dropDead(): void {
         self.dropAtoms();
         self.dropShapes();
-        for (var i = 0; i < self.ic.length(); i = i + 4) {
-            if (self.ic[i] != 0 and !(self.lives(self.ic[i]) and self.lives(self.ic[i + 2]))) { self.ic[i] = 0; }
+        let m = self;
+        if (!self.lives(self.problem)) { safe { m.problem = HOLE; } }
+        for (u in self.units) {
+            if (!self.marked(u.cell & ADDR)) { continue; }
+            for (var i = u.first; i < u.first + u.ast.fnNode.length(); i = i + 1) { self.dropCaches(i); }
         }
     }
 
-    pub override func finalizeCell(a: int): void { self.finalizeMore(a); }
+    func dropCaches(codeAt: int): void {
+        let start = self.info[codeAt * 4];
+        if (start < 0) { return; }
+        let end = start - 2 + (self.mem[start - 2] & SIZE_MASK);
+        for (var i = self.codes[codeAt].ics; i < end; i = i + 4) {
+            if (self.mem[i] != 0 and !(self.lives(self.mem[i]) and self.lives(self.mem[i + 2]))) { self.mem[i] = 0; }
+        }
+    }
+
+    pub override func finalizeCell(a: int): void {
+        if (self.kindOf(a) == K_UNIT) {
+            self.dropUnit(self.mem[a + 1]);
+        } else if (self.kindOf(a) == O_BUFFER) {
+            if (isInt(self.mem[a + D0])) { self.dropOutside(self.mem[a + D0]); }
+        } else {
+            self.finalizeMore(a);
+        }
+    }
+
+    pub override func traceUnit(a: int): void {
+        let u = self.units[self.mem[a + 1]];
+        for (v in u.constants) { self.mark(v); }
+        for (var i = u.first; i < u.first + u.ast.fnNode.length(); i = i + 1) {
+            if (self.info[i * 4] >= 0) { self.mark(self.info[i * 4] - 2 + CELL_BASE); }
+        }
+    }
+
+    # Nothing can call the functions of a unit any more.
+    func dropUnit(number: int): void {
+        let m = self;
+        let u = self.units[number];
+        safe { m.sourceBytes = m.sourceBytes - u.ast.source.byteLength() - 200; }
+        let n = u.ast.fnNode.length();
+        let dead = Code(number, 0);
+        for (var i = u.first; i < u.first + n; i = i + 1) {
+            m.codes[i] = dead;
+            m.info[i * 4] = -1;
+        }
+        for (i in u.extra) {
+            m.codes[i] = dead;
+            self.freeRun(i, 1);
+        }
+        self.freeRun(u.first, n);
+        m.units[number] = self.emptyUnit();
+        m.freeUnits.push(number);
+    }
+
+    func freeRun(first: int, n: int): void {
+        let m = self;
+        if (n >= 64) {
+            m.freeCodes.push(first);
+            m.freeCodes.push(n);
+        } else if (n > 0) {
+            m.info[first * 4] = -1;
+            m.info[first * 4 + 1] = self.codeRuns.get(n) ?? -1;
+            m.codeRuns[n] = first;
+        }
+    }
+
+    # Stands in the places of `units` that are free.
+    func emptyUnit(): Unit {
+        let m = self;
+        match self.noUnit {
+            Some(u) => { return u; }
+            None => {
+                let ast = Ast("");
+                let u = Unit(ast, Scopes(0, 0), "", 0, 0);
+                safe { m.noUnit = Some(u); }
+                return u;
+            }
+        }
+    }
 
     pub override func heapFull(): void {
         self.raiseLimit(100000);
-        self.throwError(I_RANGE_ERROR, "Out of memory");
+        throwErrorIn(self, I_RANGE_ERROR, "Out of memory");
     }
 
     # ---- Functions ----
@@ -205,6 +310,7 @@ pub abstract class Machine : Exotics {
         self.mem[a + D2] = home;
         self.mem[a + D3] = self.realm;
         self.mem[a + D4] = UNDEF;
+        self.mem[a + D5] = self.units[self.codes[codeAt].unit].cell;
         var h = F_CALL | F_LAZY;
         if ((flags & (FN_ARROW | FN_ASYNC | FN_GENERATOR | FN_METHOD | FN_GETTER | FN_SETTER | FN_FIELD | FN_STATIC_BLOCK)) == 0) { h = h | F_CTOR; }
         self.setFlag(o, h);
@@ -231,12 +337,12 @@ pub abstract class Machine : Exotics {
         }
         if ((self.mem[a] & F_CLASS) != 0) { return; }
         if ((c.flags & FN_GENERATOR) != 0) {
-            safe { m.realm = m.mem[a + D3]; }
+            m.setRealm(m.mem[a + D3]);
             let p = self.newObjectOf(self.intrinsic(if ((c.flags & FN_ASYNC) != 0) { I_ASYNC_GENERATOR } else { I_GENERATOR }));
             safe { m.realm = was; }
             self.addNamed(a, self.kPrototype, p, A_WRITE);
         } else if ((self.mem[a] & F_CTOR) != 0) {
-            safe { m.realm = m.mem[a + D3]; }
+            m.setRealm(m.mem[a + D3]);
             let p = self.newObject();
             safe { m.realm = was; }
             self.addNamed(p & ADDR, self.kConstructor, o, A_HIDDEN);
@@ -251,9 +357,9 @@ pub abstract class Machine : Exotics {
             s = self.numStr(key);
         } else if (!isStr(key)) {
             let d = self.mem[(key & ADDR) + 1];
-            s = if (d == UNDEF) { self.emptyStr } else if (self.isPrivate(key)) { d } else { self.str("[" + self.text(d) + "]") };
+            s = if (d == UNDEF) { self.emptyStr } else if (self.isPrivate(key)) { d } else { strIn(self, "[" + textIn(self, d) + "]") };
         }
-        return if (prefix == "") { s } else { self.concat(self.str(prefix), s) };
+        return if (prefix == "") { s } else { self.concat(strIn(self, prefix), s) };
     }
 
     ## Names an anonymous function after a computed key.
@@ -264,11 +370,58 @@ pub abstract class Machine : Exotics {
         }
     }
 
-    ## Registers the functions of a tree; answers its number.
-    pub func addUnit(unit: Unit): int {
-        let number = self.units.length();
-        self.units.push(unit);
+    ## The unit and the code with a number, for the classes below and for functions: `let u = self.units[i]` there would not count the object, and the
+    ## collector puts others in the places of those that are gone.
+    pub func unitAt(number: int): Unit { return self.units[number]; }
+    pub func codeOf(codeAt: int): Code { return self.codes[codeAt]; }
+
+    ## Where the codes of a unit with n functions are to stand.
+    pub func placeForCodes(n: int): int {
+        let m = self;
+        if (n < 64) {
+            let first = self.codeRuns.get(n) ?? -1;
+            if (first < 0) { return self.codes.length(); }
+            m.codeRuns[n] = self.info[first * 4 + 1];
+            return first;
+        }
+        let end = self.freeCodes.length();
+        for (var i = end - 2; i >= 0 and i > end - 200; i = i - 2) {
+            if (self.freeCodes[i + 1] == n) {
+                let first = self.freeCodes[i];
+                let count = m.freeCodes.pop();
+                let last = m.freeCodes.pop();
+                if (i < end - 2) {
+                    m.freeCodes[i] = last;
+                    m.freeCodes[i + 1] = count;
+                }
+                return first;
+            }
+        }
+        return self.codes.length();
+    }
+
+    ## Registers the functions of a tree; answers its number. The unit lives until a safe point, then as long as something holds its cell.
+    pub func addUnit(added: Unit): int {
+        let m = self;
+        var unit = added;
+        let cell = self.alloc(K_UNIT, 2);
+        var number = self.units.length();
+        if (self.freeUnits.length() > 0) {
+            number = m.freeUnits.pop();
+            m.units[number] = unit;
+        } else {
+            m.units.push(unit);
+        }
         let a = unit.ast;
+        self.mem[cell + 1] = number;
+        self.mem[cell] = self.mem[cell] | FINAL;
+        safe {
+            unit.number = number;
+            unit.cell = cell + CELL_BASE;
+            m.sourceBytes = m.sourceBytes + a.source.byteLength() + 200;
+            # The tree lies outside of the heap and goes with the cell: some thirty words for each node.
+            m.fresh = m.fresh + a.kind.length() * 30 + 200;
+        }
         for (var f = 0; f < a.fnNode.length(); f = f + 1) {
             let c = Code(number, f);
             safe {
@@ -277,24 +430,23 @@ pub abstract class Machine : Exotics {
                 c.name = UNDEF;
             }
             if (a.fnName[f] >= 0) {
-                let name = self.atom(a.texts[a.fnName[f]]);
+                let name = atomIn(self, a.texts[a.fnName[f]]);
                 safe { c.name = name; }
-                self.constants.push(name);
+                unit.constants.push(name);
             } else if ((a.fnFlags[f] & (FN_METHOD | FN_GETTER | FN_SETTER | FN_CONSTRUCTOR)) == 0) {
                 safe { c.name = self.emptyStr; }
             }
-            self.addCode(c);
+            self.addCode(unit.first + f, c);
         }
         return number;
     }
 
-    func addCode(c: Code): int {
-        self.codes.push(c);
-        self.info.push(-1);
-        self.info.push(0);
-        self.info.push(0);
-        self.info.push(c.flags);
-        return self.codes.length() - 1;
+    func addCode(at: int, c: Code): void {
+        let m = self;
+        if (at == self.codes.length()) { m.codes.push(c); } else { m.codes[at] = c; }
+        m.info.reach(at * 4 + 4);
+        m.info[at * 4] = -1;
+        m.info[at * 4 + 3] = c.flags;
     }
 
     ## The code of a class's default constructor.
@@ -305,23 +457,30 @@ pub abstract class Machine : Exotics {
             c.special = if (derived) { SPECIAL_DERIVED } else { SPECIAL_BASE };
             c.flags = FN_STRICT | FN_CONSTRUCTOR | (if (derived) { FN_DERIVED } else { 0 });
         }
-        self.constants.push(name);
-        return self.addCode(c);
+        let at = self.placeForCodes(1);
+        self.units[unit].constants.push(name);
+        self.units[unit].extra.push(at);
+        self.addCode(at, c);
+        return at;
     }
 
     ## Compiles a function that is called for the first time.
     pub func prepare(codeAt: int): void {
         let c = self.codes[codeAt];
         let u = self.units[c.unit];
-        let comp = Compiler(self, u, c, self.ic.length());
+        let comp = JsCompiler(self, u, c);
         safe { comp.compile(); }
-        let start = self.code.length();
-        for (w in comp.out) { self.code.push(w); }
-        for (v in comp.consts) { self.constants.push(v); }
-        while (self.ic.length() < comp.icNext) { self.ic.push(0); }
+        let size = comp.out.length();
+        if (c.regs > MOST_REGISTERS or size > MOST_CODE) { throwRangeIn(self, "The function is too large"); }
+        let start = self.alloc(K_RAW, 2 + size + comp.icNext) + 2;
+        self.mem[start - 1] = c.regs | (c.params << 20) | (if (c.needsArgs) { 0x10000000000 } else { 0 });
+        for (var i = 0; i < size; i = i + 1) { self.mem[start + i] = comp.out[i]; }
+        for (i in comp.icAt) { self.mem[start + i] = self.mem[start + i] + start + size; }
+        for (v in comp.consts) { u.constants.push(v); }
         safe {
             c.start = start;
-            c.size = comp.out.length();
+            c.size = size;
+            c.ics = start + size;
         }
         self.info[codeAt * 4 + 1] = c.regs;
         self.info[codeAt * 4 + 2] = c.params;
@@ -333,38 +492,53 @@ pub abstract class Machine : Exotics {
 
     ## Makes `st` reach to n, or raises the script's error.
     pub func room(n: int): void {
-        if (n > self.maxStack) { self.throwRange("Maximum call stack size exceeded"); }
-        while (self.st.length() < n + 64) { self.st.push(UNDEF); }
+        if (n > self.maxStack) { throwRangeIn(self, "Maximum call stack size exceeded"); }
+        let m = self;
+        m.st.reach(n + 64);
+        var i = self.ready;
+        while (i < n + 64) {
+            m.st[i] = UNDEF;
+            i = i + 1;
+        }
+        if (i > self.ready) { safe { m.ready = i; } }
     }
 
     ## Pushes the frame of a script's function whose window starts at base.
+    @overflowWrapping
     pub func enter(base: int, argc: int, dst: int, flags: int, target: int): void {
-        let f = self.st[base] & ADDR;
-        let codeAt = self.mem[f + D0];
-        if (self.info[codeAt * 4] < 0) { self.prepare(codeAt); }
-        let regs = self.info[codeAt * 4 + 1];
-        let params = self.info[codeAt * 4 + 2];
-        let fp = base + 2;
-        if (fp + regs + 64 > self.st.length()) { self.room(fp + regs); }
-        if (self.top > 100000) { self.throwRange("Maximum call stack size exceeded"); }
-        var all = UNDEF;
-        if (self.info[codeAt * 4 + 3] >= 0x100000) {
-            var vs: list[int] = [];
-            for (var i = 0; i < argc; i = i + 1) { vs.push(self.st[fp + i]); }
-            all = self.arrayOf(vs);
-        }
-        for (var i = if (argc < params) { argc } else { params }; i < regs; i = i + 1) { self.st[fp + i] = UNDEF; }
-        self.st[fp + params] = self.mem[f + D1];
-        if (all != UNDEF) { self.st[fp + params + 1] = all; }
-        self.pushFrame(self.info[codeAt * 4], fp, codeAt, dst, argc, flags, target, fp + regs);
         let m = self;
-        safe { m.realm = m.mem[f + D3]; }
+        let f = m.st[base] & ADDR;
+        let codeAt = m.mem[f + D0];
+        if (m.info[codeAt * 4] < 0) { m.prepare(codeAt); }
+        let start = m.info[codeAt * 4];
+        # The word before the code: registers, + parameters * 2^20, + 2^40 when it needs its arguments.
+        let meta = m.mem[start - 1];
+        let regs = meta & 0xFFFFF;
+        let params = (meta >> 20) & 0xFFFFF;
+        let fp = base + 2;
+        if (fp + regs + 64 > m.ready) { m.room(fp + regs); }
+        if (m.top > LAST_FRAME - 2 * FR_SIZE) { throwRangeIn(m, "Maximum call stack size exceeded"); }
+        var all = UNDEF;
+        if (meta >= 0x10000000000) { all = arrayOfIn(m, windowIn(m, fp, argc)); }
+        let given = if (argc < params) { argc } else { params };
+        m.st.fill(fp + given, regs - given, UNDEF);
+        m.st[fp + params] = m.mem[f + D1];
+        if (all != UNDEF) { m.st[fp + params + 1] = all; }
+        m.pushFrame(start, fp, codeAt, dst, argc, flags, target, fp + regs, m.mem[f + D3]);
     }
 
-    func pushFrame(pc: int, fp: int, codeAt: int, dst: int, argc: int, flags: int, target: int, sp: int): void {
+    ## The n registers from a on.
+    pub func window(a: int, n: int): list[int] {
+        var vs: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { vs.push(self.st[a + i]); }
+        return vs;
+    }
+
+    @overflowWrapping
+    func pushFrame(pc: int, fp: int, codeAt: int, dst: int, argc: int, flags: int, target: int, sp: int, realm: int): void {
         let m = self;
-        let t = self.top + FR_SIZE;
-        while (self.fr.length() < t + FR_SIZE) { m.fr.push(0); }
+        let t = m.top + FR_SIZE;
+        if (t + FR_SIZE > m.fr.size) { m.fr.reach(t + FR_SIZE); }
         m.fr[t + FR_PC] = pc;
         m.fr[t + FR_FP] = fp;
         m.fr[t + FR_CODE] = codeAt;
@@ -374,20 +548,39 @@ pub abstract class Machine : Exotics {
         m.fr[t + FR_TARGET] = target;
         m.fr[t + FR_CO] = 0;
         m.fr[t + FR_SP] = sp;
+        m.fr[t + FR_REALM] = realm;
         safe {
             m.top = t;
             m.sp = sp;
+            m.realm = realm;
         }
     }
 
+    # Natively a field takes no word of a `buffer` straight from another module: its type is not known there.
+    pub func setSp(at: int): void {
+        let m = self;
+        safe { m.sp = at; }
+    }
+
+    pub func setThrown(v: int): void {
+        let m = self;
+        safe { m.thrown = v; }
+    }
+
+    func setRealm(r: int): void {
+        let m = self;
+        safe { m.realm = r; }
+    }
+
     ## Drops the running frame; `sp` is then for the caller to set when a native one waits below.
+    @overflowWrapping
     pub func leaveFrame(): void {
         let m = self;
         safe {
             m.top = m.top - FR_SIZE;
             if (m.top >= 0) {
                 m.sp = m.fr[m.top + FR_SP];
-                m.realm = m.mem[(m.st[m.fr[m.top + FR_FP] - 2] & ADDR) + D3];
+                m.realm = m.fr[m.top + FR_REALM];
             }
         }
     }
@@ -396,7 +589,7 @@ pub abstract class Machine : Exotics {
     pub func callNative(base: int, argc: int, target: int): int {
         let m = self;
         let a = base + 2;
-        if (a + argc + 70 > self.st.length()) { self.room(a + argc + 6); }
+        if (a + argc + 70 > self.ready) { self.room(a + argc + 6); }
         for (var i = argc; i < 6; i = i + 1) { m.st[a + i] = UNDEF; }
         let f = self.st[base] & ADDR;
         let sp = self.sp;
@@ -405,7 +598,8 @@ pub abstract class Machine : Exotics {
         let was = self.target;
         safe {
             m.sp = a + (if (argc < 6) { 6 } else { argc });
-            m.realm = m.mem[f + D1];
+            let r: int = m.mem[f + D1];
+            m.realm = r;
             m.callee = m.st[base];
             m.target = target;
         }
@@ -425,39 +619,50 @@ pub abstract class Machine : Exotics {
                 m.callee = callee;
                 m.target = was;
             }
-            throw e;
+            throw JsThrow("a script's exception");
         }
     }
 
     ## Calls what is in a window that stands at `sp` or, from the loop, in the running frame.
     pub func invoke(base: int, argc: int): int {
         let f = self.st[base];
-        if (!self.isCallable(f)) { return self.throwType(self.show(f) + " is not a function"); }
+        if (!self.isCallable(f)) { return throwTypeIn(self, showIn(self, f) + " is not a function"); }
         let kind = self.kind(f);
         if (kind == O_NATIVE) { return self.callNative(base, argc, UNDEF); }
         if (kind == O_FUNCTION) {
-            if (self.has_(f, F_CLASS)) { return self.throwType("Class constructor " + self.functionName(f) + " cannot be invoked without 'new'"); }
+            if (self.has_(f, F_CLASS)) { return throwTypeIn(self, "Class constructor " + self.functionName(f) + " cannot be invoked without 'new'"); }
             return self.runFrame(base, argc, 0, UNDEF);
         }
         if (kind == O_BOUND) {
-            var args = self.boundArgs(f);
+            # Through any number of them; the innermost arguments come first.
+            var g = f;
+            var chain: list[int] = [];
+            while (self.kind(g) == O_BOUND) {
+                chain.push(g);
+                g = self.word(g, D0);
+            }
+            var args: list[int] = [];
+            for (var k = chain.length() - 1; k >= 0; k = k - 1) { self.addBound(edits: args, chain[k]); }
             for (var i = 0; i < argc; i = i + 1) { args.push(self.st[base + 2 + i]); }
-            return self.callAbove(base + 2 + argc, self.word(f, D0), self.word(f, D1), args);
+            return self.callAbove(base + 2 + argc, g, self.word(chain[chain.length() - 1], D1), args);
         }
         # A proxy.
-        let target = self.proxyTarget(f, "apply");
-        let trap = self.getMethod(self.word(f, D1), self.key("apply"));
+        let target = proxyTargetIn(self, f, "apply");
+        let trap = self.getMethod(self.word(f, D1), keyIn(self, "apply"));
         var args: list[int] = [];
         for (var i = 0; i < argc; i = i + 1) { args.push(self.st[base + 2 + i]); }
-        if (trap == UNDEF) { return self.callAbove(base + 2 + argc, target, self.st[base + 1], args); }
-        return self.callAbove(base + 2 + argc, trap, self.word(f, D1), [target, self.st[base + 1], self.arrayOf(args)]);
+        if (trap == UNDEF) {
+            self.passLink();
+            let r = self.callAbove(base + 2 + argc, target, self.st[base + 1], args);
+            self.leaveLink();
+            return r;
+        }
+        return self.callAbove(base + 2 + argc, trap, self.word(f, D1), [target, self.st[base + 1], arrayOfIn(self, args)]);
     }
 
-    pub func boundArgs(f: int): list[int] {
-        var args: list[int] = [];
+    func addBound(edits args: list[int], f: int): void {
         let d = self.word(f, D2) & ADDR;
         for (var i = 1; i < self.sizeOf(d); i = i + 1) { args.push(self.mem[d + i]); }
-        return args;
     }
 
     func callAbove(at: int, f: int, t: int, args: list[int]): int {
@@ -466,7 +671,7 @@ pub abstract class Machine : Exotics {
         if (at > sp) {
             safe { m.sp = at; }
         }
-        let r = self.call(f, t, args);
+        let r = callIn(self, f, t, args);
         safe { m.sp = sp; }
         return r;
     }
@@ -476,26 +681,29 @@ pub abstract class Machine : Exotics {
         let m = self;
         let sp = self.sp;
         let realm = self.realm;
-        if (self.depth >= self.maxDepth) { return self.throwRange("Maximum call stack size exceeded"); }
+        let links = self.links;
+        if (self.depth >= self.maxDepth) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
         self.enter(base, argc, 0, flags | FLAG_ENTRY, target);
         safe { m.depth = m.depth + 1; }
         try {
             let r = self.run();
             safe {
                 m.depth = m.depth - 1;
+                m.links = links;
                 m.sp = sp;
                 m.realm = realm;
             }
-            if (isPtr(r)) { self.temps.push(r & ADDR); }
+            self.hold(r);
             return r;
         } catch (JsThrow as e) {
             safe {
                 m.depth = m.depth - 1;
+                m.links = links;
                 m.sp = sp;
                 m.realm = realm;
             }
-            if (isPtr(self.thrown)) { self.temps.push(self.thrown & ADDR); }
-            throw e;
+            self.hold(self.thrown);
+            throw JsThrow("a script's exception");
         }
     }
 
@@ -503,10 +711,45 @@ pub abstract class Machine : Exotics {
         let base = self.sp;
         let n = args.length();
         self.room(base + n + 8);
-        self.st[base] = f;
-        self.st[base + 1] = t;
         for (var i = 0; i < n; i = i + 1) { self.st[base + 2 + i] = args[i]; }
+        return self.callAt(base, f, t, n);
+    }
+
+    pub override func call0(f: int, t: int): int {
+        self.room(self.sp + 8);
+        return self.callAt(self.sp, f, t, 0);
+    }
+
+    pub override func call1(f: int, t: int, x: int): int {
+        let base = self.sp;
+        self.room(base + 9);
+        self.st[base + 2] = x;
+        return self.callAt(base, f, t, 1);
+    }
+
+    pub func call2(f: int, t: int, x: int, y: int): int {
+        let base = self.sp;
+        self.room(base + 10);
+        self.st[base + 2] = x;
+        self.st[base + 3] = y;
+        return self.callAt(base, f, t, 2);
+    }
+
+    pub func call3(f: int, t: int, x: int, y: int, z: int): int {
+        let base = self.sp;
+        self.room(base + 11);
+        self.st[base + 2] = x;
+        self.st[base + 3] = y;
+        self.st[base + 4] = z;
+        return self.callAt(base, f, t, 3);
+    }
+
+    # Calls f with the n arguments that stand at base + 2; base is `sp`.
+    func callAt(base: int, f: int, t: int, n: int): int {
         let m = self;
+        m.st[base] = f;
+        m.st[base + 1] = t;
+        if (isObj(f) and (m.mem[f & ADDR] & (0xFF00000000 | F_CLASS)) == (O_FUNCTION << KIND_SHIFT)) { return self.runFrame(base, n, 0, UNDEF); }
         safe { m.sp = base + 2 + n; }
         try {
             let r = self.invoke(base, n);
@@ -514,25 +757,39 @@ pub abstract class Machine : Exotics {
             return r;
         } catch (JsThrow as e) {
             safe { m.sp = base; }
-            throw e;
+            throw JsThrow("a script's exception");
         }
     }
 
     ## [[Construct]]
     pub func construct(f: int, args: list[int], target: int): int {
-        if (!self.isCtor(f)) { return self.throwType(self.show(f) + " is not a constructor"); }
+        if (!self.isCtor(f)) { return throwTypeIn(self, showIn(self, f) + " is not a constructor"); }
         let kind = self.kind(f);
         if (kind == O_BOUND) {
-            var all = self.boundArgs(f);
+            var g = f;
+            var goal = target;
+            var chain: list[int] = [];
+            while (self.kind(g) == O_BOUND) {
+                chain.push(g);
+                if (goal == g) { goal = self.word(g, D0); }
+                g = self.word(g, D0);
+            }
+            var all: list[int] = [];
+            for (var k = chain.length() - 1; k >= 0; k = k - 1) { self.addBound(edits: all, chain[k]); }
             for (x in args) { all.push(x); }
-            return self.construct(self.word(f, D0), all, if (target == f) { self.word(f, D0) } else { target });
+            return self.construct(g, all, goal);
         }
         if (kind != O_NATIVE and kind != O_FUNCTION) {
-            let inner = self.proxyTarget(f, "construct");
-            let trap = self.getMethod(self.word(f, D1), self.key("construct"));
-            if (trap == UNDEF) { return self.construct(inner, args, if (target == f) { inner } else { target }); }
-            let r = self.call(trap, self.word(f, D1), [inner, self.arrayOf(args), target]);
-            if (!isObj(r)) { return self.throwType("proxy [[Construct]] must return an object"); }
+            let inner = proxyTargetIn(self, f, "construct");
+            let trap = self.getMethod(self.word(f, D1), keyIn(self, "construct"));
+            if (trap == UNDEF) {
+                self.passLink();
+                let r = self.construct(inner, args, if (target == f) { inner } else { target });
+                self.leaveLink();
+                return r;
+            }
+            let r = callIn(self, trap, self.word(f, D1), [inner, arrayOfIn(self, args), target]);
+            if (!isObj(r)) { return throwTypeIn(self, "proxy [[Construct]] must return an object"); }
             return r;
         }
         let base = self.sp;
@@ -549,7 +806,7 @@ pub abstract class Machine : Exotics {
             return r;
         } catch (JsThrow as e) {
             safe { m.sp = base; }
-            throw e;
+            throw JsThrow("a script's exception");
         }
     }
 
@@ -559,7 +816,7 @@ pub abstract class Machine : Exotics {
         let c = self.codes[self.word(f, D0)];
         if (c.special == SPECIAL_DERIVED) {
             let parent = self.protoOf(f);
-            if (!self.isCtor(parent)) { return self.throwType("Super constructor is not a constructor"); }
+            if (!self.isCtor(parent)) { return throwTypeIn(self, "Super constructor is not a constructor"); }
             var args: list[int] = [];
             for (var i = 0; i < n; i = i + 1) { args.push(self.st[base + 2 + i]); }
             let r = self.construct(parent, args, target);
@@ -590,11 +847,15 @@ pub abstract class Machine : Exotics {
         return self.intrinsics[self.realmOf(target) * INTRINSICS + which];
     }
 
-    pub func realmOf(f: int): int {
-        let k = self.kind(f);
-        if (k == O_FUNCTION) { return self.word(f, D3); }
-        if (k == O_NATIVE) { return self.word(f, D1); }
-        if (k == O_BOUND or self.word(f, D0) != NULL and isObj(self.word(f, D0))) { return self.realmOf(self.word(f, D0)); }
+    pub func realmOf(function: int): int {
+        var f = function;
+        while (true) {
+            let k = self.kind(f);
+            if (k == O_FUNCTION) { return self.word(f, D3); }
+            if (k == O_NATIVE) { return self.word(f, D1); }
+            if (k != O_BOUND and (self.word(f, D0) == NULL or !isObj(self.word(f, D0)))) { return self.realm; }
+            f = self.word(f, D0);
+        }
         return self.realm;
     }
 
@@ -613,13 +874,13 @@ pub abstract class Machine : Exotics {
     }
 
     pub func defineField(o: int, key: int, f: int): void {
-        let v = if (f == UNDEF) { UNDEF } else { self.call(f, o, []) };
+        let v = if (f == UNDEF) { UNDEF } else { callIn(self, f, o, []) };
         if (key == UNDEF) { return; }
-        if (isObj(v) and self.isCallable(v) and self.has_(v, F_LAZY) and self.kind(v) == O_FUNCTION and self.codes[self.word(v, D0)].name == self.emptyStr) {
+        if (isObj(v) and self.isCallable(v) and (self.has_(v, F_LAZY) or self.has_(v, F_CLASS)) and self.kind(v) == O_FUNCTION and self.codes[self.word(v, D0)].name == self.emptyStr) {
             self.nameFunction(v, key, "");
         }
         if (self.isPrivateKey(key)) {
-            if (self.ownValue(o, key) != HOLE) { self.throwType("Cannot initialize " + self.keyText(key) + " twice on the same object"); }
+            if (self.ownValue(o, key) != HOLE) { throwTypeIn(self, "Cannot initialize " + keyTextIn(self, key) + " twice on the same object"); }
             self.define(o, key, v, A_WRITE);
         } else {
             self.createOrThrow(o, key, v);
@@ -631,7 +892,7 @@ pub abstract class Machine : Exotics {
     ## kind: 1 method, 2 getter, 3 setter.
     pub func addPrivate(o: int, key: int, f: int, kind: int): void {
         if (kind == 1) {
-            if (self.ownValue(o, key) != HOLE) { self.throwType("Cannot initialize private methods twice on the same object"); }
+            if (self.ownValue(o, key) != HOLE) { throwTypeIn(self, "Cannot initialize private methods twice on the same object"); }
             self.define(o, key, f, 0);
         } else {
             self.defineAccessor(o, key, if (kind == 2) { f } else { UNDEF }, if (kind == 3) { f } else { UNDEF }, 0);
@@ -641,7 +902,7 @@ pub abstract class Machine : Exotics {
     pub func functionName(f: int): string {
         if (!isObj(f)) { return ""; }
         let v = self.ownValue(f, self.kName);
-        return if (isStr(v)) { self.text(v) } else { "" };
+        return if (isStr(v)) { textIn(self, v) } else { "" };
     }
 
     # ---- Errors ----
@@ -649,7 +910,7 @@ pub abstract class Machine : Exotics {
     pub override func newError(which: int, message: string): int {
         let o = self.newKind(O_ERROR, 6, self.rootShape(self.intrinsic(which)));
         self.setWord(o, D0, UNDEF);
-        self.define(o, self.kMessage, self.str(message), A_HIDDEN);
+        self.define(o, self.kMessage, strIn(self, message), A_HIDDEN);
         self.captureStack(o);
         return o;
     }
@@ -663,13 +924,30 @@ pub abstract class Machine : Exotics {
             places.push(self.fr[t + FR_PC]);
             t = t - FR_SIZE;
         }
-        let d = self.data(places.length(), 0);
+        # The last word keeps the code alive: [places …, cell with the units].
+        let d = self.data(places.length() + 1, 0);
         for (var i = 0; i < places.length(); i = i + 1) { self.mem[d + 1 + i] = places[i]; }
+        if (places.length() > 0) {
+            var cells: list[int] = [];
+            for (var i = 0; i < places.length(); i = i + 2) {
+                let c = self.units[self.codes[places[i]].unit].cell;
+                if (cells.length() == 0 or (cells[cells.length() - 1] != c and !cells.contains(c))) { cells.push(c); }
+            }
+            let e = self.data(cells.length(), 0);
+            for (var i = 0; i < cells.length(); i = i + 1) { self.mem[e + 1 + i] = cells[i]; }
+            self.mem[d + 1 + places.length()] = e + CELL_BASE;
+        }
         self.setWord(o, D0, d + CELL_BASE);
     }
 
     ## (name of the unit, line, column) of a place in the code of a function.
     pub func position(codeAt: int, pc: int): (string, int, int) {
+        let p = self.whereIs(codeAt, pc);
+        return (p.name, p.line, p.column);
+    }
+
+    ## The place in the source of an instruction.
+    pub func whereIs(codeAt: int, pc: int): JsPlace {
         let c = self.codes[codeAt];
         let u = self.units[c.unit];
         let at = pc - c.start;
@@ -678,7 +956,7 @@ pub abstract class Machine : Exotics {
             if (c.places[i] > at) { break; }
             offset = c.places[i + 1];
         }
-        return (u.name, u.ast.lineOf(offset) + u.firstLine - 1, u.ast.columnOf(offset));
+        return JsPlace(u.name, u.ast.lineOf(offset) + u.firstLine - 1, u.ast.columnOf(offset));
     }
 
     ## The `stack` of an error, in the form that V8 made common.
@@ -688,10 +966,10 @@ pub abstract class Machine : Exotics {
         if (!isCell(d)) { return out; }
         let a = d & ADDR;
         for (var i = 1; i + 1 < self.sizeOf(a); i = i + 2) {
-            let (name, line, column) = self.position(self.mem[a + i], self.mem[a + i + 1]);
+            let p = self.whereIs(self.mem[a + i], self.mem[a + i + 1]);
             let c = self.codes[self.mem[a + i]];
-            let who = if (c.name == UNDEF or c.fn_ == 0) { "" } else { self.keyText(c.name) };
-            let at = name + ":" + line.to_string() + ":" + column.to_string();
+            let who = if (c.name == UNDEF or c.fn_ == 0) { "" } else { keyTextIn(self, c.name) };
+            let at = p.name + ":" + p.line.to_string() + ":" + p.column.to_string();
             out = out + "\n    at " + (if (who == "") { at } else { who + " (" + at + ")" });
         }
         return out;
@@ -699,7 +977,7 @@ pub abstract class Machine : Exotics {
 
     ## "TypeError: message", without running a script.
     pub func errorText(o: int): string {
-        if (!isObj(o)) { return "Uncaught " + self.show(o); }
+        if (!isObj(o)) { return "Uncaught " + showIn(self, o); }
         let name = self.plainText(o, self.kName, "Error");
         let message = self.plainText(o, self.kMessage, "");
         if (message == "") { return name; }
@@ -712,29 +990,29 @@ pub abstract class Machine : Exotics {
         for (var i = 0; i < 20 and isObj(p); i = i + 1) {
             if (self.kind(p) == O_PROXY) { return missing; }
             let v = self.ownValue(p, key);
-            if (v != HOLE) { return if (isStr(v)) { self.text(v) } else { missing }; }
+            if (v != HOLE) { return if (isStr(v)) { textIn(self, v) } else { missing }; }
             p = self.protoOf(p);
         }
         return missing;
     }
 
-    pub func throwProblem(p: ParseProblem, name: string, firstLine: int): int {
-        let line = p.line + firstLine - 1;
-        let e = self.newError(I_SYNTAX_ERROR, p.message + " (" + name + ":" + line.to_string() + ":" + p.column.to_string() + ")");
+    pub func throwProblemAt(message: string, name: string, line: int, column: int): int {
+        let e = newErrorIn(self, I_SYNTAX_ERROR, message + " (" + name + ":" + line.to_string() + ":" + column.to_string() + ")");
         let m = self;
         safe {
             m.problem = e;
-            m.problemPlace = (name, line, p.column);
+            m.problemPlace = JsPlace(name, line, column);
         }
         return self.throwValue(e);
     }
 
     ## Where an error was made: source, line, column; line 0 when that is not known.
-    pub func placeOfError(o: int): (string, int, int) {
+    pub func placeOfError(o: int): JsPlace {
         if (o == self.problem) { return self.problemPlace; }
-        if (!self.isKind(o, O_ERROR) or !isCell(self.word(o, D0))) { return ("", 0, 0); }
+        if (!self.isKind(o, O_ERROR) or !isCell(self.word(o, D0))) { return JsPlace("", 0, 0); }
         let a = self.word(o, D0) & ADDR;
-        return if (self.sizeOf(a) > 2) { self.position(self.mem[a + 1], self.mem[a + 2]) } else { ("", 0, 0) };
+        if (self.sizeOf(a) > 2) { return self.whereIs(self.mem[a + 1], self.mem[a + 2]); }
+        return JsPlace("", 0, 0);
     }
 
     # ---- Coroutines ----
@@ -773,16 +1051,16 @@ pub abstract class Machine : Exotics {
         let base = self.sp;
         let realm = self.realm;
         self.room(base + n);
-        if (self.depth >= self.maxDepth) { return self.throwRange("Maximum call stack size exceeded"); }
+        let links = self.links;
+        if (self.depth >= self.maxDepth) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
         for (var i = 0; i < n; i = i + 1) { self.st[base + i] = self.mem[saved + 1 + i]; }
         let f = self.st[base] & ADDR;
-        self.pushFrame(self.word(co, D2), base + 2, self.mem[f + D0], 0, self.mem[saved + 2 + n], FLAG_ENTRY | FLAG_RESUMED, self.mem[saved + 1 + n], base + n);
+        self.pushFrame(self.word(co, D2), base + 2, self.mem[f + D0], 0, self.mem[saved + 2 + n], FLAG_ENTRY | FLAG_RESUMED, self.mem[saved + 1 + n], base + n, self.mem[f + D3]);
         self.fr[self.top + FR_CO] = co;
         let d = self.word(co, D5) - 1;
         if (d >= 0) { self.st[base + 2 + d] = v; }
         self.setWord(co, D0, CO_RUNNING);
         safe {
-            m.realm = m.mem[f + D3];
             m.depth = m.depth + 1;
             if (mode == SEND_THROW) {
                 m.thrown = v;
@@ -793,28 +1071,30 @@ pub abstract class Machine : Exotics {
             let r = self.run();
             safe {
                 m.depth = m.depth - 1;
+                m.links = links;
                 m.sp = base;
                 m.realm = realm;
             }
-            if (isPtr(r)) { self.temps.push(r & ADDR); }
+            self.hold(r);
             return r;
         } catch (JsThrow as e) {
             safe {
                 m.depth = m.depth - 1;
+                m.links = links;
                 m.sp = base;
                 m.realm = realm;
             }
-            if (isPtr(self.thrown)) { self.temps.push(self.thrown & ADDR); }
-            throw e;
+            self.hold(self.thrown);
+            throw JsThrow("a script's exception");
         }
     }
 
     ## `next`, `throw` and `return` of a generator: the value, with `event` for whether it is done.
     pub func sendGenerator(co: int, mode: int, v: int): int {
         let m = self;
-        if (!self.isKind(co, O_GENERATOR) or self.word(co, D3) != CO_GENERATOR) { return self.throwType("next method called on incompatible receiver " + self.show(co)); }
+        if (!self.isKind(co, O_GENERATOR) or self.word(co, D3) != CO_GENERATOR) { return throwTypeIn(self, "next method called on incompatible receiver " + showIn(self, co)); }
         let state = self.word(co, D0);
-        if (state == CO_RUNNING) { return self.throwType("Generator is already running"); }
+        if (state == CO_RUNNING) { return throwTypeIn(self, "Generator is already running"); }
         if (state == CO_DONE or (state == CO_START and mode != SEND_NEXT)) {
             self.setWord(co, D0, CO_DONE);
             safe { m.event = EVENT_RETURN; }
@@ -829,14 +1109,14 @@ pub abstract class Machine : Exotics {
     # Answers how to go on there: what a delegate is to be told is no exception here.
     func aim(co: int, mode: int): int {
         let pc = self.word(co, D2);
-        if (self.code[pc] == X_YIELDSTAR) {
+        if ((self.mem[pc] & 0xFF) == X_YIELDSTAR) {
             let saved = self.word(co, D1) & ADDR;
             # Every way of sending goes on after it: `mode` tells the delegate which.
-            self.mem[saved + 3 + self.code[pc + 2]] = mode;
+            self.mem[saved + 3 + self.mem[pc + 2]] = mode;
             self.setWord(co, D2, pc + 4);
             return SEND_NEXT;
         }
-        if (mode == SEND_NEXT) { self.setWord(co, D2, pc + self.code[pc + 3]); } else if (mode == SEND_RETURN) { self.setWord(co, D2, pc + 4); }
+        if (mode == SEND_NEXT) { self.setWord(co, D2, pc + self.mem[pc + 3]); } else if (mode == SEND_RETURN) { self.setWord(co, D2, pc + 4); }
         return mode;
     }
 
@@ -870,7 +1150,7 @@ pub abstract class Machine : Exotics {
     pub func sendAsyncGenerator(co: int, mode: int, v: int): int {
         let p = self.newPromise();
         if (!self.isKind(co, O_GENERATOR) or self.word(co, D3) != CO_ASYNC_GENERATOR) {
-            self.rejectPromise(p, self.newError(I_TYPE_ERROR, "next method called on incompatible receiver " + self.show(co)));
+            self.rejectPromise(p, newErrorIn(self, I_TYPE_ERROR, "next method called on incompatible receiver " + showIn(self, co)));
             return p;
         }
         if (self.word(co, D4) == UNDEF) { self.setWord(co, D4, self.newArray(4)); }
@@ -976,7 +1256,7 @@ pub abstract class Machine : Exotics {
             return;
         }
         if (v == p) {
-            self.rejectPromise(p, self.newError(I_TYPE_ERROR, "Chaining cycle detected for promise #<Promise>"));
+            self.rejectPromise(p, newErrorIn(self, I_TYPE_ERROR, "Chaining cycle detected for promise #<Promise>"));
             return;
         }
         var then = UNDEF;
@@ -1035,8 +1315,15 @@ pub abstract class Machine : Exotics {
 
     ## Calls Loup code when a promise is settled: `f(fulfilled, value)`.
     pub func whenSettled(p: int, f: fn(bool, int): void): void {
-        self.hostCallbacks.push(Some(f));
-        self.addReaction(p, self.reaction(REACT_HOST, UNDEF, self.hostCallbacks.length() - 1, UNDEF, UNDEF, UNDEF));
+        let m = self;
+        var i = self.hostCallbacks.length();
+        if (self.freeCallbacks.length() > 0) {
+            i = m.freeCallbacks.pop();
+            m.hostCallbacks[i] = Some(f);
+        } else {
+            m.hostCallbacks.push(Some(f));
+        }
+        self.addReaction(p, self.reaction(REACT_HOST, UNDEF, i, UNDEF, UNDEF, UNDEF));
     }
 
     func addJob(sort_: int, a: int, b: int, c: int): void {
@@ -1060,7 +1347,7 @@ pub abstract class Machine : Exotics {
         let b = self.jobs[i + 2];
         let c = self.jobs[i + 3];
         for (v in [a, b, c]) {
-            if (isPtr(v)) { self.temps.push(v & ADDR); }
+            self.hold(v);
         }
         safe {
             m.jobHead = i + 4;
@@ -1073,15 +1360,15 @@ pub abstract class Machine : Exotics {
             }
         }
         if (sort_ == JOB_CALL) {
-            self.call(a, UNDEF, if (b == HOLE) { [] } else { [b] });
+            callIn(self, a, UNDEF, if (b == HOLE) { [] } else { [b] });
         } else if (sort_ == JOB_THENABLE) {
             let (resolve, reject) = self.resolvingFunctions(a);
             try {
-                self.call(c, b, [resolve, reject]);
+                callIn(self, c, b, [resolve, reject]);
             } catch (JsThrow as e) {
                 let x = self.thrown;
                 safe { m.thrown = UNDEF; }
-                self.call(reject, UNDEF, [x]);
+                callIn(self, reject, UNDEF, [x]);
             }
         } else {
             self.react(a & ADDR, b, c == FULFILLED);
@@ -1107,6 +1394,7 @@ pub abstract class Machine : Exotics {
             match self.hostCallbacks[i] {
                 Some(f) => {
                     self.hostCallbacks[i] = None;
+                    self.freeCallbacks.push(i);
                     f(ok, v);
                 }
                 None => { }
@@ -1118,7 +1406,7 @@ pub abstract class Machine : Exotics {
         var good = ok;
         if (handler != UNDEF) {
             try {
-                result = self.call(handler, UNDEF, [v]);
+                result = callIn(self, handler, UNDEF, [v]);
                 good = true;
             } catch (JsThrow as e) {
                 result = self.thrown;
@@ -1130,7 +1418,7 @@ pub abstract class Machine : Exotics {
         if (self.mem[r + 3] == UNDEF) {
             if (good) { self.resolvePromise(promise, result); } else { self.rejectPromise(promise, result); }
         } else {
-            self.call(self.mem[r + (if (good) { 3 } else { 4 })], UNDEF, [result]);
+            callIn(self, self.mem[r + (if (good) { 3 } else { 4 })], UNDEF, [result]);
         }
     }
 
@@ -1151,3 +1439,16 @@ pub abstract class Machine : Exotics {
     }
 }
 
+# ---- For calls from outside of the class ----
+#
+# A native program loses the string, list, struct or tuple that an inherited method gets or answers when the receiver's class has
+# subclasses. A function whose parameter has the class that declares the method frees it. So everything else calls these.
+
+pub func windowIn(vm: JsMachine, a: int, n: int): list[int] { return vm.window(a, n); }
+pub func functionNameIn(vm: JsMachine, f: int): string { return vm.functionName(f); }
+pub func stackTextIn(vm: JsMachine, o: int): string { return vm.stackText(o); }
+pub func errorTextIn(vm: JsMachine, o: int): string { return vm.errorText(o); }
+pub func resolvingFunctionsIn(vm: JsMachine, p: int): (int, int) { return vm.resolvingFunctions(p); }
+pub func constructIn(vm: JsMachine, f: int, args: list[int], target: int): int { return vm.construct(f, args, target); }
+pub func nameFunctionIn(vm: JsMachine, f: int, key: int, prefix: string): void { vm.nameFunction(f, key, prefix); }
+pub func throwProblemAtIn(vm: JsMachine, message: string, name: string, line: int, column: int): int { return vm.throwProblemAt(message, name, line, column); }

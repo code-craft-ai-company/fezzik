@@ -1,6 +1,6 @@
 @mode(host.native)
 
-# The traced heap: one list of words, cut into cells. A cell starts with a header word: its size in words, header included, in bits
+# The traced heap: one row of words, cut into cells. A cell starts with a header word: its size in words, header included, in bits
 # 0 to 31, its kind in 32 to 39, flags in 40 to 55, the mark in 60. Its other words are values (value.lphc) or plain non-negative
 # ints; so marking needs no knowledge of a kind, but for the raw ones, which hold no values, and the weak ones.
 # Cells do not move: an address is an identity and can be hashed.
@@ -10,6 +10,7 @@
 # `temps`, which are roots until the safe point of an interpreter loop that began before them.
 
 from fezzik.js.value import (UNDEF, HOLE, OBJ_BASE, PTR_END, ADDR, CELL_BASE, isPtr, isStr);
+from fezzik.js.words import (Words);
 
 # Kinds that are not objects.
 pub const K_FREE: int = 0;
@@ -33,6 +34,8 @@ pub const K_ACCESSOR: int = 11;
 ## [target], weak.
 pub const K_WEAK_CELL: int = 12;
 pub const K_MISC: int = 13;
+## [number]: a piece of source with its functions. What its code holds lives as long as this cell: `traceUnit`.
+pub const K_UNIT: int = 14;
 
 pub const KIND_SHIFT: int = 32;
 pub const SIZE_MASK: int = 0xFFFFFFFF;
@@ -48,16 +51,24 @@ pub const T_SEQ: int = 5;
 
 const EXACT: int = 256;
 
+## The most words a heap can have.
+const MOST_WORDS: int = 134217728;
+const MOST_TEMPS: int = 16777216;
+
 ## The kind of the embedder's objects: O_HOST in objects.lphc.
 const HOST_OBJECT: int = 41;
 
 pub abstract class Heap {
-    pub var mem: list[int] = [];
-    var freeHead: list[int] = [];
+    pub let mem: Words = Words(0);
+    ## The first free cell of each size below EXACT.
+    let freeHead: Words = Words(EXACT);
     var runs: list[int] = [];
     var cur: int = 0;
     var curEnd: int = 0;
-    pub var temps: list[int] = [];
+    let temps: Words = Words(MOST_TEMPS);
+    var tempTop: int = 0;
+    ## The last collection had to keep many cells only because the host might hold them: another is due once nothing runs.
+    pub var heldBack: bool = false;
     ## Words allocated since the last collection, and how many make one due.
     pub var fresh: int = 0;
     pub var due: int = 0;
@@ -78,14 +89,21 @@ pub abstract class Heap {
     pub abstract func heapFull(): void;
     ## Marks what a HOST_OBJECT holds beyond its own words.
     pub abstract func traceHost(a: int): void;
+    ## Marks closed realms that are still in use; whether there was one that was not marked.
+    pub abstract func reviveRealms(): bool;
+    ## Marks what the code of a K_UNIT holds.
+    pub abstract func traceUnit(a: int): void;
 
     pub func initHeap(limitWords: int): void {
         let m = self;
         safe {
-            m.mem = [2, 0];
-            m.freeHead = [];
-            for (var i = 0; i < EXACT; i = i + 1) { m.freeHead.push(0); }
-            m.limitWords = limitWords;
+            m.freeHead.reach(EXACT);
+            m.temps.reach(8192);
+            m.limitWords = if (limitWords > MOST_WORDS - 4000000) { MOST_WORDS - 4000000 } else { limitWords };
+            m.mem.reserve(m.limitWords + 4000000);
+            m.mem.reach(65536);
+            m.cur = 2;
+            m.curEnd = m.mem.size;
             m.due = 2000000;
         }
     }
@@ -101,11 +119,30 @@ pub abstract class Heap {
             if (a + n > self.curEnd) { a = self.refill(n); }
             safe { m.cur = a + n; }
         }
-        for (var i = a + 1; i < a + n; i = i + 1) { m.mem[i] = 0; }
+        m.mem.fill(a + 1, n - 1, 0);
         m.mem[a] = (kind << KIND_SHIFT) | n;
-        m.temps.push(a);
+        let t = m.tempTop;
+        if (t == m.temps.size) { self.moreTemps(); }
+        m.temps[t] = a;
+        safe { m.tempTop = t + 1; }
         safe { m.fresh = m.fresh + n; }
         return a;
+    }
+
+    ## Keeps a value until the safe point, as if it were a new cell.
+    pub func hold(v: int): void {
+        if (!isPtr(v)) { return; }
+        let m = self;
+        let t = m.tempTop;
+        if (t == m.temps.size) { self.moreTemps(); }
+        m.temps[t] = v & ADDR;
+        safe { m.tempTop = t + 1; }
+    }
+
+    func moreTemps(): void {
+        let t = self.tempTop;
+        if (t >= MOST_TEMPS) { self.heapFull(); }
+        self.temps.reach(t * 2);
     }
 
     func release(a: int, n: int): void {
@@ -122,7 +159,7 @@ pub abstract class Heap {
     # A region of at least n words for `cur`.
     func refill(n: int): int {
         let m = self;
-        if (self.curEnd == self.mem.length() and self.curEnd > 0 and self.runs.length() == 0) { return self.extend(self.cur, n); }
+        if (self.curEnd == self.mem.size and self.curEnd > 0 and self.runs.length() == 0) { return self.extend(self.cur, n); }
         self.release(self.cur, self.curEnd - self.cur);
         safe {
             m.cur = 0;
@@ -157,31 +194,30 @@ pub abstract class Heap {
                 }
             }
         }
-        return self.extend(self.mem.length(), n);
+        return self.extend(self.mem.size, n);
     }
 
     func extend(start: int, n: int): int {
         let m = self;
-        let size = self.mem.length();
-        var grow = size / 2;
-        if (grow < 4096) { grow = 4096; }
-        if (grow > 1000000) { grow = 1000000; }
-        if (start + n > size + grow) { grow = start + n - size; }
-        if (size + grow > self.limitWords) {
-            if (start + n > self.limitWords) { self.heapFull(); }
-            grow = start + n - size;
+        let size = self.mem.size;
+        var to = size + size / 4 + 65536;
+        if (start + n > to) { to = start + n; }
+        if (to > self.limitWords) {
+            to = start + n;
+            if (to > self.limitWords) { self.heapFull(); }
         }
-        for (var i = 0; i < grow; i = i + 1) { m.mem.push(0); }
+        m.mem.reach(to);
         safe {
             m.cur = start;
-            m.curEnd = m.mem.length();
+            m.curEnd = m.mem.size;
         }
         return start;
     }
 
     pub func raiseLimit(words: int): void {
         let m = self;
-        safe { m.limitWords = m.limitWords + words; }
+        let to = m.limitWords + words;
+        safe { m.limitWords = if (to > m.mem.most()) { m.mem.most() } else { to }; }
     }
 
     ## A cell of values: n of them, all `fill`.
@@ -230,7 +266,7 @@ pub abstract class Heap {
                 self.mark(self.mem[a + T_INDEX]);
                 continue;
             }
-            if (kind == HOST_OBJECT) { self.traceHost(a); }
+            if (kind == HOST_OBJECT) { self.traceHost(a); } else if (kind == K_UNIT) { self.traceUnit(a); }
             if (kind == K_WEAK_CELL) {
                 self.weakCells.push(a);
                 continue;
@@ -253,7 +289,8 @@ pub abstract class Heap {
     ## Collects what cannot be reached. Only at a safe point; `keep` temps stay roots.
     pub func collect(keep: int): void {
         let m = self;
-        while (self.temps.length() > keep) { m.temps.pop(); }
+        if (self.tempTop > keep) { safe { m.tempTop = keep; } }
+        safe { m.heldBack = keep > 2000; }
         if (self.curEnd > self.cur) { m.mem[self.cur] = self.curEnd - self.cur; }
         safe {
             m.cur = 0;
@@ -261,7 +298,7 @@ pub abstract class Heap {
             m.weaks = [];
             m.weakCells = [];
         }
-        for (a in self.temps) { self.mark(a + CELL_BASE); }
+        for (var i = 0; i < self.tempTop; i = i + 1) { self.mark(self.temps[i] + CELL_BASE); }
         self.traceRoots();
         self.drain();
         var changed = true;
@@ -273,6 +310,10 @@ pub abstract class Heap {
                 w = w + 1;
             }
             self.drain();
+            if (!changed and self.reviveRealms()) {
+                changed = true;
+                self.drain();
+            }
         }
         for (t in self.weaks) { self.dropWeakKeys(t); }
         for (c in self.weakCells) {
@@ -311,7 +352,7 @@ pub abstract class Heap {
         let m = self;
         for (var i = 0; i < EXACT; i = i + 1) { m.freeHead[i] = 0; }
         safe { m.runs = []; }
-        let end = self.mem.length();
+        let end = self.mem.size;
         var a = 2;
         var run = 0;
         var live = 0;
@@ -464,3 +505,10 @@ pub abstract class Heap {
 
 ## In a header: `finalize` is called before the cell is freed.
 pub const FINAL: int = 0x0080000000000000;
+
+# ---- For calls from outside of the class ----
+#
+# A native program loses the string, list, struct or tuple that an inherited method gets or answers when the receiver's class has
+# subclasses. A function whose parameter has the class that declares the method frees it. So everything else calls these.
+
+pub func markAllIn(vm: Heap, vs: list[int]): void { vm.markAll(vs); }

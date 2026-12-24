@@ -48,6 +48,10 @@ A value is an `int`. `fezzik.js.value` has the tests (`isObj`, `isStr`, `isNum`,
 | `attempt_(realm, f: fn(): int): JsResult` | runs Loup code that uses the throwing functions below |
 | `addCallJob(f, argument)` | a microtask, as `queueMicrotask` makes |
 | `newArrayBuffer(bytes)`, `newTypedArray(type, bytes)`, `bytesOf(v): Option[bytes]`, `writeBytes(v, bytes): int`, `detachBuffer(v)` | the types are the E_ constants of `exotics.lphc` |
+| `outsideBuffer(bytes: ByteStore, size): int` | an ArrayBuffer over bytes that stay outside of the heap; both sides see what the other writes. When they move or grow, `detachBuffer` |
+| `problemOf(source, isModule): Option[string]` | why a source does not parse; nothing runs |
+| `closeRealm(realm)` | nothing of a realm is used from outside any more: it goes once no other realm reaches it |
+| `collectNow()`, `collectSoon()`, `dispose()` | garbage collection outside of scripts; at the running script's next call; the end of the engine, with all its memory |
 | `parseJsonText(text): int`, `jsonOf(v): Option[string]`, `inspectValue(v): string` | the last as `console.log` shows it |
 | `setZoneName(name)` | the IANA name of the zone that `JsHost.zoneOffset` tells of; "UTC" at first |
 | `runJobs()` | promise jobs, unhandled rejections, and, outside of all scripts, garbage collection |
@@ -76,21 +80,25 @@ a `Root`, a tracer, or to be reachable from the global object. A host object liv
 
 A value is one int (NaN-boxing): the bits of a double, or, in the range of the negative NaNs, a small integer or a tag and an address; so values need no allocation, equal
 numbers have equal bits, and the common tests are comparisons of ints. Loup counts references and never frees a cycle, so cells
-name each other by address in one `list[int]`, which a mark and sweep collector clears; a cell costs its words and no allocation of Loup's. Reading a word is a few
-nanoseconds in a native build, where an object of Loup's with counted fields costs many times that. Native, on one machine: `fib(25)` takes about 0.1 s, a million turns of a
-simple loop 0.12 s, a realm 1 ms. Under `loup run` everything is some hundred times slower.
+name each other by address in one row of words (`words.lphc`), which a mark and sweep collector clears; a cell costs its words and no allocation of Loup's. Registers and
+frames are rows too: a call allocates nothing. Compiled code, the trees and scopes behind it and a closed realm go with the collector as well.
 
 No method of these classes may be called `finalize`: Loup takes that for a destructor, and then guards every read of a list, which made the engine ten times slower.
 
-Limits: `JsLimits`, 2000 levels of JSON, 1500 of an expression, 500 MB of source and 100000 different regular expressions in one engine (code is never freed).
+Functions called `<method>In(vm, …)` do nothing but call the method. Natively a method that a class inherits loses its text, list, tuple, struct or Option, given or answered,
+when it is called on a variable whose own class has subclasses; a plain function whose parameter has the class that declares the method does not. So: call `textIn(vm, v)` for
+`vm.text(v)`; answer an object of a class where an abstract method would answer a list or text; name a list before giving it on; no tuples with texts or lists in them; and
+no `throw e;` in an `if` of a `catch`.
+
+Limits: `JsLimits`, 2000 levels of JSON, 1500 of an expression, 500 MB of source at once.
 
 ## Not yet
 
-- `arguments` never follows the parameters (it is unmapped in sloppy functions too); proper tail calls.
-- SharedArrayBuffer, Atomics, `Array.fromAsync`, Float16Array, Temporal, `using`, decorators.
+- Proper tail calls.
+- `Iterator.concat`, `zip` and `zipKeyed`; `JSON.rawJSON` and the source texts for the reviver of `JSON.parse`; `Math.sumPrecise`; `caller` and `arguments` of functions.
+- SharedArrayBuffer (Atomics work on plain buffers; nothing can wait), Temporal, `using`, decorators.
 - Intl knows English as written in the US, UTC and the host's own zone. No DisplayNames or DurationFormat. Collation is by letters, accents and case, without the tables of
   the Unicode Collation Algorithm.
-- One realm's Loup closures are kept as long as the engine lives.
 
 Sources of the runtime: written from ECMAScript 2025 and ECMA-402, not ported from LibJS. `normalize_data.lphc` is made by `tooling/gen_normalize.py` from the Unicode
 Character Database (Unicode License V3).

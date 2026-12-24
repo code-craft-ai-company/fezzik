@@ -2,13 +2,18 @@
 
 # The engine as an embedder sees it. README.md, "Embedding", tells how to use it.
 
+from fezzik.js.heap import (markAllIn);
+from fezzik.js.modules import (importModuleIn, importSourceIn, runScriptIn);
+from fezzik.js.machine import (constructIn, errorTextIn, stackTextIn);
+from fezzik.js.strings import (strIn, textIn, throwTypeIn);
+from fezzik.js.objects import (callIn, keyIn, showIn);
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, isObj, isStr, isPtr, isInt, isSym, ofInt, ofFloat, ofBool, JsThrow, JsStop);
 from fezzik.js.heap import (FINAL);
 from fezzik.js.objects import (D0, D1, D2, D4, O_HOST, O_NATIVE, O_ERROR, O_PROMISE, O_TYPED, O_DATAVIEW, O_BUFFER, I_BUFFER, I_TYPED_FIRST, D3, F_CTOR, F_EXOTIC, F_LAZY, F_PROTO, A_WRITE, A_ENUM, A_CONF, A_HIDDEN, A_ALL,
     INTRINSICS, SHAPE, I_OBJECT, I_FUNCTION, I_GLOBAL, I_GLOBAL_THIS, I_LEXICAL, I_OBJECT_SHAPE, I_ARRAY_SHAPE, I_RESULT_SHAPE, I_ARRAY, I_TYPE_ERROR, I_ITERATOR, I_ASYNC_ITERATOR,
     I_GENERATOR, I_ASYNC_GENERATOR);
-from fezzik.js.exotics import (elementSize);
-from fezzik.js.machine import (Machine, FULFILLED, REJECTED, FR_SIZE);
+from fezzik.js.exotics import (ByteStore, elementSize);
+from fezzik.js.machine import (JsMachine, STACK_WORDS, FULFILLED, REJECTED, FR_SIZE);
 from fezzik.js.interp import (Interp);
 from fezzik.js.modules import (Modules, ModuleSource);
 from fezzik.js.builtins_object import (installObject, installFunction, installSymbol, installErrors, installReflect, installGlobals);
@@ -17,11 +22,13 @@ from fezzik.js.builtins_iterator import (installIterator);
 from fezzik.js.builtins_collection import (installCollections);
 from fezzik.js.builtins_string import (installString);
 from fezzik.js.builtins_regexp import (installRegExp, makeRegExp);
+from fezzik.js.parser import (EvalPlace, treeOf);
+from fezzik.js.scope import (scopesOf);
 from fezzik.js.builtins_number import (installNumbers);
 from fezzik.js.builtins_json import (installJson, parseJson, stringify);
 from fezzik.js.builtins_promise import (installPromise);
 from fezzik.js.builtins_date import (installDate);
-from fezzik.js.builtins_typed import (installTypedArrays, newBuffer, typedOn, detach);
+from fezzik.js.builtins_typed import (installTypedArrays, newBuffer, newOutsideBuffer, typedOn, detach);
 from fezzik.js.builtins_console import (installConsole, inspect);
 from fezzik.js.builtins_intl import (installIntl, localeNumber, localeDate, compareTexts);
 
@@ -176,7 +183,13 @@ pub class JsEngine : Modules {
     # By realm * 100000 + class.
     var classProtos: dict[int, int] = {};
     var classCtors: dict[int, int] = {};
-    var rejections: list[int] = [];
+    pub var rejections: list[int] = [];
+    var freeFunctions: list[int] = [];
+    # Numbers of realms, and first places in `natives`, that wait for another realm; by realm the first place, or -1; how many a realm has.
+    var freeRealms: list[int] = [];
+    var freeNatives: list[int] = [];
+    var realmNatives: list[int] = [];
+    var realmCount: int = 0;
     var tracers: list[fn(JsEngine): void] = [];
     var numberOfHostCall: int = -1;
     var numberOfHostConstruct: int = -1;
@@ -188,7 +201,7 @@ pub class JsEngine : Modules {
         self.initHeap(limits.heapWords);
         self.initStrings();
         self.initObjects();
-        self.maxStack = limits.stack;
+        self.maxStack = if (limits.stack > STACK_WORDS - 200) { STACK_WORDS - 200 } else { limits.stack };
         self.maxDepth = limits.nesting;
     }
 
@@ -200,11 +213,29 @@ pub class JsEngine : Modules {
     ## The same, whose global object is of a class of the embedder.
     pub func newRealmWith(globalClass: int, payload: int): int {
         let m = self;
-        let r = self.realms;
+        var r = self.realms;
         safe {
-            m.realms = r + 1;
-            m.realm = r;
-            for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics.push(UNDEF); }
+            if (m.freeRealms.length() > 0) {
+                r = m.freeRealms.pop();
+                m.closedRealms[r] = 0;
+                m.realm = r;
+                for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics[r * INTRINSICS + i] = UNDEF; }
+            } else {
+                m.realms = r + 1;
+                m.realm = r;
+                for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics.push(UNDEF); }
+                m.closedRealms.push(0);
+                m.realmNatives.push(-1);
+            }
+        }
+        let first = r == 0 and self.numberOfHostCall < 0;
+        var begin = self.natives.length();
+        if (self.freeNatives.length() > 0) {
+            begin = m.freeNatives.pop();
+            safe {
+                m.nativeAt = begin;
+                m.nativeEnd = begin + m.realmCount;
+            }
         }
         let proto = self.newObjectOf(NULL);
         self.setIntrinsic(I_OBJECT, proto);
@@ -229,8 +260,10 @@ pub class JsEngine : Modules {
             let call = self.native(self.emptyStr, 0, func(vm: Interp, t: int, a: int, n: int): int { return vm.hostCall(vm.word(vm.callee, D2), t, a, n); });
             let make = self.native(self.emptyStr, 0, func(vm: Interp, t: int, a: int, n: int): int { return vm.hostConstruct(vm.word(vm.callee, D2), a, n); });
             safe {
-                m.numberOfHostCall = m.word(call, D0);
-                m.numberOfHostConstruct = m.word(make, D0);
+                let n_call: int = m.word(call, D0);
+                m.numberOfHostCall = n_call;
+                let n_make: int = m.word(make, D0);
+                m.numberOfHostConstruct = n_make;
             }
         }
         let g = if (globalClass < 0) { self.newObject() } else { self.newHostObject(globalClass, payload) };
@@ -254,15 +287,110 @@ pub class JsEngine : Modules {
         installConsole(self);
         installIntl(self);
         installGlobals(self);
+        # The first realm has some that all share: its places are not used again.
+        if (!first) {
+            m.realmNatives[r] = begin;
+            if (m.nativeEnd == 0) { safe { m.realmCount = m.natives.length() - begin; } }
+        }
+        safe {
+            m.nativeAt = 0;
+            m.nativeEnd = 0;
+        }
         if (globalClass >= 0) { self.showClass(globalClass); }
         return r;
+    }
+
+    ## The embedder is done with a realm, as when a frame goes away: what other realms or roots do not reach is collected, and the number
+    ## comes back for another realm. As long as something of it is reached, it goes on to work.
+    pub func closeRealm(realm: int): void {
+        let m = self;
+        if (self.closedRealms[realm] != 0) { return; }
+        m.closedRealms[realm] = 1;
+        if (self.realm == realm) {
+            for (var r = 0; r < self.realms; r = r + 1) {
+                if (self.closedRealms[r] == 0) {
+                    self.enterRealm(r);
+                    break;
+                }
+            }
+        }
+    }
+
+    # After marking: which closed realms are gone.
+    func dropRealms(): void {
+        let m = self;
+        for (var r = 0; r < self.realms; r = r + 1) {
+            if (self.closedRealms[r] == 2) {
+                m.closedRealms[r] = 1;
+            } else if (self.closedRealms[r] == 1) {
+                m.closedRealms[r] = 3;
+                m.freeRealms.push(r);
+                if (self.realmNatives[r] >= 0) { m.freeNatives.push(self.realmNatives[r]); }
+                self.dropModules(r);
+                for (var c = 0; c < self.classes.length(); c = c + 1) {
+                    let id = r * 100000 + c;
+                    if (self.classProtos.containsKey(id)) {
+                        m.classProtos.remove(id);
+                        m.classCtors.remove(id);
+                    }
+                }
+                # What nothing reaches is not used; should a function of it have lost its prototypes, it works in the current realm.
+                for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics[r * INTRINSICS + i] = self.intrinsic(i); }
+                var left: list[int] = [];
+                for (var i = 0; i < self.realmPinned.length(); i = i + 2) {
+                    if (self.realmPinned[i] != r) {
+                        left.push(self.realmPinned[i]);
+                        left.push(self.realmPinned[i + 1]);
+                    }
+                }
+                safe { m.realmPinned = left; }
+            }
+        }
+    }
+
+    pub override func dropDead(): void {
+        self.dropRealms();
+        super.dropDead();
+    }
+
+    pub override func closing(r: int): bool { return r != self.realm and super.closing(r); }
+
+    pub override func traceRealm(r: int): void {
+        super.traceRealm(r);
+        for (var c = 0; c < self.classes.length(); c = c + 1) {
+            let id = r * 100000 + c;
+            self.mark(self.classProtos.get(id) ?? UNDEF);
+            self.mark(self.classCtors.get(id) ?? UNDEF);
+        }
+    }
+
+    ## The embedder is done with the engine, which may not be used any more: gives back the heap, and lets go of all closures (which
+    ## may hold the engine, so that counting references would never free it).
+    pub func dispose(): void {
+        let m = self;
+        safe {
+            m.natives = [];
+            m.hostFunctions = [];
+            m.hostCallbacks = [];
+            m.tracers = [];
+            m.classes = [];
+            m.units = [];
+            m.codes = [];
+            m.regexps = [];
+        }
+        self.mem.release();
+        self.st.release();
+        self.fr.release();
+        self.info.release();
+        self.temps.release();
+        self.freeHead.release();
     }
 
     ## The global object of a realm; `setGlobalThis` puts another object before it, as a WindowProxy is.
     pub func globalOf(realm: int): int { return self.intrinsics[realm * INTRINSICS + I_GLOBAL]; }
     pub func setGlobalThis(realm: int, o: int): void {
         self.intrinsics[realm * INTRINSICS + I_GLOBAL_THIS] = o;
-        self.define(self.globalOf(realm), self.key("globalThis"), o, A_HIDDEN);
+        self.define(self.globalOf(realm), keyIn(self, "globalThis"), o, A_HIDDEN);
     }
 
     # ---- Entering ----
@@ -314,21 +442,21 @@ pub class JsEngine : Modules {
 
     func failure(v: int): JsResult {
         let isError = self.isKind(v, O_ERROR);
-        let message = self.errorText(v);
-        let (source, line, column) = self.placeOfError(v);
-        return JsResult(ok = false, value = v, message = message, source = source, line = line, column = column, stack = if (isError) { self.stackText(v) } else { message });
+        let message = errorTextIn(self, v);
+        let p = self.placeOfError(v);
+        return JsResult(ok = false, value = v, message = message, source = p.name, line = p.line, column = p.column, stack = if (isError) { stackTextIn(self, v) } else { message });
     }
 
     ## Runs a script; the value of its last statement.
     pub func evalScript(realm: int, source: string, name: string): JsResult {
         let m = self;
-        return self.enterWith(realm, func(): int { return m.runScript(source, name, 1); });
+        return self.enterWith(realm, func(): int { return runScriptIn(m, source, name, 1); });
     }
 
     ## The same for a script that begins at a line of its file, as one in HTML does.
     pub func evalScriptAt(realm: int, source: string, name: string, line: int): JsResult {
         let m = self;
-        return self.enterWith(realm, func(): int { return m.runScript(source, name, line); });
+        return self.enterWith(realm, func(): int { return runScriptIn(m, source, name, line); });
     }
 
     ## Loads a module, or, with a source, takes that for the module at the URL; links and evaluates it. The value is a promise for its
@@ -337,8 +465,8 @@ pub class JsEngine : Modules {
         let m = self;
         return self.enterWith(realm, func(): int {
             match source {
-                Some(text) => { return m.importSource(url, text); }
-                None => { return m.importModule(url); }
+                Some(text) => { return importSourceIn(m, url, text); }
+                None => { return importModuleIn(m, url); }
             }
         });
     }
@@ -346,13 +474,13 @@ pub class JsEngine : Modules {
     ## Calls a function, in the current realm (the function itself always runs in its own).
     pub func callFunction(f: int, this_: int, args: list[int]): JsResult {
         let m = self;
-        return self.enterWith(self.realm, func(): int { return m.call(f, this_, args); });
+        return self.enterWith(self.realm, func(): int { return callIn(m, f, this_, args); });
     }
 
     ## `new f(…)`
     pub func constructObject(f: int, args: list[int]): JsResult {
         let m = self;
-        return self.enterWith(self.realm, func(): int { return m.construct(f, args, f); });
+        return self.enterWith(self.realm, func(): int { return constructIn(m, f, args, f); });
     }
 
     ## Runs Loup code that uses the engine's throwing functions (`get`, `put`, `toStr`, …) outside of a host function.
@@ -385,13 +513,29 @@ pub class JsEngine : Modules {
     }
 
     ## Frees what cannot be reached, when enough was made since the last time. Not while a script runs.
-    pub func collectWhenDue(): void { if (self.fresh > self.due) { self.collectNow(); } }
+    pub func collectWhenDue(): void { if (self.fresh > self.due or self.heldBack or self.links > 1000) { self.collectNow(); } }
 
     ## The same at once.
     pub func collectNow(): void {
         if (self.inside > 0) { return; }
+        let m = self;
+        safe { m.links = 0; }
         self.collect(0);
         self.queueFinalizers();
+    }
+
+    ## Lets the running script collect garbage at its next call or turn of a loop.
+    pub func collectSoon(): void {
+        let m = self;
+        safe { m.fresh = m.due + 1; }
+    }
+
+    ## Why a source is no script (or module), or None. Nothing runs.
+    pub func problemOf(source: string, isModule: bool): Option[string] {
+        let ast = treeOf(source, isModule, EvalPlace());
+        if (ast.problem != "") { return Some(ast.problem); }
+        let scopes = scopesOf(ast);
+        return if (scopes.problem != "") { Some(scopes.problem) } else { None };
     }
 
     ## Memory in use after the last collection, and since, in words.
@@ -440,11 +584,15 @@ pub class JsEngine : Modules {
     # ---- Host functions and classes ----
 
     ## A function for scripts. `f(engine, this, arguments)` answers a value, or throws with `throwType`, `throwRange`, `throwValue`, ….
-    pub func hostFunction(name: string, length: int, f: fn(JsEngine, int, list[int]): int): int { return self.hostFunctionOf(self.key(name), length, self.addHostFunction(f)); }
+    pub func hostFunction(name: string, length: int, f: fn(JsEngine, int, list[int]): int): int {
+        let o = self.hostFunctionOf(keyIn(self, name), length, self.addHostFunction(f));
+        self.setFlag(o, FINAL);
+        return o;
+    }
 
     ## hostFunction as a method of an object.
     pub func defineFunction(o: int, name: string, length: int, f: fn(JsEngine, int, list[int]): int): void {
-        self.define(o, self.key(name), self.hostFunction(name, length, f), A_ALL);
+        self.define(o, keyIn(self, name), self.hostFunction(name, length, f), A_ALL);
     }
 
     pub func defineAccessorOn(o: int, name: string, get_: fn(JsEngine, int, list[int]): int, set_: Option[fn(JsEngine, int, list[int]): int]): void {
@@ -453,11 +601,17 @@ pub class JsEngine : Modules {
             Some(f) => { s = self.hostFunction("set " + name, 1, f); }
             None => { }
         }
-        self.defineAccessor(o, self.key(name), self.hostFunction("get " + name, 0, get_), s, A_ENUM | A_CONF);
+        self.defineAccessor(o, keyIn(self, name), self.hostFunction("get " + name, 0, get_), s, A_ENUM | A_CONF);
     }
 
     pub func addHostFunction(f: fn(JsEngine, int, list[int]): int): int {
-        self.hostFunctions.push(f);
+        let m = self;
+        if (self.freeFunctions.length() > 0) {
+            let i = m.freeFunctions.pop();
+            m.hostFunctions[i] = f;
+            return i;
+        }
+        m.hostFunctions.push(f);
         return self.hostFunctions.length() - 1;
     }
 
@@ -494,27 +648,27 @@ pub class JsEngine : Modules {
         self.classProtos[id] = proto;
         let ctor = self.nativeOf(self.numberOfHostConstruct);
         self.setWord(ctor, D2, c);
-        self.nameNative(ctor, self.key(k.name), k.length);
+        self.nameNative(ctor, keyIn(self, k.name), k.length);
         self.setFlag(ctor, F_CTOR);
         self.classCtors[id] = ctor;
         if (k.parent >= 0) { self.setProto(ctor, self.classConstructor(k.parent)); }
         self.define(ctor, self.kPrototype, proto, 0);
         self.define(proto, self.kConstructor, ctor, A_HIDDEN);
-        self.define(proto, self.sToStringTag, self.str(k.name), A_CONF);
+        self.define(proto, self.sToStringTag, strIn(self, k.name), A_CONF);
         for (m in k.members) {
-            let name = if (m.symbol != 0) { m.symbol } else { self.key(m.name) };
+            let name = if (m.symbol != 0) { m.symbol } else { keyIn(self, m.name) };
             match (m.kind) {
-                M_METHOD => { self.define(proto, name, self.hostFunctionOf(self.key(m.name), m.length, m.value), if (m.symbol != 0) { A_HIDDEN } else { A_ALL }); }
-                M_GETTER => { self.defineAccessor(proto, name, self.hostFunctionOf(self.key("get " + m.name), 0, m.value), UNDEF, A_ENUM | A_CONF); }
-                M_SETTER => { self.defineAccessor(proto, name, UNDEF, self.hostFunctionOf(self.key("set " + m.name), 1, m.value), A_ENUM | A_CONF); }
-                M_STATIC => { self.define(ctor, name, self.hostFunctionOf(self.key(m.name), m.length, m.value), A_ALL); }
+                M_METHOD => { self.define(proto, name, self.hostFunctionOf(keyIn(self, m.name), m.length, m.value), if (m.symbol != 0) { A_HIDDEN } else { A_ALL }); }
+                M_GETTER => { self.defineAccessor(proto, name, self.hostFunctionOf(keyIn(self, "get " + m.name), 0, m.value), UNDEF, A_ENUM | A_CONF); }
+                M_SETTER => { self.defineAccessor(proto, name, UNDEF, self.hostFunctionOf(keyIn(self, "set " + m.name), 1, m.value), A_ENUM | A_CONF); }
+                M_STATIC => { self.define(ctor, name, self.hostFunctionOf(keyIn(self, m.name), m.length, m.value), A_ALL); }
                 _ => {
                     self.define(ctor, name, m.value, A_ENUM);
                     self.define(proto, name, m.value, A_ENUM);
                 }
             }
         }
-        if (!k.hidden and isObj(self.intrinsic(I_GLOBAL))) { self.define(self.intrinsic(I_GLOBAL), self.key(k.name), ctor, A_HIDDEN); }
+        if (!k.hidden and isObj(self.intrinsic(I_GLOBAL))) { self.define(self.intrinsic(I_GLOBAL), keyIn(self, k.name), ctor, A_HIDDEN); }
         return proto;
     }
 
@@ -562,7 +716,7 @@ pub class JsEngine : Modules {
 
     ## The payload of `this` or an argument; a TypeError when it is no object of the class.
     pub func payload(v: int, c: int): int {
-        if (!self.isInstance(v, c)) { return self.throwType(if (isObj(v)) { "Illegal invocation" } else { self.show(v) + " is not of type '" + self.classes[c].name + "'" }); }
+        if (!self.isInstance(v, c)) { return throwTypeIn(self, if (isObj(v)) { "Illegal invocation" } else { showIn(self, v) + " is not of type '" + self.classes[c].name + "'" }); }
         return self.payloadAt(v & ADDR);
     }
 
@@ -577,12 +731,12 @@ pub class JsEngine : Modules {
     pub override func hostConstruct(c: int, a: int, n: int): int {
         match self.classes[c].construct {
             Some(f) => {
-                if (self.target == UNDEF) { return self.throwType("Class constructor " + self.classes[c].name + " cannot be invoked without 'new'"); }
+                if (self.target == UNDEF) { return throwTypeIn(self, "Class constructor " + self.classes[c].name + " cannot be invoked without 'new'"); }
                 var args: list[int] = [];
                 for (var k = 0; k < n; k = k + 1) { args.push(self.st[a + k]); }
                 return f(self, self.target, args);
             }
-            None => { return self.throwType("Illegal constructor"); }
+            None => { return throwTypeIn(self, "Illegal constructor"); }
         }
     }
 
@@ -697,6 +851,9 @@ pub class JsEngine : Modules {
         return n;
     }
 
+    ## An ArrayBuffer over bytes that stay outside of the heap (a WebAssembly memory): what one side writes, the other sees.
+    pub func outsideBuffer(bytes_: ByteStore, size: int): int { return newOutsideBuffer(self, bytes_, size); }
+
     ## Takes the bytes from an ArrayBuffer, as a transfer does.
     pub func detachBuffer(b: int): void { detach(self, b); }
 
@@ -704,23 +861,23 @@ pub class JsEngine : Modules {
     pub func inspectValue(v: int): string { return inspect(self, v, 2); }
 
     ## The value of a JSON text; throws a SyntaxError.
-    pub func parseJsonText(text: string): int { return parseJson(self, self.str(text)); }
+    pub func parseJsonText(text: string): int { return parseJson(self, strIn(self, text)); }
     ## A value as JSON; None when it has no form there.
     pub func jsonOf(v: int): Option[string] {
         let s = stringify(self, v, UNDEF, UNDEF);
-        return if (s == UNDEF) { None } else { Some(self.text(s)) };
+        return if (s == UNDEF) { None } else { Some(textIn(self, s)) };
     }
 
     # ---- For the lower layers ----
 
     pub override func traceMore(): void {
         self.traceModules();
-        self.markAll(self.rejections);
-        self.markAll(self.registries);
+        markAllIn(self, self.rejections);
+        markAllIn(self, self.registries);
         self.mark(self.lastText);
-        self.markAll(self.joining);
-        for ((k, v) in self.classProtos.entries()) { self.mark(v); }
-        for ((k, v) in self.classCtors.entries()) { self.mark(v); }
+        self.mark(self.matchedText);
+        self.mark(self.matchedInput);
+        markAllIn(self, self.joining);
         for (c in self.classes) {
             for (m in c.members) {
                 if (m.kind == M_CONSTANT) { self.mark(m.value); }
@@ -742,6 +899,14 @@ pub class JsEngine : Modules {
     }
 
     pub override func finalizeMore(a: int): void {
+        if (self.kindOf(a) == O_NATIVE) {
+            # Only `hostFunction` gives a native function the flag FINAL.
+            let m = self;
+            let i = self.mem[a + D2];
+            m.hostFunctions[i] = func(e: JsEngine, t: int, args: list[int]): int { return UNDEF; };
+            m.freeFunctions.push(i);
+            return;
+        }
         var k = self.mem[a + D0];
         while (k >= 0) {
             match self.classes[k].finalizer {

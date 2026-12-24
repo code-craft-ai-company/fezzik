@@ -3,11 +3,13 @@
 # The objects whose internal methods are not the ordinary ones: proxies, string objects, typed arrays, module namespaces and host objects
 # with indexed or named properties. And the bytes of array buffers.
 
-from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, NAN, ADDR, CELL_BASE, isInt, isObj, isStr, isSym, isCell, isNum, ofInt, intOf,
+from fezzik.js.objects import (bigOfIn, callIn, defineOwnIn, fromDescIn, keyIn, keyTextIn, mayChangeIn, ofBigIn, ownDescIn, ownKeysIn, showIn, toDescIn);
+from fezzik.js.strings import (textIn, throwRangeIn, throwTypeIn);
+from fezzik.js.value import (UNDEF, ZERO, NULL, TRUE, FALSE, HOLE, NAN, ADDR, CELL_BASE, isInt, isObj, isStr, isSym, isCell, isNum, ofInt, intOf,
     ofBool, ofNum, ofFloat, numOf, bitsOf, floatOf, toInt32f, wrap32);
 from fezzik.js.heap import (K_RAW);
-from fezzik.js.objects import (Objects, Desc, PASS, D0, D1, D2, D3, A_WRITE, A_ENUM, A_CONF, A_ALL, H_VALUE, H_WRITE, H_ENUM, H_CONF, H_GET, H_SET,
-    O_PROXY, O_STRING, O_TYPED, O_NAMESPACE, O_HOST, O_ARRAY, F_NOEXT, F_CALL, F_CTOR, F_EXOTIC);
+from fezzik.js.objects import (Objects, Desc, KeyList, PASS, D0, D1, D2, D3, A_WRITE, A_ENUM, A_CONF, A_ALL, H_VALUE, H_WRITE, H_ENUM, H_CONF, H_GET, H_SET,
+    O_PROXY, O_STRING, O_TYPED, O_NAMESPACE, O_HOST, O_ARRAY, O_ARGUMENTS, F_NOEXT, F_CALL, F_CTOR, F_EXOTIC);
 from fezzik.js.bigint import (Big, bigWrap);
 
 pub const E_INT8: int = 0;
@@ -21,7 +23,8 @@ pub const E_FLOAT32: int = 7;
 pub const E_FLOAT64: int = 8;
 pub const E_BIGINT64: int = 9;
 pub const E_BIGUINT64: int = 10;
-pub const ELEMENT_TYPES: int = 11;
+pub const E_FLOAT16: int = 11;
+pub const ELEMENT_TYPES: int = 12;
 
 ## An O_BUFFER: D0 a raw cell with eight bytes in a word, D1 the byte length, D2 the greatest byte length + 1 or 0, D3 these bits.
 pub const B_SHARED: int = 1;
@@ -29,7 +32,7 @@ pub const B_DETACHED: int = 2;
 
 pub func elementSize(t: int): int {
     if (t <= E_CLAMPED) { return 1; }
-    if (t <= E_UINT16) { return 2; }
+    if (t <= E_UINT16 or t == E_FLOAT16) { return 2; }
     return if (t <= E_FLOAT32) { 4 } else { 8 };
 }
 
@@ -38,12 +41,70 @@ pub func bits32(f: float32): uint32 { return reinterpret[float32, uint32](f); }
 @unsafe("both are 4 bytes without a pointer")
 pub func float32Of(b: uint32): float32 { return reinterpret[uint32, float32](b); }
 
-pub func isNumericType(t: int): bool { return t < E_BIGINT64; }
+pub func isNumericType(t: int): bool { return !isBigType(t); }
+pub func isBigType(t: int): bool { return t == E_BIGINT64 or t == E_BIGUINT64; }
+pub func isFloatType(t: int): bool { return t == E_FLOAT32 or t == E_FLOAT64 or t == E_FLOAT16; }
+
+## The number that 16 bits are.
+pub func float16Of(b: int): float {
+    let e = (b >> 10) & 31;
+    let m = b & 1023;
+    var f = 0.0;
+    if (e == 0) {
+        f = (m as float) / 16777216.0;
+    } else if (e == 31) {
+        if (m != 0) { return numOf(NAN); }
+        f = 1.0 / 0.0;
+    } else {
+        f = floatOf(((e + 1008) << 52) | (m << 42));
+    }
+    return if ((b & 0x8000) != 0) { -f } else { f };
+}
+
+## The nearest 16 bits; of two that are as near, the even ones.
+pub func bits16(f: float): int {
+    if (f != f) { return 0x7E00; }
+    let b = bitsOf(f);
+    let sign = if (b < 0) { 0x8000 } else { 0 };
+    let a = if (f < 0.0) { -f } else { f };
+    if (a >= 65520.0) { return sign | 0x7C00; }
+    if (a < 0.00006103515625) {
+        let x = a * 16777216.0;
+        let n = x as int;
+        let d = x - (n as float);
+        return sign | (if (d > 0.5 or (d == 0.5 and (n & 1) == 1)) { n + 1 } else { n });
+    }
+    let e = ((b >> 52) & 2047) - 1008;
+    let m = b & 0xFFFFFFFFFFFFF;
+    let n = (e << 10) | (m >> 42);
+    let rest = m & 0x3FFFFFFFFFF;
+    let half = 0x20000000000;
+    return sign | (if (rest > half or (rest == half and (n & 1) == 1)) { n + 1 } else { n });
+}
+
+## Bytes that live outside of the heap: a WebAssembly memory, a mapped file. `size` is 1, 2, 4 or 8, the lowest byte comes first, and
+## every place asked for lies within the buffer.
+pub interface ByteStore {
+    func loadBytes(at: int, size: int): int;
+    func storeBytes(at: int, size: int, v: int): void;
+}
+
+class NoBytes implements ByteStore {
+    pub func constructor() { }
+    pub func loadBytes(at: int, size: int): int { return 0; }
+    pub func storeBytes(at: int, size: int, v: int): void { }
+}
+
+# Holds one store: the bootstrap compiler refuses a list of an interface in a class (loup#587).
+final class StoreSlot {
+    pub let store: ByteStore;
+    pub func constructor(store: ByteStore) { self.store = store; }
+}
 
 pub abstract class Exotics : Objects {
     ## A binding of a module namespace; HOLE when it does not export the name.
     pub abstract func moduleValue(o: int, key: int): int;
-    pub abstract func moduleKeys(o: int): list[int];
+    pub abstract func moduleKeys(o: int): KeyList;
     # Host objects with indexed or named properties; HOLE or PASS for what the class does not have.
     pub abstract func hostGet(o: int, key: int): int;
     pub abstract func hostSet(o: int, key: int, v: int): int;
@@ -52,10 +113,32 @@ pub abstract class Exotics : Objects {
 
     # ---- Bytes ----
 
+    # The stores of buffers whose D0 is a number, by that number; and the numbers that are free.
+    var outside: list[StoreSlot] = [];
+    var freeOutside: list[int] = [];
+
+    pub func newOutside(s: ByteStore): int {
+        let m = self;
+        if (self.freeOutside.length() > 0) {
+            let i = m.freeOutside.pop();
+            m.outside[i] = StoreSlot(s);
+            return ofInt(i);
+        }
+        m.outside.push(StoreSlot(s));
+        return ofInt(self.outside.length() - 1);
+    }
+
+    pub func dropOutside(data: int): void {
+        let m = self;
+        m.outside[intOf(data)] = StoreSlot(NoBytes());
+        m.freeOutside.push(intOf(data));
+    }
+
     pub func newBytes(n: int): int { return self.alloc(K_RAW, 1 + (n + 7) / 8) + CELL_BASE; }
 
     ## `size` bytes, 1, 2, 4 or 8, the lowest first, as an unsigned number (8: as the signed one with its bits).
     pub func load(store: int, at: int, size: int): int {
+        if (isInt(store)) { return self.outside[intOf(store)].store.loadBytes(at, size); }
         let p = (store & ADDR) + 1 + (at >> 3);
         let s = (at & 7) << 3;
         if (size == 8) {
@@ -68,6 +151,10 @@ pub abstract class Exotics : Objects {
     }
 
     pub func store(store: int, at: int, size: int, v: int): void {
+        if (isInt(store)) {
+            self.outside[intOf(store)].store.storeBytes(at, size, v);
+            return;
+        }
         let p = (store & ADDR) + 1 + (at >> 3);
         let s = (at & 7) << 3;
         if (size == 8) {
@@ -92,7 +179,7 @@ pub abstract class Exotics : Objects {
     }
 
     pub func moveBytes(to: int, toAt: int, src: int, srcAt: int, n: int): void {
-        if (((toAt | srcAt) & 7) == 0 and (to != src or toAt <= srcAt)) {
+        if (((toAt | srcAt) & 7) == 0 and (to != src or toAt <= srcAt) and !isInt(to) and !isInt(src)) {
             let p = (to & ADDR) + 1 + (toAt >> 3);
             let q = (src & ADDR) + 1 + (srcAt >> 3);
             for (var i = 0; i < n >> 3; i = i + 1) { self.mem[p + i] = self.mem[q + i]; }
@@ -123,19 +210,20 @@ pub abstract class Exotics : Objects {
             E_UINT32 => { return ofNum(self.load(data, at, 4)); }
             E_FLOAT32 => { return ofFloat(float32Of(self.load(data, at, 4) as uint32) as float); }
             E_FLOAT64 => { return ofFloat(floatOf(self.load(data, at, 8))); }
+            E_FLOAT16 => { return ofFloat(float16Of(self.load(data, at, 2))); }
             _ => {
                 let low = self.load(data, at, 4);
                 let high = self.load(data, at + 4, 4);
                 let b = Big(neg = false, mag = trimZeros([low & 0x3FFFFFFF, (low >> 30) | ((high & 0xFFFFFFF) << 2), high >> 28]));
-                return self.ofBig(bigWrap(b, 64, t == E_BIGINT64));
+                return ofBigIn(self, bigWrap(b, 64, t == E_BIGINT64));
             }
         }
     }
 
     ## The bits of a number or BigInt (which it already is) as an element of type t.
     pub func elementBits(v: int, t: int): int {
-        if (t >= E_BIGINT64) {
-            let m = bigWrap(self.bigOf(v), 64, false).mag;
+        if (isBigType(t)) {
+            let m = bigWrap(bigOfIn(self, v), 64, false).mag;
             var u = 0;
             if (m.length() > 0) { u = m[0]; }
             if (m.length() > 1) { u = u | (m[1] << 30); }
@@ -143,6 +231,7 @@ pub abstract class Exotics : Objects {
             return u;
         }
         if (t == E_FLOAT64) { return bitsOf(numOf(v)); }
+        if (t == E_FLOAT16) { return bits16(numOf(v)); }
         if (t == E_FLOAT32) { return bits32(numOf(v) as float32) as int; }
         if (t == E_CLAMPED) {
             let f = numOf(v);
@@ -179,15 +268,68 @@ pub abstract class Exotics : Objects {
         return self.word(o, D1) + (if (n == UNDEF) { 0 } else { n * size }) > self.word(b, D1);
     }
 
+    # Where element i of the usual kind of typed array is, one of a fixed length over memory of the heap: the word of memory that holds
+    # it, whole. -1: the slow way.
+    func elementWord(a: int, i: int, shift: int): int {
+        let n = self.mem[a + D2];
+        if (i < 0 or i >= n) { return 0 - 1; }
+        let b = self.mem[a + D0] & ADDR;
+        let data = self.mem[b + D0];
+        let at = self.mem[a + D1];
+        if (isInt(data) or at + (n << shift) > self.mem[b + D1]) { return 0 - 1; }
+        return (data & ADDR) + 1 + ((at + (i << shift)) >> 3);
+    }
+
     pub func typedAt(o: int, i: int): int {
+        let a = o & ADDR;
+        let kind = self.mem[a + D3];
+        if (self.mem[a + D2] != UNDEF) {
+            let at = self.mem[a + D1];
+            if (kind == E_UINT8 or kind == E_CLAMPED) {
+                let p = self.elementWord(a, i, 0);
+                if (p >= 0) { return ofInt((self.mem[p] >> (((at + i) & 7) << 3)) & 255); }
+            } else if (kind == E_FLOAT64 and (at & 7) == 0) {
+                let p = self.elementWord(a, i, 3);
+                if (p >= 0) { return ofFloat(floatOf(self.mem[p])); }
+            } else if (kind == E_INT32) {
+                let p = self.elementWord(a, i, 2);
+                if (p >= 0) { return ofInt(wrap32((self.mem[p] >> (((at + (i << 2)) & 4) << 3)) & 0xFFFFFFFF)); }
+            }
+        }
         if (i < 0 or i >= self.viewLength(o)) { return UNDEF; }
         let t = self.word(o, D3);
         return self.loadElement(self.word(self.word(o, D0), D0), self.word(o, D1) + i * elementSize(t), t);
     }
 
     pub func typedPut(o: int, i: int, v: int): void {
+        let a = o & ADDR;
+        let kind = self.mem[a + D3];
+        if (self.mem[a + D2] != UNDEF) {
+            let at = self.mem[a + D1];
+            if (isInt(v) and (kind == E_UINT8 or (kind == E_CLAMPED and v >= ZERO and intOf(v) < 256))) {
+                let p = self.elementWord(a, i, 0);
+                if (p >= 0) {
+                    let s = ((at + i) & 7) << 3;
+                    self.mem[p] = (self.mem[p] & bnot (255 << s)) | ((intOf(v) & 255) << s);
+                    return;
+                }
+            } else if (kind == E_FLOAT64 and (at & 7) == 0 and isNum(v)) {
+                let p = self.elementWord(a, i, 3);
+                if (p >= 0) {
+                    self.mem[p] = bitsOf(numOf(v));
+                    return;
+                }
+            } else if (kind == E_INT32 and isInt(v)) {
+                let p = self.elementWord(a, i, 2);
+                if (p >= 0) {
+                    let s = ((at + (i << 2)) & 4) << 3;
+                    self.mem[p] = (self.mem[p] & bnot (0xFFFFFFFF << s)) | ((intOf(v) & 0xFFFFFFFF) << s);
+                    return;
+                }
+            }
+        }
         let t = self.word(o, D3);
-        let n = if (t >= E_BIGINT64) { self.toBig(v) } else { self.toNum(v) };
+        let n = if (isBigType(t)) { self.toBig(v) } else { self.toNum(v) };
         if (i < 0 or i >= self.viewLength(o)) { return; }
         self.storeElement(self.word(self.word(o, D0), D0), self.word(o, D1) + i * elementSize(t), t, n);
     }
@@ -197,9 +339,24 @@ pub abstract class Exotics : Objects {
         if (!isStr(key) or self.strLen(key) == 0) { return false; }
         let c = self.unit(self.flat(key), 0);
         if (c != 45 and c != 73 and c != 78 and (c < 48 or c > 57)) { return false; }
-        if (self.text(key) == "-0") { return true; }
+        if (textIn(self, key) == "-0") { return true; }
         return self.strEq(self.numStr(self.strToNum(key)), key);
     }
+
+    # ---- Arguments that follow the parameters ----
+
+    # An O_ARGUMENTS with F_EXOTIC: D0 the function's environment, D1 a cell with the place in it of each argument, or UNDEF.
+    # The address of the parameter that an argument is, or 0.
+    func parameterAt(o: int, key: int): int {
+        if (!isInt(key)) { return 0; }
+        let slots = self.word(o, D1);
+        let i = intOf(key);
+        if (i < 0 or i >= self.sizeOf(slots & ADDR) - 1) { return 0; }
+        let slot = self.word(slots, 1 + i);
+        return if (slot == UNDEF) { 0 } else { (self.word(o, D0) & ADDR) + intOf(slot) };
+    }
+
+    func dropParameter(o: int, key: int): void { self.setWord(self.word(o, D1), 1 + intOf(key), UNDEF); }
 
     # ---- Dispatch ----
 
@@ -236,6 +393,11 @@ pub abstract class Exotics : Objects {
                 safe { m.foundAttrs = A_ALL; }
                 return if (v == HOLE) { PASS } else { v };
             }
+            O_ARGUMENTS => {
+                let p = self.parameterAt(o, key);
+                if (p != 0) { self.writeOwn(o, key, self.mem[p]); }
+                return PASS;
+            }
             O_PROXY => {
                 if (isSym(key) and self.isPrivate(key)) { return PASS; }
                 let d = self.proxyOwn(o, key);
@@ -251,10 +413,15 @@ pub abstract class Exotics : Objects {
         if (self.kind(o) == O_PROXY) {
             if (isSym(key) and self.isPrivate(key)) { return PASS; }
             let target = self.proxyTarget(o, "get");
-            let f = self.getMethod(self.word(o, D1), self.key("get"));
-            if (f == UNDEF) { return self.getFor(target, key, receiver); }
-            let v = self.call(f, self.word(o, D1), [target, self.keyValue(key), receiver]);
-            let d = self.ownDesc(target, key);
+            let f = self.getMethod(self.word(o, D1), keyIn(self, "get"));
+            if (f == UNDEF) {
+                self.passLink();
+                let through = self.getFor(target, key, receiver);
+                self.leaveLink();
+                return through;
+            }
+            let v = callIn(self, f, self.word(o, D1), [target, self.keyValue(key), receiver]);
+            let d = ownDescIn(self, target, key);
             if (d.has != 0 and (d.attrs & A_CONF) == 0) {
                 if (((d.has & H_VALUE) != 0 and (d.attrs & A_WRITE) == 0 and !self.sameValue(v, d.value))
                     or ((d.has & H_GET) != 0 and d.getter == UNDEF and v != UNDEF)) {
@@ -274,10 +441,15 @@ pub abstract class Exotics : Objects {
         match (self.kind(o)) {
             O_PROXY => {
                 let target = self.proxyTarget(o, "set");
-                let f = self.getMethod(self.word(o, D1), self.key("set"));
-                if (f == UNDEF) { return ofBool(self.setFor(target, key, v, receiver)); }
-                if (!self.toBool(self.call(f, self.word(o, D1), [target, self.keyValue(key), v, receiver]))) { return FALSE; }
-                let d = self.ownDesc(target, key);
+                let f = self.getMethod(self.word(o, D1), keyIn(self, "set"));
+                if (f == UNDEF) {
+                    self.passLink();
+                    let through = ofBool(self.setFor(target, key, v, receiver));
+                    self.leaveLink();
+                    return through;
+                }
+                if (!self.toBool(callIn(self, f, self.word(o, D1), [target, self.keyValue(key), v, receiver]))) { return FALSE; }
+                let d = ownDescIn(self, target, key);
                 if (d.has != 0 and (d.attrs & A_CONF) == 0) {
                     if (((d.has & H_VALUE) != 0 and (d.attrs & A_WRITE) == 0 and !self.sameValue(v, d.value))
                         or ((d.has & H_GET) != 0 and d.setter == UNDEF)) {
@@ -298,6 +470,11 @@ pub abstract class Exotics : Objects {
             }
             O_NAMESPACE => { return FALSE; }
             O_HOST => { return if (o == receiver) { self.hostSet(o, key, v) } else { PASS }; }
+            O_ARGUMENTS => {
+                let p = if (o == receiver) { self.parameterAt(o, key) } else { 0 };
+                if (p != 0) { self.mem[p] = v; }
+                return PASS;
+            }
             _ => { return PASS; }
         }
     }
@@ -306,10 +483,15 @@ pub abstract class Exotics : Objects {
         if (self.kind(o) == O_PROXY) {
             let target = self.proxyTarget(o, "has");
             let f = self.getMethod(self.word(o, D1), self.kHas);
-            if (f == UNDEF) { return ofBool(self.hasProperty(target, key)); }
-            let r = self.toBool(self.call(f, self.word(o, D1), [target, self.keyValue(key)]));
+            if (f == UNDEF) {
+                self.passLink();
+                let through = ofBool(self.hasProperty(target, key));
+                self.leaveLink();
+                return through;
+            }
+            let r = self.toBool(callIn(self, f, self.word(o, D1), [target, self.keyValue(key)]));
             if (!r) {
-                let d = self.ownDesc(target, key);
+                let d = ownDescIn(self, target, key);
                 if (d.has != 0 and ((d.attrs & A_CONF) == 0 or !self.isExtensible(target))) { self.badTrap("has", key); }
             }
             return ofBool(r);
@@ -323,16 +505,21 @@ pub abstract class Exotics : Objects {
         match (self.kind(o)) {
             O_PROXY => {
                 let target = self.proxyTarget(o, "defineProperty");
-                let f = self.getMethod(self.word(o, D1), self.key("defineProperty"));
-                if (f == UNDEF) { return ofBool(self.defineOwn(target, key, d)); }
-                if (!self.toBool(self.call(f, self.word(o, D1), [target, self.keyValue(key), self.fromDesc(d)]))) { return FALSE; }
-                let t = self.ownDesc(target, key);
+                let f = self.getMethod(self.word(o, D1), keyIn(self, "defineProperty"));
+                if (f == UNDEF) {
+                    self.passLink();
+                    let through = ofBool(defineOwnIn(self, target, key, d));
+                    self.leaveLink();
+                    return through;
+                }
+                if (!self.toBool(callIn(self, f, self.word(o, D1), [target, self.keyValue(key), fromDescIn(self, d)]))) { return FALSE; }
+                let t = ownDescIn(self, target, key);
                 let fixed = (d.has & H_CONF) != 0 and (d.attrs & A_CONF) == 0;
                 if (t.has == 0) {
                     if (!self.isExtensible(target) or fixed) { self.badTrap("defineProperty", key); }
                 } else {
                     let cur = if ((t.has & H_VALUE) != 0) { t.value } else { self.newAccessor(t.getter, t.setter) };
-                    if (!self.mayChange(cur, t.attrs, d) or (fixed and (t.attrs & A_CONF) != 0)) { self.badTrap("defineProperty", key); }
+                    if (!mayChangeIn(self, cur, t.attrs, d) or (fixed and (t.attrs & A_CONF) != 0)) { self.badTrap("defineProperty", key); }
                 }
                 return TRUE;
             }
@@ -351,7 +538,7 @@ pub abstract class Exotics : Objects {
             O_STRING => {
                 let v = self.exoticOwn(o, key);
                 if (v == PASS) { return PASS; }
-                return ofBool(self.mayChange(v, self.foundAttrs, d));
+                return ofBool(mayChangeIn(self, v, self.foundAttrs, d));
             }
             O_NAMESPACE => {
                 if (isSym(key)) { return PASS; }
@@ -362,6 +549,15 @@ pub abstract class Exotics : Objects {
                     and ((d.has & H_WRITE) == 0 or (d.attrs & A_WRITE) != 0));
             }
             O_HOST => { return if ((d.has & H_VALUE) != 0) { self.hostSet(o, key, d.value) } else { PASS }; }
+            O_ARGUMENTS => {
+                let p = self.parameterAt(o, key);
+                if (p == 0) { return PASS; }
+                if ((d.has & H_VALUE) != 0) { self.mem[p] = d.value; }
+                # The property keeps the value it has now.
+                self.writeOwn(o, key, self.mem[p]);
+                if ((d.has & (H_GET | H_SET)) != 0 or ((d.has & H_WRITE) != 0 and (d.attrs & A_WRITE) == 0)) { self.dropParameter(o, key); }
+                return PASS;
+            }
             _ => { return PASS; }
         }
     }
@@ -370,10 +566,15 @@ pub abstract class Exotics : Objects {
         match (self.kind(o)) {
             O_PROXY => {
                 let target = self.proxyTarget(o, "deleteProperty");
-                let f = self.getMethod(self.word(o, D1), self.key("deleteProperty"));
-                if (f == UNDEF) { return ofBool(self.deleteOwn(target, key)); }
-                if (!self.toBool(self.call(f, self.word(o, D1), [target, self.keyValue(key)]))) { return FALSE; }
-                let d = self.ownDesc(target, key);
+                let f = self.getMethod(self.word(o, D1), keyIn(self, "deleteProperty"));
+                if (f == UNDEF) {
+                    self.passLink();
+                    let through = ofBool(self.deleteOwn(target, key));
+                    self.leaveLink();
+                    return through;
+                }
+                if (!self.toBool(callIn(self, f, self.word(o, D1), [target, self.keyValue(key)]))) { return FALSE; }
+                let d = ownDescIn(self, target, key);
                 if (d.has != 0 and ((d.attrs & A_CONF) == 0 or !self.isExtensible(target))) { self.badTrap("deleteProperty", key); }
                 return TRUE;
             }
@@ -383,11 +584,20 @@ pub abstract class Exotics : Objects {
             }
             O_NAMESPACE => { return if (isSym(key)) { PASS } else { ofBool(self.moduleValue(o, key) == HOLE) }; }
             O_HOST => { return self.hostDelete(o, key); }
+            O_ARGUMENTS => {
+                if (self.parameterAt(o, key) != 0) { self.dropParameter(o, key); }
+                return PASS;
+            }
             _ => { return PASS; }
         }
     }
 
-    pub override func exoticKeys(o: int): list[int] {
+    pub override func exoticKeys(o: int): KeyList {
+        let ks = self.specialKeys(o);
+        return KeyList(ks);
+    }
+
+    func specialKeys(o: int): list[int] {
         let m = self;
         var out: list[int] = [];
         match (self.kind(o)) {
@@ -398,10 +608,17 @@ pub abstract class Exotics : Objects {
             O_TYPED => {
                 for (var i = 0; i < self.viewLength(o); i = i + 1) { out.push(ofInt(i)); }
             }
-            O_NAMESPACE => { out = self.moduleKeys(o); }
-            O_HOST => { out = self.hostKeys(o); }
+            O_NAMESPACE => {
+                let ks = self.moduleKeys(o);
+                for (k in ks.keys) { out.push(k); }
+            }
+            O_HOST => {
+                let ks = self.hostKeys(o);
+                for (k in ks) { out.push(k); }
+            }
             O_PROXY => {
-                out = self.proxyKeys(o);
+                let ks = self.proxyKeys(o);
+                for (k in ks) { out.push(k); }
                 safe { m.foundAttrs = 1; }
             }
             _ => { }
@@ -411,17 +628,32 @@ pub abstract class Exotics : Objects {
 
     # ---- Proxy ----
 
+    ## How many proxies and bound functions are passed at this moment that Loup's own stack has a part of. An exception leaves it too high; what
+    ## catches one in the loop, and whoever ran it, put it right.
+    pub var links: int = 0;
+
+    pub func passLink(): void {
+        let m = self;
+        if (self.links >= 3000) { throwRangeIn(self, "Maximum call stack size exceeded"); }
+        safe { m.links = m.links + 1; }
+    }
+
+    pub func leaveLink(): void {
+        let m = self;
+        safe { m.links = m.links - 1; }
+    }
+
     pub func badTrap(name: string, key: int): void {
-        self.throwType("'" + name + "' on proxy: the trap's answer does not fit the property '" + (if (key == UNDEF) { "" } else { self.keyText(key) }) + "' of the target");
+        throwTypeIn(self, "'" + name + "' on proxy: the trap's answer does not fit the property '" + (if (key == UNDEF) { "" } else { keyTextIn(self, key) }) + "' of the target");
     }
 
     pub func proxyTarget(o: int, trap: string): int {
-        if (self.word(o, D1) == NULL) { self.throwType("Cannot perform '" + trap + "' on a proxy that has been revoked"); }
+        if (self.word(o, D1) == NULL) { throwTypeIn(self, "Cannot perform '" + trap + "' on a proxy that has been revoked"); }
         return self.word(o, D0);
     }
 
     pub func newProxy(target: int, handler: int): int {
-        if (!isObj(target) or !isObj(handler)) { return self.throwType("Cannot create proxy with a non-object as target or handler"); }
+        if (!isObj(target) or !isObj(handler)) { return throwTypeIn(self, "Cannot create proxy with a non-object as target or handler"); }
         let o = self.newKind(O_PROXY, 7, self.rootShape(NULL));
         self.setWord(o, D0, target);
         self.setWord(o, D1, handler);
@@ -431,21 +663,28 @@ pub abstract class Exotics : Objects {
 
     func proxyOwn(o: int, key: int): Desc {
         let target = self.proxyTarget(o, "getOwnPropertyDescriptor");
-        let f = self.getMethod(self.word(o, D1), self.key("getOwnPropertyDescriptor"));
-        if (f == UNDEF) { return self.ownDesc(target, key); }
-        let r = self.call(f, self.word(o, D1), [target, self.keyValue(key)]);
-        let t = self.ownDesc(target, key);
+        let f = self.getMethod(self.word(o, D1), keyIn(self, "getOwnPropertyDescriptor"));
+        if (f == UNDEF) {
+            self.passLink();
+            let through = ownDescIn(self, target, key);
+            self.leaveLink();
+            return through;
+        }
+        let r = callIn(self, f, self.word(o, D1), [target, self.keyValue(key)]);
+        self.passLink();
+        let t = ownDescIn(self, target, key);
+        self.leaveLink();
         if (r == UNDEF) {
             if (t.has != 0 and ((t.attrs & A_CONF) == 0 or !self.isExtensible(target))) { self.badTrap("getOwnPropertyDescriptor", key); }
             return Desc();
         }
         if (!isObj(r)) { self.badTrap("getOwnPropertyDescriptor", key); }
-        var d = self.toDesc(r);
+        var d = toDescIn(self, r);
         if (t.has == 0) {
             if (!self.isExtensible(target) or (d.attrs & A_CONF) == 0) { self.badTrap("getOwnPropertyDescriptor", key); }
         } else {
             let cur = if ((t.has & H_VALUE) != 0) { t.value } else { self.newAccessor(t.getter, t.setter) };
-            if (!self.mayChange(cur, t.attrs, d) or ((d.attrs & A_CONF) == 0 and (t.attrs & A_CONF) != 0)) { self.badTrap("getOwnPropertyDescriptor", key); }
+            if (!mayChangeIn(self, cur, t.attrs, d) or ((d.attrs & A_CONF) == 0 and (t.attrs & A_CONF) != 0)) { self.badTrap("getOwnPropertyDescriptor", key); }
         }
         d.has = H_ENUM | H_CONF | (if ((d.has & (H_GET | H_SET)) != 0) { H_GET | H_SET } else { H_VALUE | H_WRITE });
         return d;
@@ -453,24 +692,29 @@ pub abstract class Exotics : Objects {
 
     func proxyKeys(o: int): list[int] {
         let target = self.proxyTarget(o, "ownKeys");
-        let f = self.getMethod(self.word(o, D1), self.key("ownKeys"));
-        if (f == UNDEF) { return self.ownKeys(target); }
-        let r = self.call(f, self.word(o, D1), [target]);
-        if (!isObj(r)) { self.throwType("CreateListFromArrayLike called on non-object"); }
+        let f = self.getMethod(self.word(o, D1), keyIn(self, "ownKeys"));
+        if (f == UNDEF) {
+            self.passLink();
+            let through = ownKeysIn(self, target);
+            self.leaveLink();
+            return through;
+        }
+        let r = callIn(self, f, self.word(o, D1), [target]);
+        if (!isObj(r)) { throwTypeIn(self, "CreateListFromArrayLike called on non-object"); }
         var out: list[int] = [];
         var seen: dict[int, bool] = {};
         let n = self.lengthOf(r);
         for (var i = 0; i < n; i = i + 1) {
             let v = self.get(r, self.indexKey(i));
-            if (!isStr(v) and !isSym(v)) { self.throwType(self.show(v) + " is not a valid property name"); }
+            if (!isStr(v) and !isSym(v)) { throwTypeIn(self, showIn(self, v) + " is not a valid property name"); }
             let k = self.toKey(v);
-            if (seen.containsKey(k)) { self.throwType("'ownKeys' on proxy: trap returned duplicate entries"); }
+            if (seen.containsKey(k)) { throwTypeIn(self, "'ownKeys' on proxy: trap returned duplicate entries"); }
             seen[k] = true;
             out.push(k);
         }
         let open = self.isExtensible(target);
         var count = 0;
-        for (k in self.ownKeys(target)) {
+        for (k in ownKeysIn(self, target)) {
             count = count + 1;
             if (!seen.containsKey(k)) {
                 self.ownValue(target, k);
@@ -483,37 +727,57 @@ pub abstract class Exotics : Objects {
 
     pub override func proxyProto(o: int): int {
         let target = self.proxyTarget(o, "getPrototypeOf");
-        let f = self.getMethod(self.word(o, D1), self.key("getPrototypeOf"));
-        if (f == UNDEF) { return self.protoOf(target); }
-        let r = self.call(f, self.word(o, D1), [target]);
-        if (!isObj(r) and r != NULL) { self.throwType("'getPrototypeOf' on proxy: trap returned neither object nor null"); }
+        let f = self.getMethod(self.word(o, D1), keyIn(self, "getPrototypeOf"));
+        if (f == UNDEF) {
+            self.passLink();
+            let through = self.protoOf(target);
+            self.leaveLink();
+            return through;
+        }
+        let r = callIn(self, f, self.word(o, D1), [target]);
+        if (!isObj(r) and r != NULL) { throwTypeIn(self, "'getPrototypeOf' on proxy: trap returned neither object nor null"); }
         if (!self.isExtensible(target) and self.protoOf(target) != r) { self.badTrap("getPrototypeOf", UNDEF); }
         return r;
     }
 
     pub override func proxySetProto(o: int, p: int): bool {
         let target = self.proxyTarget(o, "setPrototypeOf");
-        let f = self.getMethod(self.word(o, D1), self.key("setPrototypeOf"));
-        if (f == UNDEF) { return self.setProto(target, p); }
-        if (!self.toBool(self.call(f, self.word(o, D1), [target, p]))) { return false; }
+        let f = self.getMethod(self.word(o, D1), keyIn(self, "setPrototypeOf"));
+        if (f == UNDEF) {
+            self.passLink();
+            let through = self.setProto(target, p);
+            self.leaveLink();
+            return through;
+        }
+        if (!self.toBool(callIn(self, f, self.word(o, D1), [target, p]))) { return false; }
         if (!self.isExtensible(target) and self.protoOf(target) != p) { self.badTrap("setPrototypeOf", UNDEF); }
         return true;
     }
 
     pub override func proxyExtensible(o: int): bool {
         let target = self.proxyTarget(o, "isExtensible");
-        let f = self.getMethod(self.word(o, D1), self.key("isExtensible"));
-        if (f == UNDEF) { return self.isExtensible(target); }
-        let r = self.toBool(self.call(f, self.word(o, D1), [target]));
+        let f = self.getMethod(self.word(o, D1), keyIn(self, "isExtensible"));
+        if (f == UNDEF) {
+            self.passLink();
+            let through = self.isExtensible(target);
+            self.leaveLink();
+            return through;
+        }
+        let r = self.toBool(callIn(self, f, self.word(o, D1), [target]));
         if (r != self.isExtensible(target)) { self.badTrap("isExtensible", UNDEF); }
         return r;
     }
 
     pub override func proxyPreventExtensions(o: int): bool {
         let target = self.proxyTarget(o, "preventExtensions");
-        let f = self.getMethod(self.word(o, D1), self.key("preventExtensions"));
-        if (f == UNDEF) { return self.preventExtensions(target); }
-        let r = self.toBool(self.call(f, self.word(o, D1), [target]));
+        let f = self.getMethod(self.word(o, D1), keyIn(self, "preventExtensions"));
+        if (f == UNDEF) {
+            self.passLink();
+            let through = self.preventExtensions(target);
+            self.leaveLink();
+            return through;
+        }
+        let r = self.toBool(callIn(self, f, self.word(o, D1), [target]));
         if (r and self.isExtensible(target)) { self.badTrap("preventExtensions", UNDEF); }
         return r;
     }
@@ -531,3 +795,10 @@ func trimZeros(m: list[int]): list[int] {
     while (out.length() > 0 and out[out.length() - 1] == 0) { out.pop(); }
     return out;
 }
+
+# ---- For calls from outside of the class ----
+#
+# A native program loses the string, list, struct or tuple that an inherited method gets or answers when the receiver's class has
+# subclasses. A function whose parameter has the class that declares the method frees it. So everything else calls these.
+
+pub func proxyTargetIn(vm: Exotics, o: int, trap: string): int { return vm.proxyTarget(o, trap); }

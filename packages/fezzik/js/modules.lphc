@@ -5,13 +5,16 @@
 # A module is a coroutine that has run up to the end of its declarations when it is linked, so that modules in a circle see each other's
 # functions, and goes on when it is evaluated. The host answers a request for a source at once, or later with `provideModule`.
 
+from fezzik.js.machine import (throwProblemAtIn);
+from fezzik.js.objects import (KeyList, callIn, keyIn, newErrorIn, throwErrorIn, toTextIn);
+from fezzik.js.strings import (strIn, textIn, throwRangeIn, throwTypeIn);
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, isObj, isStr, isSym, isCell, ofBool, JsThrow);
 from fezzik.js.objects import (D0, D1, D4, O_NAMESPACE, F_EXOTIC, F_NOEXT, I_SYNTAX_ERROR, I_TYPE_ERROR, I_GLOBAL_THIS);
 from fezzik.js.machine import (E_NAMES, E_PARENT, CO_DONE, SEND_NEXT);
 from fezzik.js.interp import (Interp);
 from fezzik.js.ast import (Ast, ModuleRequest, EXPORT_LOCAL, EXPORT_INDIRECT, EXPORT_NAMESPACE, EXPORT_STAR, FN_STRICT);
-from fezzik.js.parser import (EvalPlace, ParseProblem, parseEval, parseFunctionBody, parseModule, parseScript);
-from fezzik.js.scope import (Scopes, analyze, analyzeEval);
+from fezzik.js.parser import (EvalPlace, treeOf, treeOfFunction);
+from fezzik.js.scope import (Scopes, scopesOf, scopesOfEval);
 from fezzik.js.bytecode import (Unit);
 
 ## What a host has for a module.
@@ -44,6 +47,8 @@ pub class ModuleRecord {
     pub var space: int = -2251799813685248;
     pub var error: int = -2251799813685248;
     pub var meta: int = -2251799813685248;
+    ## What its namespace's names stand for, once it ran: a name and a cell each.
+    pub var found: dict[int, int] = {};
 
     pub func constructor(url: string, realm: int) {
         self.url = url;
@@ -65,7 +70,6 @@ class Waiter {
 const MAX_SOURCE: int = 500000000;
 
 pub abstract class Modules : Interp {
-    var sourceBytes: int = 0;
     pub var modules: list[ModuleRecord] = [];
     ## By realm and URL.
     var known: dict[string, int] = {};
@@ -75,16 +79,14 @@ pub abstract class Modules : Interp {
     pub abstract func resolveUrl(specifier: string, referrer: string): Option[string];
     pub abstract func requestModule(url: string): ModuleSource;
 
-    func throwProblemIn(p: ParseProblem, name: string): int { return self.throwProblem(p, name, 1); }
+    func throwAt(message: string, name: string, line: int, column: int): int { return throwProblemAtIn(self, message, name, line, column); }
 
     # ---- Scripts ----
 
     func unitOf(ast: Ast, scopes: Scopes, name: string, goal: int, strict: bool): Unit {
-        # Code is never freed; a script that makes ever more of it has to stop somewhere.
-        let m = self;
-        safe { m.sourceBytes = m.sourceBytes + ast.source.byteLength() + 200; }
-        if (self.sourceBytes > MAX_SOURCE) { self.throwRange("Out of memory: too much code"); }
-        let u = Unit(ast, scopes, name, self.codes.length(), goal);
+        # The heap does not count the source and its tree; a script that keeps ever more of them has to stop somewhere.
+        if (self.sourceBytes > MAX_SOURCE) { throwRangeIn(self, "Out of memory: too much code"); }
+        let u = Unit(ast, scopes, name, self.placeForCodes(ast.fnNode.length()), goal);
         safe {
             u.strict = strict or (ast.fnFlags[0] & FN_STRICT) != 0;
             if (goal == 2) { u.byName = true; }
@@ -93,23 +95,17 @@ pub abstract class Modules : Interp {
         return u;
     }
 
-    func runUnit(u: Unit, env: int, t: int): int { return self.call(self.newClosure(u.first, env, UNDEF), t, []); }
+    func runUnit(u: Unit, env: int, t: int): int { return self.call0(self.newClosure(u.first, env, UNDEF), t); }
 
     ## Runs a script in the current realm.
     pub func runScript(source: string, name: string, firstLine: int): int {
-        match parseScript(source, false) {
-            Ok(ast) => {
-                match analyze(ast) {
-                    Ok(scopes) => {
-                        let u = self.unitOf(ast, scopes, name, 0, false);
-                        safe { u.firstLine = firstLine; }
-                        return self.runUnit(u, UNDEF, self.intrinsic(I_GLOBAL_THIS));
-                     }
-                    Err(p) => { return self.throwProblem(p, name, firstLine); }
-                }
-            }
-            Err(p) => { return self.throwProblem(p, name, firstLine); }
-        }
+        let ast = treeOf(source, false, EvalPlace());
+        if (ast.problem != "") { return self.throwAt(ast.problem, name, ast.problemLine + firstLine - 1, ast.problemColumn); }
+        let scopes = scopesOf(ast);
+        if (scopes.problem != "") { return self.throwAt(scopes.problem, name, scopes.problemLine + firstLine - 1, scopes.problemColumn); }
+        let u = self.unitOf(ast, scopes, name, 0, false);
+        safe { u.firstLine = firstLine; }
+        return self.runUnit(u, UNDEF, self.intrinsic(I_GLOBAL_THIS));
     }
 
     pub override func directEval(source: int, env: int, strict: bool, place: int, t: int): int {
@@ -120,7 +116,7 @@ pub abstract class Modules : Interp {
             if (cell != UNDEF) {
                 for (var i = 2; i < self.sizeOf(cell & ADDR); i = i + 2) {
                     let v = self.mem[(cell & ADDR) + i];
-                    if (isStr(v) and self.text(v).startsWith("#")) { names.push(self.text(v)); }
+                    if (isStr(v) and textIn(self, v).startsWith("#")) { names.push(textIn(self, v)); }
                 }
             }
             e = self.mem[(e & ADDR) + E_PARENT];
@@ -133,40 +129,63 @@ pub abstract class Modules : Interp {
     pub override func indirectEval(source: int): int { return self.evalText(source, UNDEF, EvalPlace(), [], self.intrinsic(I_GLOBAL_THIS)); }
 
     func evalText(source: int, env: int, allowed: EvalPlace, privateNames: list[string], t: int): int {
-        match parseEval(self.text(source), allowed) {
-            Ok(ast) => {
-                match analyzeEval(ast, allowed.strict, privateNames) {
-                    Ok(scopes) => { return self.runUnit(self.unitOf(ast, scopes, "eval", 2, allowed.strict), env, t); }
-                    Err(p) => { return self.throwProblem(p, "eval", 1); }
-                }
-            }
-            Err(p) => { return self.throwProblem(p, "eval", 1); }
-        }
+        let ast = treeOf(textIn(self, source), false, allowed);
+        if (ast.problem != "") { return self.throwAt(ast.problem, "eval", ast.problemLine, ast.problemColumn); }
+        let scopes = scopesOfEval(ast, allowed.strict, privateNames);
+        if (scopes.problem != "") { return self.throwAt(scopes.problem, "eval", scopes.problemLine, scopes.problemColumn); }
+        let u = self.unitOf(ast, scopes, "eval", 2, allowed.strict);
+        return self.runUnit(u, env, t);
     }
 
     pub override func functionFrom(flags: int, parameters: string, body: string): int {
-        match parseFunctionBody(flags, parameters, body) {
-            Ok(ast) => {
-                match analyze(ast) {
-                    Ok(scopes) => { return self.runUnit(self.unitOf(ast, scopes, "Function", 3, false), UNDEF, UNDEF); }
-                    Err(p) => { return self.throwProblem(p, "Function", 1); }
-                }
-            }
-            Err(p) => { return self.throwProblem(p, "Function", 1); }
-        }
+        let ast = treeOfFunction(flags, parameters, body);
+        if (ast.problem != "") { return self.throwAt(ast.problem, "Function", ast.problemLine, ast.problemColumn); }
+        let scopes = scopesOf(ast);
+        if (scopes.problem != "") { return self.throwAt(scopes.problem, "Function", scopes.problemLine, scopes.problemColumn); }
+        let u = self.unitOf(ast, scopes, "Function", 3, false);
+        return self.runUnit(u, UNDEF, UNDEF);
     }
 
     # ---- Loading ----
 
     pub func traceModules(): void {
         for (x in self.modules) {
-            self.mark(x.co);
-            self.mark(x.env);
-            self.mark(x.space);
-            self.mark(x.error);
-            self.mark(x.meta);
+            if (!self.closing(x.realm)) { self.traceModule(x); }
         }
         for (w in self.waiters) { self.mark(w.promise); }
+    }
+
+    func traceModule(x: ModuleRecord): void {
+        self.mark(x.co);
+        self.mark(x.env);
+        self.mark(x.space);
+        self.mark(x.error);
+        self.mark(x.meta);
+        for ((k, c) in x.found.entries()) {
+            self.mark(k);
+            self.mark(c);
+        }
+        if (x.unit >= 0) { self.mark(self.units[x.unit].cell); }
+    }
+
+    pub override func traceRealm(r: int): void {
+        super.traceRealm(r);
+        if (self.closedRealms[r] == 0) { return; }
+        for (x in self.modules) {
+            if (x.realm == r) { self.traceModule(x); }
+        }
+    }
+
+    ## Forgets the modules of a realm that is gone.
+    pub func dropModules(r: int): void {
+        let m = self;
+        for (var i = 0; i < self.modules.length(); i = i + 1) {
+            let x = self.modules[i];
+            if (x.realm != r) { continue; }
+            let id = r.to_string() + " " + x.url;
+            if ((self.known.get(id) ?? -1) == i) { m.known.remove(id); }
+            m.modules[i] = ModuleRecord("", -1);
+        }
     }
 
     # The number of the module with a URL; asks for it when it is new.
@@ -193,7 +212,7 @@ pub abstract class Modules : Interp {
         match source {
             ModuleSource.Script(text) => { self.parseInto(i, text); }
             ModuleSource.Json(text) => { self.parseInto(i, "export default (\n" + text + "\n);"); }
-            ModuleSource.Failed(message) => { self.fail(i, self.newError(I_TYPE_ERROR, message)); }
+            ModuleSource.Failed(message) => { self.fail(i, newErrorIn(self, I_TYPE_ERROR, message)); }
             ModuleSource.Later => { }
         }
     }
@@ -202,28 +221,21 @@ pub abstract class Modules : Interp {
         let x = self.modules[i];
         let m = self;
         try {
-            match parseModule(source) {
-                Ok(ast) => {
-                    match analyze(ast) {
-                        Ok(scopes) => {
-                            let unit = self.units.length();
-                            let u = self.unitOf(ast, scopes, x.url, 1, true);
-                            safe {
-                                u.module = i;
-                                x.unit = unit;
-                                x.state = M_LOADED;
-                            }
-                        }
-                        Err(p) => { self.throwProblem(p, x.url, 1); }
-                    }
-                }
-                Err(p) => { self.throwProblem(p, x.url, 1); }
+            let ast = treeOf(source, true, EvalPlace());
+            if (ast.problem != "") { self.throwAt(ast.problem, x.url, ast.problemLine, ast.problemColumn); }
+            let scopes = scopesOf(ast);
+            if (scopes.problem != "") { self.throwAt(scopes.problem, x.url, scopes.problemLine, scopes.problemColumn); }
+            let u = self.unitOf(ast, scopes, x.url, 1, true);
+            safe {
+                u.module = i;
+                x.unit = u.number;
+                x.state = M_LOADED;
             }
             for (r in self.units[x.unit].ast.requests) {
                 let url = self.resolveUrl(r.specifier, x.url);
                 match url {
                     Some(u) => { x.asked.push(self.moduleAt(u)); }
-                    None => { self.throwType("Cannot resolve the module '" + r.specifier + "' from " + x.url); }
+                    None => { throwTypeIn(self, "Cannot resolve the module '" + r.specifier + "' from " + x.url); }
                 }
             }
         } catch (JsThrow as e) {
@@ -359,7 +371,7 @@ pub abstract class Modules : Interp {
     func startModule(i: int): void {
         let x = self.modules[i];
         if (x.state != M_LOADED) { return; }
-        let u = self.units[x.unit];
+        let u = self.unitAt(x.unit);
         let co = self.runUnit(u, UNDEF, UNDEF);
         let at = self.codes[u.first].moduleEnv;
         safe {
@@ -372,20 +384,20 @@ pub abstract class Modules : Interp {
     func connect(i: int): void {
         let x = self.modules[i];
         if (x.state != M_LINKED) { return; }
-        let u = self.units[x.unit];
+        let u = self.unitAt(x.unit);
         for (e in u.ast.importEntries) {
             let from_ = x.asked[e.request];
             var cell = UNDEF;
             if (e.importName == "") { cell = self.link(self.namespaceOf(from_), -1); } else { cell = self.exportOf(from_, e.importName, []); }
             if (cell == UNDEF) {
-                self.throwError(I_SYNTAX_ERROR, "The requested module '" + self.modules[from_].url + "' does not provide an export named '" + e.importName + "'");
+                throwErrorIn(self, I_SYNTAX_ERROR, "The requested module '" + self.modules[from_].url + "' does not provide an export named '" + e.importName + "'");
             }
             let slot = self.slotNamed(u, e.localName);
             if (slot >= 0) { self.mem[(x.env & ADDR) + 4 + slot] = cell; }
         }
         for (e in u.ast.exportEntries) {
             if (e.kind == EXPORT_INDIRECT and self.exportOf(i, e.exportName, []) == UNDEF) {
-                self.throwError(I_SYNTAX_ERROR, "The requested module '" + self.modules[x.asked[e.request]].url + "' does not provide an export named '" + e.name + "'");
+                throwErrorIn(self, I_SYNTAX_ERROR, "The requested module '" + self.modules[x.asked[e.request]].url + "' does not provide an export named '" + e.name + "'");
             }
         }
     }
@@ -409,7 +421,7 @@ pub abstract class Modules : Interp {
     func exportOf(i: int, name: string, seen: list[int]): int {
         if (seen.contains(i)) { return UNDEF; }
         let x = self.modules[i];
-        let u = self.units[x.unit];
+        let u = self.unitAt(x.unit);
         for (e in u.ast.exportEntries) {
             if (e.kind == EXPORT_STAR or e.exportName != name) { continue; }
             if (e.kind == EXPORT_LOCAL) { return self.link(x.env, self.slotNamed(u, e.name)); }
@@ -450,7 +462,7 @@ pub abstract class Modules : Interp {
         if (x.space != UNDEF) { return x.space; }
         let o = self.newKind(O_NAMESPACE, 7, self.rootShape(NULL));
         self.setWord(o, D0, i);
-        self.define(o, self.sToStringTag, self.str("Module"), 0);
+        self.define(o, self.sToStringTag, strIn(self, "Module"), 0);
         self.setFlag(o, F_EXOTIC | F_NOEXT);
         safe { x.space = o; }
         return o;
@@ -458,18 +470,24 @@ pub abstract class Modules : Interp {
 
     pub override func moduleValue(o: int, key: int): int {
         if (!isStr(key)) { return HOLE; }
-        let cell = self.exportOf(self.word(o, D0), self.text(key), []);
-        if (cell == UNDEF) { return HOLE; }
+        let x = self.modules[self.word(o, D0)];
+        var cell = x.found.get(key) ?? UNDEF;
+        if (cell == UNDEF) {
+            let name = textIn(self, key);
+            cell = self.exportOf(self.word(o, D0), name, []);
+            if (cell == UNDEF) { return HOLE; }
+            safe { x.found[key] = cell; }
+        }
         let v = self.importedValue(cell);
         if (v == HOLE) { return self.uninitialised(key); }
         return v;
     }
 
-    pub override func moduleKeys(o: int): list[int] {
+    pub override func moduleKeys(o: int): KeyList {
         var keys: list[int] = [];
         for (n in self.exportNames(self.word(o, D0), [])) {
             if (self.exportOf(self.word(o, D0), n, []) == UNDEF) { continue; }
-            let k = self.key(n);
+            let k = keyIn(self, n);
             var at = keys.length();
             keys.push(k);
             while (at > 0 and self.strCompare(self.keyValue(keys[at - 1]), self.keyValue(k)) > 0) {
@@ -478,7 +496,7 @@ pub abstract class Modules : Interp {
             }
             keys[at] = k;
         }
-        return keys;
+        return KeyList(keys);
     }
 
     # ---- Evaluating ----
@@ -525,11 +543,11 @@ pub abstract class Modules : Interp {
         let p = self.newPromise();
         let m = self;
         try {
-            let s = self.toText(specifier);
+            let s = toTextIn(self, specifier);
             let from_ = if (module >= 0) { self.modules[module].url } else { self.units[unit].name };
             match self.resolveUrl(s, from_) {
                 Some(url) => { self.importInto(url, p); }
-                None => { self.throwType("Cannot resolve the module '" + s + "' from " + from_); }
+                None => { throwTypeIn(self, "Cannot resolve the module '" + s + "' from " + from_); }
             }
         } catch (JsThrow as e) {
             let x = self.thrown;
@@ -544,7 +562,7 @@ pub abstract class Modules : Interp {
         let x = self.modules[module];
         if (x.meta == UNDEF) {
             let o = self.newObjectOf(NULL);
-            self.create(o, self.key("url"), self.str(x.url));
+            self.create(o, keyIn(self, "url"), strIn(self, x.url));
             safe { x.meta = o; }
         }
         return x.meta;
@@ -556,3 +574,12 @@ func with_(xs: list[int], x: int): list[int] {
     for (y in xs) { out.push(y); }
     return out;
 }
+
+# ---- For calls from outside of the class ----
+#
+# A native program loses the string, list, struct or tuple that an inherited method gets or answers when the receiver's class has
+# subclasses. A function whose parameter has the class that declares the method frees it. So everything else calls these.
+
+pub func importModuleIn(vm: Modules, url: string): int { return vm.importModule(url); }
+pub func importSourceIn(vm: Modules, url: string, source: string): int { return vm.importSource(url, source); }
+pub func runScriptIn(vm: Modules, source: string, name: string, firstLine: int): int { return vm.runScript(source, name, firstLine); }
