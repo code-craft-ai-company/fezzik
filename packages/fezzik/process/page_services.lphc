@@ -1,0 +1,178 @@
+@mode(host.native)
+
+# The network, the cookies and the storage of a partition in a page process: none of them is here, each is a question to the browser process.
+
+from fezzik.ipc.messages import (AskCookies, DropStored, FromPage, IpcRequest,
+    ListStored, ReadStored, SetCookie, ToPage, WriteStored);
+from fezzik.ipc.shared import (shareBytes);
+from fezzik.net.connect import (Connection, Connector);
+from fezzik.net.cookies import (CookieContext, CookieJar);
+from fezzik.net.fetch import (Hooks, NetworkSession);
+from fezzik.net.types import (InterceptAction, LoadObserver, Request, Response, networkError);
+from fezzik.storage.backend import (StorageBackend);
+from fezzik.tls.certs import (TrustStore);
+from fezzik.tls.host import (Clock, Entropy);
+from fezzik.url.url import (Url);
+from .convert import (LABEL, LONG_URL, closeShared, cutText, headersIn, headersOut, shareOut, takeShared);
+from .page_link import (PageLink, RedirectJudge);
+
+class NoWire implements Connector {
+    pub func constructor() {}
+    pub func connect(host: string, port: int): Connection { throw IoError("There is no network here."); }
+}
+class NoTime implements Clock {
+    pub func constructor() {}
+    pub func unixMillis(): int { return 0; }
+}
+class NoChance implements Entropy {
+    pub func constructor() {}
+    pub func random(n: int): list[int] { throw IoError("There are no random numbers here."); }
+}
+
+## `document.cookie`, which the browser process keeps. Cookies that scripts may not see never come here.
+class MessageJar : CookieJar {
+    let link: PageLink;
+    pub func constructor(link: PageLink) {
+        super();
+        self.link = link;
+    }
+    pub override safe modifier func scriptCookies(url: Url, now: int, context: CookieContext): string {
+        match (self.link.ask(FromPage.AskCookies(AskCookies(url = cutText(url.withoutFragment(), LONG_URL), sameSite = context.sameSite)))) {
+            Some(got) => {
+                return match got {
+                    ToPage.ScriptCookies(c) => c.text,
+                    _ => "",
+                };
+            }
+            None => { return ""; }
+        }
+    }
+    pub override safe modifier func setFromScript(text: string, url: Url, now: int, context: CookieContext): bool {
+        return self.link.tell(FromPage.SetCookie(SetCookie(url = cutText(url.withoutFragment(), LONG_URL), sameSite = context.sameSite, cookie = text)));
+    }
+}
+
+# The policy of the document that asks, for each address that a server sends its request on to.
+class HookJudge implements RedirectJudge {
+    let hooks: Hooks;
+    let first: Request;
+    pub func constructor(hooks: Hooks, first: Request) {
+        self.hooks = hooks;
+        self.first = first;
+    }
+    pub func judge(url: string, method: string): string {
+        var r = self.first;
+        r.url = url;
+        r.method = method;
+        return match self.hooks.before(r) {
+            InterceptAction.Refuse(why) => if (why == "") { "Refused." } else { why },
+            _ => "",
+        };
+    }
+}
+
+pub class MessageSession : NetworkSession {
+    let link: PageLink;
+
+    pub func constructor(link: PageLink) {
+        super(NoWire(), TrustStore(), NoTime(), NoChance());
+        self.link = link;
+        self.cookies = MessageJar(link);
+    }
+
+    pub override safe modifier func fetchThrough(first: Request, observer: LoadObserver, hooks: Hooks): Response {
+        # The first address has been looked at.
+        let seen = hooks.before(first);
+        self.link.setJudge(Some(HookJudge(hooks, first)));
+        let body = shareOut(self.link.source, first.body);
+        let answer = self.link.ask(FromPage.IpcRequest(IpcRequest(page = self.link.asker, method = first.method, url = first.url, headers = headersOut(first.headers), body = body,
+            mode = first.mode, credentials = first.credentials, cache = first.cache, redirect = first.redirect, destination = first.destination,
+            origin = cutText(first.origin, LABEL), referrer = cutText(first.referrer, LONG_URL), referrerPolicy = first.referrerPolicy, topNavigation = first.topNavigation)));
+        closeShared(body);
+        self.link.setJudge(None);
+        match (answer) {
+            Some(got) => {
+                match (got) {
+                    ToPage.IpcResponse(r) => {
+                        let data = takeShared(r.body);
+                        let headers = r.headers;
+                        return Response(status = r.status, statusText = r.statusText, url = r.url, headers = headersIn(headers), body = data, kind = r.kind, error = r.error,
+                            redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol);
+                    }
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+        return networkError("The request is too long.");
+    }
+}
+
+## The storage of the partition, as far as the site of the process has a right to it. Cookies are none of it.
+pub class MessageBackend implements StorageBackend {
+    let link: PageLink;
+    pub func constructor(link: PageLink) { self.link = link; }
+
+    func isCookies(key: string): bool { return key.endsWith("/cookies") and key.split("/").length() == 3; }
+
+    pub safe func read(key: string): Option[bytes] {
+        if (self.isCookies(key)) { return None; }
+        match (self.link.ask(FromPage.ReadStored(ReadStored(key = key)))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.IpcStored(s) => {
+                        match (s.data) {
+                            Some(b) => {
+                                let data = takeShared(Some(b));
+                                return Some(data);
+                            }
+                            None => { return None; }
+                        }
+                    }
+                    _ => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    pub safe func write(key: string, data: bytes): bool {
+        if (self.isCookies(key)) { return true; }
+        match (shareBytes(self.link.source, data)) {
+            Ok(b) => {
+                let answer = self.link.ask(FromPage.WriteStored(WriteStored(key = key, data = b)));
+                b.close();
+                match (answer) {
+                    Some(got) => {
+                        return match got {
+                            ToPage.Decision(d) => d.yes,
+                            _ => false,
+                        };
+                    }
+                    None => { return false; }
+                }
+            }
+            Err(e) => { return false; }
+        }
+    }
+
+    pub safe func delete(key: string): void { if (!self.isCookies(key)) { self.link.tell(FromPage.DropStored(DropStored(key = key))); } }
+
+    pub safe func list_(prefix: string): list[string] {
+        match (self.link.ask(FromPage.ListStored(ListStored(prefix = prefix)))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.StoredNames(n) => {
+                        let names = n.names;
+                        return names;
+                    }
+                    _ => { return []; }
+                }
+            }
+            None => { return []; }
+        }
+    }
+}
+
+## A session without any network.
+pub func closedSession(): NetworkSession { return NetworkSession(NoWire(), TrustStore(), NoTime(), NoChance()); }

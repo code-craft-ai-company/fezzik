@@ -22,7 +22,7 @@ Shuts a helper process in, so that a hostile page that takes it over reaches not
   (`CHANNEL_DESCRIPTOR`). It gets no environment and, unless `keepOutput`, no output: a terminal can be read through its output descriptor.
 - `helperEnd(pid, wait): int?`, `endHelper(pid)`.
 
-On Windows `startSandboxed(profile, arguments, channel): Result[Helper, string]` starts and shuts in at once; `channelOf(arguments)`, `helperEnd`, `endHelper`,
+On Windows `startSandboxed(profile, arguments, channel): Result[WindowsHelper, string]` starts and shuts in at once; `channelOf(arguments)`, `helperEnd`, `endHelper`,
 `closeHelper`.
 
 `fezzik.sandbox.memory` — memory by address, for the packages that call the system.

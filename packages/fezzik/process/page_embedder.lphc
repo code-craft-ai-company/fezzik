@@ -1,0 +1,449 @@
+@mode(host.native)
+
+# The embedder of an engine in a page process: whatever it is asked becomes a message to the browser process, and nothing else leaves here.
+
+from fezzik.base.glyphs import (FontSource);
+from fezzik.engine.embed import (Answer, Choice, DownloadOffer, Embedder, MenuPlace, OutgoingRequest, PageMessage, PageOptions, Question, RequestDecision);
+from fezzik.engine.scripting import (StorageArea);
+from fezzik.font.fontset import (FontSet);
+from fezzik.ipc.messages import (AskClipboard, AskDownload, AskFile, AskNavigate, AskNewWindow, AskOutgoing, AskPermission, AskRandom, AskScheme, AskZone, AskZoneName,
+    CloseRequest, Closed, Console, ContextMenu, Copy, FromPage, HistoryGo, HoverLink, Icon, Invalid, Invoke, IpcCursor, IpcQuestion, KeepDownload, LoadFailed, Loading,
+    PasteRequest, QuestionOver, SelectMenu, Send, Serve, Title, ToPage, VERDICT_ANSWER, VERDICT_REFUSE);
+from fezzik.ipc.shared import (shareBytes);
+from fezzik.net.fetch import (NetworkSession);
+from fezzik.storage.backend import (StorageBackend);
+from system.time import (monotonicNs, realtimeNs);
+from .convert import (LABEL, LONG_TEXT, LONG_URL, WHOLE_TEXT, choicesOut, closeShared, cutText, optionsIn, pairsIn, pairsOut, placeOut, shareOut, takeShared);
+from .page_area import (MessageArea);
+from .page_fonts import (MessageFonts);
+from .page_link import (PageLink);
+from .page_services import (MessageBackend, MessageSession);
+
+const QUARTER: int = 900000;
+const MOST_ZONES: int = 4096;
+
+## The pages of the process, by the numbers that the engine and the browser process give them.
+pub interface PageNumbers {
+    ## The browser's number for a page of the engine; -1: it has none.
+    func outer(page: int): int;
+    ## The engine has made a page that `onNewWindow` allowed.
+    func opened(page: int, outer: int): void;
+    ## One turn of the process's loop, from inside of a script: it handles messages, and waits when there are none.
+    func turn(): void;
+}
+
+pub class MessageEmbedder : Embedder {
+    let link: PageLink;
+    var numbers: PageNumbers?;
+    var set: FontSet?;
+    # Random numbers that came and are not used yet.
+    var random: list[int];
+    var zones: dict[int, int];
+    var zone: string?;
+    var own: dict[string, (bool, bool)];
+    # The entries of the pages' whole histories, by the engine's numbers.
+    var lengths: dict[int, int];
+    # The number that the browser gave to the window that is about to open.
+    var opening: int;
+
+    pub func constructor(link: PageLink) {
+        super();
+        self.link = link;
+        self.numbers = None;
+        self.set = None;
+        self.random = [];
+        self.zones = {};
+        self.zone = None;
+        self.own = {};
+        self.lengths = {};
+        self.opening = -1;
+    }
+
+    pub safe modifier func setNumbers(numbers: PageNumbers): void { self.numbers = Some(numbers); }
+
+    func outer(page: int): int {
+        return match self.numbers {
+            Some(n) => n.outer(page),
+            None => -1,
+        };
+    }
+    func outerOf(page: int): int? {
+        let n = self.outer(page);
+        return if (n > 0) { Some(n) } else { None };
+    }
+
+    # ---------------------------------------------------------------- the machine
+
+    pub override func now(): float { return (realtimeNs() / 1000) as float / 1000.0; }
+    pub override func monotonic(): float { return (monotonicNs() / 1000) as float / 1000.0; }
+
+    ## Local time never changes but at a quarter of an hour; so an answer holds for a stretch of them. Stretches of 32 days first, then a day.
+    pub override safe modifier func zoneOffset(ms: float): int {
+        if (!(ms > -8.64e15 and ms < 8.64e15)) { return 0; }
+        var at = (ms / (QUARTER as float)) as int;
+        if ((at as float) * (QUARTER as float) > ms) { at = at - 1; }
+        for (span in [3072, 96, 1]) {
+            # Rounded down, below 1970 as well.
+            let block = (at + 1048576 * span) // span - 1048576;
+            let key = block * 8 + (if (span == 3072) { 2 } else if (span == 96) { 1 } else { 0 });
+            match (self.zones.get(key)) {
+                Some(m) => {
+                    if (m != 9999) { return m; }
+                    continue;
+                }
+                None => {}
+            }
+            match (self.link.ask(FromPage.AskZone(AskZone(start = block * span * QUARTER, span = span * QUARTER)))) {
+                Some(got) => {
+                    match (got) {
+                        ToPage.ZoneOffset(z) => {
+                            if (self.zones.len() >= MOST_ZONES) { self.zones = {}; }
+                            self.zones[key] = if (z.uniform) { z.minutes } else { 9999 };
+                            if (z.uniform or span == 1) { return z.minutes; }
+                        }
+                        _ => {}
+                    }
+                }
+                None => { return 0; }
+            }
+        }
+        return 0;
+    }
+
+    pub override safe modifier func zoneName(): string {
+        match (self.zone) {
+            Some(z) => { return z; }
+            None => {}
+        }
+        var name = "UTC";
+        match (self.link.ask(FromPage.AskZoneName(AskZoneName()))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.ZoneNamed(z) => { name = z.name; }
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+        self.zone = Some(name);
+        return name;
+    }
+
+    pub override safe modifier func entropy(n: int): bytes? {
+        while (self.random.length() < n) {
+            let missing = n - self.random.length();
+            let some = if (missing < 1024) { 1024 } else if (missing > 65536) { 65536 } else { missing };
+            match (self.link.ask(FromPage.AskRandom(AskRandom(count = some)))) {
+                Some(got) => {
+                    match (got) {
+                        ToPage.RandomData(r) => {
+                            let data = r.data;
+                            if (data.len() != some) { return None; }
+                            for (b in data) { self.random.push(b as int); }
+                        }
+                        _ => { return None; }
+                    }
+                }
+                None => { return None; }
+            }
+        }
+        var out: list[int] = [];
+        # Each is used once.
+        for (i in 0..n) { out.push(self.random.pop()); }
+        return Some(bytesFromInts(out));
+    }
+
+    pub override safe modifier func fonts(): FontSource? {
+        if (self.set == None) {
+            let s = FontSet(None);
+            s.setProvider(MessageFonts(self.link));
+            self.set = Some(s);
+        }
+        return Some(self.set!);
+    }
+
+    # ---------------------------------------------------------------- loading
+
+    pub override func session(partition: string): NetworkSession? { return Some(MessageSession(self.link)); }
+    pub override func storage(partition: string): StorageBackend? { return Some(MessageBackend(self.link)); }
+
+    ## The browser process works out the partition and the site around a frame by itself, so they are not sent.
+    pub override func storageArea(page: int, partition: string, origin: string, topSite: string, session: bool): StorageArea? {
+        return Some(MessageArea(self.link, self.outer(page), origin, session));
+    }
+    pub safe modifier func setHistoryLength(page: int, length: int): void {
+        if (length < 0) { self.lengths.remove(page); } else { self.lengths[page] = length; }
+    }
+    pub override func historyLength(page: int): int { return self.lengths.get(page) ?? -1; }
+    pub override safe func onHistoryGo(page: int, delta: int): void {
+        let d = if (delta < -1000) { -1000 } else if (delta > 1000) { 1000 } else { delta };
+        self.link.tell(FromPage.HistoryGo(HistoryGo(page = self.outer(page), delta = d)));
+    }
+
+    pub override safe func readFile(path: string): Result[bytes, string] {
+        match (self.link.ask(FromPage.AskFile(AskFile(path = path)))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.FileData(f) => {
+                        let data = takeShared(f.data);
+                        if (f.error != "") { return Err(f.error); }
+                        return Ok(data);
+                    }
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+        return Err("Cannot read " + path + ".");
+    }
+
+    safe modifier func scheme(name: string): (bool, bool) {
+        match (self.own.get(name)) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        var out = (false, false);
+        match (self.link.ask(FromPage.AskScheme(AskScheme(scheme = cutText(name, 256))))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.SchemeKind(k) => { out = (k.own, k.standard); }
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+        if (self.own.len() < 1000) { self.own[name] = out; }
+        return out;
+    }
+    # What every engine knows needs no question.
+    func isPlain(scheme: string): bool { return ["http", "https", "data", "about", "file", "blob", "javascript", "ws", "wss"].contains(scheme); }
+    pub override safe modifier func ownsScheme(scheme: string): bool {
+        if (self.isPlain(scheme)) { return false; }
+        let (own, standard) = self.scheme(scheme);
+        return own;
+    }
+    pub override safe modifier func isStandardScheme(scheme: string): bool {
+        if (self.isPlain(scheme)) { return false; }
+        let (own, standard) = self.scheme(scheme);
+        return standard;
+    }
+
+    pub override safe func serve(request: OutgoingRequest): Answer? {
+        let body = shareOut(self.link.source, request.body);
+        let answer = self.link.ask(FromPage.Serve(Serve(page = self.outerOf(request.page), origin = cutText(request.origin, LABEL), destination = request.destination,
+            method = request.method, url = request.url, headers = pairsOut(request.headers), body = body)));
+        closeShared(body);
+        match (answer) {
+            Some(got) => {
+                match (got) {
+                    ToPage.Served(s) => {
+                        let data = takeShared(s.body);
+                        let headers = s.headers;
+                        return if (s.found) { Some(Answer(s.status, pairsIn(headers), data)) } else { None };
+                    }
+                    _ => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    ## Requests for the network are looked at in the browser process, when they come there.
+    pub override safe func onRequest(request: OutgoingRequest): RequestDecision {
+        if (request.url.startsWith("http:") or request.url.startsWith("https:") or request.url.startsWith("data:") or request.url.startsWith("about:")) {
+            self.link.setAsker(self.outerOf(request.page));
+            return RequestDecision.Proceed;
+        }
+        let body = shareOut(self.link.source, request.body);
+        let answer = self.link.ask(FromPage.AskOutgoing(AskOutgoing(page = self.outerOf(request.page), origin = cutText(request.origin, LABEL),
+            destination = request.destination, method = request.method, url = request.url, headers = pairsOut(request.headers), body = body)));
+        closeShared(body);
+        match (answer) {
+            Some(got) => {
+                match (got) {
+                    ToPage.OutgoingAnswer(a) => {
+                        let data = takeShared(a.body);
+                        let headers = a.headers;
+                        if (a.verdict == VERDICT_ANSWER) { return RequestDecision.AnswerWith(Answer(a.status, pairsIn(headers), data)); }
+                        if (a.verdict == VERDICT_REFUSE) { return RequestDecision.Refuse(a.reason); }
+                        if (a.isChanged) {
+                            let r = request;
+                            r.method = a.method;
+                            r.url = a.url;
+                            r.headers = pairsIn(headers);
+                            r.body = data;
+                        }
+                        return RequestDecision.Proceed;
+                    }
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+        return RequestDecision.Refuse("The request cannot be sent.");
+    }
+
+    pub override safe func onNavigate(page: int, url: string, byUser: bool): bool {
+        return self.yes(FromPage.AskNavigate(AskNavigate(page = self.outer(page), url = url, byUser = byUser)));
+    }
+
+    safe func yes(m: FromPage): bool {
+        match (self.link.ask(m)) {
+            Some(got) => {
+                return match got {
+                    ToPage.Decision(d) => d.yes,
+                    _ => false,
+                };
+            }
+            None => { return false; }
+        }
+    }
+
+    pub override safe modifier func onNewWindow(opener: int, url: string, features: string): PageOptions? {
+        match (self.link.ask(FromPage.AskNewWindow(AskNewWindow(opener = self.outer(opener), url = url, features = cutText(features, LABEL))))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.NewWindowDecision(d) => {
+                        if (d.page == None or d.options == None) { return None; }
+                        self.opening = d.page!;
+                        let o = d.options!;
+                        return Some(optionsIn(o));
+                    }
+                    _ => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+    pub override safe modifier func onPageOpened(page: int, opener: int): void {
+        match (self.numbers) {
+            Some(n) => { if (self.opening > 0) { n.opened(page, self.opening); } }
+            None => {}
+        }
+        self.opening = -1;
+    }
+
+    ## The path is the browser's secret: the engine gets a number in its place.
+    pub override safe func onDownload(page: int, file: DownloadOffer): string? {
+        match (self.link.ask(FromPage.AskDownload(AskDownload(page = self.outer(page), url = cutText(file.url, LONG_URL), disposition = cutText(file.disposition, LONG_TEXT),
+                name = cutText(file.name, LABEL), mime = cutText(file.mime, LABEL), length = file.length)))) {
+            Some(got) => {
+                return match got {
+                    ToPage.DownloadDecision(d) => if (d.yes) { Some(d.number.to_string()) } else { None },
+                    _ => None,
+                };
+            }
+            None => { return None; }
+        }
+    }
+    pub override safe func saveFile(path: string, data: bytes): bool {
+        match (shareBytes(self.link.source, data)) {
+            Ok(b) => {
+                let done = self.yes(FromPage.KeepDownload(KeepDownload(number = path.toInt(), data = b)));
+                b.close();
+                return done;
+            }
+            Err(e) => { return false; }
+        }
+    }
+
+    # ---------------------------------------------------------------- questions
+
+    pub override safe func onPermission(page: int, origin: string, permission: int): bool? {
+        match (self.link.ask(FromPage.AskPermission(AskPermission(page = self.outer(page), origin = cutText(origin, LABEL), permission = permission)))) {
+            Some(got) => {
+                return match got {
+                    ToPage.Permitted(p) => if (p.known) { Some(p.yes) } else { None },
+                    _ => Some(false),
+                };
+            }
+            None => { return Some(false); }
+        }
+    }
+    pub override safe func onAsk(question: Question): bool {
+        let q = question;
+        return self.link.tell(FromPage.IpcQuestion(IpcQuestion(page = self.outer(q.page), question = q.id, origin = cutText(q.origin, LABEL), kind = q.kind,
+            text = cutText(q.text, LONG_TEXT), initial = cutText(q.initial, LONG_TEXT), accept = cutText(q.accept, LABEL), several = q.several, place = placeOut(q.place),
+            repeated = q.repeated, permission = q.permission)));
+    }
+    pub override safe func onAskOver(page: int, id: int): void { self.link.tell(FromPage.QuestionOver(QuestionOver(page = self.outer(page), question = id))); }
+    pub override func canWait(): bool { return true; }
+    ## Only this process waits: its messages, its other pages and the painting go on.
+    pub override safe func waitFor(done: fn(): bool): void {
+        while (!done()) {
+            match (self.numbers) {
+                Some(n) => { n.turn(); }
+                None => { return; }
+            }
+        }
+    }
+    pub override safe func onSelectMenu(page: int, node: int, choices: list[Choice], place: MenuPlace): bool {
+        return self.link.tell(FromPage.SelectMenu(SelectMenu(page = self.outer(page), node = node, choices = choicesOut(choices), place = placeOut(place))));
+    }
+    ## The text comes as a message of its own.
+    pub override safe func onPaste(page: int): bool { return self.link.tell(FromPage.PasteRequest(PasteRequest(page = self.outer(page)))); }
+    pub override safe func readClipboard(): string? {
+        match (self.link.ask(FromPage.AskClipboard(AskClipboard()))) {
+            Some(got) => {
+                return match got {
+                    ToPage.ClipboardText(c) => c.text,
+                    _ => None,
+                };
+            }
+            None => { return None; }
+        }
+    }
+
+    # ---------------------------------------------------------------- news
+
+    pub override safe func onContextMenu(page: int, place: MenuPlace): void { self.link.tell(FromPage.ContextMenu(ContextMenu(page = self.outer(page), place = placeOut(place)))); }
+    pub override safe func onCopy(page: int, text: string, html: string): void {
+        # What is too long to send is not cut: half a text on the clipboard would go unnoticed. Its form can be left out.
+        let form = if (html.byteLength() + text.byteLength() > WHOLE_TEXT) { "" } else { html };
+        self.link.tell(FromPage.Copy(Copy(page = self.outer(page), text = text, html = form)));
+    }
+    pub override safe func onInvalid(page: int, message: string, place: MenuPlace): void {
+        self.link.tell(FromPage.Invalid(Invalid(page = self.outer(page), message = cutText(message, LABEL), place = placeOut(place))));
+    }
+    pub override safe func onHoverLink(page: int, url: string): void { self.link.tell(FromPage.HoverLink(HoverLink(page = self.outer(page), url = cutText(url, LONG_URL)))); }
+    pub override safe func onCloseRequest(page: int): void { self.link.tell(FromPage.CloseRequest(CloseRequest(page = self.outer(page)))); }
+    pub override safe func onTitle(page: int, title: string): void { self.link.tell(FromPage.Title(Title(page = self.outer(page), title = cutText(title, LABEL)))); }
+    pub override safe func onIcon(page: int, url: string): void { self.link.tell(FromPage.Icon(Icon(page = self.outer(page), url = cutText(url, LONG_URL)))); }
+    pub override safe func onLoading(page: int, loading: bool): void { self.link.tell(FromPage.Loading(Loading(page = self.outer(page), loading = loading))); }
+    pub override safe func onLoadFailed(page: int, url: string, reason: string): void {
+        self.link.tell(FromPage.LoadFailed(LoadFailed(page = self.outer(page), url = cutText(url, LONG_URL), reason = cutText(reason, LABEL))));
+    }
+    pub override safe func onCursor(page: int, cursor: string): void { self.link.tell(FromPage.IpcCursor(IpcCursor(page = self.outer(page), cursor = cutText(cursor, 64)))); }
+    pub override safe func onConsole(page: int, level: int, text: string, source: string, line: int, column: int): void {
+        self.link.tell(FromPage.Console(Console(page = self.outer(page), level = level, text = cutText(text, 1048576), source = cutText(source, LONG_URL), line = bounded(line),
+            column = bounded(column))));
+    }
+    pub override safe func onClosed(page: int): void {
+        let n = self.outer(page);
+        if (n > 0) { self.link.tell(FromPage.Closed(Closed(page = n))); }
+    }
+
+    # ---------------------------------------------------------------- the bridge
+
+    pub override safe func onMessage(message: PageMessage): void {
+        self.link.tell(FromPage.Send(Send(page = self.outer(message.page), origin = cutText(message.origin, LABEL), channel = cutText(message.channel, LABEL), data = message.data)));
+    }
+    pub override safe func onInvoke(message: PageMessage): Result[string, string] {
+        match (self.link.ask(FromPage.Invoke(Invoke(page = self.outer(message.page), origin = cutText(message.origin, LABEL), channel = cutText(message.channel, LABEL),
+                data = message.data)))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.Invoked(r) => {
+                        if (r.ok) { return Ok(r.data); }
+                        return Err(r.data);
+                    }
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+        return Err("The message is too long.");
+    }
+}
+
+func bounded(n: int): int { return if (n < 0) { 0 } else if (n > 2147483647) { 2147483647 } else { n }; }

@@ -23,11 +23,14 @@ from fezzik.engine.embed import (Embedder, LOG_ERROR, LOG_WARNING, PageOptions, 
 from fezzik.font.fontset import (FontSet);
 from fezzik.engine.layout_view import (LayoutView);
 from fezzik.engine.loading import (Partition);
+from fezzik.engine.media import (MEDIA_MUTE, MEDIA_NOTHING, MEDIA_PLAY, MEDIA_SEEK, MediaItem, mediaHit);
 from fezzik.engine.pictures import (Picture, PICTURE_FAILED, PICTURE_READY, PICTURE_WAITING);
 from fezzik.engine.policy import (DocumentPolicy);
 from fezzik.engine.rendering import (Rendering, SheetSource);
 from fezzik.engine.scripting import (ErrorReport, HostFunction, ScriptHost, ScriptLanguage, ScriptSource, ScriptWorld);
 from fezzik.engine.tasks import (Tasks);
+from fezzik.media.canplay import (canPlayType);
+from fezzik.media.player import (MediaClock);
 from fezzik.net.types import (LoadObserver, QuietObserver, Response, headerOf, isError);
 from fezzik.url.data import (parseDataUrl);
 from fezzik.url.mime import (MimeType, sniffMimeType);
@@ -45,6 +48,8 @@ pub interface ContentOwner {
     ## A number that nothing else of the engine has.
     func newNumber(): int;
     func embedder(): Embedder;
+    ## Whether the user has pressed something in the page.
+    func hasActed(): bool;
     func options(): PageOptions;
     func partition(): Partition;
     func languages(): list[ScriptLanguage];
@@ -107,6 +112,13 @@ class FontJob {
         self.ranges = ranges;
         self.urls = urls;
     }
+}
+
+# Of the players of a document.
+class EmbedderClock implements MediaClock {
+    let embedder: Embedder;
+    pub func constructor(embedder: Embedder) { self.embedder = embedder; }
+    pub func now(): int { return (self.embedder.monotonic() * 1000.0) as int; }
 }
 
 pub class Content implements DomHook, SheetSource, PictureAddress {
@@ -181,6 +193,8 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     var pictureUrls: dict[int, string];
     # Elements that wait for a load or error event of their picture.
     var waitingImages: list[int];
+    # Elements of sound and film that came or changed.
+    var newMedia: list[int];
     var baseText: string;
     var base: Url;
     pub var iconUrl: string;
@@ -246,10 +260,11 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.knownFonts = {};
         self.pictureUrls = {};
         self.waitingImages = [];
+        self.newMedia = [];
         self.baseText = "";
         self.base = policy.url;
         self.iconUrl = "";
-        self.rendering = Rendering(d, self.forms, self.editor, self.view, self.fonts, Controls(d, self.forms, self.fonts, self), self, width, height, scale, dark);
+        self.rendering = Rendering(d, self.forms, self.editor, self.view, self.fonts, Controls(d, self.forms, self.fonts, self, EmbedderClock(owner.embedder())), self, width, height, scale, dark);
         safe {
             for (l in self.languages) { self.worlds.push(None); }
             self.view.setMeasured(Some(self.rendering));
@@ -334,6 +349,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             a = t.attrNext[a];
         }
         if (t.name[n] == "img") { self.waitingImages.push(n); }
+        if (isMediaName(t.name[n]) and doc.hasAttribute(n, "src")) { self.newMedia.push(n); }
     }
 
     pub safe modifier func connection(doc: Document, n: int, on: bool): void {
@@ -355,7 +371,24 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             "base" => { self.pictureUrls = {}; }
             "iframe" => { if (on) { self.newFrames.push(n); } else { self.oldFrames.push(n); } }
             "frame" => { if (on) { self.newFrames.push(n); } else { self.oldFrames.push(n); } }
+            "source" => {
+                let p = doc.parent(n);
+                if (on and p >= 0) { if (isMediaName(doc.tree.name[p])) { self.newMedia.push(p); } }
+            }
+            "video" => { self.mediaMoved(n, on); }
+            "audio" => { self.mediaMoved(n, on); }
             _ => {}
+        }
+    }
+
+    safe modifier func mediaMoved(n: int, on: bool): void {
+        if (on) {
+            self.newMedia.push(n);
+            return;
+        }
+        match (self.rendering.controls.media.find(n)) {
+            Some(m) => { m.player.pause(); }
+            None => {}
         }
     }
 
@@ -391,9 +424,142 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             }
             "input" => { self.pictureUrls.remove(n); }
             "source" => { self.pictureUrls = {}; }
+            "video" => { self.mediaAttribute(n, name); }
+            "audio" => { self.mediaAttribute(n, name); }
             "iframe" => { if (doc.isConnected(n) and (name == "src" or name == "srcdoc")) { self.newFrames.push(n); } }
             "script" => { if (name == "src" and !self.inParser and doc.isConnected(n)) { self.newScripts.push(n); } }
             _ => {}
+        }
+    }
+
+    safe modifier func mediaAttribute(n: int, name: string): void {
+        if (name == "src") {
+            self.rendering.controls.media.drop(n);
+            self.newMedia.push(n);
+        } else if (name == "loop") {
+            match (self.rendering.controls.media.find(n)) {
+                Some(m) => { m.player.setLoop(self.doc.hasAttribute(n, "loop")); }
+                None => {}
+            }
+        } else if (name == "controls" or name == "poster") { self.rendering.layoutChanged(); }
+    }
+
+    # ---------------------------------------------------------------- sound and film
+
+    ## The player of an <audio> or <video>, made when there is none. None for other elements.
+    pub safe modifier func mediaOf(n: int): MediaItem? {
+        if (self.closed or !self.doc.isElement(n)) { return None; }
+        if (!isMediaName(self.doc.tree.name[n])) { return None; }
+        match (self.rendering.controls.media.find(n)) {
+            Some(m) => { return Some(m); }
+            None => { return Some(self.openMedia(n, self.mediaSources(n))); }
+        }
+    }
+
+    ## load(): begins anew, with the sources that are there now.
+    pub safe modifier func reloadMedia(n: int): void {
+        self.rendering.controls.media.drop(n);
+        let made = self.mediaOf(n);
+    }
+
+    safe modifier func openMedia(n: int, sources: list[string]): MediaItem {
+        let e = self.owner.embedder();
+        let m = self.rendering.controls.media.open(n, sources, e.audio());
+        let p = m.player;
+        let quiet = self.doc.hasAttribute(n, "muted");
+        p.setMuted(quiet);
+        p.setLoop(self.doc.hasAttribute(n, "loop"));
+        # Sound that nobody asked for is not begun.
+        p.setAutoplay(self.doc.hasAttribute(n, "autoplay") and (quiet or self.owner.hasActed()));
+        return m;
+    }
+
+    safe modifier func mediaSources(n: int): list[string] {
+        var out: list[string] = [];
+        let own = self.doc.attributeOr(n, "src", "");
+        if (self.doc.hasAttribute(n, "src")) {
+            match (self.resolve(own)) {
+                Some(u) => { out.push(u.href()); }
+                None => {}
+            }
+            return out;
+        }
+        for (s in self.doc.children(n)) {
+            if (!self.doc.isHtml(s, "source")) { continue; }
+            let kind = self.doc.attributeOr(s, "type", "");
+            if (kind != "") { if (canPlayType(kind) == "") { continue; } }
+            match (self.resolve(self.doc.attributeOr(s, "src", ""))) {
+                Some(u) => { out.push(u.href()); }
+                None => {}
+            }
+        }
+        return out;
+    }
+
+    # Loads the data of one player. False when none waits for any.
+    safe modifier func loadMedia(): bool {
+        let all = self.newMedia;
+        self.newMedia = [];
+        for (n in all) {
+            if (self.rendering.controls.media.find(n) == None and self.mediaSources(n).length() > 0) { let made = self.mediaOf(n); }
+        }
+        for (m in self.rendering.controls.media.list_()) {
+            if (m.asked or m.url == "" or m.player.error != 0) { continue; }
+            if (self.doc.attributeOr(m.node, "preload", "") == "none" and m.player.paused and !m.player.autoplay) { continue; }
+            m.asked = true;
+            match (parseUrl(m.url, None)) {
+                Some(u) => {
+                    let answer = self.load(u, self.doc.tree.name[m.node], self.doc.attribute(m.node, "crossorigin"), "", false);
+                    if (self.closed) { return true; }
+                    if (isError(answer)) { m.player.failLoading("Nothing came from " + m.url + "."); } else { m.arrived(answer.body); }
+                }
+                None => { m.player.failLoading("The address is not valid."); }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    ## Lets sound and film go on, and tells the page.
+    pub safe modifier func playMedia(): void {
+        for (m in self.rendering.controls.media.list_()) {
+            let p = m.player;
+            let wasAt = p.currentTime() as int;
+            p.tick();
+            if (p.error != 0 and m.candidates.length() > 0) {
+                let going = !p.paused;
+                let next = self.openMedia(m.node, m.candidates);
+                if (going) { next.player.play(); }
+                continue;
+            }
+            if (m.takeSize()) { self.rendering.layoutChanged(); }
+            let events = p.takeEvents();
+            if (m.takeFrame() or events.length() > 0 or p.currentTime() as int != wasAt) { self.rendering.repaint(); }
+            for (name in events) {
+                if (self.closed) { return; }
+                let done = self.events.fire(m.node, name, false, false);
+            }
+        }
+    }
+
+    ## A press at a point of an element with `controls`, CSS px from the corner of its content.
+    pub safe modifier func pressMedia(n: int, x: float, y: float, w: float, h: float): void {
+        match (self.mediaOf(n)) {
+            Some(m) => {
+                let p = m.player;
+                let (what, part) = mediaHit(w, h, x, y);
+                match (what) {
+                    MEDIA_PLAY => { if (p.paused) { p.play(); } else { p.pause(); } }
+                    MEDIA_SEEK => {
+                        let long = p.duration();
+                        if (long > 0.0 and long < 1.0e9) { p.seek(long * part); }
+                    }
+                    MEDIA_MUTE => { p.setMuted(!p.muted); }
+                    _ => {}
+                }
+                self.rendering.repaint();
+            }
+            None => {}
         }
     }
 
@@ -859,7 +1025,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             }
             return true;
         }
-        return false;
+        return self.loadMedia();
     }
 
     safe modifier func setReady(state: string): void {
@@ -1196,6 +1362,8 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         for (n in gone) { self.pictureUrls.remove(n); }
     }
 }
+
+func isMediaName(name: string): bool { return name == "video" or name == "audio"; }
 
 # The encoding that a Content-Type or an attribute names, "" for none.
 func labelOf(contentType: string, attribute: string): string {

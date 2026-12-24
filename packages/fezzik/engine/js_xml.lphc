@@ -1,0 +1,359 @@
+@mode(host.native)
+
+# Reads XML 1.0 with namespaces into a document, for DOMParser and responseXML. Entities are the five of XML and those by number; a DTD is
+# passed over and its entities are unknown. CDATA becomes text.
+
+from fezzik.dom.document import (Document);
+from fezzik.dom.syntax import (asciiLower);
+from fezzik.engine.clone import (quoted);
+
+const XML_URI: string = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_URI: string = "http://www.w3.org/2000/xmlns/";
+const ERROR_URI: string = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+# As deep as the engine follows a tree.
+const DEEPEST_XML: int = 512;
+
+class XmlFault : Exception {}
+
+class OpenElement {
+    pub let node: int;
+    pub let name: string;
+    pub let spaces: dict[string, string];
+    pub func constructor(node: int, name: string, spaces: dict[string, string]) {
+        self.node = node;
+        self.name = name;
+        self.spaces = spaces;
+    }
+}
+
+class XmlReader {
+    let doc: Document;
+    let root: int;
+    let text: string;
+    var at: int = 0;
+    var open: list[OpenElement] = [];
+    var hasElement: bool = false;
+    var pending: list[string] = [];
+
+    pub func constructor(doc: Document, root: int, text: string) {
+        self.doc = doc;
+        self.root = root;
+        self.text = text;
+    }
+
+    safe func fault(message: string): void {
+        var line = 1;
+        for (var i = 0; i < self.at and i < self.text.byteLength(); i = i + 1) { if (self.text.byteAt(i) as int == 10) { line = line + 1; } }
+        throw XmlFault("error on line " + line.to_string() + ": " + message);
+    }
+
+    safe func byte(i: int): int { return if (i < self.text.byteLength()) { self.text.byteAt(i) as int } else { -1 }; }
+    safe func looksAt(word: string): bool {
+        for (var i = 0; i < word.byteLength(); i = i + 1) { if (self.byte(self.at + i) != word.byteAt(i) as int) { return false; } }
+        return true;
+    }
+    safe modifier func skipSpaces(): bool {
+        let from_ = self.at;
+        while (isSpace(self.byte(self.at))) { self.at = self.at + 1; }
+        return self.at > from_;
+    }
+    # What stands before `end`, and goes past that.
+    safe modifier func before(end: string, what: string): string {
+        let from_ = self.at;
+        let first = end.byteAt(0) as int;
+        while (self.at < self.text.byteLength()) {
+            if (self.byte(self.at) == first and self.looksAt(end)) {
+                let out = self.text.substring(from_, self.at);
+                self.at = self.at + end.byteLength();
+                return out;
+            }
+            self.at = self.at + 1;
+        }
+        self.fault(what + " is not closed");
+        return "";
+    }
+    safe modifier func name(): string {
+        let from_ = self.at;
+        while (isNameByte(self.byte(self.at), self.at == from_)) { self.at = self.at + 1; }
+        if (self.at == from_) { self.fault("a name is missing"); }
+        return self.text.substring(from_, self.at);
+    }
+    safe modifier func expect(c: string): void {
+        if (!self.looksAt(c)) { self.fault("'" + c + "' expected"); }
+        self.at = self.at + c.byteLength();
+    }
+
+    pub safe modifier func read(): void {
+        if (self.looksAt("\u{FEFF}")) { self.at = 3; }
+        if (self.looksAt("<?xml") and isSpace(self.byte(self.at + 5))) { let declaration = self.before("?>", "the XML declaration"); }
+        while (self.at < self.text.byteLength()) {
+            if (self.byte(self.at) != 60) { self.readText(); }
+            else if (self.looksAt("<![CDATA[")) { self.readData(); }
+            else { self.readMarkup(); }
+        }
+        if (self.open.length() > 0) { self.fault("the element " + self.open[self.open.length() - 1].name + " is not closed"); }
+        if (!self.hasElement) { self.fault("the document is empty"); }
+    }
+    safe modifier func readMarkup(): void {
+        self.flush();
+        if (self.looksAt("<!--")) { self.readComment(); }
+        else if (self.looksAt("<!DOCTYPE")) { self.readDoctype(); }
+        else if (self.looksAt("<?")) { self.readInstruction(); }
+        else if (self.looksAt("</")) { self.readEnd(); }
+        else { self.readStart(); }
+    }
+
+    safe func parent(): int { return if (self.open.length() > 0) { self.open[self.open.length() - 1].node } else { self.root }; }
+    safe modifier func add(n: int): void {
+        let d = self.doc;
+        match (d.append(self.parent(), n)) {
+            Ok(done) => {}
+            Err(p) => { self.fault(p.message); }
+        }
+    }
+    # Text that comes after text goes on with it.
+    safe modifier func addText(s: string): void { self.pending.push(s); }
+    safe modifier func flush(): void {
+        if (self.pending.length() == 0) { return; }
+        let s = self.pending.join("");
+        self.pending = [];
+        let d = self.doc;
+        if (s != "") { self.add(d.createText(s)); }
+    }
+
+    safe modifier func readText(): void {
+        let from_ = self.at;
+        while (self.at < self.text.byteLength() and self.byte(self.at) != 60) { self.at = self.at + 1; }
+        let raw = self.text.substring(from_, self.at);
+        if (self.open.length() == 0) {
+            for (var i = 0; i < raw.byteLength(); i = i + 1) { if (!isSpace(raw.byteAt(i) as int)) { self.fault("text outside of the root element"); } }
+            return;
+        }
+        if (raw.contains("]]>")) { self.fault("']]>' in text"); }
+        self.addText(self.expanded(raw, false));
+    }
+    safe modifier func readData(): void {
+        if (self.open.length() == 0) { self.fault("CDATA outside of the root element"); }
+        self.at = self.at + 9;
+        self.addText(lines(self.before("]]>", "a CDATA section")));
+    }
+    safe modifier func readComment(): void {
+        self.at = self.at + 4;
+        let s = self.before("--", "a comment");
+        if (self.byte(self.at) != 62) { self.fault("'--' in a comment"); }
+        self.at = self.at + 1;
+        let d = self.doc;
+        self.add(d.createComment(lines(s)));
+    }
+    safe modifier func readInstruction(): void {
+        self.at = self.at + 2;
+        let target = self.name();
+        if (asciiLower(target) == "xml") { self.fault("an XML declaration that is not at the start"); }
+        let spaced = self.skipSpaces();
+        if (!spaced and !self.looksAt("?>")) { self.fault("a space expected"); }
+        let d = self.doc;
+        match (d.createInstruction(target, lines(self.before("?>", "a processing instruction")))) {
+            Ok(n) => { self.add(n); }
+            Err(p) => { self.fault(p.message); }
+        }
+    }
+    safe modifier func quoted(): string {
+        let q = self.byte(self.at);
+        if (q != 34 and q != 39) { self.fault("a quote expected"); }
+        self.at = self.at + 1;
+        return self.before(if (q == 34) { "\"" } else { "'" }, "a text in quotes");
+    }
+    safe modifier func readDoctype(): void {
+        if (self.hasElement or self.open.length() > 0) { self.fault("a DOCTYPE in the wrong place"); }
+        self.at = self.at + 9;
+        var spaced = self.skipSpaces();
+        let name = self.name();
+        var publicId = "";
+        var systemId = "";
+        spaced = self.skipSpaces();
+        if (self.looksAt("PUBLIC")) {
+            self.at = self.at + 6;
+            spaced = self.skipSpaces();
+            publicId = self.quoted();
+            spaced = self.skipSpaces();
+            systemId = self.quoted();
+        } else if (self.looksAt("SYSTEM")) {
+            self.at = self.at + 6;
+            spaced = self.skipSpaces();
+            systemId = self.quoted();
+        }
+        spaced = self.skipSpaces();
+        if (self.byte(self.at) == 91) {
+            while (self.byte(self.at) != 93) {
+                let c = self.byte(self.at);
+                if (c < 0) { self.fault("the DOCTYPE is not closed"); }
+                if (c == 34 or c == 39) { let passed = self.quoted(); }
+                else if (self.looksAt("<!--")) {
+                    self.at = self.at + 4;
+                    let passed = self.before("-->", "a comment");
+                } else { self.at = self.at + 1; }
+            }
+            self.at = self.at + 1;
+            spaced = self.skipSpaces();
+        }
+        self.expect(">");
+        let d = self.doc;
+        self.add(d.createDoctype(name, publicId, systemId));
+    }
+
+    safe modifier func readEnd(): void {
+        self.at = self.at + 2;
+        let name = self.name();
+        let spaced = self.skipSpaces();
+        self.expect(">");
+        if (self.open.length() == 0) { self.fault("the end of " + name + ", which is not open"); }
+        let e = self.open.pop();
+        if (e.name != name) { self.fault("the end of " + name + " where that of " + e.name + " is expected"); }
+    }
+    safe modifier func readStart(): void {
+        if (self.open.length() == 0 and self.hasElement) { self.fault("more than one root element"); }
+        if (self.open.length() >= DEEPEST_XML) { self.fault("the elements are too deep"); }
+        self.hasElement = true;
+        self.at = self.at + 1;
+        let name = self.name();
+        var names: list[string] = [];
+        var values: list[string] = [];
+        var spaces: dict[string, string] = {};
+        if (self.open.length() > 0) { for ((k, v) in self.open[self.open.length() - 1].spaces.entries()) { spaces[k] = v; } }
+        while (true) {
+            let spaced = self.skipSpaces();
+            if (self.byte(self.at) == 62 or self.byte(self.at) == 47) { break; }
+            if (!spaced) { self.fault("a space expected"); }
+            let key = self.name();
+            var passed = self.skipSpaces();
+            self.expect("=");
+            passed = self.skipSpaces();
+            let raw = self.quoted();
+            if (raw.contains("<")) { self.fault("'<' in an attribute"); }
+            let value = self.expanded(raw, true);
+            if (names.contains(key)) { self.fault("the attribute " + key + " is there twice"); }
+            names.push(key);
+            values.push(value);
+            if (key == "xmlns") { spaces[""] = value; }
+            if (key.startsWith("xmlns:")) { spaces[key.substring(6, key.byteLength())] = value; }
+        }
+        let d = self.doc;
+        var node = -1;
+        match (d.createElementNS(self.spaceOf(name, spaces), name)) {
+            Ok(n) => { node = n; }
+            Err(p) => { self.fault(p.message); }
+        }
+        for (var i = 0; i < names.length(); i = i + 1) {
+            let key = names[i];
+            let uri = if (key == "xmlns" or key.startsWith("xmlns:")) { XMLNS_URI } else if (key.contains(":")) { self.spaceOf(key, spaces) } else { "" };
+            match (d.setAttributeNS(node, uri, key, values[i])) {
+                Ok(done) => {}
+                Err(p) => { self.fault(p.message); }
+            }
+        }
+        self.add(node);
+        if (self.byte(self.at) == 47) {
+            self.expect("/>");
+        } else {
+            self.expect(">");
+            self.open.push(OpenElement(node, name, spaces));
+        }
+    }
+    safe func spaceOf(name: string, spaces: dict[string, string]): string {
+        let i = name.indexOf(":");
+        let prefix = if (i < 0) { "" } else { name.substring(0, i) };
+        if (prefix == "xml") { return XML_URI; }
+        if (spaces.containsKey(prefix)) { return spaces[prefix]; }
+        if (prefix != "") { self.fault("the prefix " + prefix + " has no namespace"); }
+        return "";
+    }
+
+    # References replaced; in an attribute each space, tab and line end is a space.
+    safe func expanded(raw: string, inAttribute: bool): string {
+        var s = lines(raw);
+        if (inAttribute) { s = s.replace("\n", " ").replace("\t", " "); }
+        if (!s.contains("&")) { return s; }
+        var out: list[string] = [];
+        for ((i, piece) in s.split("&").enumerate()) {
+            if (i == 0) {
+                out.push(piece);
+                continue;
+            }
+            let end = piece.indexOf(";");
+            if (end < 0) { self.fault("'&' without a reference"); }
+            let word = piece.substring(0, end);
+            match (word) {
+                "amp" => { out.push("&"); }
+                "lt" => { out.push("<"); }
+                "gt" => { out.push(">"); }
+                "quot" => { out.push("\""); }
+                "apos" => { out.push("'"); }
+                _ => {
+                    let c = codeOf(word);
+                    if (c < 0) { self.fault("the entity " + word + " is not known"); }
+                    out.push(charText(c));
+                }
+            }
+            out.push(piece.substring(end + 1, piece.byteLength()));
+        }
+        return out.join("");
+    }
+}
+
+# The character of `#65` or `#x41`; -1 when it is none of XML's.
+func codeOf(word: string): int {
+    if (!word.startsWith("#")) { return -1; }
+    let hex = word.startsWith("#x");
+    let start = if (hex) { 2 } else { 1 };
+    if (word.byteLength() == start) { return -1; }
+    var n = 0;
+    for (var i = start; i < word.byteLength(); i = i + 1) {
+        let c = word.byteAt(i) as int;
+        let d = if (c >= 48 and c <= 57) { c - 48 } else if (hex and c >= 97 and c <= 102) { c - 87 } else if (hex and c >= 65 and c <= 70) { c - 55 } else { -1 };
+        if (d < 0 or n > 0x10FFFF) { return -1; }
+        n = n * (if (hex) { 16 } else { 10 }) + d;
+    }
+    let good = n == 9 or n == 10 or n == 13 or (n >= 32 and n < 0xD800) or (n >= 0xE000 and n <= 0x10FFFF and n != 0xFFFE and n != 0xFFFF);
+    return if (good) { n } else { -1 };
+}
+
+func charText(c: int): string {
+    var b: list[int] = [];
+    if (c < 128) { b.push(c); } else if (c < 2048) { b.push(192 + (c >> 6)); } else if (c < 65536) { b.push(224 + (c >> 12)); } else { b.push(240 + (c >> 18)); }
+    if (c >= 65536) { b.push(128 + ((c >> 12) & 63)); }
+    if (c >= 2048) { b.push(128 + ((c >> 6) & 63)); }
+    if (c >= 128) { b.push(128 + (c & 63)); }
+    return bytesFromInts(b).toString();
+}
+
+func lines(s: string): string { return if (s.contains("\r")) { s.replace("\r\n", "\n").replace("\r", "\n") } else { s }; }
+
+func isSpace(c: int): bool { return c == 32 or c == 9 or c == 10 or c == 13; }
+
+# Beyond ASCII every character passes.
+func isNameByte(c: int, first: bool): bool {
+    if ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 58 or c >= 128) { return true; }
+    return !first and ((c >= 48 and c <= 57) or c == 45 or c == 46);
+}
+
+## Reads `text` into the empty document `root`; None when that went well, else what was wrong with it.
+pub safe func readXml(edits doc: Document, root: int, text: string): string? {
+    let r = XmlReader(doc, root, text);
+    try {
+        r.read();
+        return None;
+    } catch (XmlFault as e) {
+        return Some(e.message);
+    }
+}
+
+## A document that says what was wrong, as DOMParser gives it.
+pub safe func writeFault(edits doc: Document, root: int, message: string): void {
+    match (doc.createElementNS(ERROR_URI, "parsererror")) {
+        Ok(e) => {
+            let done = doc.append(root, e);
+            let told = doc.append(e, doc.createText(message));
+        }
+        Err(p) => {}
+    }
+}

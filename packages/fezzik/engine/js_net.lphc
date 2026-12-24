@@ -139,6 +139,43 @@ pub abstract class JsNet : JsData {
         self.bodies[n] = d;
         return self.newObjectAt(i, n);
     }
+    # A stream that a script gave as a body, or None.
+    safe func givenStream(v: int): bool {
+        if (!self.isStream(v)) { return false; }
+        if (self.streamUse(v) != 0) { self.vm.throwType("The stream of the body is locked or was read from."); }
+        return true;
+    }
+    pub override safe func bodyStream(o: int): int {
+        let b = self.body(o);
+        if (!b.exists) { return NULL; }
+        let known = self.hidden(o, "stream");
+        if (known != UNDEF) { return known; }
+        let made = if (b.used) { self.streamCall("spent", []) } else { self.streamCall("of", [self.uint8Array(b.data)]) };
+        self.setHidden(o, "stream", made);
+        return made;
+    }
+    ## 0: can be read, 1: was read, 2: is locked.
+    pub override safe func bodyUse(o: int): int {
+        let b = self.body(o);
+        if (b.used) { return 1; }
+        let s = self.hidden(o, "stream");
+        return if (s == UNDEF) { 0 } else { self.streamUse(s) };
+    }
+    # Gives the body of one object to another; the first one is used up then.
+    safe func moveBody(o: int, made: int): void {
+        let s = self.hidden(o, "stream");
+        if (s != UNDEF) { self.setHidden(made, "stream", s); }
+        let b = self.body(o);
+        if (b.exists) { b.use(); }
+    }
+    safe func copyBody(o: int, made: int): void {
+        let s = self.hidden(o, "stream");
+        if (s == UNDEF) { return; }
+        let both = self.vm.elementsOf(self.streamCall("tee", [s]));
+        self.setHidden(o, "stream", both[0]);
+        self.setHidden(made, "stream", both[1]);
+    }
+
     pub override safe func body(o: int): BodyData { return self.bodies[self.vm.word(o, D1)]; }
 
     safe func mimeOf(o: int): string {
@@ -150,18 +187,23 @@ pub abstract class JsNet : JsData {
         let w = self;
         return self.promised(func(): int {
             let vm = w.vm;
+            if (w.bodyUse(o) != 0) { vm.throwType("body stream already read"); }
             let b = w.body(o);
-            if (b.used) { vm.throwType("body stream already read"); }
             if (b.exists) { b.use(); }
-            match (how) {
-                0 => { return w.bufferOf(b.data); }
-                1 => { return w.blobObject(IF_Blob, BlobData(b.data, asciiLower(w.mimeOf(o)), "", 0.0)); }
-                2 => { return w.uint8Array(b.data); }
-                3 => { return w.formOf(b.data, w.mimeOf(o)); }
-                4 => { return w.jsonOf(decodeText(b.data, "utf-8")); }
-                _ => { return vm.str(decodeText(b.data, "utf-8")); }
-            }
+            let s = w.hidden(o, "stream");
+            if (s == UNDEF) { return w.bodyAs(o, b.data, how); }
+            return w.callNamed(w.streamCall("drain", [s]), "then", [w.loupFunction("", 1, func(a: int, n: int): int { return w.bodyAs(o, w.bytesIn(w.vm.st[a]) ?? b"", how); })]);
         });
+    }
+    safe func bodyAs(o: int, data: bytes, how: int): int {
+        match (how) {
+            0 => { return self.bufferOf(data); }
+            1 => { return self.blobObject(IF_Blob, BlobData(data, asciiLower(self.mimeOf(o)), "", 0.0)); }
+            2 => { return self.uint8Array(data); }
+            3 => { return self.formOf(data, self.mimeOf(o)); }
+            4 => { return self.jsonOf(decodeText(data, "utf-8")); }
+            _ => { return self.vm.str(decodeText(data, "utf-8")); }
+        }
     }
     safe func jsonOf(text: string): int { return self.callNamed(self.vm.get(self.window, self.vm.key("JSON")), "parse", [self.vm.str(text)]); }
     safe func formOf(data: bytes, mime: string): int {
@@ -220,6 +262,7 @@ pub abstract class JsNet : JsData {
         var data = BodyData(b"", false);
         var headers: list[(string, string)] = [];
         var type_ = "";
+        var moves = false;
         let from_ = self.isA(input, IF_Request);
         var address = "";
         if (from_) {
@@ -227,9 +270,9 @@ pub abstract class JsNet : JsData {
             headers = self.headerPairs(self.slot(input, SLOT_Request_headers));
             let old = self.body(input);
             if (option_(self, init, "body") == UNDEF) {
-                if (old.used) { vm.throwType("Cannot construct a Request with a Request object that has already been used."); }
+                if (self.bodyUse(input) != 0) { vm.throwType("Cannot construct a Request with a Request object that has already been used."); }
                 data = BodyData(old.data, old.exists);
-                if (old.exists) { old.use(); }
+                moves = true;
             }
         } else {
             match (self.urlFrom(vm.toText(input))) {
@@ -247,14 +290,20 @@ pub abstract class JsNet : JsData {
         let given = self.option(init, "body");
         if (!isNullish(given)) {
             if (method == "GET" or method == "HEAD") { vm.throwType("Request with GET/HEAD method cannot have body."); }
-            let (b, mime) = self.extracted(given);
-            data = BodyData(b, true);
-            type_ = mime;
+            if (self.givenStream(given)) {
+                if (self.optionText(init, "duplex", "") != "half") { vm.throwType("The 'duplex' member must be 'half' for a request with a stream as its body."); }
+                data = BodyData(b"", true);
+            } else {
+                let (b, mime) = self.extracted(given);
+                data = BodyData(b, true);
+                type_ = mime;
+            }
         }
         if (type_ != "" and joinedHeader(headers, "content-type").is_none()) { headers.push(("content-type", type_)); }
         var allowed: list[(string, string)] = [];
         for ((k, v) in headers) { if (!isForbiddenHeader(k)) { allowed.push((k, v)); } }
         let o = self.bodyObject(IF_Request, data);
+        if (moves) { self.moveBody(input, o); } else if (self.isStream(given)) { self.setHidden(o, "stream", given); }
         self.setSlotText(o, SLOT_Request_url, address);
         self.setSlotText(o, SLOT_Request_method, method);
         self.setSlot(o, SLOT_Request_headers, self.newHeaders(allowed, OF_REQUEST));
@@ -285,8 +334,9 @@ pub abstract class JsNet : JsData {
     }
     pub override safe func Request_clone(t: int, o: int): int {
         let b = self.body(o);
-        if (b.used) { self.vm.throwType("Request body is already used"); }
+        if (self.bodyUse(o) != 0) { self.vm.throwType("Request body is already used"); }
         let made = self.bodyObject(IF_Request, BodyData(b.data, b.exists));
+        self.copyBody(o, made);
         self.copySlots(o, made, SLOT_Request_headers, OF_REQUEST);
         return made;
     }
@@ -317,6 +367,11 @@ pub abstract class JsNet : JsData {
     }
     pub override safe func Response_new(body: int, init: int): int {
         if (isNullish(body)) { return self.responseFrom(BodyData(b"", false), "", init); }
+        if (self.givenStream(body)) {
+            let o = self.responseFrom(BodyData(b"", true), "", init);
+            self.setHidden(o, "stream", body);
+            return o;
+        }
         let (data, mime) = self.extracted(body);
         return self.responseFrom(BodyData(data, true), mime, init);
     }
@@ -339,8 +394,9 @@ pub abstract class JsNet : JsData {
     }
     pub override safe func Response_clone(t: int, o: int): int {
         let b = self.body(o);
-        if (b.used) { self.vm.throwType("Response body is already used"); }
+        if (self.bodyUse(o) != 0) { self.vm.throwType("Response body is already used"); }
         let made = self.bodyObject(IF_Response, BodyData(b.data, b.exists));
+        self.copyBody(o, made);
         self.copySlots(o, made, SLOT_Response_headers, intOf(self.hidden(self.slot(o, SLOT_Response_headers), "guard")));
         return made;
     }
@@ -363,12 +419,33 @@ pub abstract class JsNet : JsData {
             vm.rejectPromise(p, self.abortReason(signal));
             return p;
         }
-        let data = self.body(request);
         let kept = vm.arrayOf([p, request, signal]);
         self.hold(kept);
+        let stream = self.hidden(request, "stream");
+        if (stream == UNDEF) {
+            let given = self.body(request);
+            self.startFetch(p, request, signal, kept, given.data);
+            return p;
+        }
+        # The host takes a body as a whole.
+        self.callNamed(self.streamCall("drain", [stream]), "then", [self.loupFunction("", 1, func(a: int, n: int): int {
+            if (w.isAborted(signal)) {
+                w.letGo(kept);
+                w.vm.rejectPromise(p, w.abortReason(signal));
+            } else { w.startFetch(p, request, signal, kept, w.bytesIn(w.vm.st[a]) ?? b""); }
+            return UNDEF;
+        }), self.loupFunction("", 1, func(a: int, n: int): int {
+            w.letGo(kept);
+            w.vm.rejectPromise(p, w.vm.st[a]);
+            return UNDEF;
+        })]);
+        return p;
+    }
+    safe func startFetch(p: int, request: int, signal: int, kept: int, data: bytes): void {
+        let w = self;
         let state = Xhr();
         state.request = self.host.fetch(ScriptRequest(url = self.slotText(request, SLOT_Request_url), method = self.slotText(request, SLOT_Request_method),
-            headers = self.headersIn(self.slot(request, SLOT_Request_headers)), body = data.data, mode = self.slotText(request, SLOT_Request_mode),
+            headers = self.headersIn(self.slot(request, SLOT_Request_headers)), body = data, mode = self.slotText(request, SLOT_Request_mode),
             credentials = self.slotText(request, SLOT_Request_credentials), cache = self.slotText(request, SLOT_Request_cache),
             redirect = self.slotText(request, SLOT_Request_redirect), referrerPolicy = self.slotText(request, SLOT_Request_referrerPolicy)),
             FetchCallback(func(r: ScriptResponse): void {
@@ -391,7 +468,6 @@ pub abstract class JsNet : JsData {
             w.host.cancelFetch(state.request);
             w.vm.rejectPromise(p, w.abortReason(signal));
         }, p);
-        return p;
     }
     safe func typeError(message: string): int {
         let vm = self.vm;
@@ -441,6 +517,7 @@ pub abstract class JsNet : JsData {
         x.statusText = "";
         x.url = "";
         self.setHidden(o, "response", UNDEF);
+        self.setHidden(o, "xml", UNDEF);
     }
 
     pub override safe func XMLHttpRequest_open(t: int, o: int, method: string, url: string, isAsync: int, username: string?, password: string?): void {
@@ -667,18 +744,36 @@ pub abstract class JsNet : JsData {
         self.setHidden(o, "response", made);
         return made;
     }
-    # HTML only: there is no parser of XML.
+    # An answer to `responseType` "" gives only XML.
     safe func documentOf(x: Xhr, r: ScriptResponse): int {
-        match (parseMimeType(self.answerMime(x, r))) {
-            Some(m) => { if (!m.isHtml()) { return NULL; } }
+        let mime = self.answerMime(x, r);
+        let named = encodingFromLabel(parameterOf(mime, "charset") ?? "") ?? "utf-8";
+        match (parseMimeType(mime)) {
+            Some(m) => {
+                if (m.isXml()) {
+                    let d = self.xmlDocument(decodeText(r.body, named), m.essence(), false);
+                    return if (d < 0) { NULL } else { self.wrap(d) };
+                }
+                if (!m.isHtml() or x.responseType == "") { return NULL; }
+            }
             None => { return NULL; }
         }
-        return self.wrap(self.DOMParser_parseFromString(0, UNDEF, decodeText(r.body, encodingFromLabel(parameterOf(self.answerMime(x, r), "charset") ?? "") ?? "utf-8"), "text/html"));
+        return self.wrap(self.DOMParser_parseFromString(0, UNDEF, decodeText(r.body, named), "text/html"));
     }
     pub override safe func XMLHttpRequest_responseXML(t: int, o: int): int {
         let x = self.xhr(o);
-        if (!["", "document"].contains(x.responseType)) { self.fail("InvalidStateError", "The value is only accessible if the object's 'responseType' is '' or 'document'."); }
-        return if (x.responseType == "document") { self.XMLHttpRequest_response(t, o) } else { NULL };
+        if (x.responseType == "document") { return self.XMLHttpRequest_response(t, o); }
+        if (x.responseType != "") { self.fail("InvalidStateError", "The value is only accessible if the object's 'responseType' is '' or 'document'."); }
+        let known = self.hidden(o, "xml");
+        if (known != UNDEF or x.state != 4) { return if (known == UNDEF) { NULL } else { known }; }
+        match (x.answer) {
+            Some(r) => {
+                let made = self.documentOf(x, r);
+                self.setHidden(o, "xml", made);
+                return made;
+            }
+            None => { return NULL; }
+        }
     }
 
     pub override safe func releaseData(i: int, t: int): void {

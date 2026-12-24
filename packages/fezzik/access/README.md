@@ -10,7 +10,7 @@ application; the package needs no engine.
 - `AccessNode(id, role)`: name, value, text, `states` ST_*, `actions` ACT_*, numbers, caret and selection, `rect` in px of the window.
 - `addOwner(AccessOwner)` / `dropOwner`: who carries out actions and knows places; `-1` as a node's owner: nobody.
 - `setFocus(id)`, `announce(text, assertive)`, `takeEvents()`: EV_*. Offsets are code points everywhere.
-- `node`, `placeOf`, `textPlaces`, `relationsOf`, `nodeAt`, `perform(id, Request)`: asking.
+- `node`, `placeOf`, `textPlaces`, `relationsOf`, `nodeAt`, `perform(id, AccessRequest)`: asking.
 
 ## A page (`page`, `source`)
 

@@ -23,6 +23,10 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
   language (needs Loup's `source/runtime` and `source/runtime/compiler` on LOUPPATH). `js_*`: JavaScript.
 - `bridge`: only documents of `PageOptions.trustedOrigins` may `send` and `invoke` and hold `loupGrants`; asked anew for each document.
 - `clone`: structured clones as JSON text. `policy`: CSP, mixed content, referrer. `loading`: partitions, schemes, the gate for requests.
+- `media`: players of `fezzik.media` for `audio` and `video`, and the bar of `controls`. Sound goes to `Embedder.audio()`.
+- `access`: the page in a tree of `fezzik.access`, for screen readers: `page.setAccess(tree)`, `updateAccess(x, y)`. Without a tree it costs nothing.
+- `zone`: `TimeZone` from the system's zone files (`zone_posix`) or Windows (`zone_windows`), for scripts and the embedder.
+- For an embedder with several engines for one user: `storageArea`, `historyLength`, `onHistoryGo`; `page.historyAt()`.
 - `content` (a document and its loading), `frame` (going from one to another, input), `rendering` (styles, layout, list, picture; each only when what
   it is made from changed), `controls`, `animations`, `pictures`, `storage`, `tasks`, `find`.
 
@@ -33,8 +37,9 @@ native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `test
 
 - Loads block the page: one request at a time, and nothing paints during it. Layout and painting run whole, not for the part that changed.
 - Shadow trees in style and layout; `history` entries of inner frames; a repeated POST on reload; `beforeunload`; `window.opener`.
-- Drag and drop, smooth scrolling, touch, video and audio, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
+- Drag and drop, smooth scrolling, touch, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
 - On macOS and Windows `confirm` and `prompt` count as declined, since the window's loop cannot run inside of itself there.
+- Media are loaded whole, without range requests. `HostEmbedder` has no sound device. No reader but Linux's sees the tree yet.
 - XHTML is read as HTML. `frame-src` of a frame that redirects itself, COOP/COEP.
 
 Sources: the HTML, CSSOM View and CSP standards, and Ladybird's LibWeb for the order of steps (BSD-2-Clause).

@@ -123,3 +123,31 @@ sendmsg, …; found by the author of `fezzik.engine`). So Fezzik is built by the
 Loup's tracker has over 200 open issues that mention leaks (2026-12-24); most are of values inside Option, Result, tuples, structs and closures. Look
 there before reducing a new one. First measure here, valgrind on the native tests of the own compiler, bytes lost of bytes allocated: css 385 KB of
 1.5 MB, dom 232 KB of 1.0 MB, net 124 KB of 1.4 MB, url 14 KB of 0.4 MB.
+
+## From the engine and the app
+
+- **Two types of one name in different modules, both private, mix up natively** (own compiler): with a struct `Step` that holds a list in one
+  module and any class or struct `Step` in another, `for (g in self.groups) { for (s in g.steps) { … s.added … } }` gives the list in `s` back
+  though the struct still has it. The next walk reads freed memory: wrong numbers or SIGSEGV. A local with a written type does not help; another name
+  does. `docs/loup-findings/same_type_name.lphc` with `_a` and `_b`. So in Fezzik a type's name is used once in the whole program, those of
+  loup.ui included.
+- **A loop over a list of structs that hold lists frees those lists natively** (own compiler), when the body of the loop may write the field that holds
+  the outer list: the loop then walks a copy, and the end of the copy releases what the elements still hold. "May write" goes by names over the whole
+  program. A method called `render`, `toString`, `to_string`, `repr`, `hashCode` or `compareTo` anywhere is enough, since every `list.push` is taken to
+  call them. `docs/loup-findings/loop_copy.lphc`: 9,000 invalid reads in valgrind, no output that shows it. A local for the list or an index does not
+  help. So: elements that hold lists are classes, and no method with one of those names changes fields. To look for it in a small program: build with
+  `LOUP_OWN_NO_ELIDE=1`, which copies in every such loop, and run in valgrind. `LOUP_MAYWRITE_DUMP_ALL=FILE` writes what each name may write.
+- **A socket in a class field ends the program natively** (own compiler, libc): `self.stream.write(data)` with `stream: TcpSocket` counts references
+  of the socket as if its value were an address, as soon as any class of the program has a method `write` that gives a field a new object. SIGSEGV.
+  `docs/loup-findings/socket_field.lphc`. `let s = self.stream; s.write(data)` is right.
+- Memory of loup-llvm: for the app without JavaScript (408 modules) it stays under 2.9 GB until the end and then takes 7.6 GB within ten seconds,
+  while it writes the `.ll` of 274 MB. It looks like the whole text being joined in memory; written in pieces the build would need less than half.
+- loup.ui on macOS and Windows refuses to run its loop inside a handler (`UiError.Reentrant`); only Linux can wait there, as `confirm()` needs.
+
+## Looked up in Loup's tracker (2026-12-24, 1,203 open issues by text, closed ones by search)
+
+Already filed: `bytesFromInts` of a list with another owner is loup#3597; `Ok(bytes)` leaks loup#4078; `map` and `filter` loup#3525; SHA-1
+loup#3889; AES not constant-time loup#3479; interface answers that leak loup#2161 and loup#1477; an `if` typed `Any` is near loup#4080.
+No issue found: `f(g(x)?)`; `f(p.field)` out of a Result; `list.push(self.f)` with an inherited struct field; `[*f(x), y]` beside a function of the
+same name; two types of one name. Nearest to the last: loup#3200, loup#3317, loup#4091 (same cause, a type found by its bare name; other effects).
+All five fail with both compilers of the pinned commit, but for the last, which fails with Loup's own only.

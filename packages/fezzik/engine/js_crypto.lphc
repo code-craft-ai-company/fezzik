@@ -1,0 +1,247 @@
+@mode(host.native)
+
+# crypto.subtle: digests, and HMAC with keys that are made, taken in or given out as bytes or as JSON Web Keys. Every other algorithm is a
+# NotSupportedError, SHA-1 too.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.dom.syntax import (asciiUpper);
+from fezzik.engine.js_data import (intsOf, utf8);
+from fezzik.engine.js_frames import (JsFrames);
+from fezzik.engine.js_tables import (IF_CryptoKey, IF_SubtleCrypto, SLOT_CryptoKey_algorithm, SLOT_CryptoKey_extractable, SLOT_CryptoKey_type,
+    SLOT_CryptoKey_usages);
+from fezzik.engine.scripting import (ScriptHost);
+from fezzik.js.engine import (JsLimits);
+from fezzik.js.objects import (D1);
+from fezzik.js.value import (FALSE, TRUE, UNDEF, isObj, ofBool, ofInt);
+from fezzik.url.base64 import (decodeBase64Held, encodeBase64);
+
+const KEY_USAGES: list[string] = ["encrypt", "decrypt", "sign", "verify", "deriveKey", "deriveBits", "wrapKey", "unwrapKey"];
+
+class HmacSecret {
+    pub let data: list[int];
+    pub let hash: string;
+    pub let usages: list[string];
+    pub func constructor(data: list[int], hash: string, usages: list[string]) {
+        self.data = data;
+        self.hash = hash;
+        self.usages = usages;
+    }
+}
+
+pub abstract class JsCrypto : JsFrames {
+    var secrets: dict[int, HmacSecret] = {};
+
+    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }
+
+    ## undefined where the document is not a secure context.
+    pub override safe func subtle(o: int): int {
+        if (!self.host.isSecure()) { return UNDEF; }
+        let known = self.hidden(o, "subtle");
+        if (known != UNDEF) { return known; }
+        let made = self.newObject(IF_SubtleCrypto);
+        self.setHidden(o, "subtle", made);
+        return made;
+    }
+
+    # ---------------------------------------------------------------- what the methods are given
+
+    # The name in an algorithm, which is a text or an object with `name`.
+    safe func algorithmName(v: int): string {
+        let vm = self.vm;
+        if (!isObj(v)) { return asciiUpper(vm.toText(v)); }
+        let name = vm.get(v, vm.key("name"));
+        if (name == UNDEF) { vm.throwType("Algorithm: name: Missing or not a string"); }
+        return asciiUpper(vm.toText(name));
+    }
+    safe func hashName(v: int): string {
+        let name = self.algorithmName(v);
+        if (!["SHA-256", "SHA-384", "SHA-512"].contains(name)) { self.fail("NotSupportedError", "Algorithm: Unrecognized name"); }
+        return name;
+    }
+    safe func hashOption(v: int): string {
+        let h = self.option(v, "hash");
+        if (h == UNDEF) { self.vm.throwType("HmacParams: hash: Missing or not an AlgorithmIdentifier"); }
+        return self.hashName(h);
+    }
+    safe func needHmac(v: int): void { if (self.algorithmName(v) != "HMAC") { self.fail("NotSupportedError", "Algorithm: Unrecognized name"); } }
+    safe func bytesOfSource(v: int): list[int] {
+        match (self.bytesIn(v)) {
+            Some(b) => { return intsOf(b); }
+            None => { self.vm.throwType("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'."); }
+        }
+        return [];
+    }
+    safe func usagesFrom(v: int): list[string] {
+        if (!isObj(v)) { self.vm.throwType("The provided value cannot be converted to a sequence."); }
+        var given: list[string] = [];
+        let items = self.vm.listOf(v);
+        for (x in items) {
+            let word = self.vm.toText(x);
+            if (!KEY_USAGES.contains(word)) { self.vm.throwType("The provided value '" + word + "' is not a valid enum value of type KeyUsage."); }
+            given.push(word);
+        }
+        var out: list[string] = [];
+        for (word in given) {
+            if (word != "sign" and word != "verify") { self.fail("SyntaxError", "Cannot create a key using the specified key usages."); }
+            if (!out.contains(word)) { out.push(word); }
+        }
+        if (out.length() == 0) { self.fail("SyntaxError", "Usages cannot be empty when creating a key."); }
+        return out;
+    }
+    safe func secret(key: int, usage: string): HmacSecret {
+        let k = self.secrets[self.vm.word(self.objectArgument(key, IF_CryptoKey, false), D1)];
+        if (usage != "" and !k.usages.contains(usage)) { self.fail("InvalidAccessError", "CryptoKey doesn't support this operation"); }
+        return k;
+    }
+
+    safe func newKey(data: list[int], hash: string, extractable: bool, usages: list[string]): int {
+        let vm = self.vm;
+        let n = self.nextNumber();
+        let m = self;
+        safe { m.secrets[n] = HmacSecret(data, hash, usages); }
+        let o = self.newObjectAt(IF_CryptoKey, n);
+        let h = vm.newObject();
+        vm.setMember(h, vm.key("name"), vm.str(hash));
+        let a = vm.newObject();
+        vm.setMember(a, vm.key("name"), vm.str("HMAC"));
+        vm.setMember(a, vm.key("length"), ofInt(data.length() * 8));
+        vm.setMember(a, vm.key("hash"), h);
+        self.setSlotText(o, SLOT_CryptoKey_type, "secret");
+        self.setSlot(o, SLOT_CryptoKey_extractable, ofBool(extractable));
+        self.setSlot(o, SLOT_CryptoKey_algorithm, a);
+        self.setSlot(o, SLOT_CryptoKey_usages, self.textArray(usages));
+        return o;
+    }
+
+    # ---------------------------------------------------------------- the methods
+
+    pub override safe func SubtleCrypto_digest(t: int, o: int, algorithm: int, data: int): int {
+        let w = self;
+        return self.promised(func(): int {
+            let name = w.hashName(algorithm);
+            let source = w.bytesOfSource(data);
+            let sum = match (name) {
+                "SHA-256" => sha256(source),
+                "SHA-384" => sha384(source),
+                _ => sha512(source)
+            };
+            return w.bufferOf(copiedBytes(sum));
+        });
+    }
+
+    safe func signed(k: HmacSecret, data: list[int]): list[int] {
+        let key = k.data;
+        return match (k.hash) {
+            "SHA-256" => hmacSha256(key, data),
+            "SHA-384" => hmacSha384(key, data),
+            _ => hmacSha512(key, data)
+        };
+    }
+    pub override safe func SubtleCrypto_sign(t: int, o: int, algorithm: int, key: int, data: int): int {
+        let w = self;
+        return self.promised(func(): int {
+            w.needHmac(algorithm);
+            let sum = w.signed(w.secret(key, "sign"), w.bytesOfSource(data));
+            return w.bufferOf(copiedBytes(sum));
+        });
+    }
+    pub override safe func SubtleCrypto_verify(t: int, o: int, algorithm: int, key: int, signature: int, data: int): int {
+        let w = self;
+        return self.promised(func(): int {
+            w.needHmac(algorithm);
+            let sum = w.signed(w.secret(key, "verify"), w.bytesOfSource(data));
+            let given = w.bytesOfSource(signature);
+            if (sum.length() != given.length()) { return FALSE; }
+            # In the same time wherever they differ.
+            var differ = 0;
+            for ((i, b) in sum.enumerate()) { differ = differ | (b ^ given[i]); }
+            return ofBool(differ == 0);
+        });
+    }
+
+    pub override safe func SubtleCrypto_generateKey(t: int, o: int, algorithm: int, extractable: bool, usages: int): int {
+        let w = self;
+        return self.promised(func(): int {
+            w.needHmac(algorithm);
+            let hash = w.hashOption(algorithm);
+            let words = w.usagesFrom(usages);
+            let asked = w.option(algorithm, "length");
+            var bits = if (hash == "SHA-256") { 512 } else { 1024 };
+            if (asked != UNDEF) { bits = w.vm.toInt32(asked); }
+            if (bits <= 0 or bits % 8 != 0 or bits > 524288) { w.fail("OperationError", "The length of a key must be a number of whole bytes above 0."); }
+            return w.newKey(w.random(bits / 8), hash, extractable, words);
+        });
+    }
+
+    pub override safe func SubtleCrypto_importKey(t: int, o: int, format: string, data: int, algorithm: int, extractable: bool, usages: int): int {
+        let w = self;
+        return self.promised(func(): int {
+            w.needHmac(algorithm);
+            let hash = w.hashOption(algorithm);
+            let words = w.usagesFrom(usages);
+            var raw: list[int] = [];
+            match (format) {
+                "raw" => { raw = w.bytesOfSource(data); }
+                "jwk" => { raw = w.fromJwk(data, hash, extractable, words); }
+                _ => { w.fail("NotSupportedError", "The format " + format + " is not there for HMAC."); }
+            }
+            if (raw.length() == 0) { w.fail("DataError", "HMAC key data must not be empty"); }
+            let asked = w.option(algorithm, "length");
+            if (asked != UNDEF) { if (w.vm.toInt32(asked) != raw.length() * 8) { w.fail("DataError", "The length is not that of the key."); } }
+            return w.newKey(raw, hash, extractable, words);
+        });
+    }
+    safe func fromJwk(jwk: int, hash: string, extractable: bool, usages: list[string]): list[int] {
+        if (!isObj(jwk) or self.bytesIn(jwk).is_some()) { self.vm.throwType("The key data must be a JsonWebKey."); }
+        if (self.optionText(jwk, "kty", "") != "oct") { self.fail("DataError", "The JWK \"kty\" member was not \"oct\""); }
+        let alg = self.optionText(jwk, "alg", "");
+        if (alg != "" and alg != jwkName(hash)) { self.fail("DataError", "The JWK \"alg\" member does not fit the hash"); }
+        if (extractable and self.option(jwk, "ext") != UNDEF and !self.optionBool(jwk, "ext")) { self.fail("DataError", "The JWK \"ext\" member is false and the key is to be extractable"); }
+        let use_ = self.optionText(jwk, "use", "");
+        if (use_ != "" and use_ != "sig") { self.fail("DataError", "The JWK \"use\" member was not \"sig\""); }
+        let ops = self.option(jwk, "key_ops");
+        if (isObj(ops)) {
+            var allowed: list[string] = [];
+            let items = self.vm.listOf(ops);
+            for (x in items) { allowed.push(self.vm.toText(x)); }
+            for (u in usages) { if (!allowed.contains(u)) { self.fail("DataError", "The JWK \"key_ops\" member does not have " + u); } }
+        }
+        let k = self.optionText(jwk, "k", "");
+        if (k.contains("+") or k.contains("/") or k.contains("=")) { self.fail("DataError", "The JWK \"k\" member is not base64url"); }
+        match (decodeBase64Held(utf8(k.replace("-", "+").replace("_", "/")))) {
+            Some(h) => { return intsOf(h.data); }
+            None => { self.fail("DataError", "The JWK \"k\" member is not base64url"); }
+        }
+        return [];
+    }
+
+    pub override safe func SubtleCrypto_exportKey(t: int, o: int, format: string, key: int): int {
+        let w = self;
+        return self.promised(func(): int {
+            let vm = w.vm;
+            let k = w.secret(key, "");
+            if (!["raw", "jwk"].contains(format)) { w.fail("NotSupportedError", "The format " + format + " is not there for HMAC."); }
+            if (w.slot(key, SLOT_CryptoKey_extractable) != TRUE) { w.fail("InvalidAccessError", "key is not extractable"); }
+            let data = copiedBytes(k.data);
+            if (format == "raw") { return w.bufferOf(data); }
+            let out = vm.newObject();
+            let text = encodeBase64(data).replace("+", "-").replace("/", "_").replace("=", "");
+            vm.setMember(out, vm.key("alg"), vm.str(jwkName(k.hash)));
+            vm.setMember(out, vm.key("ext"), TRUE);
+            vm.setMember(out, vm.key("k"), vm.str(text));
+            vm.setMember(out, vm.key("key_ops"), w.textArray(k.usages));
+            vm.setMember(out, vm.key("kty"), vm.str("oct"));
+            return out;
+        });
+    }
+
+    pub override safe func releaseData(i: int, t: int): void {
+        if (i == IF_CryptoKey) {
+            let m = self;
+            safe { m.secrets.remove(t); }
+        }
+        super.releaseData(i, t);
+    }
+}
+
+func jwkName(hash: string): string { return "HS" + hash.substring(4, 7); }

@@ -1,0 +1,429 @@
+@mode(host.native)
+
+# A page in the accessibility tree: what fezzik.access asks of an engine, over styles and layout, and one PageAccess for the document of each
+# frame. There is none of it until a reader is connected.
+
+from fezzik.access.node import (ACT_DECREMENT, ACT_EXPAND, ACT_FOCUS, ACT_INCREMENT, ACT_MENU, ACT_PRESS, ACT_REPLACE_TEXT, ACT_SCROLL_TO,
+    ACT_SELECT, ACT_SELECT_TEXT, ACT_SET_NUMBER, ACT_SET_TEXT, ACT_TOGGLE_SELECTED, AccessRequest, TextLook);
+from fezzik.access.page import (PageAccess);
+from fezzik.access.source import (PART_AFTER, PART_BEFORE, PART_MARKER, PageSource);
+from fezzik.access.tree import (AccessTree);
+from fezzik.base.style import (ComputedStyle, ContentPart);
+from fezzik.base.units import (LuRect, luToFloat);
+from fezzik.dom.document import (Change);
+from fezzik.dom.events import (DefaultAction);
+from fezzik.dom.forms import (TYPE_SELECT, isTextType, numberToValue);
+from fezzik.dom.syntax import (pointOfUnit);
+from fezzik.dom.view import (Place);
+from fezzik.engine.content import (Content);
+from fezzik.engine.frame import (Frame);
+from fezzik.engine.rendering import (ChangeWatcher);
+from fezzik.shell.view import (BUTTON_RIGHT, MOUSE_DOWN, MOUSE_UP, MouseInput);
+
+# The look of white paper, where no box has a background.
+const PAPER: int = 4294967295;
+
+# Whether a reader may do something now: not while a script of the page waits for the user.
+class Leave {
+    pub var given: bool;
+    pub func constructor() { self.given = true; }
+}
+
+class ContentSource implements PageSource {
+    let frame: Frame;
+    let content: Content;
+    let leave: Leave;
+
+    pub func constructor(frame: Frame, content: Content, leave: Leave) {
+        self.leave = leave;
+        self.frame = frame;
+        self.content = content;
+    }
+
+    pub func displayOf(n: int): int { return self.content.view.displayOf(n); }
+    pub func isVisible(n: int): bool { return self.content.view.isVisible(n); }
+    pub func whiteSpaceOf(n: int): int { return self.content.view.whiteSpaceOf(n); }
+
+    pub func generated(n: int, part: int): string {
+        let r = self.content.rendering;
+        safe {
+            if (part == PART_MARKER) {
+                match (r.freshLayout()) {
+                    Some(l) => { return l.markerText(n); }
+                    None => { return ""; }
+                }
+            }
+            match (r.freshStyles()) {
+                Some(m) => {
+                    let s = if (part == PART_BEFORE) { m.before(n) } else { m.after(n) };
+                    match (s) {
+                        Some(style) => { return self.written(n, style); }
+                        None => { return ""; }
+                    }
+                }
+                None => { return ""; }
+            }
+        }
+    }
+
+    func written(n: int, s: ComputedStyle): string {
+        var out = "";
+        for (p in s.content) {
+            match (p) {
+                ContentPart.Text(t) => { out = out + t; }
+                ContentPart.Attribute(name) => { out = out + self.content.doc.attributeOr(n, name, ""); }
+                _ => {}
+            }
+        }
+        return out;
+    }
+
+    # A box of the page as what is seen has it.
+    func seen(r: LuRect): LuRect {
+        let p = self.content.rendering.viewport();
+        return LuRect(x = r.x - p.x, y = r.y - p.y, w = r.w, h = r.h);
+    }
+
+    pub func boxOf(n: int): LuRect? {
+        safe {
+            match (self.content.rendering.freshLayout()) {
+                Some(l) => {
+                    match (l.boundsOf(n)) {
+                        Some(r) => { return Some(self.seen(r)); }
+                        None => { return None; }
+                    }
+                }
+                None => { return None; }
+            }
+        }
+    }
+
+    pub func textRects(n: int, start: int, end: int): list[LuRect] {
+        var out: list[LuRect] = [];
+        let c = self.content;
+        safe {
+            if (!c.doc.isText(n)) {
+                match (c.rendering.controlText(n)) {
+                    Some((text, left, top, shown)) => {
+                        let found = text.rects(pointOfUnit(shown, start), pointOfUnit(shown, end));
+                        for (r in found) { out.push(self.seen(LuRect(x = r.x + left, y = r.y + top, w = r.w, h = r.h))); }
+                    }
+                    None => {}
+                }
+                return out;
+            }
+            match (c.rendering.freshLayout()) {
+                Some(l) => {
+                    let data = c.doc.data(n);
+                    let found = l.rangeRects(n, pointOfUnit(data, start), n, pointOfUnit(data, end));
+                    for (r in found) { out.push(self.seen(r)); }
+                }
+                None => {}
+            }
+        }
+        return out;
+    }
+
+    pub func nodeAt(x: int, y: int): int {
+        safe {
+            match (self.content.rendering.freshLayout()) {
+                Some(l) => {
+                    let p = self.content.rendering.viewport();
+                    if (x < 0 or y < 0 or x >= p.w or y >= p.h) { return -1; }
+                    let hit = l.hitTest(x + p.x, y + p.y);
+                    return if (hit.textNode >= 0) { hit.textNode } else { hit.node };
+                }
+                None => { return -1; }
+            }
+        }
+    }
+
+    pub safe func lookOf(n: int): TextLook? {
+        let c = self.content;
+        let at = if (c.doc.isElement(n)) { n } else { c.doc.parent(n) };
+        if (at <= 0) { return None; }
+        let s = c.rendering.styleOf(at);
+        # Backgrounds and lines are of the boxes around it.
+        var back = 0;
+        var lines = 0;
+        var up = at;
+        while (up > 0) {
+            if (c.doc.isElement(up)) {
+                let u = c.rendering.styleOf(up);
+                if (((back >> 24) & 255) == 0) { back = u.backgroundColor; }
+                lines = lines | u.decoration;
+            }
+            up = c.doc.flatParent(up);
+        }
+        let family = if (s.fontFamilies.length() > 0) { s.fontFamilies[0] } else { "" };
+        return Some(TextLook(family = family, size = s.fontSize, weight = s.fontWeight, italic = s.fontSlant != 0, color = s.color,
+            background = if (((back >> 24) & 255) == 0) { PAPER } else { back }, decoration = lines));
+    }
+
+    pub func isFocusable(n: int): bool { safe { return self.content.input.isFocusable(n); } }
+    pub func isClickable(n: int): bool { return self.content.events.hasListener(n, "click"); }
+
+    pub func resolve(url: string): string {
+        safe {
+            match (self.content.resolve(url)) {
+                Some(u) => { return u.href(); }
+                None => { return url; }
+            }
+        }
+    }
+
+    pub func selectText(startNode: int, start: int, endNode: int, end: int): bool {
+        safe {
+            if (!self.leave.given or self.content.closed) { return false; }
+            let done = self.content.editor.selection.select(Place(node = startNode, offset = start), Place(node = endNode, offset = end));
+            if (done.is_err()) { return false; }
+            self.content.rendering.repaint();
+        }
+        return true;
+    }
+
+    # Types over what is selected in the control or the editable element.
+    safe func typeInto(n: int, text: string): bool {
+        let c = self.content;
+        let was = c.input.focus(n, true);
+        if (c.editor.host() < 0) { return false; }
+        if (text == "") {
+            let gone = c.editor.delete("character", false);
+        } else {
+            c.input.commitText(text);
+        }
+        return true;
+    }
+
+    safe func pressOn(n: int): void {
+        let c = self.content;
+        if (c.input.isFocusable(n)) { let was = c.input.focus(n, false); }
+        if (c.doc.isHtml(n, "select")) {
+            c.events.act(DefaultAction.OpenPicker(node = n, type_ = TYPE_SELECT));
+        } else {
+            c.events.click(n);
+        }
+    }
+
+    pub func perform(n: int, r: AccessRequest): bool {
+        safe {
+            let c = self.content;
+            if (!self.leave.given or c.closed or n < 0 or n >= c.doc.state.length()) { return false; }
+            c.events.now = c.now();
+            let done = self.act(n, r);
+            if (!c.closed) { self.frame.afterInput(); }
+            return done;
+        }
+    }
+
+    safe func act(n: int, r: AccessRequest): bool {
+        let c = self.content;
+        let f = c.forms;
+        let option = c.doc.isHtml(n, "option");
+        match (r.action) {
+            ACT_PRESS => {
+                if (option) { return self.choose(n, false); }
+                self.pressOn(n);
+            }
+            ACT_FOCUS => { return c.input.focus(n, true); }
+            ACT_SCROLL_TO => { c.rendering.revealNode(n, "nearest", "nearest"); }
+            ACT_SET_TEXT => {
+                if (f.typeOf(n) != 0 and !isTextType(f.typeOf(n))) {
+                    c.input.setPicked(n, r.text);
+                    return true;
+                }
+                let was = c.input.focus(n, true);
+                c.editor.selectAll();
+                return self.typeInto(n, r.text);
+            }
+            ACT_REPLACE_TEXT => {
+                f.setSelection(n, r.start, r.end, 0);
+                if (r.start == r.end and r.text == "") { return true; }
+                return self.typeInto(n, r.text);
+            }
+            ACT_SELECT_TEXT => { f.setSelection(n, r.start, r.end, 0); }
+            ACT_SET_NUMBER => { c.input.setPicked(n, numberToValue(f.typeOf(n), r.number)); }
+            ACT_INCREMENT => { return self.stepBy(n, 1); }
+            ACT_DECREMENT => { return self.stepBy(n, -1); }
+            ACT_EXPAND => {
+                let summary = if (c.doc.isHtml(n, "details")) { self.summaryOf(n) } else { -1 };
+                self.pressOn(if (summary >= 0) { summary } else { n });
+            }
+            ACT_SELECT => { if (option) { return self.choose(n, false); } else { self.pressOn(n); } }
+            ACT_TOGGLE_SELECTED => { if (option) { return self.choose(n, true); } else { self.pressOn(n); } }
+            ACT_MENU => { return self.menuOf(n); }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    func summaryOf(details: int): int {
+        let doc = self.content.doc;
+        var at = doc.firstChild(details);
+        while (at >= 0) {
+            if (doc.isHtml(at, "summary")) { return at; }
+            at = doc.nextSibling(at);
+        }
+        return -1;
+    }
+
+    safe func stepBy(n: int, by: int): bool {
+        let c = self.content;
+        if (!c.forms.isMutable(n) or !c.forms.stepBy(n, by)) { return false; }
+        let a = c.events.fire(n, "input", true, false);
+        let b = c.events.fire(n, "change", true, false);
+        return true;
+    }
+
+    safe func choose(option: int, toggle: bool): bool {
+        let c = self.content;
+        let select = c.forms.selectOf(option);
+        if (select < 0 or c.forms.isDisabled(option) or c.forms.isDisabled(select)) { return false; }
+        if (toggle and c.forms.isMultiple(select)) {
+            c.forms.setSelected(option, !c.forms.isSelected(option));
+            let a = c.events.fire(select, "input", true, false);
+            let b = c.events.fire(select, "change", true, false);
+        } else {
+            c.input.chooseOption(select, option);
+        }
+        return true;
+    }
+
+    safe func menuOf(n: int): bool {
+        self.content.rendering.revealNode(n, "nearest", "nearest");
+        match (self.boxOf(n)) {
+            Some(b) => {
+                let x = luToFloat(b.x + b.w // 2);
+                let y = luToFloat(b.y + b.h // 2);
+                self.frame.mouse(MOUSE_DOWN, x, y, MouseInput(kind = MOUSE_DOWN, x = x as int, y = y as int, button = BUTTON_RIGHT, buttons = 2, clicks = 1));
+                self.frame.mouse(MOUSE_UP, x, y, MouseInput(kind = MOUSE_UP, x = x as int, y = y as int, button = BUTTON_RIGHT, clicks = 1));
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+}
+
+class FrameAccess implements ChangeWatcher {
+    pub let content: Content;
+    pub let page: PageAccess;
+    var selected: list[int];
+    pub var children: dict[int, int];
+    ## Seen in this round.
+    pub var alive: bool;
+
+    pub safe func constructor(edits tree: AccessTree, frame: Frame, content: Content, leave: Leave) {
+        self.content = content;
+        self.page = PageAccess(edits: tree, content.doc, content.forms, ContentSource(frame, content, leave));
+        self.selected = [];
+        self.children = {};
+        self.alive = true;
+    }
+
+    pub func changed(changes: list[Change]): void { safe { self.page.note(changes); } }
+    pub func restyled(nodes: list[int]): void { safe { self.page.restyled(nodes); } }
+
+    ## Tells the selection when it is another.
+    pub safe modifier func select(): void {
+        let s = self.content.editor.selection;
+        var now = [-1, 0, -1, 0];
+        if (s.exists()) {
+            let a = s.anchor();
+            let f = s.focus();
+            now = [a.node, a.offset, f.node, f.offset];
+        }
+        var same = self.selected.length() == 4;
+        if (same) { for (i in 0..4) { if (self.selected[i] != now[i]) { same = false; } } }
+        if (same) { return; }
+        self.selected = now;
+        self.page.select(now[0], now[1], now[2], now[3]);
+    }
+
+    pub safe modifier func setChild(element: int, root: int): void {
+        if ((self.children.get(element) ?? -1) == root) { return; }
+        self.children[element] = root;
+        self.page.setFrame(element, root);
+    }
+}
+
+## All frames of a page in one tree.
+pub class FramesAccess {
+    let tree: AccessTree;
+    let leave: Leave;
+    # By the number of the document.
+    var all: dict[int, FrameAccess];
+
+    pub func constructor(tree: AccessTree) {
+        self.tree = tree;
+        self.leave = Leave();
+        self.all = {};
+    }
+
+    ## The node of the page's top document, -1 while there is none.
+    pub func rootOf(top: Frame): int {
+        match (top.content) {
+            Some(c) => {
+                match (self.all.get(c.number)) {
+                    Some(a) => { return a.page.root; }
+                    None => { return -1; }
+                }
+            }
+            None => { return -1; }
+        }
+    }
+
+    pub safe modifier func allow(on: bool): void { self.leave.given = on; }
+
+    ## Brings the tree in step. `x` and `y`: where the page is in its window, device px. `active`: the keyboard goes to the page.
+    pub safe modifier func update(top: Frame, x: int, y: int, active: bool): void {
+        for (a in self.all.values()) { a.alive = false; }
+        let root = self.visit(top, x as float, y as float, if (active) { top.focusedFrame().number } else { -1 });
+        for (number in self.all.keys()) {
+            let a = self.all[number];
+            if (a.alive) { continue; }
+            a.content.rendering.watcher = None;
+            a.page.close();
+            self.all.remove(number);
+        }
+    }
+
+    # The page node of a frame. The number of frames inside each other is bounded where they are made.
+    safe modifier func visit(frame: Frame, x: float, y: float, focused: int): int {
+        match (frame.content) {
+            Some(c) => {
+                if (c.closed) { return -1; }
+                if (!self.all.containsKey(c.number)) {
+                    var tree = self.tree;
+                    let made = FrameAccess(edits: tree, frame, c, self.leave);
+                    c.rendering.watcher = Some(made);
+                    self.all[c.number] = made;
+                }
+                let a = self.all[c.number];
+                a.alive = true;
+                if (!c.canPaint()) { return a.page.root; }
+                let laid = c.rendering.freshLayout();
+                a.select();
+                let s = frame.scale;
+                a.page.place(x as int, y as int, ((frame.width as float) * s) as int, ((frame.height as float) * s) as int, (s * 64.0 + 0.5) as int);
+                a.page.setActive(frame.number == focused);
+                for (f in frame.children) {
+                    match (c.view.boxOf(f.node)) {
+                        Some(b) => { a.setChild(f.node, self.visit(f, x + b.x * s, y + b.y * s, focused)); }
+                        None => { a.setChild(f.node, -1); }
+                    }
+                }
+                a.page.update();
+                return a.page.root;
+            }
+            None => { return -1; }
+        }
+    }
+
+    pub safe modifier func close(): void {
+        for (a in self.all.values()) {
+            a.content.rendering.watcher = None;
+            a.page.close();
+        }
+        self.all = {};
+    }
+}

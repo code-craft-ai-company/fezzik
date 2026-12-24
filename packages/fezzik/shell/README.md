@@ -11,6 +11,7 @@ browser; the platform for desktop applications will stand on it too.
   `redraw`. `setOwner(WindowOwner)`: `resized`, `closing`, `accelerator` (keys before the view has them). `setTitle`, `setState`, `requestSize`,
   `close`. `copyText`, `pasteText(done)`. `alert`, `confirm`, `prompt`, `openFile`, `openFiles`, `saveFile`, `openFolder`, `showMenu`: each
   returns at once and calls `done` later.
+- `Shell.watch(descriptor, ready)`, `unwatch`: wakes the loop when a descriptor has something to read. Linux only; elsewhere an error.
 - `linux`, `macos`, `windows`: `openShell(appId): Result[Shell, string]`, then `runShell(shell): Result[void, string]` until the last window closes.
 - `headless`: `openShell(appId)`, `HeadlessShell(shell)`: the same without a screen: `run(ms)` moves the clock; `move`, `press`, `release`, `click`,
   `wheel`, `key(edits: w, key, mods)`, `text`, `resize`, `picture(edits: w)`. `picture.pngOf(bitmap)`.

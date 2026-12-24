@@ -1,0 +1,163 @@
+@mode(host.native)
+
+# A request of a page process over the network: made clean, held against what is known of the page, and its answer looked at before the
+# process gets it.
+
+from fezzik.engine.embed import (Embedder, OutgoingRequest, RequestDecision);
+from fezzik.ipc.messages import (IpcRequest);
+from fezzik.net.sites import (originOf, siteOf);
+from fezzik.net.types import (Header, InterceptAction, Request, RequestInterceptor, Response, headerOf, isFieldValue, isToken, networkError);
+from .convert import (headersIn, pairsOut, takeShared);
+from .documents import (Documents);
+
+## What a load needs of the process that asked for it.
+pub interface LoadOwner {
+    func site(): string;
+    func documents(page: int): Documents?;
+    func embedder(): Embedder;
+    ## The page's own policy about an address that a server sends the request on to: "" or why not. Waits, but not for long.
+    func judgeNow(url: string, method: string): string;
+    func finished(load: SiteLoad, answer: Response): void;
+}
+
+func isForbiddenHeader(name: string): bool {
+    let n = name.toLowerCase();
+    if (n.startsWith("sec-") or n.startsWith("proxy-") or n.startsWith("access-control-request-")) { return true; }
+    return ["cookie", "cookie2", "set-cookie", "host", "connection", "content-length", "transfer-encoding", "origin", "referer", "te", "trailer", "upgrade", "via",
+        "keep-alive", "date", "dnt", "expect", "accept-charset", "accept-encoding"].contains(n);
+}
+
+func pairsOf(headers: list[Header]): list[(string, string)] {
+    var out: list[(string, string)] = [];
+    for (h in headers) { out.push((h.name, h.value)); }
+    return out;
+}
+
+func isOneOf(s: string, all: list[string], other: string): string { return if (all.contains(s)) { s } else { other }; }
+
+pub class SiteLoad implements RequestInterceptor {
+    ## The ask that waits for the answer.
+    pub let id: int;
+    ## -1: no page of the process.
+    pub let page: int;
+    ## The document of the tab itself, or one in a frame of it.
+    pub let isTop: bool;
+    pub let isFrame: bool;
+    let owner: LoadOwner;
+    ## As it goes out.
+    pub var request: Request;
+    # What the page wished for; each hop gets it or not.
+    let credentials: string;
+    # Whether the origin was one that the page has.
+    let isTrue: bool;
+    pub var hops: int;
+
+    pub func constructor(id: int, page: int, m: IpcRequest, owner: LoadOwner) {
+        self.id = id;
+        self.page = page;
+        self.owner = owner;
+        self.isTop = m.destination == "document" or m.topNavigation;
+        self.isFrame = !self.isTop and (m.destination == "iframe" or m.destination == "frame" or m.destination == "embed" or m.destination == "object");
+        self.credentials = isOneOf(m.credentials, ["omit", "same-origin", "include"], "omit");
+        self.hops = 0;
+        let given = m.headers;
+        var headers: list[Header] = [];
+        for (h in headersIn(given)) { if (isToken(h.name) and isFieldValue(h.value) and !isForbiddenHeader(h.name)) { headers.push(h); } }
+        var origin = "null";
+        var top = "";
+        var isTrue = false;
+        var referrer = "";
+        match (owner.documents(page)) {
+            Some(d) => {
+                top = if (self.isTop) { "" } else { d.topUrl() };
+                if (d.has(m.origin)) {
+                    origin = m.origin;
+                    isTrue = m.origin != "null";
+                } else if (m.origin == "" and self.isTop and d.sent) {
+                    origin = "";
+                    isTrue = true;
+                } else if (m.origin != "null") { origin = d.topOrigin(); }
+                if (m.referrer != "") { if (d.has(originOf(m.referrer))) { referrer = m.referrer; } }
+            }
+            None => {}
+        }
+        self.isTrue = isTrue;
+        let body = m.body;
+        self.request = Request(method = m.method, url = m.url, headers = headers, body = takeShared(body),
+            mode = if (self.isTop or self.isFrame) { "navigate" } else { isOneOf(m.mode, ["same-origin", "no-cors", "cors"], "no-cors") }, credentials = "omit",
+            cache = isOneOf(m.cache, ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"], "default"),
+            redirect = isOneOf(m.redirect, ["follow", "error", "manual"], "follow"), destination = if (self.isTop) { "document" } else { m.destination }, origin = origin,
+            topLevelUrl = top, referrer = referrer, referrerPolicy = m.referrerPolicy, topNavigation = self.isTop);
+    }
+
+    ## Why it cannot go out at all; "" for nothing.
+    pub func fault(): string {
+        let r = self.request;
+        if (!r.url.startsWith("http://") and !r.url.startsWith("https://")) { return "This address is not on the web."; }
+        if (!isToken(r.method) or ["CONNECT", "TRACE", "TRACK"].contains(r.method.toUpperCase())) { return "This method is not allowed."; }
+        if (self.isTop and self.page < 0) { return "There is no such page."; }
+        return "";
+    }
+
+    # Whether the process may use what the user's cookies fetch from there. The document of a tab may: when it is another site's, this process
+    # does not get it. Everything else has to be of the process's own site, or its server has to agree to share (CORS).
+    func mayUse(url: string): bool {
+        if (self.isTop) { return true; }
+        let own = self.owner.site();
+        if (own == "" or !self.isTrue or siteOf(self.request.origin) != own) { return false; }
+        return siteOf(url) == own or self.request.mode == "cors";
+    }
+
+    ## Looks at a hop: the page's policy (for the first the page has done that itself), and the embedder's wishes.
+    pub safe modifier func look(asked: Request, why: string): InterceptAction {
+        if (why != "") { return InterceptAction.Refuse(reason = why); }
+        self.hops = self.hops + 1;
+        let out = OutgoingRequest(self.page, asked.origin, asked.destination, asked.method, asked.url, pairsOf(asked.headers), asked.body);
+        try {
+            match (self.owner.embedder().onRequest(out)) {
+                RequestDecision.Proceed => {}
+                RequestDecision.AnswerWith(a) => {
+                    let headers = a.headers;
+                    return InterceptAction.Answer(response = Response(status = a.status, statusText = if (a.status == 200) { "OK" } else { "" }, headers = headersIn(pairsOut(headers)),
+                        body = a.body, kind = "basic"));
+                }
+                RequestDecision.Refuse(reason) => { return InterceptAction.Refuse(reason = reason); }
+            }
+        } catch (Exception as e) {
+            return InterceptAction.Refuse(reason = "The application failed: " + e.message);
+        }
+        var next = asked;
+        next.url = out.url;
+        next.method = out.method;
+        next.body = out.body;
+        let pairs = out.headers;
+        next.headers = headersIn(pairsOut(pairs));
+        next.credentials = if (self.mayUse(next.url)) { self.credentials } else { "omit" };
+        return InterceptAction.Change(request = next);
+    }
+
+    pub safe modifier func intercept(asked: Request): InterceptAction {
+        let why = self.owner.judgeNow(asked.url, asked.method);
+        return self.look(asked, why);
+    }
+    pub func received(request: Request, response: Response): Response { return response; }
+
+    ## Without what the process must not see.
+    pub safe func cleaned(answer: Response): Response {
+        let r = answer.copied();
+        var headers: list[Header] = [];
+        for (h in r.headers) { if (h.name.toLowerCase() != "set-cookie" and h.name.toLowerCase() != "set-cookie2") { headers.push(h); } }
+        r.headers = headers;
+        # Scripts may not look into it, and it is nothing that a page can show or run: the process has no use for it.
+        if (r.kind == "opaque" and !self.isTop and !self.isFrame) {
+            let type_ = (headerOf(headers, "content-type") ?? "").split(";")[0].trim().toLowerCase();
+            if (type_ == "text/html" or type_ == "text/plain" or type_ == "application/json" or type_.endsWith("+json") or (type_.endsWith("xml") and type_ != "image/svg+xml")) {
+                r.body = b"";
+            }
+        }
+        return r;
+    }
+
+    pub func done(answer: Response): void { self.owner.finished(self, answer); }
+    pub func fail(why: string): void { self.done(networkError(why)); }
+}

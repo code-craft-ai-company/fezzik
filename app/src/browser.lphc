@@ -2,6 +2,10 @@
 
 # The browser's window: tabs, buttons and the address field, over any BrowserEngine and any platform's Shell.
 
+from fezzik.access.node import (ACT_FOCUS, ACT_PRESS, ACT_SELECT, ACT_SELECT_TEXT, ACT_SET_TEXT, AccessRequest, ST_BUSY, ST_DISABLED,
+    ST_EDITABLE, ST_FOCUSABLE, ST_POPUP, ST_SELECTABLE, ST_SELECTED);
+from fezzik.access.roles import (ROLE_BUTTON, ROLE_TAB, ROLE_TEXTBOX);
+from fezzik.access.tree import (AccessTree);
 from fezzik.paint.surface import (Surface);
 from fezzik.shell.view import (PageView, PxRect, MouseInput, WheelInput, KeyInput, pxRect, inRect, SCALE_ONE, MOUSE_MOVE, MOUSE_DOWN,
     MOUSE_UP, MOUSE_LEAVE, BUTTON_LEFT, BUTTON_MIDDLE, MOD_SHIFT, MOD_CTRL, MOD_ALT, MOD_META);
@@ -9,6 +13,7 @@ from fezzik.shell.draw import (TextPainter, strokeBox, strokeLine);
 from fezzik.shell.edit import (LineEdit, EDIT_NONE, EDIT_COPY, EDIT_CUT, EDIT_PASTE);
 from fezzik.shell.dialogs import (MenuItem, menuLine, toDevice);
 from fezzik.shell.window import (Shell, ShellWindow, WindowOwner);
+from .access import (BrowserAccess, ControlLook, ReadableWindow);
 from .engine_port import (BrowserEngine, BrowserPage, PageClient);
 
 pub const HOME: string = "about:blank";
@@ -470,8 +475,76 @@ class Toolbar implements PageView {
         self.stale = true;
     }
 
-    pub func tick(now: int): int {
-        return -1;
+    pub safe func tick(now: int): int {
+        return match self.browser.access {
+            Some(a) => a.tick(now),
+            None => -1,
+        };
+    }
+
+    ## The tabs as a reader hears of them.
+    pub func tabLooks(): list[ControlLook] {
+        var out: list[ControlLook] = [];
+        for (k in 0..self.browser.tabs.length()) {
+            out.push(ControlLook(id = HIT_TAB + self.browser.tabs[k].pane, role = ROLE_TAB, name = self.browser.titleOf(k), rect = self.tabRect(k),
+                states = ST_SELECTABLE | (if (k == self.browser.active) { ST_SELECTED } else { 0 }), actions = ACT_PRESS | ACT_SELECT));
+        }
+        return out;
+    }
+
+    ## The buttons and the field.
+    pub func barLooks(): list[ControlLook] {
+        let b = self.browser;
+        let e = self.edit;
+        let from_ = if (e.at < e.anchor) { e.at } else { e.anchor };
+        let to = if (e.at < e.anchor) { e.anchor } else { e.at };
+        let off = ST_DISABLED;
+        return [ControlLook(id = HIT_BACK, role = ROLE_BUTTON, name = "Back", rect = self.place(HIT_BACK),
+                states = if (b.canGoBack()) { 0 } else { off }, actions = ACT_PRESS),
+            ControlLook(id = HIT_FORWARD, role = ROLE_BUTTON, name = "Forward", rect = self.place(HIT_FORWARD),
+                states = if (b.canGoForward()) { 0 } else { off }, actions = ACT_PRESS),
+            ControlLook(id = HIT_RELOAD, role = ROLE_BUTTON, name = if (b.loading()) { "Stop" } else { "Reload" }, rect = self.place(HIT_RELOAD),
+                states = if (b.loading()) { ST_BUSY } else { 0 }, actions = ACT_PRESS),
+            ControlLook(id = HIT_FIELD, role = ROLE_TEXTBOX, name = "Address", rect = self.place(HIT_FIELD), states = ST_FOCUSABLE | ST_EDITABLE,
+                actions = ACT_PRESS | ACT_FOCUS | ACT_SET_TEXT | ACT_SELECT_TEXT, value = e.value, caret = e.at,
+                selectionStart = if (to > from_) { from_ } else { -1 }, selectionEnd = if (to > from_) { to } else { -1 }),
+            ControlLook(id = HIT_NEW, role = ROLE_BUTTON, name = "New tab", rect = self.place(HIT_NEW), actions = ACT_PRESS),
+            ControlLook(id = HIT_MENU, role = ROLE_BUTTON, name = "Menu", rect = self.place(HIT_MENU), states = ST_POPUP, actions = ACT_PRESS)];
+    }
+
+    ## Does what a reader asks.
+    pub safe modifier func act(control: int, r: AccessRequest): bool {
+        let b = self.browser;
+        if (control >= HIT_TAB) {
+            for (k in 0..b.tabs.length()) {
+                if (b.tabs[k].pane == control - HIT_TAB) {
+                    b.activate(k);
+                    return true;
+                }
+            }
+            return false;
+        }
+        match control {
+            HIT_BACK => { b.back(); }
+            HIT_FORWARD => { b.forward(); }
+            HIT_RELOAD => { b.reload(); }
+            HIT_NEW => { b.openTab("", true); }
+            HIT_MENU => { b.openMenu(self.place(HIT_MENU)); }
+            HIT_FIELD => {
+                b.focusField();
+                if (r.action == ACT_SET_TEXT) {
+                    self.edit.setText(r.text);
+                } else if (r.action == ACT_SELECT_TEXT) {
+                    let n = self.edit.value.length();
+                    self.edit.anchor = if (r.start < 0) { 0 } else if (r.start > n) { n } else { r.start };
+                    self.edit.at = if (r.end < 0) { 0 } else if (r.end > n) { n } else { r.end };
+                }
+                self.stale = true;
+            }
+            _ => { return false; }
+        }
+        b.window.redraw();
+        return true;
     }
 
     pub override func cursor(): string {
@@ -480,7 +553,7 @@ class Toolbar implements PageView {
 }
 
 ## One window of the browser.
-pub class Browser implements WindowOwner {
+pub class Browser implements WindowOwner, ReadableWindow {
     pub let shell: Shell;
     pub let window: ShellWindow;
     let engine: BrowserEngine;
@@ -489,8 +562,11 @@ pub class Browser implements WindowOwner {
     var bar: Option[Toolbar];
     var barPane: int;
     var pageRect: PxRect;
+    ## For readers of the screen, one of all windows; None: this system has no way to them yet.
+    pub let access: Option[BrowserAccess];
 
-    pub func constructor(shell: Shell, window: ShellWindow, engine: BrowserEngine) {
+    pub func constructor(shell: Shell, window: ShellWindow, engine: BrowserEngine, access: Option[BrowserAccess]) {
+        self.access = access;
         self.shell = shell;
         self.window = window;
         self.engine = engine;
@@ -511,6 +587,45 @@ pub class Browser implements WindowOwner {
 
     pub func toolbar(): Toolbar {
         return self.bar.unwrap();
+    }
+
+    # ----- for readers
+
+    pub func windowId(): int { return self.window.id; }
+    pub func isThere(): bool { return self.window.isOpen; }
+    pub func windowTitle(): string { return if (self.active < 0) { "Fezzik" } else { self.titleOf(self.active) + " — Fezzik" }; }
+    pub func isActive(): bool { return self.window.focused; }
+    pub func windowRect(): PxRect { return pxRect(0, 0, self.window.width, self.window.height); }
+    pub func tabLooks(): list[ControlLook] {
+        let bar = self.toolbar();
+        return bar.tabLooks();
+    }
+    pub func barLooks(): list[ControlLook] {
+        let bar = self.toolbar();
+        return bar.barLooks();
+    }
+    pub func focusedControl(): int { return if (self.window.focusedPaneId() == self.barPane) { HIT_FIELD } else { -1 }; }
+    pub func act(control: int, r: AccessRequest): bool {
+        let bar = self.toolbar();
+        safe { return bar.act(control, r); }
+    }
+    pub func pageNode(tree: AccessTree?): int {
+        var out = -1;
+        safe {
+            for (k in 0..self.tabs.length()) {
+                match self.tabs[k].page {
+                    Some(p) => {
+                        if (k == self.active and tree != None) {
+                            out = p.access(tree, self.pageRect.x, self.pageRect.y);
+                        } else {
+                            let none = p.access(None, 0, 0);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        return out;
     }
 
     # ----- of the active page
@@ -737,7 +852,7 @@ pub class Browser implements WindowOwner {
         if (id == CMD_TAB) {
             self.openTab("", true);
         } else if (id == CMD_WINDOW) {
-            openBrowser(shares: self.shell, self.engine, "");
+            openBrowser(shares: self.shell, self.engine, "", self.access);
         } else if (id == CMD_OPEN) {
             let me = self;
             self.window.openFile("Open file", "", [], shares: func(paths: list[string]): void {
@@ -812,11 +927,17 @@ pub class Browser implements WindowOwner {
 }
 
 ## A window of the browser with one tab. None: the platform has no more windows.
-pub safe func openBrowser(shares shell: Shell, engine: BrowserEngine, url: string): Option[Browser] {
+pub safe func openBrowser(shares shell: Shell, engine: BrowserEngine, url: string, access: Option[BrowserAccess]): Option[Browser] {
     let s = shell;
     match s.openWindow("Fezzik", START_WIDTH, START_HEIGHT) {
         Some(w) => {
-            let b = Browser(shell, w, engine);
+            let b = Browser(shell, w, engine, access);
+            match access {
+                Some(a) => {
+                    a.add(b);
+                }
+                None => {}
+            }
             b.start(url);
             return Some(b);
         }

@@ -1,0 +1,673 @@
+@mode(host.native)
+
+# A page process as the browser process sees it: what it is told, what it asks for, and what it is allowed. Nothing that it says is believed:
+# its site is the one of the first document that the browser gave it, and it gets what belongs to that site and nothing else.
+
+from fezzik.engine.embed import (Embedder, OutgoingRequest, RequestDecision);
+from fezzik.engine.scripting import (StorageArea);
+from fezzik.ipc.messages import (AREA_ACT_CLEAR, AREA_ACT_COUNT, AREA_ACT_GET, AREA_ACT_NAME, AREA_ACT_REMOVE, AREA_ACT_SET, AreaAnswer, AskArea, AskOutgoing, AskRedirect, Close,
+    Decision, DownloadDecision, Faces, FileData, FromPage, FromPageArrival, IpcRequest, IpcResponse, Invoked, IpcStored, NewWindowDecision, OutgoingAnswer, Permitted, Ping, RandomData, SchemeKind, ScriptCookies, Serve, Served, SiteHost,
+    StoredNames, ToPage, VERDICT_ANSWER, VERDICT_PROCEED, VERDICT_REFUSE, ZoneNamed, ZoneOffset);
+from fezzik.ipc.transport import (MemorySource);
+from fezzik.net.cookies import (CookieContext);
+from fezzik.net.sites import (siteOf);
+from fezzik.net.types import (Response, networkError);
+from fezzik.storage.backend import (StorageKey, originPrefix);
+from fezzik.url.url import (parseUrl);
+from system.time import (monotonicNs);
+from .convert import (LABEL, LONG_TEXT, closeShared, cutText, headersOut, pairsIn, pairsOut, shareOut, takeShared);
+from .documents import (Documents);
+from .fetching import (Fetcher);
+from .home import (FontHome, PartitionHome);
+from .site_load import (LoadOwner, SiteLoad);
+from .sites import (FILE_SITE, documentOrigin, processSite);
+from .system import (StartedHelper);
+
+const QUARTER: int = 900000;
+const MOST_AT_ONCE: int = 500;
+const JUDGE_MS: int = 2000;
+## Silence for this long brings a question whether it lives, and that has to be answered in time.
+const QUIET_MS: int = 5000;
+const HANG_MS: int = 30000;
+## Closed pages have this long to save.
+const LEAVE_MS: int = 3000;
+const LONGEST_KEY: int = 1000;
+
+## Who has started the process.
+pub interface ProcessOwner {
+    func embedder(): Embedder;
+    func fonts(): FontHome;
+    func memory(): MemorySource;
+    func fetcher(): Fetcher;
+    ## Whatever is about pages and their windows.
+    func news(process: SiteProcess, id: int, m: FromPage): void;
+    ## A document for the tab came from another site: this process does not get it.
+    func handOver(process: SiteProcess, page: int, answer: Response): void;
+    ## The document that was handed over to this process, for its first request; None: there is none.
+    func heldFor(process: SiteProcess, page: int): Response?;
+    ## It has ended, or was ended, "" as it should.
+    func over(process: SiteProcess, why: string): void;
+}
+
+func nowMs(): int { return monotonicNs() / 1000000; }
+
+pub class SiteProcess implements LoadOwner {
+    pub let serial: int;
+    pub let helper: StartedHelper;
+    let host: SiteHost;
+    let owner: ProcessOwner;
+    var home_: PartitionHome?;
+    # "" until it got its first document. Until then it has nothing of anybody.
+    var site_: string;
+    ## The embedder gave it a text of its own to show, whose origins are not all known.
+    pub var given: bool;
+    var pages: dict[int, Documents];
+    # Pages that are closing: they save their things still. And since when the last of them does.
+    var leaving: dict[int, Documents];
+    var leftAt: int;
+    var replies: dict[int, fn(Result[FromPage, string]): void];
+    var later: list[FromPageArrival];
+    var laterAt: int;
+    var loads: dict[int, SiteLoad];
+    var heard: int;
+    var pinged: int;
+    var ended: bool;
+    ## For what it was started, ms; for measurements.
+    pub let since: int;
+
+    pub func constructor(serial: int, helper: StartedHelper, owner: ProcessOwner) {
+        self.serial = serial;
+        self.helper = helper;
+        self.host = SiteHost(helper.channel());
+        self.owner = owner;
+        self.home_ = None;
+        self.site_ = "";
+        self.given = false;
+        self.pages = {};
+        self.leaving = {};
+        self.leftAt = 0;
+        self.replies = {};
+        self.later = [];
+        self.laterAt = 0;
+        self.loads = {};
+        self.since = nowMs();
+        self.heard = self.since;
+        self.pinged = -1;
+        self.ended = false;
+    }
+
+    # ---------------------------------------------------------------- what it is
+
+    pub func site(): string { return self.site_; }
+    pub func partition(): string {
+        return match self.home_ {
+            Some(h) => h.name,
+            None => "",
+        };
+    }
+    pub func isSame(other: SiteProcess): bool { return self.serial == other.serial; }
+    pub func isUsed(): bool { return self.home_ != None; }
+    pub func isOver(): bool { return self.ended; }
+    pub func count(): int { return self.pages.len(); }
+    pub func documents(page: int): Documents? { return self.pages.get(page); }
+    pub func embedder(): Embedder { return self.owner.embedder(); }
+    pub safe modifier func setHome(home: PartitionHome): void { if (self.home_ == None) { self.home_ = Some(home); } }
+    pub safe modifier func setSite(site: string): void { if (self.site_ == "") { self.site_ = site; } }
+    pub safe modifier func setGiven(): void { self.given = true; }
+
+    pub safe modifier func addPage(page: int): void { self.pages[page] = Documents(); }
+    ## The page is closed; without pages the process ends.
+    pub safe modifier func removePage(page: int): void {
+        if (!self.pages.containsKey(page)) { return; }
+        self.tell(ToPage.Close(Close(page = page)));
+        self.leaving[page] = self.pages[page];
+        self.leftAt = nowMs();
+        self.pages.remove(page);
+    }
+    func allDocuments(): list[Documents] {
+        var out: list[Documents] = [];
+        for (d in self.pages.values()) { out.push(d); }
+        for (d in self.leaving.values()) { out.push(d); }
+        return out;
+    }
+
+    # ---------------------------------------------------------------- talking
+
+    pub safe modifier func tell(m: ToPage): bool { return !self.ended and self.host.tell(m).is_ok(); }
+    pub safe modifier func answer(id: int, m: ToPage): bool { return !self.ended and self.host.answer(id, m).is_ok(); }
+    ## `done` gets the answer, or why there will be none.
+    pub safe modifier func ask(m: ToPage, done: fn(Result[FromPage, string]): void): void {
+        if (self.ended) {
+            done(Err("The page's process has ended."));
+            return;
+        }
+        match (self.host.ask(m)) {
+            Ok(id) => { self.replies[id] = done; }
+            Err(e) => { done(Err(e)); }
+        }
+    }
+
+    ## Ends it at once.
+    pub safe modifier func end(why: string): void {
+        if (self.ended) { return; }
+        self.ended = true;
+        self.host.close();
+        self.helper.kill();
+        let waiting = self.replies.values();
+        self.replies = {};
+        for (l in self.loads.values()) { self.owner.fetcher().forget(l); }
+        self.loads = {};
+        for (done in waiting) { done(Err("The page's process has ended.")); }
+        self.owner.over(self, why);
+    }
+
+    # It has asked for what no honest process asks for.
+    safe modifier func lied(what: string): void { self.end("The page's process broke its limits: " + what); }
+
+    ## Handles what has come. True: there was something.
+    pub safe modifier func pump(): bool {
+        var n = 0;
+        while (!self.ended and n < MOST_AT_ONCE) {
+            match (self.next()) {
+                Some(got) => {
+                    n = n + 1;
+                    self.handle(got);
+                }
+                None => { break; }
+            }
+        }
+        if (self.ended) { return true; }
+        # Sends what the socket did not take before.
+        let some = self.host.wait(0);
+        let now = nowMs();
+        if (self.home_ != None and self.pages.len() == 0 and (self.leaving.len() == 0 or now - self.leftAt > LEAVE_MS)) {
+            self.end("");
+            return true;
+        }
+        if (n > 0) {
+            self.heard = now;
+            self.pinged = -1;
+        }
+        let fault = self.host.ended();
+        if (fault != "" or self.helper.ending() != None) {
+            self.end(if (fault == "" or fault == "closed" or self.pages.len() == 0) { "The page's process has ended." } else { "The page's process sent a wrong message: " + fault });
+            return true;
+        }
+        if (self.pages.len() > 0 and now - self.heard > QUIET_MS and self.pinged < 0) {
+            self.pinged = now;
+            self.ask(ToPage.Ping(Ping(number = 1)), func(r: Result[FromPage, string]): void {});
+        }
+        if (self.pinged >= 0 and now - self.pinged > HANG_MS) { self.end("The page does not respond."); }
+        return n > 0;
+    }
+
+    safe modifier func next(): FromPageArrival? {
+        if (self.laterAt < self.later.length()) {
+            let got = self.later[self.laterAt];
+            self.laterAt = self.laterAt + 1;
+            if (self.laterAt == self.later.length()) {
+                self.later = [];
+                self.laterAt = 0;
+            }
+            return Some(got);
+        }
+        return self.host.receive();
+    }
+
+    ## Waits for this answer alone; everything else keeps its order for later.
+    pub safe modifier func judgeNow(url: string, method: string): string {
+        if (self.ended) { return "The page is closed."; }
+        match (self.host.ask(ToPage.AskRedirect(AskRedirect(url = url, method = method)))) {
+            Ok(id) => {
+                let end_ = nowMs() + JUDGE_MS;
+                while (nowMs() < end_ and self.host.ended() == "") {
+                    match (self.host.receive()) {
+                        Some(got) => {
+                            if (got.isAnswer and got.id == id) {
+                                return match got.message {
+                                    FromPage.RedirectAnswer(a) => if (a.yes) { "" } else if (a.reason == "") { "Refused." } else { a.reason },
+                                    _ => "Refused.",
+                                };
+                            }
+                            self.later.push(got);
+                        }
+                        None => { let some = self.host.wait(20); }
+                    }
+                }
+                self.replies[id] = func(r: Result[FromPage, string]): void {};
+                return "The page does not respond.";
+            }
+            Err(e) => { return e; }
+        }
+    }
+
+    # ---------------------------------------------------------------- what it asks for
+
+    safe modifier func handle(got: FromPageArrival): void {
+        let id = got.id;
+        if (got.isAnswer) {
+            match (self.replies.get(id)) {
+                Some(done) => {
+                    self.replies.remove(id);
+                    done(Ok(got.message));
+                }
+                None => {}
+            }
+            return;
+        }
+        let home = self.home_;
+        if (home == None) {
+            self.lied("it spoke before it had a page.");
+            return;
+        }
+        try {
+            self.serve(id, got.message, home!);
+        } catch (Exception as e) {
+            # The embedder's fault or this one's: without its answer the process would wait for ever.
+            self.end("The application failed: " + e.message);
+        }
+    }
+
+    safe modifier func serve(id: int, m: FromPage, home: PartitionHome): void {
+        let e = self.owner.embedder();
+        match (m) {
+            FromPage.ReadStored(q) => {
+                if (!self.mayStore(q.key, home)) {
+                    self.lied("it read the storage of another site.");
+                    return;
+                }
+                let data = home.backend.read(q.key);
+                match (data) {
+                    Some(b) => {
+                        # An empty value is still one.
+                        let sent = shareOut(self.owner.memory(), b);
+                        self.answer(id, ToPage.IpcStored(IpcStored(data = sent)));
+                        closeShared(sent);
+                    }
+                    None => { self.answer(id, ToPage.IpcStored(IpcStored(data = None))); }
+                }
+            }
+            FromPage.WriteStored(q) => {
+                let data = takeShared(Some(q.data));
+                if (!self.mayStore(q.key, home)) {
+                    self.lied("it wrote to the storage of another site.");
+                    return;
+                }
+                self.answer(id, ToPage.Decision(Decision(yes = home.backend.write(q.key, data))));
+            }
+            FromPage.DropStored(q) => {
+                if (!self.mayStore(q.key, home)) {
+                    self.lied("it removed the storage of another site.");
+                    return;
+                }
+                home.backend.delete(q.key);
+            }
+            FromPage.ListStored(q) => {
+                var names: list[string] = [];
+                for (prefix in self.prefixes(home)) {
+                    # What is asked for may be wider than one origin, or narrower.
+                    if (!prefix.startsWith(q.prefix) and !q.prefix.startsWith(prefix)) { continue; }
+                    let found = home.backend.list_(if (q.prefix.startsWith(prefix)) { q.prefix } else { prefix });
+                    for (n in found) { if (names.length() < 100000 and n.byteLength() <= LABEL) { names.push(n); } }
+                }
+                self.answer(id, ToPage.StoredNames(StoredNames(names = names)));
+            }
+            FromPage.AskArea(q) => { self.area(id, q, home); }
+            FromPage.AskFile(q) => { self.file(id, q.path); }
+            FromPage.AskCookies(q) => {
+                var text = "";
+                match (parseUrl(q.url, None)) {
+                    Some(url) => {
+                        if (self.mayCookies(q.url, url.origin())) {
+                            let jar = home.jar();
+                            text = jar.scriptCookies(url, e.now() as int, CookieContext());
+                        }
+                    }
+                    None => {}
+                }
+                self.answer(id, ToPage.ScriptCookies(ScriptCookies(text = text)));
+            }
+            FromPage.SetCookie(q) => {
+                match (parseUrl(q.url, None)) {
+                    Some(url) => {
+                        if (self.mayCookies(q.url, url.origin())) {
+                            let jar = home.jar();
+                            let done = jar.setFromScript(q.cookie, url, e.now() as int, CookieContext());
+                        }
+                    }
+                    None => {}
+                }
+            }
+            FromPage.AskRandom(q) => { self.answer(id, ToPage.RandomData(RandomData(data = e.entropy(q.count) ?? b""))); }
+            FromPage.AskZone(q) => { self.answer(id, ToPage.ZoneOffset(zoneAt(e, q.start, q.span))); }
+            FromPage.AskZoneName(q) => { self.answer(id, ToPage.ZoneNamed(ZoneNamed(name = cutText(e.zoneName(), LABEL)))); }
+            FromPage.AskScheme(q) => { self.answer(id, ToPage.SchemeKind(SchemeKind(own = e.ownsScheme(q.scheme), standard = e.isStandardScheme(q.scheme)))); }
+            FromPage.AskFamily(q) => { self.answer(id, ToPage.Faces(Faces(faces = self.owner.fonts().family(q.name)))); }
+            FromPage.AskCovering(q) => { self.answer(id, ToPage.Faces(Faces(faces = self.owner.fonts().covering(q.codePoint)))); }
+            FromPage.AskFont(q) => {
+                let font = self.owner.fonts().data(self.owner.memory(), q.id);
+                self.answer(id, ToPage.FontData(font));
+                closeShared(font.file);
+            }
+            FromPage.IpcRequest(q) => { self.load(id, q, home); }
+            FromPage.Serve(q) => { self.ownScheme(id, q); }
+            FromPage.AskOutgoing(q) => { self.outgoing(id, q); }
+            FromPage.Closed(q) => { self.leaving.remove(q.page); }
+            _ => {
+                let page = pageIn(m);
+                # A page that was closed may still have had something to say.
+                if (page == 0 or self.pages.containsKey(page)) { self.owner.news(self, id, m); } else { self.refuse(id, m); }
+            }
+        }
+    }
+
+    # ---------------------------------------------------------------- the rights of its site
+
+    func mayCookies(url: string, origin: string): bool {
+        if (self.site_ == "" or siteOf(url) != self.site_) { return false; }
+        for (d in self.allDocuments()) { if (d.has(origin)) { return true; } }
+        return false;
+    }
+
+    # The beginnings of all keys that it may use.
+    func prefixes(home: PartitionHome): list[string] {
+        var out: list[string] = [];
+        for (d in self.allDocuments()) {
+            let pairs = d.pairs();
+            for ((origin, around) in pairs) {
+                let p = originPrefix(StorageKey(origin = origin, topSite = around, partition = home.name));
+                if (!out.contains(p)) { out.push(p); }
+            }
+        }
+        return out;
+    }
+    func mayStore(key: string, home: PartitionHome): bool {
+        if (key.byteLength() > LONGEST_KEY or key.contains("..") or key.contains("//")) { return false; }
+        for (p in self.prefixes(home)) { if (key.startsWith(p) and key.byteLength() > p.byteLength()) { return true; } }
+        return false;
+    }
+
+    safe modifier func area(id: int, q: AskArea, home: PartitionHome): void {
+        var found = false;
+        var text = "";
+        var count = 0;
+        var around: string? = None;
+        match (self.pages.get(q.page)) {
+            Some(d) => { around = d.around(q.origin); }
+            None => {}
+        }
+        match (around) {
+            Some(top) => {
+                let some = if (q.session) { home.storage.sessionArea(q.page, q.origin, top) } else { home.storage.localArea(q.page, q.origin, top) };
+                match (some) {
+                    Some(a) => {
+                        if (q.act == AREA_ACT_COUNT) { count = a.count(); }
+                        if (q.act == AREA_ACT_NAME) {
+                            let v = a.nameAt(q.index);
+                            found = v != None;
+                            text = v ?? "";
+                        }
+                        if (q.act == AREA_ACT_GET) {
+                            let v = a.get(q.name);
+                            found = v != None;
+                            text = v ?? "";
+                        }
+                        if (q.act == AREA_ACT_SET) { found = a.set(q.name, q.value); }
+                        if (q.act == AREA_ACT_REMOVE) { a.remove(q.name); }
+                        if (q.act == AREA_ACT_CLEAR) { a.clear(); }
+                    }
+                    None => {}
+                }
+            }
+            None => {
+                # A page that is gone, or a text of the embedder with an address of its choice.
+                if (self.pages.containsKey(q.page) and !self.given) {
+                    self.lied("it asked for the storage of " + q.origin.slice(0, 200) + ".");
+                    return;
+                }
+            }
+        }
+        self.answer(id, ToPage.AreaAnswer(AreaAnswer(found = found, text = text, count = count)));
+    }
+
+    safe modifier func file(id: int, path: string): void {
+        var real: string? = if (self.site_ == FILE_SITE) { Some(path) } else { None };
+        for (d in self.pages.values()) {
+            match (d.chosenPath(path)) {
+                Some(p) => { real = Some(p); }
+                None => {}
+            }
+        }
+        match (real) {
+            Some(p) => {
+                match (self.owner.embedder().readFile(p)) {
+                    Ok(data) => {
+                        let sent = shareOut(self.owner.memory(), data);
+                        self.answer(id, ToPage.FileData(FileData(error = "", data = sent)));
+                        closeShared(sent);
+                    }
+                    Err(e) => { self.answer(id, ToPage.FileData(FileData(error = if (e == "") { "The file cannot be read." } else { cutText(e, LABEL) }, data = None))); }
+                }
+            }
+            None => { self.answer(id, ToPage.FileData(FileData(error = "Files are not open to this page.", data = None))); }
+        }
+    }
+
+    # ---------------------------------------------------------------- loading
+
+    safe modifier func load(id: int, q: IpcRequest, home: PartitionHome): void {
+        let l = SiteLoad(id, self.known(q.page), q, self);
+        self.loads[id] = l;
+        let fault = l.fault();
+        if (fault != "") {
+            l.fail(fault);
+            return;
+        }
+        if (l.isTop) {
+            match (self.owner.heldFor(self, l.page)) {
+                Some(r) => {
+                    self.finished(l, r);
+                    return;
+                }
+                None => {}
+            }
+        }
+        self.owner.fetcher().start(l, home);
+    }
+
+    func known(page: int?): int {
+        let p = page ?? -1;
+        return if (self.pages.containsKey(p)) { p } else { -1 };
+    }
+
+    pub safe modifier func finished(load: SiteLoad, answer: Response): void {
+        if (self.ended or !self.loads.containsKey(load.id)) { return; }
+        self.loads.remove(load.id);
+        if ((load.isTop or load.isFrame) and answer.kind != "error" and answer.status != 204 and answer.status != 205) {
+            if (!self.document(load.page, load.isTop, answer)) {
+                self.reply(load.id, Response(status = 204, statusText = "No Content", url = load.request.url, kind = "basic"));
+                return;
+            }
+        }
+        self.reply(load.id, load.cleaned(answer));
+    }
+
+    # Notes a document that the process is about to get. False: it is another site's, and goes to a process of that.
+    safe modifier func document(page: int, isTop: bool, answer: Response): bool {
+        let origin = documentOrigin(answer.url, self.isStandard(answer.url));
+        match (self.pages.get(page)) {
+            Some(docs) => {
+                let d = docs;
+                if (!isTop) {
+                    d.frame(origin);
+                    return true;
+                }
+                let site = processSite(answer.url);
+                if (self.site_ != "" and site != self.site_) {
+                    self.owner.handOver(self, page, answer);
+                    return false;
+                }
+                self.site_ = site;
+                d.top(answer.url, origin);
+                d.setSent(false);
+                return true;
+            }
+            None => { return !isTop; }
+        }
+    }
+
+    func isStandard(url: string): bool {
+        let colon = url.indexOf(":");
+        return colon > 0 and self.owner.embedder().isStandardScheme(url.slice(0, colon).toLowerCase());
+    }
+
+    pub safe modifier func reply(id: int, r: Response): void {
+        let body = shareOut(self.owner.memory(), r.body);
+        let m = ToPage.IpcResponse(IpcResponse(status = r.status, statusText = cutText(r.statusText, LABEL), url = r.url, headers = headersOut(r.headers), kind = r.kind,
+            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, body = body));
+        if (!self.answer(id, m) and !self.ended) {
+            let e = networkError("The answer is too large.");
+            self.answer(id, ToPage.IpcResponse(IpcResponse(status = 0, statusText = "", url = "", headers = [], kind = e.kind, error = e.error, redirected = false,
+                fromCache = false, protocol = "", body = None)));
+        }
+        closeShared(body);
+    }
+
+    func trueOrigin(page: int, claimed: string): string {
+        match (self.pages.get(page)) {
+            Some(d) => { return if (d.has(claimed) or claimed == "null" or (claimed == "" and d.sent)) { claimed } else { d.topOrigin() }; }
+            None => { return "null"; }
+        }
+    }
+
+    safe modifier func ownScheme(id: int, q: Serve): void {
+        let page = self.known(q.page);
+        let body = q.body;
+        let headers = q.headers;
+        let request = OutgoingRequest(page, self.trueOrigin(page, q.origin), q.destination, q.method, q.url, pairsIn(headers), takeShared(body));
+        let e = self.owner.embedder();
+        let nothing = ToPage.Served(Served(found = false, status = 0, headers = [], body = None));
+        let colon = q.url.indexOf(":");
+        if (colon < 1) {
+            self.answer(id, nothing);
+            return;
+        }
+        if (!e.ownsScheme(q.url.slice(0, colon).toLowerCase())) {
+            self.answer(id, nothing);
+            return;
+        }
+        match (e.serve(request)) {
+            Some(a) => {
+                let given = a.headers;
+                let isTop = q.destination == "document";
+                if (isTop or q.destination == "iframe") {
+                    let r = Response(status = a.status, statusText = if (a.status == 200) { "OK" } else { "" }, url = q.url, headers = [], body = b"", kind = "basic");
+                    if (!self.document(page, isTop, r)) {
+                        self.answer(id, ToPage.Served(Served(found = true, status = 204, headers = [], body = None)));
+                        return;
+                    }
+                }
+                let sent = shareOut(self.owner.memory(), a.body);
+                self.answer(id, ToPage.Served(Served(found = true, status = a.status, headers = pairsOut(given), body = sent)));
+                closeShared(sent);
+            }
+            None => { self.answer(id, nothing); }
+        }
+    }
+
+    safe modifier func outgoing(id: int, q: AskOutgoing): void {
+        let page = self.known(q.page);
+        let body = q.body;
+        let headers = q.headers;
+        let r = OutgoingRequest(page, self.trueOrigin(page, q.origin), q.destination, q.method, q.url, pairsIn(headers), takeShared(body));
+        let before = r.body;
+        var verdict = VERDICT_PROCEED;
+        var reason = "";
+        var status = 0;
+        var data = b"";
+        var out: list[(string, string)] = [];
+        match (self.owner.embedder().onRequest(r)) {
+            RequestDecision.Proceed => {
+                data = r.body;
+                out = r.headers;
+            }
+            RequestDecision.AnswerWith(a) => {
+                verdict = VERDICT_ANSWER;
+                status = a.status;
+                data = a.body;
+                out = a.headers;
+            }
+            RequestDecision.Refuse(why) => {
+                verdict = VERDICT_REFUSE;
+                reason = why;
+            }
+        }
+        let given = out;
+        let sent = shareOut(self.owner.memory(), data);
+        self.answer(id, ToPage.OutgoingAnswer(OutgoingAnswer(verdict = verdict, reason = cutText(reason, LABEL), method = r.method, url = r.url, headers = pairsOut(given),
+            status = status, isChanged = verdict == VERDICT_PROCEED, body = sent)));
+        closeShared(sent);
+    }
+
+    # For a page that is closed; news of it is dropped.
+    safe modifier func refuse(id: int, m: FromPage): void {
+        match (m) {
+            FromPage.AskNavigate(q) => { self.answer(id, ToPage.Decision(Decision(yes = false))); }
+            FromPage.AskPermission(q) => { self.answer(id, ToPage.Permitted(Permitted(known = true, yes = false))); }
+            FromPage.AskNewWindow(q) => { self.answer(id, ToPage.NewWindowDecision(NewWindowDecision(page = None, options = None))); }
+            FromPage.AskDownload(q) => { self.answer(id, ToPage.DownloadDecision(DownloadDecision(yes = false, number = 0))); }
+            FromPage.Invoke(q) => { self.answer(id, ToPage.Invoked(Invoked(ok = false, data = "The page is closed."))); }
+            _ => {}
+        }
+    }
+}
+
+# The offset of a stretch of time, probed closely enough that no change of the clocks hides in it.
+func zoneAt(e: Embedder, start: int, span: int): ZoneOffset {
+    let first = e.zoneOffset(start as float);
+    var step = span // 32;
+    if (step < QUARTER) { step = QUARTER; }
+    var uniform = true;
+    var at = start + step;
+    var n = 0;
+    while (at < start + span and n < 64) {
+        if (e.zoneOffset(at as float) != first) { uniform = false; }
+        at = at + step;
+        n = n + 1;
+    }
+    if (span > QUARTER) { if (e.zoneOffset((start + span - QUARTER) as float) != first) { uniform = false; } }
+    return ZoneOffset(uniform = uniform and n < 64, minutes = if (first < -1440 or first > 1440) { 0 } else { first });
+}
+
+## The page that a message names; 0: it names none.
+pub func pageIn(m: FromPage): int {
+    return match m {
+        FromPage.FrameReady(x) => x.page,
+        FromPage.Title(x) => x.page,
+        FromPage.Address(x) => x.page,
+        FromPage.Icon(x) => x.page,
+        FromPage.Loading(x) => x.page,
+        FromPage.LoadFailed(x) => x.page,
+        FromPage.IpcCursor(x) => x.page,
+        FromPage.IpcCaret(x) => x.page,
+        FromPage.HoverLink(x) => x.page,
+        FromPage.Console(x) => x.page,
+        FromPage.ContextMenu(x) => x.page,
+        FromPage.Copy(x) => x.page,
+        FromPage.Invalid(x) => x.page,
+        FromPage.CloseRequest(x) => x.page,
+        FromPage.Closed(x) => x.page,
+        FromPage.HistoryGo(x) => x.page,
+        FromPage.IpcQuestion(x) => x.page,
+        FromPage.QuestionOver(x) => x.page,
+        FromPage.SelectMenu(x) => x.page,
+        FromPage.AskPermission(x) => x.page,
+        FromPage.AskNavigate(x) => x.page,
+        FromPage.AskNewWindow(x) => x.opener,
+        FromPage.AskDownload(x) => x.page,
+        FromPage.PasteRequest(x) => x.page,
+        FromPage.Send(x) => x.page,
+        FromPage.Invoke(x) => x.page,
+        _ => 0,
+    };
+}

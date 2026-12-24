@@ -1,0 +1,437 @@
+@mode(host.native)
+
+# The process of a site's pages: enters its sandbox, makes its engine, and from then on does what the browser process says.
+
+from fezzik.ipc.messages import (Address, Evaluated, FrameReady, FromPage, IpcCaret, IpcFound, IpcRect, MOUSE_MOVE, ToPage, ToPageArrival);
+from fezzik.ipc.shared import (SharedPicture);
+from fezzik.paint.surface import (Surface);
+from fezzik.sandbox.profile import (pageProfile);
+from fezzik.shell.view import (KeyInput, MouseInput, PxRect, WheelInput, pxRect);
+from system.time import (monotonicNs);
+from .convert import (LONG_URL, cutText, optionsIn);
+from .page_embedder import (MessageEmbedder, PageNumbers);
+from .page_link import (PageLink);
+from .port import (EmbeddedPage, EngineMaker, PageEngine);
+from .system import (ProcessSystem);
+
+# Rectangles of a canvas that are not up to date; with more of them it is all of it.
+const MOST_STALE: int = 64;
+const LONGEST_WAIT: int = 1000;
+
+func nowMs(): int { return monotonicNs() / 1000000; }
+
+class GuestCanvas {
+    pub let id: int;
+    pub let picture: SharedPicture;
+    pub var free: bool;
+    # What the page has changed since this canvas was painted.
+    pub var stale: list[PxRect];
+
+    pub func constructor(id: int, picture: SharedPicture) {
+        self.id = id;
+        self.picture = picture;
+        self.free = true;
+        self.stale = [pxRect(0, 0, picture.width, picture.height)];
+    }
+    pub safe modifier func give(free: bool): void { self.free = free; }
+    pub safe modifier func changed(rects: list[PxRect]): void {
+        if (self.stale.length() + rects.length() > MOST_STALE) {
+            self.stale = [pxRect(0, 0, self.picture.width, self.picture.height)];
+            return;
+        }
+        for (r in rects) { self.stale.push(r); }
+    }
+    pub safe modifier func update(surface: Surface): void {
+        let rects = self.stale;
+        for (r in rects) { let done = self.picture.put(surface.bitmap, r.x, r.y, r.w, r.h); }
+        self.stale = [];
+        self.free = false;
+    }
+}
+
+class GuestPage {
+    pub let number: int;
+    pub let page: EmbeddedPage;
+    let link: PageLink;
+    let embedder: MessageEmbedder;
+    # The entries of the whole history; -1: not told.
+    var whole: int;
+    var surface: Surface;
+    var canvases: list[GuestCanvas];
+    # The surface is new: the page has painted nothing in it.
+    var bare: bool;
+    # What changed since the browser got a picture.
+    var untold: list[PxRect];
+    ## When `tick` wants to be called; -1: when something happens.
+    pub var wish: int;
+    pub var used: bool;
+    var caret: PxRect?;
+    # The page's own part of the history, as it was told.
+    var urls: list[string];
+    var at: int;
+    var length: int;
+    var url: string;
+
+    pub func constructor(number: int, page: EmbeddedPage, link: PageLink, embedder: MessageEmbedder) {
+        self.embedder = embedder;
+        self.whole = -1;
+        self.number = number;
+        self.page = page;
+        self.link = link;
+        self.surface = Surface(0, 0);
+        self.canvases = [];
+        self.bare = true;
+        self.untold = [];
+        self.wish = 0;
+        self.used = false;
+        self.caret = None;
+        self.urls = [];
+        self.at = 0;
+        self.length = 0;
+        self.url = "";
+    }
+
+    pub safe modifier func touch(): void { self.wish = 0; }
+    pub safe modifier func setUsed(used: bool): void { self.used = used; }
+
+    pub safe modifier func resize(width: int, height: int, scale: int): void {
+        for (c in self.canvases) { c.picture.close(); }
+        self.canvases = [];
+        self.surface = Surface(width, height);
+        self.bare = true;
+        self.untold = [];
+        self.page.view().resize(width, height, scale);
+    }
+
+    pub safe modifier func addCanvas(id: int, picture: SharedPicture): void {
+        if (picture.width != self.surface.width or picture.height != self.surface.height) {
+            picture.close();
+            return;
+        }
+        self.canvases.push(GuestCanvas(id, picture));
+    }
+
+    pub safe modifier func free(id: int): void { for (c in self.canvases) { if (c.id == id) { c.give(true); } } }
+
+    # Paints when the browser can take a picture. While it has them all, what changes stays with the page: that is the brake.
+    safe modifier func paint(): void {
+        if (!self.page.hasContent()) { return; }
+        var canvas: GuestCanvas? = None;
+        for (c in self.canvases) { if (c.free) { canvas = Some(c); } }
+        match (canvas) {
+            Some(one) => {
+                let v = self.page.view();
+                let all = [pxRect(0, 0, self.surface.width, self.surface.height)];
+                let none: list[PxRect] = [];
+                let rects = v.paint(edits: self.surface, if (self.bare) { all } else { none });
+                if (rects.length() == 0) { return; }
+                self.bare = false;
+                for (c in self.canvases) { c.changed(rects); }
+                one.update(self.surface);
+                var changed: list[IpcRect] = [];
+                for (r in rects) { if (changed.length() < 1024) { changed.push(IpcRect(x = r.x, y = r.y, w = r.w, h = r.h)); } }
+                if (rects.length() > 1024) { changed = [IpcRect(x = 0, y = 0, w = self.surface.width, h = self.surface.height)]; }
+                self.link.tell(FromPage.FrameReady(FrameReady(page = self.number, canvas = one.id, changed = changed)));
+            }
+            None => {}
+        }
+    }
+
+    ## Does what is due, and tells the browser what it has to know.
+    pub safe modifier func work(now: int): void {
+        self.wish = self.page.view().tick(now);
+        if (self.page.isClosed()) { return; }
+        self.paint();
+        self.tellPlace();
+        let c = self.page.view().caret();
+        if (c != self.caret) {
+            self.caret = c;
+            var place: IpcRect? = None;
+            match (c) {
+                Some(r) => { place = Some(IpcRect(x = r.x, y = r.y, w = if (r.w < 0) { 0 } else { r.w }, h = if (r.h < 0) { 0 } else { r.h })); }
+                None => {}
+            }
+            self.link.tell(FromPage.IpcCaret(IpcCaret(page = self.number, place = place)));
+        }
+    }
+
+    # The address, and where it is among the page's own entries.
+    safe modifier func tellPlace(): void {
+        let url = self.page.url();
+        let length = if (self.page.hasContent()) { self.ownLength() } else { 0 };
+        if (url == self.url and length == self.length and (length == 0 or self.page.canGoForward() == (self.at + 1 < length))) { return; }
+        var at = self.page.historyAt();
+        if (at < 0) { at = self.guessPlace(url, length); }
+        if (length > 0) {
+            var urls: list[string] = [];
+            for (i in 0..length) { urls.push(if (i == at) { url } else if (i < self.urls.length()) { self.urls[i] } else { "" }); }
+            self.urls = urls;
+        }
+        self.url = url;
+        self.length = length;
+        self.at = at;
+        self.link.tell(FromPage.Address(Address(page = self.number, url = cutText(url, LONG_URL), at = at, length = length)));
+    }
+
+    pub safe modifier func setWhole(length: int): void {
+        self.whole = length;
+        self.embedder.setHistoryLength(self.page.number(), length);
+    }
+    # The engine answers with the whole history's length when it has been told.
+    safe func ownLength(): int {
+        self.embedder.setHistoryLength(self.page.number(), -1);
+        let n = self.page.historyLength();
+        self.embedder.setHistoryLength(self.page.number(), self.whole);
+        return n;
+    }
+
+    # For an engine that does not say it: the ends are certain, and between them the nearest entry of that address.
+    func guessPlace(url: string, length: int): int {
+        if (length <= 0) { return 0; }
+        if (!self.page.canGoForward()) { return length - 1; }
+        if (!self.page.canGoBack()) { return 0; }
+        for (far in 0..length) {
+            for (i in [self.at - far, self.at + far]) { if (i > 0 and i < length - 1 and i < self.urls.length()) { if (self.urls[i] == url) { return i; } } }
+        }
+        return if (self.at < length) { self.at } else { length - 1 };
+    }
+
+    pub safe modifier func over(): void {
+        for (c in self.canvases) { c.picture.close(); }
+        self.canvases = [];
+    }
+}
+
+class PageRole implements PageNumbers {
+    let link: PageLink;
+    let engine: PageEngine;
+    let embedder: MessageEmbedder;
+    # By the browser's numbers.
+    var pages: dict[int, GuestPage];
+    var numbers: dict[int, int];
+
+    pub func constructor(link: PageLink, engine: PageEngine, embedder: MessageEmbedder) {
+        self.link = link;
+        self.embedder = embedder;
+        self.engine = engine;
+        self.pages = {};
+        self.numbers = {};
+    }
+
+    pub func outer(page: int): int { return self.numbers.get(page) ?? -1; }
+
+    safe modifier func add(outer: int, page: EmbeddedPage): void {
+        self.numbers[page.number()] = outer;
+        self.pages[outer] = GuestPage(outer, page, self.link, self.embedder);
+    }
+
+    pub safe modifier func opened(page: int, outer: int): void {
+        match (self.engine.page(page)) {
+            Some(p) => { self.add(outer, p); }
+            None => {}
+        }
+    }
+
+    ## Handles what has come, lets the pages work, and waits until there is more to do.
+    pub safe modifier func turn(): void {
+        self.handle();
+        let now = nowMs();
+        var next = now + LONGEST_WAIT;
+        for (number in self.pages.keys()) {
+            match (self.pages.get(number)) {
+                Some(p) => {
+                    if (p.wish >= 0 and p.wish <= now) { p.work(now); }
+                    if (p.page.isClosed()) { self.drop(p); }
+                    # A wish for now is one for the next round.
+                    if (p.wish >= 0 and p.wish < next) { next = p.wish; }
+                }
+                None => {}
+            }
+        }
+        let left = next - nowMs();
+        self.link.wait(if (left < 0) { 0 } else { left });
+    }
+
+    safe modifier func drop(guest: GuestPage): void {
+        let p = guest;
+        p.over();
+        self.embedder.setHistoryLength(p.page.number(), -1);
+        self.numbers.remove(p.page.number());
+        self.pages.remove(p.number);
+    }
+
+    # All that is there; the pointer's way and the wheel's turns are put together, so that a busy page falls behind in pictures and not in time.
+    safe modifier func handle(): void {
+        var all: list[ToPageArrival] = [];
+        while (all.length() < 1000) {
+            match (self.link.next()) {
+                Some(got) => { all.push(got); }
+                None => { break; }
+            }
+        }
+        for (i in 0..all.length()) {
+            if (i + 1 < all.length()) { if (self.joined(all[i], edits: all, i + 1)) { continue; } }
+            self.message(all[i]);
+        }
+    }
+
+    # Whether the message that follows says all that this one does.
+    safe func joined(one: ToPageArrival, edits all: list[ToPageArrival], next: int): bool {
+        let other = all[next];
+        match (one.message) {
+            ToPage.MouseEvent(a) => {
+                return match other.message {
+                    ToPage.MouseEvent(b) => a.page == b.page and a.kind == MOUSE_MOVE and b.kind == MOUSE_MOVE and a.buttons == b.buttons,
+                    _ => false,
+                };
+            }
+            ToPage.WheelEvent(a) => {
+                match (other.message) {
+                    ToPage.WheelEvent(b) => {
+                        if (a.page != b.page or a.mods != b.mods or a.x != b.x or a.y != b.y) { return false; }
+                        let (dx, dy) = (a.dx + b.dx, a.dy + b.dy);
+                        if (dx * dx > 1000000000000 or dy * dy > 1000000000000) { return false; }
+                        all[next] = ToPageArrival(id = 0, isAnswer = false, message = ToPage.WheelEvent(b with (dx = dx, dy = dy)));
+                        return true;
+                    }
+                    _ => { return false; }
+                }
+            }
+            _ => { return false; }
+        }
+    }
+
+    func found(number: int): GuestPage? { return self.pages.get(number); }
+
+    safe modifier func message(got: ToPageArrival): void {
+        let number = pageOf(got.message);
+        match (got.message) {
+            ToPage.Create(m) => {
+                let options = m.options;
+                self.add(m.page, self.engine.newPage(optionsIn(options)));
+                return;
+            }
+            _ => {}
+        }
+        match (self.pages.get(number)) {
+            Some(p) => {
+                self.onPage(p, got);
+                p.touch();
+            }
+            None => { self.lost(got); }
+        }
+    }
+
+    # The page is gone; what asks still gets its answer, and memory is given back.
+    safe modifier func lost(got: ToPageArrival): void {
+        match (got.message) {
+            ToPage.Evaluate(m) => { self.link.answer(got.id, FromPage.Evaluated(Evaluated(ok = false, value = "The page is closed."))); }
+            ToPage.Find(m) => { self.link.answer(got.id, FromPage.IpcFound(IpcFound(count = 0))); }
+            ToPage.IpcCanvas(m) => { m.picture.close(); }
+            _ => {}
+        }
+    }
+
+    safe modifier func onPage(guest: GuestPage, got: ToPageArrival): void {
+        let p = guest;
+        let page = p.page;
+        let link = self.link;
+        match (got.message) {
+            ToPage.Close(m) => {
+                page.close();
+                if (page.isClosed()) { self.drop(p); }
+            }
+            ToPage.Navigate(m) => { let good = page.navigate(m.url); }
+            ToPage.LoadHtml(m) => { page.loadHtml(m.html, m.baseUrl); }
+            ToPage.Reload(m) => { page.reload(); }
+            ToPage.Stop(m) => { page.stop(); }
+            ToPage.Go(m) => { page.go(m.delta); }
+            ToPage.HistoryLength(m) => { p.setWhole(m.length); }
+            ToPage.Resize(m) => { p.resize(m.width, m.height, m.scale); }
+            ToPage.Dark(m) => { page.setDark(m.on); }
+            ToPage.Focus(m) => { page.view().focus(m.on); }
+            ToPage.MouseEvent(m) => { page.view().mouse(MouseInput(kind = m.kind, x = m.x, y = m.y, button = m.button, buttons = m.buttons, clicks = m.clicks, mods = m.mods)); }
+            ToPage.WheelEvent(m) => { page.view().wheel(WheelInput(x = m.x, y = m.y, dx = m.dx, dy = m.dy, mods = m.mods)); }
+            ToPage.KeyEvent(m) => { p.setUsed(page.view().key(KeyInput(down = m.down, key = m.key, code = m.code, mods = m.mods, repeat = m.repeated))); }
+            ToPage.TextEvent(m) => { if (!m.ofKey or !p.used) { page.view().text(m.text); } }
+            ToPage.Preedit(m) => { page.view().preedit(m.text, m.caret); }
+            ToPage.IpcCanvas(m) => { p.addCanvas(m.canvas, m.picture); }
+            ToPage.CanvasFree(m) => { p.free(m.canvas); }
+            ToPage.IpcAnswer(m) => {
+                let values = m.values;
+                page.answer(m.question, values);
+            }
+            ToPage.StopDialogs(m) => { page.stopDialogs(); }
+            ToPage.PickOption(m) => { page.pickOption(m.node, m.index); }
+            ToPage.IpcMessage(m) => { page.send(m.channel, m.data); }
+            ToPage.Evaluate(m) => {
+                let id = got.id;
+                page.evaluate(m.language, m.text, func(r: Result[string, string]): void {
+                    safe {
+                        let sent = match r {
+                            Ok(v) => link.answer(id, FromPage.Evaluated(Evaluated(ok = true, value = v))),
+                            Err(e) => link.answer(id, FromPage.Evaluated(Evaluated(ok = false, value = e))),
+                        };
+                        if (!sent) { let told = link.answer(id, FromPage.Evaluated(Evaluated(ok = false, value = "The value is too long."))); }
+                    }
+                });
+            }
+            ToPage.Find(m) => {
+                let id = got.id;
+                page.find(m.text, m.forward, func(n: int): void { safe { let sent = link.answer(id, FromPage.IpcFound(IpcFound(count = n))); } });
+            }
+            ToPage.SelectAll(m) => { page.selectAll(); }
+            ToPage.Paste(m) => { page.paste(m.text); }
+            _ => {}
+        }
+    }
+}
+
+func pageOf(m: ToPage): int {
+    return match m {
+        ToPage.Close(x) => x.page,
+        ToPage.Navigate(x) => x.page,
+        ToPage.LoadHtml(x) => x.page,
+        ToPage.Reload(x) => x.page,
+        ToPage.Stop(x) => x.page,
+        ToPage.Go(x) => x.page,
+        ToPage.HistoryLength(x) => x.page,
+        ToPage.Resize(x) => x.page,
+        ToPage.Dark(x) => x.page,
+        ToPage.Focus(x) => x.page,
+        ToPage.MouseEvent(x) => x.page,
+        ToPage.WheelEvent(x) => x.page,
+        ToPage.KeyEvent(x) => x.page,
+        ToPage.TextEvent(x) => x.page,
+        ToPage.Preedit(x) => x.page,
+        ToPage.IpcCanvas(x) => x.page,
+        ToPage.CanvasFree(x) => x.page,
+        ToPage.IpcAnswer(x) => x.page,
+        ToPage.StopDialogs(x) => x.page,
+        ToPage.PickOption(x) => x.page,
+        ToPage.IpcMessage(x) => x.page,
+        ToPage.Evaluate(x) => x.page,
+        ToPage.Find(x) => x.page,
+        ToPage.SelectAll(x) => x.page,
+        ToPage.Paste(x) => x.page,
+        _ => -1,
+    };
+}
+
+## The whole life of a page process; it ends with the browser's connection. Answers the exit code.
+pub safe func runPageProcess(system: ProcessSystem, maker: EngineMaker, arguments: list[string]): int {
+    # Nothing comes before this: from here on a page's code, whatever it does, reaches this process's memory and the browser.
+    match (system.enter(pageProfile())) {
+        Ok(v) => {}
+        Err(e) => {
+            println(e);
+            return 3;
+        }
+    }
+    let link = PageLink(system.parent(arguments), system.memory());
+    let embedder = MessageEmbedder(link);
+    let role = PageRole(link, maker.make(embedder), embedder);
+    embedder.setNumbers(role);
+    while (true) { role.turn(); }
+    return 0;
+}

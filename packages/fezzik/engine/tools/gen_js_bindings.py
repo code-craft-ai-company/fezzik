@@ -45,7 +45,7 @@ REFLECT = {"str": 0, "str?": 1, "nstr": 2, "bool": 3, "int": 4, "uint": 5, "nonn
 
 
 # Where the names in expressions come from.
-MODULES = ["js.value", "engine.js_tables", "engine.js_base", "engine.js_data_types", "engine.scripting", "dom.collections", "dom.document", "dom.events", "dom.ranges", "dom.selection", "dom.traverse", "dom.syntax", "dom.text", "dom.view", "base.path", "css.sheet", "paint.canvas",
+MODULES = ["js.value", "media.player", "engine.js_tables", "engine.js_base", "engine.js_data_types", "engine.scripting", "dom.collections", "dom.document", "dom.events", "dom.ranges", "dom.selection", "dom.traverse", "dom.syntax", "dom.text", "dom.view", "base.path", "css.sheet", "paint.canvas",
            "url.form", "url.setters", "url.url"]
 
 HEAD = """@mode(host.native)

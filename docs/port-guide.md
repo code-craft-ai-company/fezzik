@@ -106,7 +106,11 @@ The extension states the mode (maintainer, 2026-12-24). Fezzik is a compiled pro
 `.lphc` with `@mode(host.native)`. `.loup` with `@mode(host.dual)` is only for a module that is meant to be used by scripts too; there is none now.
 Tests are `.lpscr`; `tools/native_test.py` compiles them.
 
+Every class, struct, enum and interface has a name of its own in the whole program; `tools/type_names.py` finds those that do not.
+
 ## Building fast
+
+Large builds (app, engine or js tests, soak) go through `tools/big_build COMMAND…`, which lets one run at a time: the last step of `loup-llvm` needs up to 7.7 GB.
 
 A native build spends most of its time in link-time optimisation. While working, set `LOUP_NATIVE_LTO=off` (and `LOUP_NATIVE_CODEGEN_UNITS=2`);
 measure speed only with it on. `LOUP_BUILD_ENTRY_ONLY=1` checks each module once and not again as an entry of its own.

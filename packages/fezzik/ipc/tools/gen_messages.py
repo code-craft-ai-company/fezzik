@@ -246,13 +246,15 @@ def declare(name, fields, note):
 
 
 def writer(name, fields):
-    out = [f"safe func write{name}(edits w: Writer, m: {name}): void {{"]
+    out = [f"safe func write{name}(edits w: IpcWriter, m: {name}): void {{"]
     for n, t, _ in fields:
         out += write_value(t, "m." + n, 1)
     return out + ["}", ""]
 
 
 def wrap(head, parts, tail, pad):
+    if not parts:
+        return [pad + head + tail]
     lines, line = [], pad + head
     for i, p in enumerate(parts):
         p += ", " if i + 1 < len(parts) else tail
@@ -266,12 +268,12 @@ def wrap(head, parts, tail, pad):
 def generate(s):
     out = ["@mode(host.native)", "", "# Written by tools/gen_messages.py from messages.txt. Do not change it by hand.", "",
            "from .endpoint import (Direction, Endpoint);", "from .shared import (SharedBytes, SharedPicture);",
-           "from .transport import (Packet, Transport);", "from .wire import (Reader, Writer);", ""]
+           "from .transport import (Packet, Transport);", "from .wire import (IpcReader, IpcWriter);", ""]
     for name, values in s.enums:
         out += [f"pub const {upper(name)}_{upper(v)}: int = {n};" for v, n in values] + [""]
     for name, fields, note, _ in s.structs:
         out += declare(name, fields, note) + writer(name, fields)
-        out += [f"safe func read{name}(edits r: Reader): {name} {{"]
+        out += [f"safe func read{name}(edits r: IpcReader): {name} {{"]
         for n, t, _ in fields:
             out += read_value(t, n + "_", 1)
         out += wrap(f"return {name}(", [f"{n} = {n}_" for n, _, _ in fields], ");", "    ") + ["}", ""]
@@ -282,13 +284,13 @@ def generate(s):
                 note = note + [f"Asks {s.asks[name][0]}."]
             out += declare(name, fields, note) + writer(name, fields)
         out += [f"pub enum {direction} {{"] + [f"    {m}(m: {m})," for m in number] + ["}", ""]
-        out += [f"pub safe func encode{direction}(message: {direction}): Result[Packet, string] {{", "    let w = Writer();", "    match (message) {"]
+        out += [f"pub safe func encode{direction}(message: {direction}): Result[Packet, string] {{", "    let w = IpcWriter();", "    match (message) {"]
         for m, i in number.items():
             out += [f"        {direction}.{m}(m) => {{", f"            write{m}(edits: w, m);", f'            return w.done("{m}", {i});', "        }"]
         out += ["    }", "}", ""]
         # Of each message its own function: one with all of them would be long to compile.
         for m, fields, _ in messages:
-            out += [f"safe func read{m}(edits r: Reader): Result[{direction}, string] {{"]
+            out += [f"safe func read{m}(edits r: IpcReader): Result[{direction}, string] {{"]
             for n, t, _ in fields:
                 out += read_value(t, n + "_", 1)
             out += ["    let fault = r.done();", f'    if (fault != "") {{ return Err("{m}: " + fault); }}']
@@ -296,7 +298,7 @@ def generate(s):
             made = [f"{n} = {n}_{'!' if t.kind in HANDLES else ''}" for n, t, _ in fields]
             out += wrap(f"let m = {m}(", made, ");", "    ") + [f"    return Ok({direction}.{m}(m));", "}", ""]
         out += [f"## Err says what is wrong with a packet; its handles are closed then.",
-                f"pub safe func decode{direction}(p: Packet): Result[{direction}, string] {{", "    let r = Reader(p);", "    let k = p.kind;"]
+                f"pub safe func decode{direction}(p: Packet): Result[{direction}, string] {{", "    let r = IpcReader(p);", "    let k = p.kind;"]
         for m, i in number.items():
             out += [f"    if (k == {i}) {{ return read{m}(edits: r); }}"]
         out += ['    r.wrong("there is no such message");', "    return Err(r.done());", "}", ""]
@@ -343,6 +345,8 @@ def end(name, role, sends, gets):
     return f"""## A message with its id: of an ask, for `answer`; of an answer, the one that `ask` gave; else 0.
 pub class {arrival} {{
     pub let id: int;
+    ## Both sides number their asks, so an id alone does not tell.
+    pub let isAnswer: bool;
     pub let message: {gets};
 }}
 
@@ -387,7 +391,7 @@ pub class {name}{role} {{
             match (self.end_.receive()) {{
                 Some(p) => {{
                     match (decode{gets}(p)) {{
-                        Ok(message) => {{ return Some({arrival}(id = p.id, message = message)); }}
+                        Ok(message) => {{ return Some({arrival}(id = p.id, isAnswer = p.isAnswer, message = message)); }}
                         Err(e) => {{
                             self.end_.end(e);
                             return None;
