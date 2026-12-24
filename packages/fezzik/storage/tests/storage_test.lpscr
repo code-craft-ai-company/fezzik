@@ -1,0 +1,231 @@
+@mode(host.scripted)
+
+from debug.assert import (expect);
+from fezzik.storage.backend import (MemoryBackend, StorageKey, keyPart, originPrefix);
+from fezzik.storage.keys import (IdbKey, KeyRange, compareKeys, keyInRange, packKey, packedEnd, textKey, unpackKey);
+from fezzik.net.cookies import (CookieContext, CookieJar);
+from fezzik.storage.caches import (CachePut, CacheQuery, CacheStore, CachedRequest, CachedResponse);
+from fezzik.storage.codec import (bytesOf);
+from fezzik.storage.cookies import (loadCookies, saveCookies);
+from fezzik.storage.indexed import (DIRECTION_NEXT, DIRECTION_NEXT_UNIQUE, DIRECTION_PREV, DIRECTION_PREV_UNIQUE, DatabaseInfo, IdbCursor, IdbError, IdbEvent,
+    IdbRecord, IndexedDb, IndexKeys, KeyPath, MODE_READ, MODE_WRITE);
+from fezzik.storage.quota import (OriginUsage);
+from fezzik.storage.rows import (Row, RowMap);
+from fezzik.storage.storage import (StorageLimits, StorageRoot);
+from fezzik.storage.web import (WebStorageArea);
+from fezzik.url.url import (parseUrl);
+
+func num(v: float): IdbKey { return IdbKey.Number(value = v); }
+
+func test_key_order(): void {
+    let keys = [num(-1.0e300), num(-2.0), num(0.0), num(0.5), num(3.0), num(1.0e10), IdbKey.Date(ms = -5.0), IdbKey.Date(ms = 7.0), textKey(""), textKey("a"),
+        textKey("ab"), textKey("b"), textKey("é"), textKey("\u{1F600}"), textKey("\u{FFFD}"), IdbKey.Binary(data = b""), IdbKey.Binary(data = b"\x00"),
+        IdbKey.Binary(data = b"\xff\x01"), IdbKey.Array(items = []), IdbKey.Array(items = [num(1.0)]), IdbKey.Array(items = [num(1.0), num(1.0)]),
+        IdbKey.Array(items = [textKey("a"), num(2.0)]), IdbKey.Array(items = [IdbKey.Array(items = [])])];
+    for (i in 0..keys.len()) {
+        let p = packKey(keys[i])!;
+        expect(compareKeys(unpackKey(p), keys[i]) == 0, i"key {$ i $} comes back");
+        expect(packedEnd(p + p) == p.byteLength(), i"key {$ i $} ends");
+        if (i > 0) { expect(compareKeys(keys[i - 1], keys[i]) == -1, i"key {$ i $} is greater than the one before"); }
+    }
+    expect(packKey(num(0.0 / 0.0)).is_none(), "NaN is no key");
+    let r = KeyRange(lower = Some(num(1.0)), upper = Some(num(3.0)), lowerOpen = true);
+    expect(!keyInRange(r, num(1.0)) and keyInRange(r, num(1.5)) and keyInRange(r, num(3.0)) and !keyInRange(r, num(3.5)), "range");
+}
+
+func test_rows(): void {
+    let b = MemoryBackend();
+    let m = RowMap(b, "x/");
+    for (i in 0..500) { m.put(Row(key = (1000 + i * 7 % 500).to_string(), value = b"v")); }
+    expect(m.count == 500 and m.get("1250").is_some() and m.get("2").is_none(), "added");
+    expect(m.first("1100")!.key == "1100" and m.last("1100")!.key == "1099" and m.first("15").is_none(), "neighbours");
+    expect(m.countIn("1100", "1200") == 100, "count");
+    let before = m.pages;
+    for (i in 0..300) { m.remove((1000 + i).to_string()); }
+    expect(m.count == 200 and m.first("")!.key == "1300", "removed");
+    m.restore(before);
+    expect(m.count == 500 and m.get("1003").is_some(), "back");
+}
+
+func test_web_storage(): void {
+    let a = WebStorageArea(StorageKey(origin = "https://a.example"), false, 20);
+    a.setItem("one", "1", 1000);
+    a.setItem("two", "2", 1000);
+    expect(a.setItem("one", "1", 1000).to_string().contains("Same"), "same value");
+    expect(a.setItem("three", "0123456789012", 1000).to_string().contains("Full"), "quota");
+    expect(a.nameAt(1) == Some("two") and a.count() == 2 and a.size == 8, "names");
+    let c = WebStorageArea(a.key, false, 20);
+    c.unpack(a.pack());
+    expect(c.get("one") == Some("1") and c.names() == ["one", "two"], "kept");
+}
+
+func test_backend_keys(): void {
+    expect(keyPart("https://a.example:8443") == "https%3A%2F%2Fa.example%3A8443" and keyPart("..") == "%2E.", "parts");
+    expect(originPrefix(StorageKey(origin = "https://a.b", partition = "persist:x")) == "p/persist%3Ax/o/https%3A%2F%2Fa.b/%/", "prefix");
+}
+
+func opened(db: IndexedDb): int {
+    for (e in db.takeEvents()) {
+        match e {
+            Opened(request, connection) => { return connection; }
+            _ => {}
+        }
+    }
+    return -1;
+}
+
+func upgrade(db: IndexedDb): (int, int) {
+    for (e in db.takeEvents()) {
+        match e {
+            UpgradeNeeded(request, connection, transaction, oldVersion, newVersion) => { return (connection, transaction); }
+            _ => {}
+        }
+    }
+    return (-1, -1);
+}
+
+# A database with the store "people" (names as keys) and its index "age".
+func people(b: MemoryBackend): IndexedDb {
+    let db = IndexedDb(b, "db/", OriginUsage(100000));
+    db.open("d", 1);
+    let (c, t) = upgrade(db);
+    db.createStore(t, "people", None, true)!;
+    db.createIndex(t, "people", "age", KeyPath(paths = ["age"]), false, false)!;
+    for ((name, age) in [("ann", 40.0), ("bob", 30.0), ("cid", 40.0), ("dan", 20.0)]) {
+        db.put(t, "people", Some(textKey(name)), bytesOf(name), [IndexKeys(index = "age", keys = [num(age)])], true)!;
+    }
+    db.commit(t);
+    db.close(opened(db));
+    return db;
+}
+
+func names(l: list[IdbRecord]): string {
+    var out: list[string] = [];
+    for (r in l) { out.push(r.value.decode()); }
+    return out.join(" ");
+}
+
+func test_indexed_reads(): void {
+    let db = people(MemoryBackend());
+    db.open("d", 0);
+    let c = opened(db);
+    let t = db.transaction(c, ["people"], MODE_READ)!;
+    expect(db.isActive(t), "starts at once");
+    expect(names(db.getAll(t, "people", "", KeyRange(), DIRECTION_NEXT, 0, false)!) == "ann bob cid dan", "all");
+    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "dan bob ann cid", "by index");
+    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_PREV, 0, false)!) == "cid ann bob dan", "back");
+    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_PREV_UNIQUE, 0, false)!) == "ann bob dan", "back, unique");
+    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_NEXT_UNIQUE, 0, false)!) == "dan bob ann", "unique");
+    expect(db.count(t, "people", "age", KeyRange(lower = Some(num(30.0)), lowerOpen = true))! == 2, "count");
+    let cursor = IdbCursor("people", "age", KeyRange(), DIRECTION_NEXT, false);
+    db.advanceCursor(t, cursor, 1)!;
+    let r = db.continueCursor(t, cursor, num(40.0), Some(textKey("b")))!!;
+    expect(r.value == b"cid" and r.key == num(40.0) and r.primaryKey == textKey("cid"), "continuePrimaryKey");
+    expect(db.continueCursor(t, cursor, num(1.0), None).is_err(), "not backwards");
+    expect(db.put(t, "people", None, b"", [], false).is_err(), "read-only");
+}
+
+func test_indexed_writes(): void {
+    let b = MemoryBackend();
+    let db = people(b);
+    let size = b.items.len();
+    db.open("d", 0);
+    let c = opened(db);
+    let t = db.transaction(c, ["people"], MODE_WRITE)!;
+    let later = db.transaction(c, ["people"], MODE_READ)!;
+    expect(!db.isActive(later), "waits");
+    db.put(t, "people", Some(num(7.5)), b"n", [], false)!;
+    expect(db.put(t, "people", None, b"m", [], false)! == num(8.0), "generator");
+    expect(db.put(t, "people", Some(textKey("bob")), b"x", [], true).is_err(), "add");
+    db.put(t, "people", Some(textKey("bob")), b"new bob", [IndexKeys(index = "age", keys = [num(1.0)])], false)!;
+    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "new bob dan ann cid", "index follows");
+    db.abort(t, IdbError(name = "AbortError", message = ""));
+    expect(db.isActive(later) and names(db.getAll(later, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "dan bob ann cid", "undone");
+    db.commit(later);
+    let w = db.transaction(c, ["people"], MODE_WRITE)!;
+    db.delete(w, "people", KeyRange(upper = Some(textKey("bob"))))!;
+    expect(db.put(w, "people", None, b"z", [], false)! == num(1.0), "the generator was undone too");
+    db.commit(w);
+    expect(b.items.len() == size, "old pages are gone");
+    let again = IndexedDb(b, "db/", OriginUsage(1000));
+    again.open("d", 0);
+    let t2 = again.transaction(opened(again), ["people"], MODE_READ)!;
+    expect(names(again.getAll(t2, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "dan cid", "kept");
+}
+
+func test_indexed_versions(): void {
+    let db = people(MemoryBackend());
+    db.open("d", 0);
+    let c = opened(db);
+    let r = db.open("d", 2);
+    expect(db.takeEvents() == [IdbEvent.VersionChange(request = r, connection = c, oldVersion = 1, newVersion = 2)], "versionchange");
+    db.delivered(r);
+    expect(db.takeEvents() == [IdbEvent.Blocked(request = r, oldVersion = 1, newVersion = 2)], "blocked");
+    db.close(c);
+    let (c2, t) = upgrade(db);
+    db.deleteStore(t, "people")!;
+    db.abort(t, IdbError(name = "AbortError", message = ""));
+    db.takeEvents();
+    expect(db.list_() == [DatabaseInfo(name = "d", version = 1)], "the old version is back");
+    let d = db.deleteDatabase("d");
+    expect(db.takeEvents() == [IdbEvent.Deleted(request = d, oldVersion = 1)] and db.list_().len() == 0, "deleted");
+}
+
+func test_caches(): void {
+    let b = MemoryBackend();
+    let c = CacheStore(b, "c/", OriginUsage(1000));
+    c.open("v1");
+    let a = CachedRequest(url = "https://a.example/x?q=1", headers = [("Accept-Language", "de")]);
+    let r = CachedResponse(status = 200, headers = [("Vary", "accept-language")], body = b"hallo");
+    expect(c.put("v1", a, r) == CachePut.Stored, "stored");
+    let other = CachedRequest(url = "https://a.example/x?q=2", headers = [("accept-language", "en")]);
+    expect(c.find("", Some(a), CacheQuery(), 1)[0].body == b"hallo", "found");
+    expect(c.find("v1", Some(other), CacheQuery(ignoreSearch = true), 1).len() == 0, "vary");
+    expect(c.find("v1", Some(other), CacheQuery(ignoreSearch = true, ignoreVary = true), 1).len() == 1, "ignored");
+    expect(c.put("v1", other, CachedResponse(status = 200, body = bytesOf(long(1000)))) == CachePut.Full, "quota");
+    let again = CacheStore(b, "c/", OriginUsage(1000));
+    expect(again.names() == ["v1"] and again.requests("v1", None, CacheQuery()) == [a], "kept");
+    expect(again.remove("v1", a, CacheQuery()) and again.find("v1", None, CacheQuery(), 0).len() == 0 and again.drop("v1") and b.items.len() == 1, "removed");
+}
+
+func long(n: int): string {
+    var out: list[string] = [];
+    for (i in 0..n) { out.push("x"); }
+    return out.join("");
+}
+
+safe func test_cookies(): void {
+    let b = MemoryBackend();
+    let jar = CookieJar();
+    let u = parseUrl("https://a.example/", None)!;
+    jar.store("kept=1; Max-Age=100; Secure", u, 1000, CookieContext());
+    jar.store("short=2", u, 1000, CookieContext());
+    expect(saveCookies(jar, b, "p"), "saved");
+    let next = CookieJar();
+    loadCookies(edits: next, b, "p", 50000);
+    expect(next.cookieHeader(u, 50000, CookieContext()) == "kept=1", "the lasting one is back");
+    let late = CookieJar();
+    loadCookies(edits: late, b, "p", 200000);
+    expect(late.export().len() == 0, "too old");
+}
+
+func test_root(): void {
+    let b = MemoryBackend();
+    let root = StorageRoot(b, StorageLimits(origin = 200));
+    let key = StorageKey(origin = "https://a.example", partition = "persist:x");
+    let x = root.shelf(key)!;
+    x.setLocal("a", "1");
+    expect(x.setLocal("b", long(300)).to_string().contains("Full"), "the quota of the origin");
+    root.session(1, key)!.setItem("s", "1", 100);
+    root.copySession(1, 2);
+    root.session(2, key)!.setItem("s", "2", 100);
+    expect(root.session(1, key)!.get("s") == Some("1"), "pages have their own");
+    root.save();
+    let again = StorageRoot(b, StorageLimits());
+    expect(again.keys("persist:x") == [key] and again.keys("").len() == 0, "who has data");
+    let y = again.shelf(key)!;
+    expect(y.local().get("a") == Some("1") and y.used() == 2, "kept");
+    again.clearOrigin("persist:x", "https://a.example");
+    expect(y.local().count() == 0 and b.items.len() == 0, "cleared");
+    expect(root.shelf(StorageKey(origin = "null")).is_none(), "opaque");
+}

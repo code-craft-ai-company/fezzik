@@ -16,3 +16,24 @@ filed there.
 - `self` captured in some closures is None at run time; `let me = self` first.
 - Native builds reject `is_empty()` in many places; `length() == 0` works.
 - `loup.ui` on macOS and Windows: one window, no IME, no native file dialogs, no sleep when idle.
+
+## Freed memory in native builds
+
+`bytesFromInts` is the identity in a native build, and two places forget to count the list that it hands on when the list is a field.
+Shown under valgrind, bootstrap compiler, commit in `LOUP_COMMIT`:
+
+```loup
+func f(n: int): bytes {
+    let b = Box(n);
+    return bytesFromInts(b.out);                      # freed with b, then read
+}
+func g(n: int): Resp {
+    let b = Box(n);
+    return Resp(body = bytesFromInts(b.out));         # the same
+}
+```
+
+`let r = bytesFromInts(b.out); return r;`, `Ok(bytesFromInts(b.out))` and a local list in place of the field are right. So: never
+`bytesFromInts(x.field)` straight in a `return` or in a constructor's argument; give it a name first.
+
+Also met natively: `list + [classObject]` crashed; `==` on enums that hold `bytes` is false; `map`, `filter`, `any` on class fields do not build.

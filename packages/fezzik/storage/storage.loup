@@ -1,0 +1,245 @@
+@mode(host.dual)
+
+# All storage of a browser on one backend: a shelf for every origin in every partition.
+
+from fezzik.storage.backend import (StorageBackend, StorageKey, originPrefix, partitionPrefix);
+from fezzik.storage.caches import (CacheStore);
+from fezzik.storage.codec import (Packer, Unpacker);
+from fezzik.storage.indexed import (IndexedDb);
+from fezzik.storage.quota import (OriginUsage);
+from fezzik.storage.web import (StorageOutcome, WebStorageArea);
+
+pub struct StorageLimits {
+    ## Bytes of one origin in one partition.
+    pub let origin: int = 1073741824;
+    ## Bytes of localStorage, and of sessionStorage for each page.
+    pub let web: int = 5242880;
+}
+
+## What one origin has. Its parts are read when they are first asked for.
+pub class Shelf {
+    pub let key: StorageKey;
+    pub let usage: OriginUsage;
+    let backend: StorageBackend;
+    let prefix: string;
+    let limits: StorageLimits;
+    var local_: Option[WebStorageArea] = None;
+    var databases_: Option[IndexedDb] = None;
+    var caches_: Option[CacheStore] = None;
+
+    pub func constructor(backend: StorageBackend, key: StorageKey, limits: StorageLimits) {
+        self.key = key;
+        self.backend = backend;
+        self.prefix = originPrefix(key);
+        self.limits = limits;
+        self.usage = OriginUsage(limits.origin);
+        self.local_ = None;
+        self.databases_ = None;
+        self.caches_ = None;
+    }
+
+    # A name on the shelf, for `StorageRoot.keys`: key parts cannot always be read back.
+    safe func label(): void {
+        let place = self.prefix + "key";
+        if (self.backend.read(place).is_some()) { return; }
+        let p = Packer();
+        p.texts([self.key.partition, self.key.origin, self.key.topSite]);
+        self.backend.write(place, p.done());
+    }
+
+    pub safe func local(): WebStorageArea {
+        let s = self;
+        match s.local_ {
+            Some(a) => { return a; }
+            None => {}
+        }
+        let a = WebStorageArea(s.key, false, s.limits.web);
+        match s.backend.read(s.prefix + "local") {
+            Some(data) => { a.unpack(data); }
+            None => {}
+        }
+        s.local_ = Some(a);
+        s.usage.setWeb(a.size);
+        return a;
+    }
+
+    ## `localStorage.setItem`: like `local().setItem`, and the quota of the origin holds too.
+    pub safe func setLocal(name: string, value: string): StorageOutcome {
+        self.loadAll();
+        let a = self.local();
+        let out = a.setItem(name, value, self.usage.room());
+        self.usage.setWeb(a.size);
+        return out;
+    }
+
+    ## Writes localStorage when it has changed; false when the backend refused.
+    pub safe func save(): bool {
+        if (self.usage.total() > 0) { self.label(); }
+        match self.local_ {
+            Some(a) => {
+                self.usage.setWeb(a.size);
+                if (!a.changed) { return true; }
+                if (a.count() == 0) {
+                    self.backend.delete(self.prefix + "local");
+                    a.pack();
+                    return true;
+                }
+                self.label();
+                return self.backend.write(self.prefix + "local", a.pack());
+            }
+            None => { return true; }
+        }
+    }
+
+    pub safe func databases(): IndexedDb {
+        let s = self;
+        match s.databases_ {
+            Some(d) => { return d; }
+            None => {}
+        }
+        s.label();
+        let d = IndexedDb(s.backend, s.prefix + "idb/", s.usage);
+        s.databases_ = Some(d);
+        s.loadAll();
+        return d;
+    }
+
+    pub safe func caches(): CacheStore {
+        let s = self;
+        match s.caches_ {
+            Some(c) => { return c; }
+            None => {}
+        }
+        s.label();
+        let c = CacheStore(s.backend, s.prefix + "cache/", s.usage);
+        s.caches_ = Some(c);
+        s.loadAll();
+        return c;
+    }
+
+    # The quota is for all parts together, so their sizes have to be known.
+    safe func loadAll(): void {
+        self.local();
+        if (self.databases_.is_none()) { self.databases(); }
+        if (self.caches_.is_none()) { self.caches(); }
+    }
+
+    ## `navigator.storage.estimate()`: the bytes in use; the quota is `usage.quota`.
+    pub safe func used(): int {
+        self.loadAll();
+        self.usage.setWeb(self.local().size);
+        return self.usage.total();
+    }
+
+    ## Removes everything. What scripts still hold goes on with nothing in it: areas are empty, connections get Lost.
+    pub safe func clear(): void {
+        self.local().clear();
+        self.databases().clearAll();
+        self.caches().clearAll();
+        self.usage.setWeb(0);
+        for (k in self.backend.list_(self.prefix)) { self.backend.delete(k); }
+        self.save();
+    }
+}
+
+pub class StorageRoot {
+    let backend: StorageBackend;
+    let limits: StorageLimits;
+    var shelves: dict[string, Shelf] = {};
+    # By page and origin.
+    var sessions: dict[int, dict[string, WebStorageArea]] = {};
+
+    pub func constructor(backend: StorageBackend, limits: StorageLimits) {
+        self.backend = backend;
+        self.limits = limits;
+        self.shelves = {};
+        self.sessions = {};
+    }
+
+    ## The storage of an origin; None for an opaque one: a SecurityError for scripts.
+    pub safe func shelf(key: StorageKey): Option[Shelf] {
+        let s = self;
+        if (key.origin == "null" or key.origin == "") { return None; }
+        let at = originPrefix(key);
+        match s.shelves.get(at) {
+            Some(x) => { return Some(x); }
+            None => {}
+        }
+        let x = Shelf(s.backend, key, s.limits);
+        s.shelves[at] = x;
+        return Some(x);
+    }
+
+    ## sessionStorage of an origin in a page (a tab with its frames), which only lives in memory.
+    pub safe func session(page: int, key: StorageKey): Option[WebStorageArea] {
+        let s = self;
+        if (key.origin == "null" or key.origin == "") { return None; }
+        let at = originPrefix(key);
+        var areas = s.sessions.get(page) ?? {};
+        match areas.get(at) {
+            Some(a) => { return Some(a); }
+            None => {}
+        }
+        let a = WebStorageArea(key, true, s.limits.web);
+        areas[at] = a;
+        s.sessions[page] = areas;
+        return Some(a);
+    }
+
+    ## A page was opened by another one, without `noopener`: it starts with a copy of its sessionStorage.
+    pub safe func copySession(from_: int, to: int): void {
+        let s = self;
+        var areas: dict[string, WebStorageArea] = {};
+        for ((at, a) in (s.sessions.get(from_) ?? {}).entries()) { areas[at] = a.copy(); }
+        s.sessions[to] = areas;
+    }
+
+    pub safe func forgetPage(page: int): void { self.sessions.remove(page); }
+
+    ## Writes every localStorage that has changed: after a turn of the event loop, or now and then. False when the backend refused one.
+    pub safe func save(): bool {
+        var ok = true;
+        for (x in self.shelves.values()) { if (!x.save()) { ok = false; } }
+        return ok;
+    }
+
+    ## Who has data in a partition.
+    pub safe func keys(partition: string): list[StorageKey] {
+        var out: list[StorageKey] = [];
+        for (k in self.backend.list_(partitionPrefix(partition) + "o/")) {
+            if (!k.endsWith("/key")) { continue; }
+            match self.backend.read(k) {
+                Some(data) => {
+                    let u = Unpacker(data);
+                    let t = u.texts();
+                    if (!u.bad and t.len() == 3) { out.push(StorageKey(partition = t[0], origin = t[1], topSite = t[2])); }
+                }
+                None => {}
+            }
+        }
+        return out;
+    }
+
+    ## Removes what an origin has in a partition, also what it has inside of other sites; sessionStorage too.
+    pub safe func clearOrigin(partition: string, origin: string): void {
+        self.save();
+        for (k in self.keys(partition)) { if (k.origin == origin) { self.shelf(k)!.clear(); } }
+        self.clearOpen(partition, origin);
+    }
+
+    ## Removes everything of a partition, its cookies too: the embedder also clears the CookieJar.
+    pub safe func clearPartition(partition: string): void {
+        self.save();
+        for (k in self.keys(partition)) { self.shelf(k)!.clear(); }
+        self.clearOpen(partition, "");
+        for (k in self.backend.list_(partitionPrefix(partition))) { self.backend.delete(k); }
+    }
+
+    # What is only in memory. origin "": all.
+    safe func clearOpen(partition: string, origin: string): void {
+        for (x in self.shelves.values()) { if (x.key.partition == partition and (origin == "" or x.key.origin == origin)) { x.clear(); } }
+        for (areas in self.sessions.values()) {
+            for (a in areas.values()) { if (a.key.partition == partition and (origin == "" or a.key.origin == origin)) { a.clear(); } }
+        }
+    }
+}

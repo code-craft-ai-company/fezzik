@@ -1,6 +1,103 @@
 @mode(host.scripted)
+
 from debug.assert import (expect);
 from fezzik.wasm.parser import (compileModule);
-func test_empty(): void {
-    expect(compileModule(b"\x00asm\x01\x00\x00\x00").is_ok(), "empty");
+from fezzik.wasm.module import (WasmModule);
+from fezzik.wasm.store import (WasmStore);
+from fezzik.wasm.instance import (WasmInstance, instantiate);
+from fezzik.wasm.values import (WasmValue, WasmTrap, WasmLimits, HostFunction, StepControl, hostError, TRAP_EXCEPTION, TRAP_HOST, TRAP_MEMORY_ACCESS,
+    TRAP_STACK, TRAP_STOPPED);
+from fezzik.wasm.ops import (T_I32);
+
+# A module with functions for the cases below; its text is what `wasm2wat` shows.
+let HEX: list[string] = [
+    "0061736d01000000012b0860027f7f017f60017f017f60017f0060037f7f7f017f60017f017e60027f7c027c7f60027f7f00600000020b0103656e76036c6f6700",
+    "01031110000003040005010102010201060707010404017000030504010101030d030100020606017f0141050b07690e066d656d6f7279020005636f756e740300",
+    "047069636b00030373756d000403646976000504737761700006036f64640007056361746368000a057261697365000b036c6f67000c0573746f7265000d07666f",
+    "7265766572000e0464656570000f056c616e657300100908010041000b0201020ad201100700200020016a0b0700200020016b0b0b002001200220001100000b1a",
+    "01017e034020012000ad7c2101200041016b22000d000b20010b0700200020016d0b0600200120000b1200200045047f410005200041016b12080b0b1200200045",
+    "047f410105200041016b12070b0b0600200008000b1200027f1f4001000000200010090b417f0b0b0600200010090b0d0020002400200041026c10000b09002000",
+    "20013602020b070003400c000b0b0400100f0b1e002000fd11fd0c01000000020000000300000004000000fdb501fd1b020b0b0c010041080b0646657a7a696b"];
+
+func module_(): WasmModule {
+    let h = HEX.join("");
+    let digits = "0123456789abcdef";
+    var out: list[int] = [];
+    for (var i = 0; i < h.len(); i = i + 2) { out.push(digits.indexOf(h[i:i + 1]) * 16 + digits.indexOf(h[i + 1:i + 2])); }
+    return compileModule(bytesFromInts(out))!;
+}
+
+class Log implements HostFunction {
+    pub func call(args: list[WasmValue]): Result[list[WasmValue], WasmTrap] {
+        if (args == [WasmValue.I32(value = 0)]) { return Err(hostError("no zero", 77)); }
+        return Ok(args);
+    }
+}
+
+class Stop implements StepControl {
+    pub func more(): int { return 0; }
+}
+
+func fresh(): WasmInstance {
+    let store = WasmStore(WasmLimits(steps = 20000, depth = 500));
+    store.setControl(Stop());
+    return instantiate(store, module_(), [store.hostFunction([T_I32], [T_I32], Log())])!;
+}
+
+func i32(v: int): WasmValue { return WasmValue.I32(value = v); }
+
+func trapOf(x: WasmInstance, name: string, args: list[WasmValue]): WasmTrap {
+    return match x.call(name, args) {
+        Err(t) => t,
+        Ok(_) => WasmTrap(kind = -1, message = "none"),
+    };
+}
+
+func test_module(): void {
+    let m = module_();
+    expect(m.imports[0].name == "log" and m.imports[0].descriptor.params == [T_I32], "imports");
+    expect(m.exports[0].name == "memory" and m.exports[0].descriptor.max == 3, "exports");
+    expect(compileModule(b"\x00asm\x02\x00\x00\x00").is_err(), "version");
+    # A function that answers an i32 and has none.
+    let bad = compileModule(b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x0a\x04\x01\x02\x00\x0b");
+    expect(match bad { Err(p) => p.message == "type mismatch", Ok(_) => false, }, "validation");
+}
+
+func test_calls(): void {
+    let x = fresh();
+    expect(x.call("sum", [i32(1000)])! == [WasmValue.I64(value = 500500)], "loop");
+    expect(x.call("pick", [i32(1), i32(7), i32(9)])! == [i32(-2)], "indirect");
+    expect(x.call("swap", [i32(3), WasmValue.F64(value = 2.5)])! == [WasmValue.F64(value = 2.5), i32(3)], "two results");
+    expect(x.call("odd", [i32(5001)])! == [i32(1)], "tail calls");
+    expect(x.call("lanes", [i32(7)])! == [i32(21)], "vectors");
+    expect(x.call("log", [i32(21)])! == [i32(42)], "host function");
+    expect(x.store.globalValue(x.export("count")!.address) == i32(21), "global");
+}
+
+func test_traps(): void {
+    let x = fresh();
+    expect(trapOf(x, "div", [i32(1), i32(0)]).message == "integer divide by zero", "division");
+    expect(trapOf(x, "pick", [i32(2), i32(7), i32(9)]).message == "uninitialized element", "null");
+    expect(trapOf(x, "store", [i32(65533), i32(9)]).kind == TRAP_MEMORY_ACCESS, "memory");
+    expect(trapOf(x, "log", [i32(0)]).data == 77, "host error");
+    expect(trapOf(x, "deep", []).kind == TRAP_STACK, "stack");
+    expect(trapOf(x, "forever", []).kind == TRAP_STOPPED, "steps");
+}
+
+func test_exceptions(): void {
+    let x = fresh();
+    expect(x.call("catch", [i32(31)])! == [i32(31)], "caught");
+    let t = trapOf(x, "raise", [i32(8)]);
+    expect(t.kind == TRAP_EXCEPTION and x.store.exceptionValues(t.exception) == [i32(8)], "not caught");
+}
+
+func test_memory(): void {
+    let x = fresh();
+    let m = x.exportedMemory("memory")!;
+    expect(m.slice(8, 14).decode() == "Fezzik", "data");
+    x.call("store", [i32(7), i32(0x64636261)])!;
+    expect(m.slice(9, 13).decode() == "abcd", "stored across words");
+    expect(x.store.growMemory(x.memory, 2) == 1 and x.store.growMemory(x.memory, 1) == -1, "grown to its limit");
+    x.call("store", [i32(190000), i32(1)])!;
+    expect(m.byteAt(190002) == 1, "new page");
 }
