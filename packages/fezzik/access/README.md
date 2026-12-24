@@ -40,6 +40,7 @@ application; the package needs no engine.
 
 - Text pattern of UI Automation; lines and text markers of NSAccessibility; both tell a text's places only as a whole.
 - AT-SPI: GetMatchesFrom and To, GetBoundedRanges, SetTextSelections, key listeners; a registry that starts again later is not looked for.
+- The compiler's runtime loses small lists (natively; what valgrind shows is mostly in what `takeChanges` and `takeEvents` give).
 - Editing of `contenteditable` by a reader; image maps as children of their image; MathML and SVG text beyond names; `aria-errormessage` as text.
 
 Sources: WAI-ARIA 1.2, accname 1.2, HTML-AAM, Core-AAM, SVG-AAM; Ladybird's `LibWeb/Rust/src/html` for roles and names; D-Bus and at-spi2-core.

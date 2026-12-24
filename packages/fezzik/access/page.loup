@@ -30,6 +30,7 @@ from .tree import (AccessTree);
 const MOST_NODES: int = 200000;
 const MOST_DEPTH: int = 1000;
 const MOST_SELECTED: int = 20000;
+const MOST_SORTED: int = 300;
 
 # The attributes that point at other elements.
 const POINTING: string = "aria-labelledby aria-describedby aria-owns aria-activedescendant aria-controls aria-flowto aria-details aria-errormessage";
@@ -88,6 +89,8 @@ pub class PageAccess implements AccessOwner {
     var focusNode: int;
     var focusAt: int;
     var moved: bool;
+    # Something was hidden or shown: what names others may read otherwise.
+    var reshown: bool;
     var selected: dict[int, Piece];
 
     var frames: dict[int, int];
@@ -129,6 +132,7 @@ pub class PageAccess implements AccessOwner {
         self.focusNode = -1;
         self.focusAt = 0;
         self.moved = false;
+        self.reshown = false;
         self.selected = {};
         self.frames = {};
         self.active = false;
@@ -233,8 +237,14 @@ pub class PageAccess implements AccessOwner {
             "id" => { self.relink = true; }
             "for" => { self.relink = true; }
             "role" => { self.deep.push(n); }
+            "hidden" => { self.reshown = true; }
+            "aria-hidden" => { self.reshown = true; }
             "contenteditable" => { self.deep.push(n); }
             "disabled" => { if (self.doc.isHtml(n, "fieldset") or self.doc.isHtml(n, "optgroup")) { self.deep.push(n); } }
+            "open" => {
+                let c = self.e.summaryOf(n);
+                if (c >= 0) { self.touched.push(c); }
+            }
             _ => {
                 if (name.startsWith("data-")) { return; }
                 if (name.startsWith("aria-")) {
@@ -245,11 +255,16 @@ pub class PageAccess implements AccessOwner {
                 }
             }
         }
+        # What cancels a `role` of none gives the parts of a list or a table their roles back.
+        if ((name.startsWith("aria-") or name == "tabindex") and self.doc.hasAttribute(n, "role")) { self.deep.push(n); }
         self.touched.push(n);
     }
 
     ## Elements whose computed style is another now: what the style engine's `restyle` answered.
-    pub safe modifier func restyled(nodes: list[int]): void { for (n in nodes) { self.touched.push(n); } }
+    pub safe modifier func restyled(nodes: list[int]): void {
+        for (n in nodes) { self.touched.push(n); }
+        if (nodes.length() > 0) { self.reshown = true; }
+    }
     ## Everything may be shown otherwise: another style sheet.
     pub safe modifier func restyledAll(): void { self.all = true; }
 
@@ -341,6 +356,13 @@ pub class PageAccess implements AccessOwner {
         for (n in self.arrived) { self.index(n); }
         for (n in self.deep) { self.markIn(n); }
         if (self.relink) { self.link(); }
+        # What is owned may be hidden, or shown again, by something far from its owner.
+        for (n in self.owns.keys()) { self.touched.push(n); }
+        for (n in self.deep) { self.touchNamed(n); }
+        if (self.reshown) {
+            for (n in self.pointsAt.keys()) { self.touched.push(n); }
+            for (l in self.labels.keys()) { if (self.labels[l] >= 0) { self.touched.push(self.labels[l]); } }
+        }
         for (n in self.deep) { self.climb(n); }
         # The list grows while it is worked off: those named by what changed are touched in turn.
         var k = 0;
@@ -362,6 +384,7 @@ pub class PageAccess implements AccessOwner {
         self.all = false;
         self.relink = false;
         self.moved = false;
+        self.reshown = false;
         self.touched = [];
         self.deep = [];
         self.arrived = [];
@@ -395,6 +418,38 @@ pub class PageAccess implements AccessOwner {
         }
     }
 
+    # The document tells of what came only by its top: those that are named by something further in are touched here.
+    safe modifier func touchNamed(top: int): void {
+        if (self.namedBy.length() == 0 and self.labels.length() == 0) { return; }
+        var n = top;
+        while (n >= 0) {
+            if (self.namedBy.containsKey(n)) {
+                let its = self.namedBy[n];
+                for (r in its) { self.touched.push(r); }
+            }
+            let c = self.labels.get(n) ?? -1;
+            if (c >= 0) { self.touched.push(c); }
+            n = self.doc.followingComposed(n, top);
+        }
+    }
+
+    # In the document's order, as long as they are not too many.
+    safe modifier func inOrder(found: list[int]): list[int] {
+        var out: list[int] = [];
+        for (n in found) {
+            out.push(n);
+            if (out.length() > MOST_SORTED) { continue; }
+            var k = out.length() - 1;
+            while (k > 0) {
+                if (self.doc.isBefore(out[k - 1], n)) { break; }
+                out[k] = out[k - 1];
+                k = k - 1;
+            }
+            out[k] = n;
+        }
+        return out;
+    }
+
     # Works out anew who points at whom, and touches those for whom that is another now.
     safe modifier func link(): void {
         let doc = self.doc;
@@ -416,12 +471,20 @@ pub class PageAccess implements AccessOwner {
                 if (byControl.containsKey(c)) { byControl[c].push(l); } else { byControl[c] = [l]; }
             }
         }
+        for (c in byControl.keys()) {
+            let its = byControl[c];
+            if (its.length() < 2) { continue; }
+            let sorted = self.inOrder(its);
+            byControl[c] = sorted;
+            if (self.names.labelsOf(c) != sorted) { self.touched.push(c); }
+        }
         self.names.setLabels(byControl);
 
         var namedBy: dict[int, list[int]] = {};
         var pointsAt: dict[int, list[int]] = {};
         var ownedBy: dict[int, int] = {};
         var owns: dict[int, list[int]] = {};
+        var owners: list[int] = [];
         for (n in self.pointers.keys()) {
             if (!doc.isConnected(n) or !doc.isElement(n)) {
                 self.pointers.remove(n);
@@ -435,23 +498,26 @@ pub class PageAccess implements AccessOwner {
             let had = self.pointsAt.get(n) ?? [];
             if (at != had) { self.touched.push(n); }
             if (at.length() > 0) { pointsAt[n] = at; }
-            if (doc.hasAttribute(n, "aria-owns")) {
-                var mine: list[int] = [];
-                for (t in self.e.named(n, "aria-owns")) {
-                    if (ownedBy.containsKey(t) or t == n) { continue; }
-                    # Nobody owns what is around itself.
-                    var up = n;
-                    var steps = 0;
-                    while (up > 0 and up != t and steps < MOST_DEPTH) {
-                        up = ownedBy.get(up) ?? doc.flatParent(up);
-                        steps = steps + 1;
-                    }
-                    if (up == t or steps >= MOST_DEPTH) { continue; }
-                    ownedBy[t] = n;
-                    mine.push(t);
+            if (doc.hasAttribute(n, "aria-owns")) { owners.push(n); }
+        }
+        # The first that claims an element has it.
+        let claiming = self.inOrder(owners);
+        for (n in claiming) {
+            var mine: list[int] = [];
+            for (t in self.e.named(n, "aria-owns")) {
+                if (ownedBy.containsKey(t) or t == n) { continue; }
+                # Nobody owns what is around itself.
+                var up = n;
+                var steps = 0;
+                while (up > 0 and up != t and steps < MOST_DEPTH) {
+                    up = ownedBy.get(up) ?? doc.flatParent(up);
+                    steps = steps + 1;
                 }
-                if (mine.length() > 0) { owns[n] = mine; }
+                if (up == t or steps >= MOST_DEPTH) { continue; }
+                ownedBy[t] = n;
+                mine.push(t);
             }
+            if (mine.length() > 0) { owns[n] = mine; }
         }
         # Whom an owner has given back or taken.
         for (t in self.ownedBy.keys()) {
@@ -505,18 +571,23 @@ pub class PageAccess implements AccessOwner {
                 }
                 # Whether a cell heads its row depends on the others.
                 if (doc.isHtml(n, "tr")) { for (c in doc.children(n)) { if (self.idOf.containsKey(c)) { self.stale[c] = true; } } }
-                # One that has lost its text or its name may have to go itself.
-                if (n != from_ and seeking) { seeking = self.e.standing(n) != KEPT; }
+                # One that has lost its text or its name may have to go itself; and so may a block for whose lines this one is.
+                if (n != from_ and seeking) { seeking = self.e.standing(n) != KEPT or self.e.isInline(n); }
             }
             let now = if (seeking) { 2 } else { 1 };
             if (been >= now) { return; }
             self.climbed[n] = now;
             if (been == 0) {
-                for (r in self.namedBy.get(n) ?? []) { self.touched.push(r); }
+                if (self.namedBy.containsKey(n)) {
+                    let its = self.namedBy[n];
+                    for (r in its) { self.touched.push(r); }
+                }
                 let c = self.labels.get(n) ?? -1;
                 if (c >= 0) { self.touched.push(c); }
             }
             let up = self.upper(n);
+            # Names are read along the document.
+            if (been == 0 and self.ownedBy.containsKey(n)) { self.touched.push(doc.flatParent(n)); }
             if (up >= 0 and doc.isElement(n)) {
                 # These name what they stand in.
                 if (doc.isHtml(n, "legend") or doc.isHtml(n, "caption") or doc.isHtml(n, "figcaption")) { if (self.idOf.containsKey(up)) { self.stale[up] = true; } }
@@ -541,11 +612,21 @@ pub class PageAccess implements AccessOwner {
             if (d > deepest) { deepest = d; }
         }
         for (d in 0..deepest + 1) {
-            for (key in byDepth.get(d) ?? []) {
+            if (!byDepth.containsKey(d)) { continue; }
+            let keys = byDepth[d];
+            for (key in keys) {
                 let id = self.idOf.get(key) ?? -1;
-                if (id >= 0) { if (self.tree.isIn(id, self.root)) { self.build(key); } }
+                if (id < 0) { continue; }
+                if (self.isTold(key) and self.tree.isIn(id, self.root)) { self.build(key); }
             }
         }
+    }
+
+    # Whether it still belongs into the tree. One that does not may hang there until its parent's turn comes, and must not take children any more.
+    safe modifier func isTold(key: int): bool {
+        if (key <= 0 or !self.doc.isElement(key)) { return true; }
+        let s = self.e.standing(key);
+        return s == KEPT or (s != GONE and self.ownedBy.containsKey(key));
     }
 
     # A node, and all in it that is new.
@@ -577,21 +658,30 @@ pub class PageAccess implements AccessOwner {
     # ---------------------------------------------------------------- which children
 
     safe modifier func kids(key: int, role: int): list[int] {
-        var out: list[int] = [];
-        if (key < 0) { return out; }
+        if (!self.mayHaveKids(key, role)) { return []; }
+        let found = self.listed(key);
+        return self.withoutGaps(found);
+    }
+
+    safe modifier func mayHaveKids(key: int, role: int): bool {
+        if (key == 0) { return true; }
         let doc = self.doc;
-        if (doc.tree.kind[key] == HTML_TEXT) { return out; }
-        if (key > 0) {
-            if (role == ROLE_LINEBREAK or self.e.isTextControl(key) or doc.isHtml(key, "input")) { return out; }
-            match (doc.tree.name[key]) {
-                "img" => { return out; }
-                "iframe" => { return out; }
-                "audio" => { return out; }
-                "video" => { return out; }
-                _ => {}
-            }
-            if (self.e.roles.hidesChildren(role)) { if (!self.holdsFocusable(key)) { return out; } }
+        if (key < 0 or role == ROLE_LINEBREAK) { return false; }
+        if (doc.tree.kind[key] == HTML_TEXT) { return false; }
+        if (self.e.isTextControl(key) or doc.isHtml(key, "input")) { return false; }
+        match (doc.tree.name[key]) {
+            "img" => { return false; }
+            "iframe" => { return false; }
+            "audio" => { return false; }
+            "video" => { return false; }
+            _ => {}
         }
+        return !self.e.roles.hidesChildren(role) or self.holdsFocusable(key);
+    }
+
+    safe modifier func listed(key: int): list[int] {
+        let doc = self.doc;
+        var out: list[int] = [];
         # A stack, the next one last. A node that is only passed has its children put in its place, and its generated text around them.
         var work: list[int] = [];
         self.pushInside(edits: work, key);
@@ -612,8 +702,11 @@ pub class PageAccess implements AccessOwner {
             if (s == KEPT) { out.push(k); }
             else if (s != GONE) { self.pushInside(edits: work, k); }
         }
-        for (k in self.owns.get(key) ?? []) { if (!self.e.isHidden(k)) { if (self.e.standing(k) != GONE) { out.push(k); } } }
-        return self.withoutGaps(out);
+        if (self.owns.containsKey(key)) {
+            let mine = self.owns[key];
+            for (k in mine) { if (!self.e.isHidden(k)) { if (self.e.standing(k) != GONE) { out.push(k); } } }
+        }
+        return out;
     }
 
     safe modifier func pushInside(edits work: list[int], n: int): void {
@@ -653,8 +746,8 @@ pub class PageAccess implements AccessOwner {
 
     func isGap(k: int): bool {
         if (k < 0 or !self.doc.isText(k)) { return false; }
-        let (points, units) = collapsed(self.doc.data(k), self.modeOf(k));
-        return points.length() == 0 or (points.length() == 1 and points[0] == 32);
+        let shown = collapsed(self.doc.data(k), self.modeOf(k));
+        return shown.points.length() == 0 or (shown.points.length() == 1 and shown.points[0] == 32);
     }
 
     safe modifier func breaksLine(k: int): bool {
@@ -717,8 +810,8 @@ pub class PageAccess implements AccessOwner {
         let made = AccessNode(id, ROLE_TEXT);
         made.owner = self.owner;
         made.isBlock = false;
-        let (points, units) = collapsed(self.doc.data(n), self.modeOf(n));
-        made.text = textOf(points, 0, points.length());
+        let shown = collapsed(self.doc.data(n), self.modeOf(n));
+        made.text = textOf(shown.points, 0, shown.points.length());
         made.actions = ACT_SCROLL_TO + ACT_SELECT_TEXT;
         let p = self.doc.flatParent(n);
         if (p > 0) { if (self.doc.isElement(p)) { made.look = self.source.lookOf(p); } }
@@ -1069,9 +1162,9 @@ pub class PageAccess implements AccessOwner {
                 while (at >= 0 and steps < MOST_SELECTED) {
                     if (doc.isText(at)) {
                         if (self.idOf.containsKey(at) or at == en) {
-                            let (points, units) = collapsed(doc.data(at), self.modeOf(at));
+                            let shown = collapsed(doc.data(at), self.modeOf(at));
                             let from_ = if (at == sn) { sp } else { 0 };
-                            let to = if (at == en) { ep } else { points.length() };
+                            let to = if (at == en) { ep } else { shown.points.length() };
                             if (to > from_ or at == fn_) { now[at] = Piece(start = from_, end = to, caret = if (at == fn_) { fp } else { -1 }); }
                         }
                     }
@@ -1109,8 +1202,8 @@ pub class PageAccess implements AccessOwner {
         n = if (c >= 0) { c } else { doc.lastChild(node) };
         while (n >= 0 and steps < 2000) {
             if (doc.isText(n) and !self.isGap(n)) {
-                let (points, units) = collapsed(doc.data(n), self.modeOf(n));
-                return (n, points.length());
+                let shown = collapsed(doc.data(n), self.modeOf(n));
+                return (n, shown.points.length());
             }
             n = doc.preceding(n, node);
             steps = steps + 1;
@@ -1120,15 +1213,15 @@ pub class PageAccess implements AccessOwner {
 
     # The code point of a shown text at a code unit of its node, and the other way.
     func pointIn(n: int, unit: int): int {
-        let (points, units) = collapsed(self.doc.data(n), self.modeOf(n));
+        let shown = collapsed(self.doc.data(n), self.modeOf(n));
         var k = 0;
-        while (k < points.length() and units[k] < unit) { k = k + 1; }
+        while (k < shown.points.length() and shown.units[k] < unit) { k = k + 1; }
         return k;
     }
 
     func unitIn(n: int, point: int): int {
-        let (points, units) = collapsed(self.doc.data(n), self.modeOf(n));
-        return units[if (point < 0) { 0 } else if (point > points.length()) { points.length() } else { point }];
+        let shown = collapsed(self.doc.data(n), self.modeOf(n));
+        return shown.units[if (point < 0) { 0 } else if (point > shown.points.length()) { shown.points.length() } else { point }];
     }
 
     safe modifier func placeFocus(): void {

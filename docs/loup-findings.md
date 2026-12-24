@@ -73,3 +73,41 @@ values, hand out an object that holds the bytes, or a plain `bytes` with a flag 
 A call after `*` in a list, `[*f(x), y]`, takes its element type from any function of the name `f` in the program: with `list[int]` here and
 `list[string]` in another module a native program of either compiler crashes. Name it first: `let a = f(x); [*a, y]`. Shown by
 `docs/loup-findings/spread_call_same_name.txt` (three modules); expected 12237 and 7.
+
+## Leaks in native builds, and the shapes that are clean
+
+Found with the tests and a page loader of net, tls and compress; each measured under valgrind with both compilers, which agree. Fifty loads of
+one page of 110 KB over https in one process, none from the cache: 194 MB before, 15 MB now (one load: 13 MB). In hot code:
+
+- A list that a function is given is lost when that function, or one that it passes the list on to, takes a slice of it or adds to it with `+`,
+  even on a branch that is not run. Reading it and pushing its values is clean (`fezzik.tls.wire.partOf`).
+- `f(x.slice(a, b))` loses the slice: name it first. A slice made inside the arm of a `match` is lost even with a name: call a function there.
+- `for (x in b.toList())`, `let l = b.toList();` and `f(b.toList())` lose the list. Loop over the bytes: `for (x in b) { … x as int … }`.
+- `return Some(g(x));` loses a list or bytes; `let l = g(x); return Some(l);` is clean for a list and not for bytes. All of the above are shown by
+  `docs/loup-findings/list_leaks.loup`. Related, not the same: loup#1108, loup#2629, loup#2578 (bytes are a `list[int]` that every step copies).
+- Bytes in an Option or a Result: an object that holds them is clean, straight, in both, and through an interface:
+  `Result[Held, string]` with `fezzik.compress.held.Held`. Used by the decompressors (`gunzipHeld` and so on), the connections and media.
+  `Ok(h.data)` out of such an object is clean too; `Some(h.data)` is not.
+- `let r: Result[…] = match k { "a" => f(x), … }; match r { … }` loses what is in it. `match` a function that returns from its branches.
+- `var out = R(); match e { E.F(r) => { out = r; } … } return out;` loses the object; returning from the arm is clean. So does `r = h.after(r)`
+  with a method that may give back what it got: write `let q = h.after(r);`. Shown by `docs/loup-findings/object_from_match.loup`.
+- A method called through an interface loses its answer when that is a list, bytes, a struct, an enum, a tuple, a `Result` or `Option[bytes]`
+  (loup#2161, loup#1477). Clean: numbers, strings, objects, and an `Option` of an object, a struct, a string or a list.
+- With Loup's own compiler `option ?? makeStruct()` loses the struct (near loup#3622).
+
+## More from net, tls, dom, svg and wasm
+
+- `x!` on an `Option[bytes]` throws MatchError, both compilers; `x.unwrap()` works. `docs/loup-findings/unwrap_mark_on_bytes.loup`.
+- `list.slice(a, b) == [1, 2]` is false, both compilers. Compare the elements. `docs/loup-findings/list_slice_equals_literal.loup`.
+- A method of one's own named `toText`, called on a struct out of an Option, gives garbage with Loup's own compiler. Use another name.
+  `docs/loup-findings/method_named_toText.loup`.
+- `[*captured, x]` in methods that call each other: E_OWN_UNKNOWN_TYPE, both compilers; `push` works. `docs/loup-findings/spread_beside_capture.loup`.
+- `(d.get(k) ?? {}).get(j)`: E_OWN_UNKNOWN_TYPE with Loup's own compiler. Use `containsKey` and an index.
+- A list or dict of an interface makes the bootstrap compiler refuse the build when anything in the program is shown as text (loup#587). Hold each
+  in an object of a final class.
+- Two modules with a private module-level `let` of the same name: the bootstrap compiler mixes them up ("call method join on a managed receiver").
+- `if (o == None) { a } else { o.unwrap() }` is typed `Any` by the bootstrap compiler. Use `match`.
+- An `Option[string]` where `Any` is wanted, as in `expectEq`, does not build with the bootstrap compiler (loup#959).
+
+Reported by the author of `fezzik.access`, not reduced to small programs: natively lists leak in `return self.f(out)`, in
+`for x in d.get(k) ?? []` and in tuples of lists.

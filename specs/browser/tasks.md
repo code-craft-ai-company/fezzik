@@ -77,7 +77,7 @@ Waits on the web server program's TLS, HTTP/2, gzip and DNS rows (design §3.3).
 - [ ] br.52 `fezzik.sandbox` on all three. Gate: a hostile renderer program that tries files, sockets, processes and devices,
   and fails at each.
 - [ ] br.53 The application: tabs, address bar, history, bookmarks, downloads, permissions, settings.
-- [ ] br.54 The accessibility tree on all three.
+- [ ] br.54 The accessibility tree on all three (`fezzik.access`: Linux tried; macOS and Windows never run; not yet joined to engine and shell).
 - [ ] br.55 An outside security review. Then Requirement 6.5's host limit is lifted, platform by platform.
 - [ ] br.56 Installable, signed packages and updates.
 
