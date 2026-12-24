@@ -4,6 +4,9 @@
 A test file (tests/*_test.lpscr) is a script, which Loup's test runner always interprets. Here each becomes a module of a small
 program whose main calls every test_* function (those whose name holds the name part) and catches what it throws. Exit 0: all passed;
 1: a test failed; 2: the program did not build, or it died.
+
+The compiler is $LOUP, else the bootstrap compiler. With --own it is Loup's own `loup` ($LOUP_OWN, else ../loup-toolchain/bin/loup),
+the one that Fezzik ships with: it alone lowers sockets. A package must pass with both.
 """
 import os
 import pathlib
@@ -16,12 +19,16 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def main():
-    pkg = sys.argv[1]
-    part = sys.argv[2] if len(sys.argv) > 2 else ""
+    words = [a for a in sys.argv[1:] if a != "--own"]
+    pkg = words[0]
+    part = words[1] if len(words) > 1 else ""
     loup = pathlib.Path(os.environ.get("LOUP_DIR", ROOT.parent / "loup"))
     compiler = os.environ.get("LOUP", str(loup / "target/release/loup-bootstrap"))
+    if "--own" in sys.argv:
+        compiler = os.environ.get("LOUP_OWN", str(ROOT.parent / "loup-toolchain/bin/loup"))
+    bootstrap = pathlib.Path(compiler).name.startswith("loup-bootstrap")
     tests = ROOT / "packages/fezzik" / pkg / "tests"
-    work = ROOT / "build/native" / pkg
+    work = ROOT / "build" / ("own" if "--own" in sys.argv else "native") / pkg
     src = work / "src"
     shutil.rmtree(src, ignore_errors=True)
     src.mkdir(parents=True)
@@ -57,7 +64,12 @@ def main():
     env.setdefault("LOUP_BUILD_ENTRY_ONLY", "1")
     exe = work / "tests"
     exe.unlink(missing_ok=True)
-    built = subprocess.run([compiler, "build", "--target", "native", "--backend", "llvm", "-o", str(exe)], cwd=work, env=env,
+    if bootstrap:
+        command = [compiler, "build", "--target", "native", "--backend", "llvm", "-o", str(exe)]
+    else:
+        command = [compiler, "build", ".", "-o", str(exe)]
+        env["PATH"] = str(pathlib.Path(compiler).parent) + os.pathsep + env["PATH"]
+    built = subprocess.run(command, cwd=work, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     if built.returncode != 0 or not exe.exists():
         print(built.stdout[-4000:])

@@ -78,6 +78,7 @@ Never copy from GPL or LGPL code. Name any other source, with its licence, in th
 What ships is compiled, so compile where possible (maintainer, 2026-12-24): a package is finished when it builds and passes natively.
 
     tools/native_test.py <package> [name part]    # the check that counts: the tests as one native program
+    tools/native_test.py --own <package>          # the same with Loup's own compiler, which Fezzik ships with
     tools/t <package>                             # the interpreter: for a quick look, and to tell whose fault a failure is
 
 What works on the interpreter and not natively is a fault of the compiler or of ours. Write it down in `docs/loup-findings.md` and go
