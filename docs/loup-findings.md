@@ -111,3 +111,6 @@ one page of 110 KB over https in one process, none from the cache: 194 MB before
 
 Reported by the author of `fezzik.access`, not reduced to small programs: natively lists leak in `return self.f(out)`, in
 `for x in d.get(k) ?? []` and in tuples of lists.
+
+`--runtime libos` cannot build a window: it does not define the C functions that loup.ui's Linux backends use (malloc, mmap, memfd_create, poll,
+sendmsg, …; found by the author of `fezzik.engine`). So Fezzik is built by the libc route, and uses neither `runtime.entropy()` nor `io.fs` handles.
