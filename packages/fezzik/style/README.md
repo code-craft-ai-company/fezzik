@@ -4,7 +4,7 @@ From style sheets and a document to `fezzik.base.style.ComputedStyle`: property 
 
 ## `fezzik.style.engine`
 
-- `StyleEngine(environment: MediaEnvironment, rootFontSize: int)` — `rootFontSize` in px, what `medium` is (16). It starts with the browser's own sheet.
+- `StyleEngine(environment: MediaEnvironment, rootFontSize: int, own: BrowserSheets? = None)` — `rootFontSize` in px, what `medium` is (16). It starts with the browser's own sheet, which it parses unless it is given `own`: make one `BrowserSheets()` for all documents of a process.
 - `addSheet(sheet: StyleSheet)`, `removeSheet(sheet)`, `setSheets(list)`, `setEnvironment(environment)`, `setUserFontSize(px)`,
   `setBase(url)` (the document's address, for style attributes). A sheet whose `version` changes is seen by itself; quirks mode follows from the tree.
 - `styleTree(tree: HtmlTree, m: MatchContext): StyleMap` — every element's style.
