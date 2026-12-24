@@ -1,0 +1,502 @@
+@mode(host.dual)
+
+# Flexible boxes: the algorithm of CSS Flexbox 1 §9, whose step names the comments give.
+#
+# Ported in part from Ladybird (Libraries/LibWeb/Rust/src/layout/flex_formatting_context.rs), Copyright (c) 2018-present, the
+# Ladybird developers. BSD-2-Clause; see LICENSES/ladybird.txt.
+
+from fezzik.base.style import (ComputedStyle, ALIGN_AUTO, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_FLEX_END,
+    ALIGN_FLEX_START, ALIGN_LEFT, ALIGN_NORMAL, ALIGN_RIGHT, ALIGN_SPACE_AROUND, ALIGN_SPACE_EVENLY, ALIGN_START, ALIGN_STRETCH,
+    FLEX_COLUMN, FLEX_COLUMN_REVERSE, FLEX_ROW_REVERSE, LEN_AUTO, LEN_MAX_CONTENT, LEN_MIN_CONTENT, LEN_VALUE, WRAP_NONE,
+    WRAP_REVERSE);
+from fezzik.layout.box import (Box, BoxTree, K_MARKER, K_REPLACED, Layouter, clampSize, gapOf, max0, maxOf, minOf, scaled,
+    shareOut, sizeOf);
+
+# An item while its container is laid out. Sizes are border-box ones; main and cross are the container's axes.
+class Item {
+    pub let bx: int;
+    pub var base: int = 0;
+    pub var least: int = 0;
+    pub var most: int = -1;
+    pub var hypo: int = 0;
+    pub var target: int = 0;
+    pub var cross: int = 0;
+    pub var mainMargins: int = 0;
+    pub var crossMargins: int = 0;
+    pub var frozen: bool = false;
+    pub var align: int = 0;
+    pub var stretched: bool = false;
+    ## For baseline alignment: from the outer cross-start edge.
+    pub var ascent: int = -1;
+    pub func constructor(bx: int) { self.bx = bx; }
+}
+
+class FlexLine {
+    pub var items: list[Item] = [];
+    pub var cross: int = 0;
+    pub var ascent: int = 0;
+}
+
+pub class FlexLayout {
+    let c: BoxTree;
+    let lay: Layouter;
+
+    pub func constructor(c: BoxTree, lay: Layouter) {
+        self.c = c;
+        self.lay = lay;
+    }
+
+    func isRow(s: ComputedStyle): bool { return s.flexDirection != FLEX_COLUMN and s.flexDirection != FLEX_COLUMN_REVERSE; }
+
+    ## The content's min-content and max-content widths.
+    pub safe func widths(n: int): (int, int) {
+        let b = self.c.boxes[n];
+        let row = self.isRow(b.style);
+        let gap = gapOf(b.style.columnGap, -1);
+        var narrow = 0;
+        var wide = 0;
+        var count = 0;
+        for (kid in b.kids) {
+            let k = self.c.boxes[kid];
+            if (k.outOfFlow() or k.kind == K_MARKER) { continue; }
+            let a = self.lay.outerNarrow(kid);
+            var z = self.lay.outerWide(kid);
+            if (not row) {
+                narrow = maxOf(narrow, a);
+                wide = maxOf(wide, z);
+                continue;
+            }
+            let basis = k.style.flexBasis;
+            if (basis.kind == LEN_VALUE and basis.percent == 0.0 and basis.units > 0 and k.style.width.kind == LEN_AUTO) {
+                if (k.style.flexGrow == 0.0 or basis.units > z) { z = maxOf(basis.units, a); }
+            }
+            narrow = if (b.style.flexWrap == WRAP_NONE) { narrow + a } else { maxOf(narrow, a) };
+            wide = wide + z;
+            count = count + 1;
+        }
+        if (row and count > 1) {
+            wide = wide + gap * (count - 1);
+            if (b.style.flexWrap == WRAP_NONE) { narrow = narrow + gap * (count - 1); }
+        }
+        return (narrow, maxOf(wide, narrow));
+    }
+
+    # The items by `order`; places for what is out of the flow.
+    safe func collect(n: int): list[Item] {
+        let b = self.c.boxes[n];
+        var out: list[Item] = [];
+        var ordered = false;
+        for (kid in b.kids) {
+            let k = self.c.boxes[kid];
+            if (k.outOfFlow() or k.kind == K_MARKER) { continue; }
+            if (k.style.order != 0) { ordered = true; }
+            out.push(Item(kid));
+        }
+        if (ordered) {
+            let boxes = self.c;
+            var keyed: list[(int, int)] = [];
+            for (var i = 0; i < out.length(); i = i + 1) { keyed.push((boxes.boxes[out[i].bx].style.order, i)); }
+            keyed.sort(func(x: (int, int), y: (int, int)): int {
+                if (x[0] != y[0]) { return if (x[0] < y[0]) { -1 } else { 1 }; }
+                return x[1] - y[1];
+            });
+            var sorted: list[Item] = [];
+            for ((o, i) in keyed) { sorted.push(out[i]); }
+            return sorted;
+        }
+        return out;
+    }
+
+    func alignOf(k: Box, s: ComputedStyle): int {
+        var a = k.style.alignSelf;
+        if (a == ALIGN_AUTO) { a = s.alignItems; }
+        return if (a == ALIGN_NORMAL or a == ALIGN_AUTO) { ALIGN_STRETCH } else { a };
+    }
+
+    # The width of an item of a column container.
+    safe func columnWidth(it: Item, innerW: int): int {
+        let k = self.c.boxes[it.bx];
+        if (k.kind == K_REPLACED) {
+            if (it.align == ALIGN_STRETCH and k.style.width.kind == LEN_AUTO and (k.natural?.ratio ?? 0.0) <= 0.0) {
+                return clampSize(max0(innerW - it.crossMargins), k.minW, k.maxW);
+            }
+            let (w, h) = self.lay.replacedSize(it.bx, -1, -1);
+            return w;
+        }
+        let autos = k.style.marginLeft.kind == LEN_AUTO or k.style.marginRight.kind == LEN_AUTO;
+        return self.lay.widthFor(it.bx, innerW, it.align != ALIGN_STRETCH or autos);
+    }
+
+    # §9.2 step 3, and the automatic minimum of §4.5.
+    safe func baseSize(edits it: Item, row: bool, innerW: int, innerH: int): void {
+        let k = self.c.boxes[it.bx];
+        let s = k.style;
+        let edges = if (row) { k.edgeX() } else { k.edgeY() };
+        let want = if (row) { k.wantW } else { k.wantH };
+        let size = if (row) { s.width } else { s.height };
+        let reference = if (row) { innerW } else { innerH };
+        var base = -1;
+        var content = -1;
+        if (s.flexBasis.kind == LEN_VALUE) {
+            base = sizeOf(s.flexBasis, reference, edges, s.boxSizingBorder);
+        } else if (s.flexBasis.kind == LEN_AUTO) {
+            base = want;
+        }
+        if (base < 0) {
+            content = self.contentSize(it, row, innerW, s.flexBasis.kind == LEN_MIN_CONTENT or size.kind == LEN_MIN_CONTENT);
+            base = content;
+        }
+        it.base = maxOf(base, edges);
+        it.most = if (row) { k.maxW } else { k.maxH };
+        let given = if (row) { s.minWidth } else { s.minHeight };
+        it.least = if (row) { k.minW } else { k.minH };
+        if (given.kind != LEN_VALUE and not k.scrolls()) {
+            var least = 0;
+            if (row) {
+                if (k.kind == K_REPLACED) {
+                    let (w, h) = self.lay.replacedSize(it.bx, -1, -1);
+                    least = w;
+                } else {
+                    self.lay.intrinsic(it.bx);
+                    least = if (given.kind == LEN_MAX_CONTENT) { k.wide } else { k.narrow };
+                }
+            } else {
+                if (content < 0) { content = self.contentSize(it, row, innerW, false); }
+                least = content;
+            }
+            if (want >= 0 and given.kind == LEN_AUTO) { least = minOf(least, want); }
+            if (it.most >= 0) { least = minOf(least, it.most); }
+            it.least = maxOf(least, edges);
+        }
+        it.hypo = clampSize(it.base, it.least, it.most);
+    }
+
+    safe func contentSize(it: Item, row: bool, innerW: int, narrow: bool): int {
+        let k = self.c.boxes[it.bx];
+        if (k.kind == K_REPLACED) {
+            let (w, h) = self.lay.replacedSize(it.bx, if (row) { -1 } else { self.columnWidth(it, innerW) }, -1);
+            return if (row) { w } else { h };
+        }
+        if (row) {
+            self.lay.intrinsic(it.bx);
+            return if (narrow) { k.narrow } else { k.wide };
+        }
+        return self.lay.measure(it.bx, self.columnWidth(it, innerW), -1);
+    }
+
+    # §9.7: shares the free space of a line out.
+    safe func flex(line: FlexLine, available: int): void {
+        var sum = 0;
+        for (it in line.items) { sum = sum + it.hypo + it.mainMargins; }
+        let grow = sum < available;
+        var left = line.items.length();
+        for (it in line.items) {
+            let s = self.c.boxes[it.bx].style;
+            let factor = if (grow) { s.flexGrow } else { s.flexShrink };
+            it.target = it.hypo;
+            it.frozen = factor <= 0.0 or (grow and it.base > it.hypo) or (not grow and it.base < it.hypo);
+            if (it.frozen) { left = left - 1; }
+        }
+        var initial = available;
+        for (it in line.items) { initial = initial - it.mainMargins - (if (it.frozen) { it.target } else { it.base }); }
+        while (left > 0) {
+            var free = available;
+            var factors = 0.0;
+            var weights = 0.0;
+            for (it in line.items) {
+                free = free - it.mainMargins - (if (it.frozen) { it.target } else { it.base });
+                if (it.frozen) { continue; }
+                let k = self.c.boxes[it.bx];
+                factors = factors + (if (grow) { k.style.flexGrow } else { k.style.flexShrink });
+                weights = weights + k.style.flexShrink * (self.innerBase(it) as float);
+            }
+            if (factors < 1.0) {
+                let part = scaled(initial, factors);
+                if (magnitude(part) < magnitude(free)) { free = part; }
+            }
+            # The shares are rounded by their running sum, so that they add up.
+            var violation = 0;
+            var given = 0;
+            var seen = 0.0;
+            for (it in line.items) {
+                if (it.frozen) { continue; }
+                let s = self.c.boxes[it.bx].style;
+                var share = 0.0;
+                if (grow) { share = s.flexGrow / factors; } else if (weights > 0.0) {
+                    share = s.flexShrink * (self.innerBase(it) as float) / weights; }
+                seen = seen + share;
+                let upTo = if (free == 0) { 0 } else { scaled(free, seen) };
+                it.target = it.base + upTo - given;
+                given = upTo;
+                let clamped = clampSize(it.target, it.least, it.most);
+                violation = violation + clamped - it.target;
+                it.cross = clamped - it.target;
+                it.target = clamped;
+            }
+            for (it in line.items) {
+                if (it.frozen) { continue; }
+                if (violation == 0 or (violation > 0 and it.cross > 0) or (violation < 0 and it.cross < 0)) {
+                    it.frozen = true;
+                    left = left - 1;
+                }
+            }
+        }
+    }
+
+    func innerBase(it: Item): int {
+        let k = self.c.boxes[it.bx];
+        let edges = if (self.isRow(self.c.boxes[k.parent].style)) { k.edgeX() } else { k.edgeY() };
+        return maxOf(it.base - edges, 0);
+    }
+
+    pub safe func layout(n: int, w: int, h: int): void {
+        let b = self.c.boxes[n];
+        let s = b.style;
+        let row = self.isRow(s);
+        let innerW = b.innerW();
+        let innerH = if (h >= 0) { max0(h - b.edgeY()) } else { -1 };
+        let rtl = s.rightToLeft;
+        let flipMain = if (row) { (s.flexDirection == FLEX_ROW_REVERSE) != rtl } else { s.flexDirection == FLEX_COLUMN_REVERSE };
+        let flipCross = if (row) { s.flexWrap == WRAP_REVERSE } else { (s.flexWrap == WRAP_REVERSE) != rtl };
+        let backwards = s.flexDirection == FLEX_ROW_REVERSE or s.flexDirection == FLEX_COLUMN_REVERSE;
+        let mainGap = if (row) { gapOf(s.columnGap, innerW) } else { gapOf(s.rowGap, innerH) };
+        let crossGap = if (row) { gapOf(s.rowGap, innerH) } else { gapOf(s.columnGap, innerW) };
+        self.outOfFlow(n, row);
+        let items = self.collect(n);
+        for (it in items) {
+            self.c.prepare(it.bx, innerW, innerH);
+            self.lay.relative(it.bx, innerW, innerH);
+            let k = self.c.boxes[it.bx];
+            it.mainMargins = if (row) { k.ml + k.mr } else { k.mt + k.mb };
+            it.crossMargins = if (row) { k.mt + k.mb } else { k.ml + k.mr };
+            it.align = self.alignOf(k, s);
+            self.baseSize(edits: it, row, innerW, innerH);
+        }
+        # Lines (§9.3).
+        var lines: list[FlexLine] = [];
+        var line = FlexLine();
+        var used = 0;
+        var room = if (row) { innerW } else { innerH };
+        if (not row and room < 0 and b.maxH >= 0) { room = max0(b.maxH - b.edgeY()); }
+        for (it in items) {
+            let outer = it.hypo + it.mainMargins;
+            if (s.flexWrap != WRAP_NONE and room >= 0 and line.items.length() > 0 and used + mainGap + outer > room) {
+                lines.push(line);
+                line = FlexLine();
+                used = 0;
+            }
+            used = used + outer + (if (line.items.length() > 0) { mainGap } else { 0 });
+            line.items.push(it);
+        }
+        if (line.items.length() > 0) { lines.push(line); }
+        # The main size of a column container follows its content.
+        var main = if (row) { innerW } else { innerH };
+        if (main < 0) {
+            main = 0;
+            for (l in lines) {
+                var sum = mainGap * (l.items.length() - 1);
+                for (it in l.items) { sum = sum + it.hypo + it.mainMargins; }
+                main = maxOf(main, sum);
+            }
+            main = max0(clampSize(main + b.edgeY(), b.minH, b.maxH) - b.edgeY());
+        }
+        # Flexible lengths, then the cross sizes (§9.4).
+        for (l in lines) {
+            self.flex(l, main - mainGap * (l.items.length() - 1));
+            var ascent = 0;
+            var descent = 0;
+            for (it in l.items) {
+                self.crossSize(edits: it, row, innerW);
+                let outer = it.cross + it.crossMargins;
+                if (it.align == ALIGN_BASELINE and row) {
+                    let k = self.c.boxes[it.bx];
+                    it.ascent = k.mt + (if (k.baseline >= 0) { k.baseline } else { it.cross });
+                    ascent = maxOf(ascent, it.ascent);
+                    descent = maxOf(descent, outer - it.ascent);
+                } else {
+                    l.cross = maxOf(l.cross, outer);
+                }
+            }
+            l.ascent = ascent;
+            l.cross = maxOf(l.cross, ascent + descent);
+        }
+        var cross = if (row) { innerH } else { innerW };
+        if (s.flexWrap == WRAP_NONE and lines.length() == 1) {
+            let l = lines[0];
+            if (cross >= 0) { l.cross = cross; } else {
+                l.cross = max0(clampSize(l.cross + b.edgeY(), b.minH, b.maxH) - b.edgeY()); }
+        }
+        var sum = crossGap * max0(lines.length() - 1);
+        for (l in lines) { sum = sum + l.cross; }
+        if (cross < 0) { cross = max0(clampSize(sum + b.edgeY(), b.minH, b.maxH) - b.edgeY()); }
+        if (h < 0) { b.h = (if (row) { cross } else { main }) + b.edgeY(); }
+        # Lines take the rest of the cross size (step 9, §9.6 step 16).
+        var content = s.alignContent;
+        var before = 0;
+        var between = 0;
+        if (s.flexWrap != WRAP_NONE and lines.length() > 0) {
+            let free = cross - sum;
+            if (content == ALIGN_NORMAL or content == ALIGN_STRETCH or content == ALIGN_AUTO) {
+                if (free > 0) {
+                    var given = 0;
+                    for (var i = 0; i < lines.length(); i = i + 1) {
+                        let upTo = free * (i + 1) // lines.length();
+                        lines[i].cross = lines[i].cross + upTo - given;
+                        given = upTo;
+                    }
+                }
+                content = ALIGN_FLEX_START;
+            }
+            (before, between) = shareOut(content, free, lines.length(), s.flexWrap == WRAP_REVERSE);
+        }
+        let x0 = b.bl + b.pl;
+        let y0 = b.bt + b.pt;
+        var at = before;
+        for (var i = 0; i < lines.length(); i = i + 1) {
+            let l = lines[i];
+            self.placeLine(l, row, main, cross, at, mainGap, flipMain, flipCross, backwards, s, x0, y0);
+            at = at + l.cross + crossGap + between;
+        }
+        # The container's baseline (§8.5).
+        if (lines.length() > 0) {
+            var chosen = lines[0].items[0];
+            for (var i = lines[0].items.length() - 1; i >= 0; i = i - 1) {
+                if (lines[0].items[i].align == ALIGN_BASELINE and row) { chosen = lines[0].items[i]; }
+            }
+            let k = self.c.boxes[chosen.bx];
+            b.baseline = k.y + (if (k.baseline >= 0) { k.baseline } else { k.h });
+            b.lastBaseline = b.baseline;
+        }
+    }
+
+    safe func crossSize(edits it: Item, row: bool, innerW: int): void {
+        let k = self.c.boxes[it.bx];
+        if (not row) {
+            it.cross = self.columnWidth(it, innerW);
+            if (k.kind == K_REPLACED and k.style.width.kind == LEN_AUTO and it.align != ALIGN_STRETCH) {
+                let (w, h) = self.lay.replacedSize(it.bx, -1, it.target);
+                it.cross = w;
+            }
+            return;
+        }
+        if (k.kind == K_REPLACED) {
+            let (w, h) = self.lay.replacedSize(it.bx, it.target, -1);
+            it.cross = if (k.wantH >= 0) { k.wantH } else { h };
+            return;
+        }
+        # The baseline is that of this layout.
+        it.cross = self.lay.measure(it.bx, it.target, k.wantH);
+    }
+
+    # §9.5, and §9.6 steps 13 and 14.
+    safe func placeLine(l: FlexLine, row: bool, main: int, cross: int, at: int, gap: int, flipMain: bool, flipCross: bool,
+            backwards: bool, s: ComputedStyle, x0: int, y0: int): void {
+        var free = main - gap * (l.items.length() - 1);
+        var autos = 0;
+        for (it in l.items) {
+            let t = self.c.boxes[it.bx].style;
+            free = free - it.target - it.mainMargins;
+            if ((if (row) { t.marginLeft.kind } else { t.marginTop.kind }) == LEN_AUTO) { autos = autos + 1; }
+            if ((if (row) { t.marginRight.kind } else { t.marginBottom.kind }) == LEN_AUTO) { autos = autos + 1; }
+        }
+        var before = 0;
+        var between = 0;
+        var share = 0;
+        if (autos > 0 and free > 0) {
+            share = free // autos;
+        } else {
+            var j = s.justifyContent;
+            # left and right are places, not ends of the flow.
+            if (row and (j == ALIGN_LEFT or j == ALIGN_RIGHT)) {
+                j = if ((j == ALIGN_LEFT) == flipMain) { ALIGN_FLEX_END } else { ALIGN_FLEX_START };
+            }
+            (before, between) = shareOut(j, free, l.items.length(), backwards);
+        }
+        var pos = before;
+        for (it in l.items) {
+            let k = self.c.boxes[it.bx];
+            let t = k.style;
+            let autoA = (if (row) { t.marginLeft.kind } else { t.marginTop.kind }) == LEN_AUTO;
+            let autoZ = (if (row) { t.marginRight.kind } else { t.marginBottom.kind }) == LEN_AUTO;
+            var mA = if (row) { k.ml } else { k.mt };
+            var mZ = if (row) { k.mr } else { k.mb };
+            if (autoA) { mA = share; }
+            if (autoZ) { mZ = share; }
+            # Cross axis.
+            let crossA = (if (row) { t.marginTop.kind } else { t.marginLeft.kind }) == LEN_AUTO;
+            let crossZ = (if (row) { t.marginBottom.kind } else { t.marginRight.kind }) == LEN_AUTO;
+            var cA = if (row) { k.mt } else { k.ml };
+            let cZ = if (row) { k.mb } else { k.mr };
+            let size = if (row) { t.height } else { t.width };
+            if (it.align == ALIGN_STRETCH and size.kind == LEN_AUTO and not crossA and not crossZ and (k.kind != K_REPLACED or
+                    (t.aspectRatio <= 0.0 and (k.natural?.ratio ?? 0.0) <= 0.0) or row)) {
+                it.stretched = true;
+                it.cross = clampSize(max0(l.cross - it.crossMargins), if (row) { k.minH } else { k.minW },
+                    if (row) { k.maxH } else { k.maxW });
+            }
+            let left = l.cross - it.cross - it.crossMargins;
+            var c = 0;
+            if (left > 0 and (crossA or crossZ)) {
+                c = if (crossA and crossZ) { left // 2 } else if (crossA) { left } else { 0 };
+            } else if (crossA or crossZ) {
+                c = 0;
+            } else if (it.align == ALIGN_CENTER) {
+                c = left // 2;
+            } else if (it.align == ALIGN_FLEX_END) {
+                c = left;
+            } else if (it.align == ALIGN_END) {
+                c = if (s.flexWrap == WRAP_REVERSE) { 0 } else { left };
+            } else if (it.align == ALIGN_START) {
+                c = if (s.flexWrap == WRAP_REVERSE) { left } else { 0 };
+            } else if (it.align == ALIGN_BASELINE and it.ascent >= 0) {
+                c = l.ascent - it.ascent;
+                if (flipCross) { c = left - c; }
+            } else if (flipCross and it.align == ALIGN_STRETCH) {
+                c = 0;
+            }
+            # Reversed: the outer box counts from the other side.
+            let outerMain = it.target + mA + mZ;
+            let mainAt = if (flipMain) { main - pos - outerMain } else { pos };
+            let outerCross = it.cross + it.crossMargins;
+            let crossAt = if (flipCross) { cross - at - c - outerCross } else { at + c };
+            if (row) {
+                let h = if (it.stretched or k.kind == K_REPLACED) { it.cross } else { k.wantH };
+                self.lay.inside(it.bx, it.target, h);
+                if (k.kind == K_REPLACED) { k.h = it.cross; }
+                k.x = x0 + mainAt + mA;
+                k.y = y0 + crossAt + cA;
+            } else {
+                self.lay.inside(it.bx, it.cross, it.target);
+                if (k.kind == K_REPLACED) { k.h = it.target; }
+                k.x = x0 + crossAt + cA;
+                k.y = y0 + mainAt + mA;
+            }
+            pos = pos + outerMain + gap + between;
+        }
+    }
+
+    # Where boxes out of the flow would stand, as the only item.
+    safe func outOfFlow(n: int, row: bool): void {
+        let b = self.c.boxes[n];
+        let s = b.style;
+        for (kid in b.kids) {
+            let k = self.c.boxes[kid];
+            if (not k.outOfFlow()) { continue; }
+            k.staticX = b.bl + b.pl;
+            k.staticY = b.bt + b.pt;
+            var main = side(s.justifyContent);
+            if (s.flexDirection == FLEX_ROW_REVERSE or s.flexDirection == FLEX_COLUMN_REVERSE) { main = 2 - main; }
+            let across = side(self.alignOf(k, s));
+            k.staticAlignX = if (row) { main } else { across };
+            k.staticAlignY = if (row) { across } else { main };
+        }
+    }
+}
+
+func magnitude(v: int): int { return if (v < 0) { -v } else { v }; }
+
+func side(align: int): int {
+    if (align == ALIGN_CENTER or align == ALIGN_SPACE_AROUND or align == ALIGN_SPACE_EVENLY) { return 1; }
+    if (align == ALIGN_END or align == ALIGN_FLEX_END or align == ALIGN_RIGHT) { return 2; }
+    return 0;
+}

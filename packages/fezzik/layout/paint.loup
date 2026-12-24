@@ -1,0 +1,740 @@
+@mode(host.dual)
+
+# From laid-out boxes to the display list, in the painting order of CSS 2 Appendix E, and the list of places that a point can
+# hit, in the same order.
+
+from core.math import (cos, sin, tan);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.display import (BorderSide, DisplayItem, Radii);
+from fezzik.base.glyphs import (GlyphRun);
+from fezzik.base.path import (Matrix, identity, multiply);
+from fezzik.base.style import (ComputedStyle, TransformStep, DECORATION_LINE_THROUGH, DECORATION_OVERLINE,
+    DECORATION_UNDERLINE, LEN_AUTO, LEN_VALUE, POSITION_FIXED, POSITION_STATIC, POSITION_STICKY, VISIBILITY_VISIBLE);
+from fezzik.base.units import (LU, LuRect, alphaOf);
+from fezzik.font.unicode import (bidiLevels, lineBreaks);
+from fezzik.layout.background import (Decorator, cornersOf, faded, innerCorners, inset, isSquare, square);
+from fezzik.layout.box import (Box, BoxTree, Frag, F_ATOMIC, F_BOX, F_TEXT, K_BREAK, K_CELL, K_FLEX, K_GRID, K_INLINE, K_MARKER,
+    K_REPLACED, K_TABLE, K_TEXT, lengthOf, max0, maxOf, minOf, scaled);
+from fezzik.layout.input import (ReplacedSize, ScrollOffset);
+from loup.html.tree import (HTML_ELEMENT);
+
+## A place that can be hit: a box, or a fragment of one (`frag` is its number in the container `bx`).
+pub struct Hit {
+    pub let rect: LuRect;
+    pub let node: int;
+    pub let bx: int;
+    pub let frag: int;
+    pub let clip: int;
+    pub let matrix: int;
+}
+
+pub class Painter {
+    let c: BoxTree;
+    let d: Decorator;
+    ## For each box, where its border box stands on the page, before transforms.
+    pub var x: list[int];
+    pub var y: list[int];
+    # For each box: the clip around it, the one around its content; and the transform that holds for it.
+    pub var clip: list[int];
+    var clipIn: list[int];
+    pub var matrix: list[int];
+    var scroller: list[int];
+    # Clips: the box that cuts, and the clip around that one.
+    pub var clipBox: list[int];
+    pub var clipUp: list[int];
+    ## The page's matrices, px.
+    pub var matrices: list[Matrix];
+    var own: list[Matrix];
+
+    var scrollX: dict[int, int];
+    var scrollY: dict[int, int];
+    var viewX: int;
+    var viewY: int;
+
+    # Stacking: whether a box is painted by its stacking context, and what each context paints.
+    var layer: list[bool];
+    var group: list[int];
+    var groups: list[list[int]];
+    pub var hits: list[Hit];
+    var lined: dict[int, list[int]];
+
+    pub func constructor(c: BoxTree) {
+        self.c = c;
+        self.d = Decorator(c.replaced);
+        self.x = [];
+        self.y = [];
+        self.clip = [];
+        self.clipIn = [];
+        self.matrix = [];
+        self.scroller = [];
+        self.clipBox = [];
+        self.clipUp = [];
+        self.matrices = [];
+        self.own = [];
+        self.scrollX = {};
+        self.scrollY = {};
+        self.viewX = 0;
+        self.viewY = 0;
+        self.layer = [];
+        self.group = [];
+        self.groups = [];
+        self.hits = [];
+        self.lined = {};
+    }
+
+    # Places.
+
+    ## Puts every box where the scroll offsets want it.
+    pub safe modifier func arrange(offsets: list[ScrollOffset]): void {
+        let n = self.c.boxes.length();
+        self.scrollX = {};
+        self.scrollY = {};
+        self.viewX = 0;
+        self.viewY = 0;
+        var byNode: dict[int, int] = {};
+        for (var i = 0; i < offsets.length(); i = i + 1) {
+            if (offsets[i].node == 0) {
+                self.viewX = offsets[i].x;
+                self.viewY = offsets[i].y;
+            } else {
+                byNode[offsets[i].node] = i;
+            }
+        }
+        self.x = [];
+        self.y = [];
+        self.clip = [];
+        self.clipIn = [];
+        self.matrix = [];
+        self.scroller = [];
+        self.clipBox = [];
+        self.clipUp = [];
+        self.matrices = [];
+        self.own = [];
+        for (var i = 0; i < n; i = i + 1) {
+            self.x.push(0);
+            self.y.push(0);
+            self.clip.push(-1);
+            self.clipIn.push(-1);
+            self.matrix.push(-1);
+            self.scroller.push(-1);
+        }
+        for (i in self.c.order) {
+            let b = self.c.boxes[i];
+            if (b.scrolls() and b.node > 0 and not b.generated) {
+                match (byNode.get(b.node)) {
+                    Some(k) => {
+                        self.scrollX[i] = offsets[k].x;
+                        self.scrollY[i] = offsets[k].y;
+                    }
+                    None => {}
+                }
+            }
+            let f = b.frame;
+            if (f >= 0) {
+                self.x[i] = self.x[f] - (self.scrollX.get(f) ?? 0);
+                self.y[i] = self.y[f] - (self.scrollY.get(f) ?? 0);
+                self.clip[i] = self.clipIn[f];
+                self.matrix[i] = self.matrix[f];
+                self.scroller[i] = self.scroller[f];
+            } else if (b.position == POSITION_FIXED) {
+                self.x[i] = self.viewX;
+                self.y[i] = self.viewY;
+            }
+            self.clipIn[i] = self.clip[i];
+            if (b.kind == K_INLINE or b.kind == K_TEXT or b.kind == K_BREAK) { continue; }
+            self.x[i] = self.x[i] + b.x + b.relX;
+            self.y[i] = self.y[i] + b.y + b.relY;
+            if (b.position == POSITION_STICKY) { self.stick(i, b); }
+            if (b.style.transform.length() > 0) {
+                let m = self.transformOf(i, b);
+                self.matrices.push(if (self.matrix[i] >= 0) { multiply(self.matrices[self.matrix[i]], m) } else { m });
+                self.own.push(m);
+                self.matrix[i] = self.matrices.length() - 1;
+            }
+            if (b.clips()) {
+                self.clipBox.push(i);
+                self.clipUp.push(self.clip[i]);
+                self.clipIn[i] = self.clipBox.length() - 1;
+            }
+            if (b.scrolls()) { self.scroller[i] = i; }
+        }
+    }
+
+    # CSS Positioned Layout 3 §6.3: a sticky box stays in the visible part of its scroll container and in its containing block.
+    safe modifier func stick(i: int, b: Box): void {
+        let s = b.style;
+        let f = b.frame;
+        let sc = if (f >= 0) { self.scroller[f] } else { -1 };
+        var px = self.viewX;
+        var py = self.viewY;
+        var pw = self.c.viewW;
+        var ph = self.c.viewH;
+        if (sc >= 0) {
+            let p = self.c.boxes[sc];
+            px = self.x[sc] + p.bl;
+            py = self.y[sc] + p.bt;
+            pw = max0(p.w - p.bl - p.br);
+            ph = max0(p.h - p.bt - p.bb);
+        }
+        var hx = 0;
+        var hy = 0;
+        var hw = 1 << 40;
+        var hh = 1 << 40;
+        if (f >= 0) {
+            let h = self.c.boxes[f];
+            hx = self.x[f] + h.bl + h.pl - (self.scrollX.get(f) ?? 0);
+            hy = self.y[f] + h.bt + h.pt - (self.scrollY.get(f) ?? 0);
+            hw = if (f == sc) { maxOf(h.innerW(), h.reachX) } else { h.innerW() };
+            hh = if (f == sc) { maxOf(h.innerH(), h.reachY) } else { h.innerH() };
+        }
+        self.x[i] = held(self.x[i], b.w, px, pw, sideOf(s.left.kind, lengthOf(s.left, pw, 0)),
+            sideOf(s.right.kind, lengthOf(s.right, pw, 0)), hx + b.ml, hx + hw - b.mr);
+        self.y[i] = held(self.y[i], b.h, py, ph, sideOf(s.top.kind, lengthOf(s.top, ph, 0)),
+            sideOf(s.bottom.kind, lengthOf(s.bottom, ph, 0)), hy + b.mt, hy + hh - b.mb);
+    }
+
+    func transformOf(i: int, b: Box): Matrix {
+        let s = b.style;
+        let ox = ((self.x[i] + lengthOf(s.transformOriginX, b.w, b.w // 2)) as float) / 64.0;
+        let oy = ((self.y[i] + lengthOf(s.transformOriginY, b.h, b.h // 2)) as float) / 64.0;
+        var m = moveBy(ox, oy);
+        for (step in s.transform) {
+            let t = match step {
+                TransformStep.Translate(x, y) => moveBy((lengthOf(x, b.w, 0) as float) / 64.0, (lengthOf(y, b.h, 0) as float) / 64.0),
+                TransformStep.Scale(x, y) => Matrix(a = x, b = 0.0, c = 0.0, d = y, e = 0.0, f = 0.0),
+                TransformStep.Rotate(angle) => turn(angle),
+                TransformStep.Skew(x, y) => Matrix(a = 1.0, b = tan(y * 0.017453292519943295), c = tan(x * 0.017453292519943295),
+                    d = 1.0, e = 0.0, f = 0.0),
+                TransformStep.MatrixStep(a, b2, c, d, e, f) => Matrix(a = a, b = b2, c = c, d = d, e = e, f = f),
+            };
+            m = multiply(m, t);
+        }
+        return multiply(m, moveBy(-ox, -oy));
+    }
+
+    ## A rectangle of the page as it looks after the transform `m` (-1 for none): what holds it.
+    pub func shown(r: LuRect, m: int): LuRect {
+        if (m < 0) { return r; }
+        let t = self.matrices[m];
+        let x0 = (r.x as float) / 64.0;
+        let y0 = (r.y as float) / 64.0;
+        let x1 = ((r.x + r.w) as float) / 64.0;
+        let y1 = ((r.y + r.h) as float) / 64.0;
+        var lx = 1.0e18;
+        var ly = 1.0e18;
+        var hx = -1.0e18;
+        var hy = -1.0e18;
+        for ((px, py) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]) {
+            let qx = t.a * px + t.c * py + t.e;
+            let qy = t.b * px + t.d * py + t.f;
+            if (qx < lx) { lx = qx; }
+            if (qx > hx) { hx = qx; }
+            if (qy < ly) { ly = qy; }
+            if (qy > hy) { hy = qy; }
+        }
+        let x = scaled(64, lx);
+        let y = scaled(64, ly);
+        return LuRect(x = x, y = y, w = scaled(64, hx) - x, h = scaled(64, hy) - y);
+    }
+
+    ## A point of the page in the coordinates before the transform `m`; None when that has no inverse.
+    pub func back(px: int, py: int, m: int): (int, int)? {
+        if (m < 0) { return Some((px, py)); }
+        let t = self.matrices[m];
+        let det = t.a * t.d - t.b * t.c;
+        if (det == 0.0) { return None; }
+        let x = (px as float) / 64.0 - t.e;
+        let y = (py as float) / 64.0 - t.f;
+        return Some((scaled(64, (t.d * x - t.c * y) / det), scaled(64, (t.a * y - t.b * x) / det)));
+    }
+
+    pub func borderRect(i: int): LuRect {
+        let b = self.c.boxes[i];
+        return LuRect(x = self.x[i], y = self.y[i], w = b.w, h = b.h);
+    }
+
+    pub func clipRect(k: int): LuRect {
+        let i = self.clipBox[k];
+        let b = self.c.boxes[i];
+        return inset(self.borderRect(i), b.bt, b.br, b.bb, b.bl);
+    }
+
+    # Stacking contexts.
+
+    func isItem(b: Box): bool {
+        if (b.parent < 0) { return false; }
+        let k = self.c.boxes[b.parent].kind;
+        return k == K_FLEX or k == K_GRID;
+    }
+
+    func isContext(b: Box): bool {
+        if (b.kind == K_TEXT or b.kind == K_INLINE or b.kind == K_BREAK) { return false; }
+        let s = b.style;
+        if (b.bare) { return s.opacity < 1.0 or s.transform.length() > 0 or s.blendMode != 0; }
+        return (not s.zIndexAuto and (b.position != POSITION_STATIC or self.isItem(b))) or s.opacity < 1.0
+            or s.transform.length() > 0 or s.blendMode != 0 or b.position == POSITION_FIXED or b.position == POSITION_STICKY;
+    }
+
+    safe modifier func stack(): void {
+        self.layer = [];
+        self.group = [];
+        self.groups = [];
+        var context: list[int] = [];
+        for (b in self.c.boxes) {
+            self.layer.push(false);
+            self.group.push(-1);
+            context.push(-1);
+        }
+        var place: list[int] = [];
+        for (b in self.c.boxes) { place.push(0); }
+        for (var k = 0; k < self.c.order.length(); k = k + 1) {
+            let i = self.c.order[k];
+            place[i] = k;
+            let b = self.c.boxes[i];
+            var around = -1;
+            if (b.parent >= 0) { around = context[b.parent]; }
+            context[i] = around;
+            let own = b.parent < 0 or self.isContext(b);
+            if (b.parent >= 0 and (own or (b.position != POSITION_STATIC and b.kind != K_INLINE and b.kind != K_TEXT))) {
+                self.layer[i] = true;
+                self.groups[self.group[around]].push(i);
+            }
+            if (own) {
+                context[i] = i;
+                self.group[i] = self.groups.length();
+                self.groups.push([]);
+            }
+        }
+        let boxes = self.c;
+        for (var g = 0; g < self.groups.length(); g = g + 1) {
+            if (self.groups[g].length() < 2) { continue; }
+            var keyed: list[(int, int, int)] = [];
+            for (i in self.groups[g]) { keyed.push((zOf(boxes.boxes[i]), place[i], i)); }
+            keyed.sort(func(p: (int, int, int), q: (int, int, int)): int {
+                if (p[0] != q[0]) { return if (p[0] < q[0]) { -1 } else { 1 }; }
+                return p[1] - q[1];
+            });
+            var sorted: list[int] = [];
+            for ((z, at, i) in keyed) { sorted.push(i); }
+            self.groups[g] = sorted;
+        }
+    }
+
+    ## The whole page.
+    pub safe modifier func paint(offsets: list[ScrollOffset], width: int, height: int): list[DisplayItem] {
+        self.arrange(offsets);
+        self.stack();
+        self.hits = [];
+        self.d.start(LuRect(x = self.viewX, y = self.viewY, w = self.c.viewW, h = self.c.viewH));
+        let top = self.c.top;
+        if (top < 0) { return []; }
+        let canvas = LuRect(x = 0, y = 0, w = width, h = height);
+        let source = self.canvasSource();
+        if (source >= 0) {
+            # The root's background, or the body's, covers the page; its pictures count from the root box.
+            let s = self.c.boxes[source].style;
+            let root = self.borderRect(top);
+            let edges = [root.y, width - root.x - root.w, height - root.y - root.h, root.x, 0, 0, 0, 0];
+            self.d.fill(s, canvas, Radii(), edges, 1.0);
+        }
+        self.paintLayer(top, source);
+        return self.d.out;
+    }
+
+    # The box whose background is the canvas's.
+    func canvasSource(): int {
+        let top = self.c.top;
+        let b = self.c.boxes[top];
+        if (alphaOf(b.style.backgroundColor) > 0 or b.style.backgrounds.length() > 0) { return top; }
+        for (kid in b.kids) {
+            let k = self.c.boxes[kid];
+            if (k.unclipped) {
+                if (alphaOf(k.style.backgroundColor) > 0 or k.style.backgrounds.length() > 0) { return kid; }
+            }
+        }
+        return -1;
+    }
+
+    # The clips from `outer` (not with it) to `inner`, outer ones first. Answers how many.
+    safe modifier func pushClips(outer: int, inner: int): int {
+        var chain: list[int] = [];
+        var at = inner;
+        while (at >= 0 and at != outer) {
+            chain.push(at);
+            at = self.clipUp[at];
+        }
+        if (at != outer) {
+            # The box escapes a clip that holds here; only its own ones count then.
+            chain = [];
+        }
+        for (var i = chain.length() - 1; i >= 0; i = i - 1) { self.pushClip(chain[i]); }
+        return chain.length();
+    }
+
+    safe modifier func pushClip(k: int): void {
+        let i = self.clipBox[k];
+        let b = self.c.boxes[i];
+        let r = cornersOf(b.style, b.w, b.h);
+        self.d.emit(DisplayItem.PushClip(rect = self.clipRect(k), radii = innerCorners(r, b.bt, b.br, b.bb, b.bl)));
+    }
+
+    safe modifier func popClips(count: int): void { for (var i = 0; i < count; i = i + 1) { self.d.popClip(); } }
+
+    # A box that is painted as a whole: a stacking context, or what is treated as one (a float, an atomic inline box, a flex item).
+    # `bare` is the box whose background the canvas has already.
+    safe modifier func paintLayer(i: int, bare: int): void {
+        let b = self.c.boxes[i];
+        let s = b.style;
+        if (b.hiddenByDots) { return; }
+        let context = self.group[i] >= 0;
+        var turned = false;
+        var faint = false;
+        if (context) {
+            if (s.transform.length() > 0) {
+                let up = if (b.frame >= 0) { self.matrix[b.frame] } else { -1 };
+                turned = self.matrix[i] != up;
+                if (turned) { self.d.emit(DisplayItem.PushTransform(matrix = self.own[self.matrix[i]])); }
+            }
+            faint = s.opacity < 1.0 or s.blendMode != 0;
+            if (faint) { self.d.emit(DisplayItem.PushLayer(opacity = s.opacity, blendMode = s.blendMode)); }
+        }
+        self.paintBox(i, i == bare);
+        let mine = if (context) { self.groups[self.group[i]] } else { [] };
+        for (k in mine) { if (zOf(self.c.boxes[k]) < 0) { self.paintMember(i, k); } }
+        let inner = self.enter(i);
+        self.blocks(i, bare);
+        self.floats(i);
+        self.lines(i);
+        self.leave(inner);
+        for (k in mine) { if (zOf(self.c.boxes[k]) >= 0) { self.paintMember(i, k); } }
+        if (faint) { self.d.emit(DisplayItem.PopLayer); }
+        if (turned) { self.d.emit(DisplayItem.PopTransform); }
+    }
+
+    # A member of the stacking context i, inside the clips that lie between.
+    safe modifier func paintMember(i: int, k: int): void {
+        let count = self.pushClips(self.clip[i], self.clip[k]);
+        self.paintLayer(k, -1);
+        self.popClips(count);
+    }
+
+    safe modifier func enter(i: int): bool {
+        if (self.clipIn[i] == self.clip[i]) { return false; }
+        self.pushClip(self.clipIn[i]);
+        return true;
+    }
+
+    safe modifier func leave(inner: bool): void { if (inner) { self.d.popClip(); } }
+
+    # Whether a child is painted as a whole in the phase of the lines.
+    func whole(p: Box, k: Box): bool {
+        return p.kind == K_FLEX or p.kind == K_GRID or k.kind == K_MARKER;
+    }
+
+    # Backgrounds and borders of the blocks in the flow.
+    safe modifier func blocks(i: int, bare: int): void {
+        let p = self.c.boxes[i];
+        for (kid in p.kids) {
+            let k = self.c.boxes[kid];
+            if (k.kind == K_TEXT or k.kind == K_BREAK or self.layer[kid] or k.floating != 0 or self.whole(p, k)) { continue; }
+            if (k.kind == K_INLINE) {
+                if (k.kids.length() > 0) { self.blocks(kid, -1); }
+                continue;
+            }
+            if (k.inlineLevel) { continue; }
+            self.paintBox(kid, kid == bare);
+            if (k.kids.length() == 0) { continue; }
+            let inner = self.enter(kid);
+            self.blocks(kid, -1);
+            self.leave(inner);
+        }
+    }
+
+    safe modifier func floats(i: int): void {
+        let p = self.c.boxes[i];
+        for (kid in p.kids) {
+            let k = self.c.boxes[kid];
+            if (k.kind == K_TEXT or k.kind == K_BREAK or self.layer[kid] or self.whole(p, k)) { continue; }
+            if (k.floating != 0) {
+                self.paintLayer(kid, -1);
+                continue;
+            }
+            if (k.kids.length() == 0 or (k.inlineLevel and k.kind != K_INLINE)) { continue; }
+            let inner = k.kind != K_INLINE and self.enter(kid);
+            self.floats(kid);
+            self.leave(inner);
+        }
+    }
+
+    # Text and what stands in lines.
+    safe modifier func lines(i: int): void {
+        let p = self.c.boxes[i];
+        for (var q = 0; q < p.frags.length(); q = q + 1) { self.fragment(i, q); }
+        for (kid in p.kids) {
+            let k = self.c.boxes[kid];
+            if (k.kind == K_TEXT or k.kind == K_BREAK or self.layer[kid] or k.floating != 0) { continue; }
+            if (self.whole(p, k)) {
+                self.paintLayer(kid, -1);
+                continue;
+            }
+            if (k.kind == K_INLINE) {
+                if (k.kids.length() > 0) { self.lines(kid); }
+                continue;
+            }
+            if (k.inlineLevel or (k.kids.length() == 0 and k.frags.length() == 0)) { continue; }
+            let inner = self.enter(kid);
+            self.lines(kid);
+            self.leave(inner);
+        }
+    }
+
+    # One box.
+
+    safe modifier func hit(rect: LuRect, b: Box, i: int, frag: int, clip: int, matrix: int): void {
+        if (b.node < 0 or b.style.visibility != VISIBILITY_VISIBLE or not b.style.pointerEvents) { return; }
+        self.hits.push(Hit(rect = rect, node = b.node, bx = i, frag = frag, clip = clip, matrix = matrix));
+    }
+
+    safe modifier func paintBox(i: int, bare: bool): void {
+        let b = self.c.boxes[i];
+        let s = b.style;
+        let rect = self.borderRect(i);
+        self.hit(rect, b, i, -1, self.clip[i], self.matrix[i]);
+        if (s.visibility != VISIBILITY_VISIBLE or b.wrapper) { return; }
+        let hides = b.kind == K_CELL and s.emptyCellsHide and not b.collapsed and b.kids.length() == 0;
+        if (not hides) {
+            let corners = cornersOf(s, b.w, b.h);
+            let edges = [b.bt, b.br, b.bb, b.bl, b.pt, b.pr, b.pb, b.pl];
+            self.d.outerShadows(s, rect, corners, 1.0);
+            if (not bare) { self.d.fill(s, rect, corners, edges, 1.0); }
+            self.d.over(s, rect, corners, edges, 1.0);
+            if (b.sharedEdges.length() == 4) {
+                # Collapsed borders stand half in this cell and half in the next one.
+                let e = b.sharedEdges;
+                let t = e[0].width // 2;
+                let r = (e[1].width + 1) // 2;
+                let bo = (e[2].width + 1) // 2;
+                let l = e[3].width // 2;
+                self.d.border(inset(rect, -t, -r, -bo, -l), Radii(), e, [e[0].width, e[1].width, e[2].width, e[3].width], 1.0);
+            } else if (not b.collapsed) {
+                self.d.border(rect, corners, [s.borderTop, s.borderRight, s.borderBottom, s.borderLeft], [b.bt, b.br, b.bb, b.bl],
+                    1.0);
+            }
+            if (b.kind == K_REPLACED) {
+                let area = inset(rect, b.bt + b.pt, b.br + b.pr, b.bb + b.pb, b.bl + b.pl);
+                let inner = innerCorners(corners, b.bt + b.pt, b.br + b.pr, b.bb + b.pb, b.bl + b.pl);
+                let picture = if (b.picture != None) { b.picture } else { self.c.replaced.image(b.node) };
+                match (picture) {
+                    Some(p) => { self.d.picture(p, s, area, inner); }
+                    None => {}
+                }
+                self.controlText(b, area);
+            }
+        }
+        if (s.outline.line != 0 and s.outline.width > 0) {
+            let far = s.outline.width + s.outlineOffset;
+            let o = s.outline;
+            self.d.border(inset(rect, -far, -far, -far, -far), Radii(), [o, o, o, o], [o.width, o.width, o.width, o.width], 1.0);
+        }
+    }
+
+    # What a form control says.
+    safe modifier func controlText(b: Box, area: LuRect): void {
+        let r = b.natural ?? ReplacedSize();
+        if (r.text == "" or area.w <= 0 or area.h <= 0) { return; }
+        let s = b.style;
+        let color = if (r.textColor != 0) { r.textColor } else { s.color };
+        let (font, m) = self.c.metricsOf(s);
+        var step = m.ascent + m.descent + m.lineGap;
+        if (s.lineHeight.kind == LEN_VALUE) { step = maxOf(lengthOf(s.lineHeight, s.fontSize, step), 1); }
+        var y = area.y + (if (r.multiline) { (step - m.ascent - m.descent) // 2 } else { (area.h - m.ascent - m.descent) // 2 })
+            + m.ascent;
+        self.d.emit(DisplayItem.PushClip(rect = area, radii = Radii()));
+        let parts = if (r.multiline) { r.text.split("\n") } else { [r.text] };
+        for (part in parts) {
+            if (y - m.ascent > area.y + area.h) { break; }
+            var text: list[int] = [];
+            for (ch in part.scalars()) {
+                let c = ch.toInt();
+                text.push(if (c < 32) { 32 } else { c });
+            }
+            for (line in self.wrapped(font, s, text, if (r.multiline) { area.w } else { -1 })) {
+                if (line.glyphs.length() > 0) {
+                    let free = area.w - line.width;
+                    let x = if (r.centered) { area.x + free // 2 } else if (s.rightToLeft) { area.x + free } else { area.x };
+                    self.d.emit(DisplayItem.Glyphs(run = line, x = x, y = y, color = color));
+                }
+                y = y + step;
+                if (y - m.ascent > area.y + area.h) { break; }
+            }
+        }
+        self.d.popClip();
+    }
+
+    # Text of one font in lines of a width, or in one line when that is -1.
+    func wrapped(font: int, s: ComputedStyle, text: list[int], width: int): list[GlyphRun] {
+        let all = self.c.fonts.shape(font, s.fontSize, text, s.rightToLeft, s.fontFeatures);
+        if (width < 0 or all.width <= width) { return [all]; }
+        let breaks = lineBreaks(text);
+        var widths: list[int] = [];
+        for (c in text) { widths.push(0); }
+        for (var g = 0; g < all.glyphs.length(); g = g + 1) {
+            let k = all.clusters[g];
+            widths[k] = widths[k] + all.advances[g];
+        }
+        var out: list[GlyphRun] = [];
+        var from_ = 0;
+        var last = -1;
+        var w = 0;
+        var i = 0;
+        while (i < text.length()) {
+            if (w + widths[i] > width and i > from_ and text[i] != 32) {
+                let end = if (last > from_) { last } else { i };
+                out.push(self.c.fonts.shape(font, s.fontSize, text.slice(from_, end), s.rightToLeft, s.fontFeatures));
+                from_ = end;
+                i = end;
+                last = -1;
+                w = 0;
+                continue;
+            }
+            w = w + widths[i];
+            i = i + 1;
+            if (breaks[i - 1] == 1) { last = i; }
+        }
+        out.push(self.c.fonts.shape(font, s.fontSize, text.slice(from_, text.length()), s.rightToLeft, s.fontFeatures));
+        return out;
+    }
+
+    # The opacity that the inline boxes around a box give it.
+    func faintness(n: int): float {
+        var by = 1.0;
+        var at = n;
+        while (at >= 0) {
+            let b = self.c.boxes[at];
+            if (b.kind != K_INLINE) { break; }
+            by = by * b.style.opacity;
+            at = b.parent;
+        }
+        return by;
+    }
+
+    safe modifier func fragment(i: int, q: int): void {
+        let p = self.c.boxes[i];
+        let f = p.frags[q];
+        let b = self.c.boxes[f.bx];
+        if (f.kind == F_ATOMIC) {
+            if (not self.layer[f.bx]) { self.paintLayer(f.bx, -1); }
+            return;
+        }
+        let s = b.style;
+        let rect = LuRect(x = self.x[i] + f.x, y = self.y[i] + f.y, w = f.w, h = f.h);
+        if (f.bx != i) { self.hit(rect, b, i, q, self.clipIn[i], self.matrix[i]); }
+        if (s.visibility != VISIBILITY_VISIBLE) { return; }
+        let by = self.faintness(if (b.kind == K_INLINE) { f.bx } else { b.parent });
+        if (f.kind == F_BOX) {
+            let l = if (f.opens != s.rightToLeft) { b.bl } else if (f.opens and f.closes) { b.bl } else { 0 };
+            let r = if (f.closes != s.rightToLeft) { b.br } else if (f.opens and f.closes) { b.br } else { 0 };
+            let corners: Radii = if (f.opens and f.closes) { cornersOf(s, f.w, f.h) } else { square() };
+            let edges = [b.bt, r, b.bb, l, b.pt, if (r > 0 or f.closes) { b.pr } else { 0 }, b.pb, if (l > 0 or f.opens) { b.pl } else { 0 }];
+            self.d.outerShadows(s, rect, corners, by);
+            self.d.fill(s, rect, corners, edges, by);
+            self.d.over(s, rect, corners, edges, by);
+            self.d.border(rect, corners, [s.borderTop, s.borderRight, s.borderBottom, s.borderLeft], [b.bt, r, b.bb, l], by);
+            if (s.outline.line != 0 and s.outline.width > 0) {
+                let far = s.outline.width + s.outlineOffset;
+                let o = s.outline;
+                self.d.border(inset(rect, -far, -far, -far, -far), Radii(), [o, o, o, o], [o.width, o.width, o.width, o.width], by);
+            }
+            return;
+        }
+        let x = rect.x;
+        let base = self.y[i] + f.base;
+        match (f.run) {
+            Some(run) => {
+                for (var k = s.textShadows.length() - 1; k >= 0; k = k - 1) {
+                    let d = s.textShadows[k];
+                    # A blurred shadow is drawn sharp and fainter: the display list has no blurred glyphs.
+                    let c = faded(d.color, by * (if (d.blur > 0) { 0.4 } else { 1.0 }));
+                    if (alphaOf(c) > 0) { self.d.emit(DisplayItem.Glyphs(run = run, x = x + d.dx, y = base + d.dy, color = c)); }
+                }
+            }
+            None => {}
+        }
+        let deco = self.decorations(if (f.bx == i) { i } else { b.parent });
+        for (n in deco) { self.decorate(n, x, base, f.w, false, by); }
+        match (f.run) {
+            Some(run) => {
+                let c = faded(s.color, by);
+                if (run.glyphs.length() > 0 and alphaOf(c) > 0) { self.d.emit(DisplayItem.Glyphs(run = run, x = x, y = base, color = c)); }
+            }
+            None => {}
+        }
+        for (n in deco) { self.decorate(n, x, base, f.w, true, by); }
+    }
+
+    # The boxes whose text-decoration holds in a box: outer ones first.
+    safe modifier func decorations(n: int): list[int] {
+        match (self.lined.get(n)) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        var out: list[int] = [];
+        var at = n;
+        while (at >= 0) {
+            let b = self.c.boxes[at];
+            if (b.style.decoration != 0) { out.push(at); }
+            if (b.floating != 0 or b.outOfFlow() or (b.inlineLevel and b.kind != K_INLINE)) { break; }
+            at = b.parent;
+        }
+        out.reverse();
+        self.lined[n] = out;
+        return out;
+    }
+
+    safe modifier func decorate(n: int, x: int, base: int, w: int, through: bool, by: float): void {
+        let s = self.c.boxes[n].style;
+        let kinds = s.decoration;
+        if ((kinds & DECORATION_LINE_THROUGH) != 0 and not through and kinds == DECORATION_LINE_THROUGH) { return; }
+        if (through and (kinds & DECORATION_LINE_THROUGH) == 0) { return; }
+        let (font, m) = self.c.metricsOf(s);
+        let thick = maxOf(if (s.decorationThickness.kind == LEN_VALUE) { lengthOf(s.decorationThickness, s.fontSize, LU) } else {
+            m.underlineThickness }, LU // 2);
+        let color = faded(s.decorationColor, by);
+        if (through) {
+            self.d.emit(DisplayItem.Line(x = x, y = base - m.xHeight // 2, length = w, thickness = thick, line = s.decorationLine,
+                color = color));
+            return;
+        }
+        if ((kinds & DECORATION_UNDERLINE) != 0) {
+            let far = if (m.underlinePosition < 0) { -m.underlinePosition } else { m.underlinePosition };
+            let down = if (s.underlineOffset.kind == LEN_VALUE) { lengthOf(s.underlineOffset, s.fontSize, 0) + thick // 2 } else {
+                maxOf(far, thick) };
+            self.d.emit(DisplayItem.Line(x = x, y = base + down, length = w, thickness = thick, line = s.decorationLine, color = color));
+        }
+        if ((kinds & DECORATION_OVERLINE) != 0) {
+            self.d.emit(DisplayItem.Line(x = x, y = base - m.ascent + thick // 2, length = w, thickness = thick,
+                line = s.decorationLine, color = color));
+        }
+    }
+}
+
+func zOf(b: Box): int { return if (b.style.zIndexAuto) { 0 } else { b.style.zIndex }; }
+
+func moveBy(x: float, y: float): Matrix { return Matrix(a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = x, f = y); }
+
+func turn(angle: float): Matrix {
+    let r = angle * 0.017453292519943295;
+    return Matrix(a = cos(r), b = sin(r), c = -sin(r), d = cos(r), e = 0.0, f = 0.0);
+}
+
+const NO_SIDE: int = 1099511627777;
+
+func sideOf(kind: int, v: int): int { return if (kind == LEN_VALUE) { v } else { NO_SIDE }; }
+
+# Where a sticky box of size w at `at` stands: in the port, by its insets, but not out of low..high.
+func held(at: int, w: int, port: int, size: int, near: int, far: int, low: int, high: int): int {
+    var r = at;
+    if (far != NO_SIDE and r + w > port + size - far) { r = maxOf(port + size - far - w, minOf(low, at)); }
+    if (near != NO_SIDE and r < port + near) { r = maxOf(minOf(port + near, high - w), r); }
+    return r;
+}

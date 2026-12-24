@@ -1,0 +1,509 @@
+@mode(host.dual)
+
+# The inline content of a block container: white space, text-transform, fonts, bidi levels, line break opportunities and
+# shaping (CSS Text 3 §4, CSS Inline). It is made once for a container, and lines are cut out of it as often as needed.
+
+from fezzik.base.glyphs import (GlyphRun);
+from fezzik.base.style import (ComputedStyle, BREAK_ALL, BREAK_ANYWHERE, BREAK_KEEP_ALL, BREAK_NORMAL, TRANSFORM_CAPITALIZE,
+    TRANSFORM_LOWERCASE, TRANSFORM_NONE, TRANSFORM_UPPERCASE, VALIGN_BASELINE, VALIGN_BOTTOM, VALIGN_LENGTH, VALIGN_MIDDLE,
+    VALIGN_SUB, VALIGN_SUPER, VALIGN_TEXT_BOTTOM, VALIGN_TEXT_TOP, VALIGN_TOP, WHITE_SPACE_BREAK_SPACES, WHITE_SPACE_NORMAL,
+    WHITE_SPACE_NOWRAP, WHITE_SPACE_PRE, WHITE_SPACE_PRE_LINE);
+from fezzik.font.unicode import (bidiLevels, lineBreaks);
+from fezzik.layout.box import (Box, BoxTree, InlineContent, IT_ABSOLUTE, IT_ATOMIC, IT_BLOCK, IT_BREAK, IT_CLOSE, IT_FLOAT,
+    IT_OPEN, IT_TAB, IT_TEXT, K_BREAK, K_INLINE, K_MARKER, K_TEXT, lengthOf);
+
+const OBJECT: int = 65532;  # U+FFFC, what stands in the text for an atomic box
+
+pub func wraps(s: ComputedStyle): bool {
+    return s.whiteSpace != WHITE_SPACE_NOWRAP and s.whiteSpace != WHITE_SPACE_PRE;
+}
+
+## Whether a line may break anywhere in a word that does not fit.
+pub func breaksWords(s: ComputedStyle): bool {
+    return wraps(s) and (s.overflowWrap != BREAK_NORMAL or s.wordBreak == BREAK_ANYWHERE);
+}
+
+# Characters that are not drawn: soft hyphen, zero-width spaces and joiners, direction marks, separators, variation selectors.
+func invisible(c: int): bool {
+    if (c < 173) { return c < 32 or (c >= 127 and c < 160); }
+    return c == 173 or (c >= 8203 and c <= 8207) or (c >= 8232 and c <= 8238) or (c >= 8288 and c <= 8303) or c == 65279
+        or (c >= 65024 and c <= 65039);
+}
+
+# Characters that go with the font of the one before them.
+func follows(c: int): bool {
+    if (c < 768) { return c == 32; }
+    return c <= 879 or invisible(c) or (c >= 8400 and c <= 8447) or (c >= 127995 and c <= 127999);
+}
+
+# Chinese and Japanese, where a line end in the source is no space.
+func spaceless(c: int): bool {
+    return (c >= 11904 and c < 44032) or (c >= 63744 and c < 64256) or (c >= 65280 and c < 65504) or (c >= 131072 and c < 262144);
+}
+
+func isLetter(c: int): bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 39 or c == 8217 or (c >= 192 and c < 8192);
+}
+
+func upperOf(c: int): list[int] {
+    if (c < 128) { return [if (c >= 97 and c <= 122) { c - 32 } else { c }]; }
+    return mapped(c, true);
+}
+
+func lowerOf(c: int): list[int] {
+    if (c < 128) { return [if (c >= 65 and c <= 90) { c + 32 } else { c }]; }
+    return mapped(c, false);
+}
+
+func mapped(c: int, up: bool): list[int] {
+    match (char.of(c)) {
+        Some(ch) => {
+            let s = ch.toString();
+            var out: list[int] = [];
+            let m = if (up) { s.to_uppercase() } else { s.to_lowercase() };
+            for (x in m.scalars()) { out.push(x.toInt()); }
+            return out;
+        }
+        None => { return [c]; }
+    }
+}
+
+pub class InlineBuilder {
+    let c: BoxTree;
+    let ic: InlineContent;
+    let container: int;
+    # Items of text before they are split into runs, and all others.
+    var kind: list[int];
+    var bx: list[int];
+    var start: list[int];
+    var end: list[int];
+    # The last character is a space that swallows one after it; and a line end stood in the spaces.
+    var spaced: bool;
+    var lastBreaks: bool;
+    var inWord: bool;
+    var special: bool;
+    # Fonts found: the key is the character, for the style that `fontStyle` is.
+    var fonts: dict[int, int];
+    var fontBox: int;
+
+    pub func constructor(c: BoxTree, container: int) {
+        self.c = c;
+        self.ic = InlineContent();
+        self.container = container;
+        self.kind = [];
+        self.bx = [];
+        self.start = [];
+        self.end = [];
+        self.spaced = true;
+        self.lastBreaks = false;
+        self.inWord = false;
+        self.special = false;
+        self.fonts = {};
+        self.fontBox = -1;
+    }
+
+    pub safe modifier func build(): InlineContent {
+        self.c.strut(self.container);
+        let top = self.c.boxes[self.container];
+        top.rise = 0;
+        top.riseRoot = self.container;
+        self.walk(self.container);
+        let n = self.ic.text.length();
+        let rtl = top.style.rightToLeft;
+        var levels: list[int] = [];
+        if (self.special or rtl) { levels = self.levels(rtl); }
+        if (n > 0) { self.opportunities(); }
+        for (var i = 0; i < self.kind.length(); i = i + 1) { self.settle(i, levels, rtl); }
+        while (self.ic.sum.length() <= n) { self.ic.sum.push(self.ic.sum[self.ic.sum.length() - 1]); }
+        while (self.ic.glyphAt.length() <= n) { self.ic.glyphAt.push(0); }
+        return self.ic;
+    }
+
+    safe modifier func item(kind: int, bx: int, start: int): void {
+        self.kind.push(kind);
+        self.bx.push(bx);
+        self.start.push(start);
+        self.end.push(self.ic.text.length());
+    }
+
+    safe modifier func put(c: int, source: int, soft: bool): void {
+        self.ic.text.push(c);
+        self.ic.source.push(source);
+        self.ic.soft.push(soft);
+        if (c >= 1424 and c != OBJECT) {
+            if ((c < 2304) or (c >= 8206 and c <= 8297) or (c >= 64285 and c < 65279) or (c >= 67584 and c < 126976)) {
+                self.special = true;
+            }
+        }
+    }
+
+    safe modifier func walk(n: int): void {
+        let kids = self.c.boxes[n].kids;
+        for (kid in kids) {
+            let b = self.c.boxes[kid];
+            let at = self.ic.text.length();
+            if (b.kind == K_MARKER) { continue; }
+            if (b.kind == K_TEXT) {
+                self.words(kid);
+            } else if (b.outOfFlow()) {
+                self.item(IT_ABSOLUTE, kid, at);
+            } else if (b.floating != 0) {
+                self.item(IT_FLOAT, kid, at);
+            } else if (not b.inlineLevel) {
+                self.item(IT_BLOCK, kid, at);
+                self.spaced = true;
+                self.inWord = false;
+            } else if (b.kind == K_BREAK) {
+                self.dropSpace();
+                self.put(10, 0, false);
+                self.item(IT_BREAK, kid, self.ic.text.length() - 1);
+                self.spaced = true;
+                self.inWord = false;
+            } else if (b.kind == K_INLINE) {
+                self.c.strut(kid);
+                self.raise(kid, n);
+                self.item(IT_OPEN, kid, at);
+                self.walk(kid);
+                self.item(IT_CLOSE, kid, self.ic.text.length());
+            } else {
+                self.put(OBJECT, 0, false);
+                self.item(IT_ATOMIC, kid, at);
+                self.spaced = false;
+                self.inWord = false;
+            }
+        }
+    }
+
+    # The height of an inline box's baseline.
+    safe func raise(n: int, parent: int): void {
+        let b = self.c.boxes[n];
+        let p = self.c.boxes[parent];
+        let v = b.style.verticalAlign;
+        if (v == VALIGN_TOP or v == VALIGN_BOTTOM) {
+            b.rise = 0;
+            b.riseRoot = n;
+            return;
+        }
+        b.riseRoot = p.riseRoot;
+        b.rise = p.rise + riseIn(self.c, parent, b.style, b.above, b.below);
+    }
+
+    # A collapsible space before a forced break disappears at the end of the line: nothing to do but to forget it.
+    safe modifier func dropSpace(): void { self.spaced = true; }
+
+    # A text box: its characters after white space processing and text-transform.
+    safe modifier func words(n: int): void {
+        let b = self.c.boxes[n];
+        let s = b.style;
+        let mode = s.whiteSpace;
+        let collapse = mode == WHITE_SPACE_NORMAL or mode == WHITE_SPACE_NOWRAP or mode == WHITE_SPACE_PRE_LINE;
+        let softens = mode != WHITE_SPACE_BREAK_SPACES;
+        var begin = self.ic.text.length();
+        let cs = b.text.scalars();
+        let count = cs.length();
+        var i = 0;
+        while (i < count) {
+            var c = cs[i].toInt();
+            if (c == 13) { c = 10; }
+            if (collapse and (c == 32 or c == 9 or c == 10 or c == 12)) {
+                # A run of spaces.
+                let first = i;
+                var broken = false;
+                while (i < count) {
+                    c = cs[i].toInt();
+                    if (c == 10 or c == 13) { broken = true; } else if (c != 32 and c != 9 and c != 12) { break; }
+                    i = i + 1;
+                }
+                self.inWord = false;
+                if (broken and mode == WHITE_SPACE_PRE_LINE) {
+                    if (self.ic.text.length() > begin) { self.item(IT_TEXT, n, begin); }
+                    for (var k = first; k < i; k = k + 1) {
+                        if (cs[k].toInt() != 10) { continue; }
+                        self.put(10, k, false);
+                        self.item(IT_BREAK, n, self.ic.text.length() - 1);
+                    }
+                    begin = self.ic.text.length();
+                    self.spaced = true;
+                    continue;
+                }
+                if (self.spaced) { continue; }
+                if (broken and i < count and self.ic.text.length() > 0) {
+                    if (spaceless(self.ic.text[self.ic.text.length() - 1]) and spaceless(cs[i].toInt())) { continue; }
+                }
+                self.put(32, first, true);
+                self.spaced = true;
+                continue;
+            }
+            if (c == 10 or c == 9) {
+                if (self.ic.text.length() > begin) { self.item(IT_TEXT, n, begin); }
+                self.put(c, i, false);
+                self.item(if (c == 10) { IT_BREAK } else { IT_TAB }, n, self.ic.text.length() - 1);
+                begin = self.ic.text.length();
+                self.spaced = false;
+                self.inWord = false;
+                i = i + 1;
+                continue;
+            }
+            self.spaced = false;
+            let t = s.textTransform;
+            if (t == TRANSFORM_NONE or c == 32) {
+                self.put(c, i, softens and c == 32);
+            } else if (t == TRANSFORM_UPPERCASE or (t == TRANSFORM_CAPITALIZE and not self.inWord)) {
+                for (x in upperOf(c)) { self.put(x, i, false); }
+            } else if (t == TRANSFORM_LOWERCASE) {
+                for (x in lowerOf(c)) { self.put(x, i, false); }
+            } else {
+                self.put(c, i, false);
+            }
+            self.inWord = isLetter(c);
+            i = i + 1;
+        }
+        if (self.ic.text.length() > begin) { self.item(IT_TEXT, n, begin); }
+    }
+
+    # The levels, paragraph by paragraph.
+    func levels(rtl: bool): list[int] {
+        let text = self.ic.text;
+        var out: list[int] = [];
+        var from_ = 0;
+        for (var i = 0; i < text.length(); i = i + 1) {
+            if (text[i] != 10 and i < text.length() - 1) { continue; }
+            for (l in bidiLevels(text.slice(from_, i + 1), rtl)) { out.push(l); }
+            from_ = i + 1;
+        }
+        return out;
+    }
+
+    # Where lines may break, by the text and by the styles.
+    safe modifier func opportunities(): void {
+        var breaks = lineBreaks(self.ic.text);
+        let text = self.ic.text;
+        let n = text.length();
+        while (breaks.length() < n) { breaks.push(0); }
+        # Which characters stand in a style that does not wrap: only there must anything change.
+        var before = -1;
+        for (var i = 0; i < self.kind.length(); i = i + 1) {
+            let k = self.kind[i];
+            if (k != IT_TEXT and k != IT_TAB) {
+                if (k == IT_ATOMIC or k == IT_BREAK) { before = -1; }
+                continue;
+            }
+            let s = self.c.boxes[self.bx[i]].style;
+            let a = self.start[i];
+            let e = self.end[i];
+            if (not wraps(s)) {
+                if (before == a - 1 and before >= 0) { breaks[before] = 0; }
+                for (var p = a; p < e - 1; p = p + 1) { breaks[p] = 0; }
+                before = e - 1;
+                continue;
+            }
+            before = -1;
+            if (s.wordBreak == BREAK_ALL or s.wordBreak == BREAK_ANYWHERE or s.overflowWrap == BREAK_ANYWHERE) {
+                if (s.wordBreak == BREAK_ALL) {
+                    for (var p = a; p < e - 1; p = p + 1) { if (text[p + 1] != 32 and not follows(text[p + 1])) { breaks[p] = 1; } }
+                }
+            } else if (s.wordBreak == BREAK_KEEP_ALL) {
+                for (var p = a; p < e - 1; p = p + 1) {
+                    if (text[p] >= 11904 and text[p + 1] >= 11904) { breaks[p] = 0; }
+                }
+            } else if (s.whiteSpace == WHITE_SPACE_BREAK_SPACES) {
+                for (var p = a; p < e; p = p + 1) { if (text[p] == 32) { breaks[p] = 1; } }
+            }
+        }
+        self.ic.breaks = breaks;
+    }
+
+    func fontOf(n: int, c: int): int {
+        let s = self.c.boxes[n].style;
+        return self.c.fonts.fontFor(s.fontFamilies, s.fontWeight, s.fontSlant, s.fontStretch, c);
+    }
+
+    # Item i goes to the content; a text is cut where the font, the level or the case changes.
+    safe modifier func settle(i: int, levels: list[int], rtl: bool): void {
+        let kind = self.kind[i];
+        let bx = self.bx[i];
+        let a = self.start[i];
+        let e = self.end[i];
+        let n = self.ic.text.length();
+        let base = if (rtl) { 1 } else { 0 };
+        if (kind != IT_TEXT) {
+            var level = base;
+            if (levels.length() > 0 and n > 0) {
+                if (kind == IT_CLOSE and a > 0) { level = levels[a - 1]; } else if (a < n) { level = levels[a]; }
+            }
+            self.emit(kind, bx, a, e, level, -1);
+            while (self.ic.sum.length() <= e) { self.ic.sum.push(self.ic.sum[self.ic.sum.length() - 1]); }
+            while (self.ic.glyphAt.length() < e) { self.ic.glyphAt.push(0); }
+            return;
+        }
+        if (self.fontBox != bx) {
+            self.fonts = {};
+            self.fontBox = bx;
+        }
+        let small = self.c.boxes[bx].style.smallCaps;
+        var p = a;
+        while (p < e) {
+            let level = if (levels.length() > 0) { levels[p] } else { base };
+            var font = -1;
+            var lower = false;
+            var q = p;
+            while (q < e) {
+                let c = self.ic.text[q];
+                if (levels.length() > 0) { if (levels[q] != level) { break; } }
+                let isLower = small and lowerCase(c);
+                if (q > p and isLower != lower and c != 32) { break; }
+                if (font < 0 or not follows(c)) {
+                    var f = self.fonts.get(c) ?? -1;
+                    if (f < 0) {
+                        f = self.fontOf(bx, c);
+                        self.fonts[c] = f;
+                    }
+                    if (font >= 0 and f != font) { break; }
+                    font = f;
+                }
+                if (q == p) { lower = isLower; }
+                q = q + 1;
+            }
+            self.shape(bx, font, lower, p, q, level);
+            p = q;
+        }
+    }
+
+    safe modifier func emit(kind: int, bx: int, start: int, end: int, level: int, run: int): void {
+        self.ic.kind.push(kind);
+        self.ic.bx.push(bx);
+        self.ic.start.push(start);
+        self.ic.end.push(end);
+        self.ic.level.push(level);
+        self.ic.run.push(run);
+    }
+
+    safe modifier func shape(bx: int, font: int, lower: bool, a: int, e: int, level: int): void {
+        let s = self.c.boxes[bx].style;
+        var text = self.ic.text.slice(a, e);
+        var size = s.fontSize;
+        if (lower) {
+            for (var i = 0; i < text.length(); i = i + 1) {
+                let up = upperOf(text[i]);
+                if (up.length() == 1) { text[i] = up[0]; }
+            }
+            size = size * 7 // 10;
+        }
+        let rtl = level % 2 == 1;
+        var run = self.c.fonts.shape(font, size, text, rtl, s.fontFeatures);
+        run = spacedRun(run, text, s.letterSpacing, s.wordSpacing);
+        self.emit(IT_TEXT, bx, a, e, level, self.ic.runs.length());
+        self.ic.runs.push(run);
+        # The advance of each character: a cluster's is shared out among its characters.
+        let n = text.length();
+        var widths: list[int] = [];
+        var counts: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) {
+            widths.push(0);
+            counts.push(0);
+        }
+        for (var g = 0; g < run.glyphs.length(); g = g + 1) {
+            let k = run.clusters[g];
+            if (k < 0 or k >= n) { continue; }
+            widths[k] = widths[k] + run.advances[g];
+            counts[k] = counts[k] + 1;
+        }
+        var glyphs = 0;
+        var sum = self.ic.sum[self.ic.sum.length() - 1];
+        var i = 0;
+        while (i < n) {
+            var j = i + 1;
+            while (j < n and counts[j] == 0 and not invisible(text[j])) { j = j + 1; }
+            let whole = widths[i];
+            let from_ = sum;
+            for (var k = i; k < j; k = k + 1) {
+                self.ic.glyphAt.push(glyphs);
+                if (k == i) { glyphs = glyphs + counts[i]; }
+                sum = from_ + whole * (k - i + 1) // (j - i);
+                self.ic.sum.push(sum);
+            }
+            i = j;
+        }
+    }
+}
+
+func lowerCase(c: int): bool { return (c >= 97 and c <= 122) or (c >= 223 and c <= 255 and c != 247); }
+
+# A run with letter and word spacing, and without glyphs for characters that are not drawn.
+func spacedRun(run: GlyphRun, text: list[int], letter: int, word: int): GlyphRun {
+    var plain = letter == 0 and word == 0;
+    for (c in text) { if (invisible(c)) { plain = false; } }
+    if (plain) { return run; }
+    var glyphs: list[int] = [];
+    var advances: list[int] = [];
+    var xs: list[int] = [];
+    var ys: list[int] = [];
+    var clusters: list[int] = [];
+    var width = 0;
+    let n = run.glyphs.length();
+    for (var g = 0; g < n; g = g + 1) {
+        let k = run.clusters[g];
+        let c = if (k >= 0 and k < text.length()) { text[k] } else { 0 };
+        if (invisible(c)) { continue; }
+        var a = run.advances[g];
+        var last = true;
+        if (g + 1 < n) { last = run.clusters[g + 1] != k; }
+        if (last) {
+            a = a + letter;
+            if (c == 32 or c == 160) { a = a + word; }
+        }
+        glyphs.push(run.glyphs[g]);
+        advances.push(a);
+        xs.push(run.xOffsets[g]);
+        ys.push(run.yOffsets[g]);
+        clusters.push(k);
+        width = width + a;
+    }
+    return GlyphRun(run.font, run.size, glyphs, advances, xs, ys, clusters, width);
+}
+
+## How much higher than its parent's the baseline of an inline-level box stands, from `vertical-align` (not top or bottom).
+pub func riseIn(c: BoxTree, parent: int, s: ComputedStyle, above: int, below: int): int {
+    let p = c.boxes[parent];
+    let v = s.verticalAlign;
+    if (v == VALIGN_BASELINE) { return 0; }
+    if (v == VALIGN_SUB) { return -(p.style.fontSize // 5); }
+    if (v == VALIGN_SUPER) { return p.style.fontSize // 3; }
+    if (v == VALIGN_LENGTH) { return lengthOf(s.verticalAlignLength, above + below, 0); }
+    if (v == VALIGN_TEXT_TOP) { return p.ascent - above; }
+    if (v == VALIGN_TEXT_BOTTOM) { return below - p.descent; }
+    if (v == VALIGN_MIDDLE) {
+        let m = c.fonts.metrics(p.font, p.style.fontSize);
+        return m.xHeight // 2 - (above - below) // 2;
+    }
+    return 0;
+}
+
+## The part of an item's run that belongs to the characters from a to b, with `extra` more after each space.
+pub func partOf(ic: InlineContent, item: int, a: int, b: int, extra: int): GlyphRun? {
+    let r = ic.run[item];
+    if (r < 0) { return None; }
+    let run = ic.runs[r];
+    let start = ic.start[item];
+    let whole = a == start and b == ic.end[item];
+    if (whole and extra == 0) { return Some(run); }
+    let n = run.glyphs.length();
+    var from_ = ic.glyphAt[a];
+    var to = if (b < ic.end[item]) { ic.glyphAt[b] } else { n };
+    if (ic.level[item] % 2 == 1) {
+        let x = n - to;
+        to = n - from_;
+        from_ = x;
+    }
+    var advances = run.advances.slice(from_, to);
+    var width = 0;
+    for (var i = 0; i < advances.length(); i = i + 1) {
+        if (extra != 0) {
+            let c = ic.text[start + run.clusters[from_ + i]];
+            if (c == 32 or c == 160) { advances[i] = advances[i] + extra; }
+        }
+        width = width + advances[i];
+    }
+    return Some(GlyphRun(run.font, run.size, run.glyphs.slice(from_, to), advances, run.xOffsets.slice(from_, to),
+        run.yOffsets.slice(from_, to), run.clusters.slice(from_, to), width));
+}
