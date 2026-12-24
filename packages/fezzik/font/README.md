@@ -1,6 +1,24 @@
 # fezzik.font
 
-Font files, matching, shaping, and the Unicode algorithms that text needs. Text is a `list[int]` of code points everywhere.
+Font files, matching, shaping, and the Unicode algorithms that text needs. Text is a `list[int]` of code points everywhere. Fonts are
+hostile input: reads outside a file answer 0, and steps, depth and sizes are bounded.
+
+## Fonts
+
+- `fontset`: `FontSet(base: FontSource?)`, the `FontSource` of an application or, over another set, of a page.
+  `add(file, family, weight, slant, ranges)` takes a font file (`""` and -1: as the file says), `addFace` a parsed one, `addEntry` a
+  `FaceEntry` with ranges of weight and stretch that may load later, `setProvider(FontProvider)` a source of more families,
+  `setGeneric(name, families)` what "serif" stands for. `version` counts up when layouts become stale. Beyond the interface: `faceOf`,
+  `hasFamily`, `colorLayers(font, glyph, palette)` and `bitmap(font, glyph, ppem)` for colour fonts. Made-up bold and oblique; font 0 of a
+  set without fonts is a box.
+- `host_fonts`: `systemFonts(): FontSet` with the fonts of the machine, found and read lazily; `HostFonts(dirs)`, the provider;
+  `fontDirectories()`; `bundledFace()`, DejaVu Sans from `loup.ui.text.dejavu_data`, used when the machine has no fonts.
+- `face`: `parseFont(data, index): Result[FontFace, string]` for TrueType, CFF, CFF2 and collections. `FontFace` has metrics, names, `axes`,
+  `withAxes(values)`, `glyphOf`, `advance`, `outline`, `colorLayers`, `paletteColor`, `bitmap`.
+- `woff`: `unwrapWebFont(data): Result[bytes, string]` for WOFF and WOFF2; other files pass unchanged.
+- `shape`: `Shaper(face).shape(text, rtl, features, language): ShapedText` in font units: GSUB, GPOS, GDEF, kerning, Arabic joining, the Indic
+  scripts, Khmer, Myanmar and the Universal Shaping Engine. `readFeature(text)` reads `"liga=0"`.
+- `otl` applies lookups, `plan` picks them, `indic`, `use`, `syllables` reorder; `sfnt`, `glyf`, `cff`, `variations` read tables.
 
 ## fezzik.font.unicode
 
@@ -16,3 +34,18 @@ Font files, matching, shaping, and the Unicode algorithms that text needs. Text 
   `scriptTag(script: int): string` (OpenType).
 - `generalCategory(cp: int): int` (`GC_*`), `isLetter`, `isMark`, `isPunctuation`, `isSpaceSeparator`, `isDefaultIgnorable`, `isEmojiPresentation`,
   `isExtendedPictographic`, `isWide`, `combiningClass`, `joiningType`, `mirrorOf`, `decomposeOnce`, `composePair`.
+
+## Not yet
+
+- Shaping: HarfBuzz's vowel constraints (a dotted circle between certain vowels), `stch`, Arabic without GSUB, AAT `morx`/`kerx`, vertical text.
+- COLR version 1, SVG glyphs. `FontSource` has no way to paint colour layers or pictures, nor to pass the text's language.
+- Optical size is not set from the font size; `font-variation-settings`, `size-adjust` and metric overrides of `@font-face`.
+- The system's own aliases (fontconfig, the Windows registry) are not read; `.pfb`, `.pcf` and `.dfont` files are skipped.
+
+## Sources
+
+- `unicode_data.loup`, `syllable_data.loup`: made by `tools/gen_unicode.py` and `tools/gen_syllables.py` from the Unicode Character Database
+  (Unicode License v3) and HarfBuzz's syllable grammars.
+- `shape`, `plan`, `otl`, `indic`, `use`, `syllables` follow HarfBuzz ("Old MIT" licence). The files, WOFF and matching follow the OpenType,
+  WOFF, WOFF2 and CSS Fonts 4 specifications.
+- `unicode` takes break and bidi rules from UAX 9, 14 and 29, with ideas from `loup.ui.text`.
