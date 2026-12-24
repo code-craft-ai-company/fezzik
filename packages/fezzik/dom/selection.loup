@@ -1,0 +1,340 @@
+@mode(host.dual)
+
+# The document's selection (the Selection API), and how a caret walks through what is shown.
+
+from loup.html.tree import (HTML_DOCTYPE, HTML_ELEMENT, NS_HTML);
+from fezzik.base.style import (DISPLAY_NONE, WHITE_SPACE_NORMAL, WHITE_SPACE_NOWRAP, WHITE_SPACE_PRE_LINE);
+from fezzik.dom.document import (Document, DomProblem, problem);
+from fezzik.dom.ranges import (comparePlaces, containsNode, deleteContents, intersectsNode, selectContents, textOfRange);
+from fezzik.dom.syntax import (asciiLower, nextStop, previousStop, trimSpaces, unitLength, unitSlice, wordStop);
+from fezzik.dom.view import (isBlockDisplay, Place, View);
+
+func isSpaceAt(s: string, unit: int): bool {
+    let c = unitSlice(s, unit, unit + 1);
+    return c == " " or c == "\n" or c == "\t" or c == "\r";
+}
+
+## Whether two places are the same.
+pub func samePlace(a: Place, b: Place): bool { return a.node == b.node and a.offset == b.offset; }
+
+## Finds the places where a caret can stand.
+pub class Caret {
+    pub let doc: Document;
+    pub let view: View;
+
+    pub func constructor(doc: Document, view: View) {
+        self.doc = doc;
+        self.view = view;
+    }
+
+    ## Whether white space in a text of this parent collapses.
+    pub func collapses(parent: int): bool {
+        if (!self.doc.isElement(parent)) { return true; }
+        let w = self.view.whiteSpaceOf(parent);
+        return w == WHITE_SPACE_NORMAL or w == WHITE_SPACE_NOWRAP or w == WHITE_SPACE_PRE_LINE;
+    }
+
+    pub func isBlock(n: int): bool { return self.doc.isElement(n) and isBlockDisplay(self.view.displayOf(n)); }
+
+    ## Whether a caret goes past an element as if it were one character.
+    pub func isAtom(n: int): bool {
+        if (self.doc.tree.ns[n] != NS_HTML) { return self.doc.isElement(n); }
+        if (asciiLower(self.doc.attributeOr(n, "contenteditable", "")) == "false") { return true; }
+        match (self.doc.tree.name[n]) {
+            "img" => { return true; }
+            "input" => { return true; }
+            "button" => { return true; }
+            "select" => { return true; }
+            "textarea" => { return true; }
+            "video" => { return true; }
+            "audio" => { return true; }
+            "canvas" => { return true; }
+            "iframe" => { return true; }
+            "object" => { return true; }
+            "embed" => { return true; }
+            "hr" => { return true; }
+            _ => { return false; }
+        }
+    }
+
+    ## Whether a text shows anything.
+    pub func isShownText(n: int): bool {
+        let p = self.doc.parent(n);
+        if (p < 0) { return false; }
+        let s = self.doc.data(n);
+        if (s == "" or !self.view.isRendered(p)) { return false; }
+        if (!self.collapses(p)) { return true; }
+        return trimSpaces(s) != "" or !s.contains("\n");
+    }
+
+    ## The nearest block around a node, itself too, that is not outside `top`.
+    pub func blockOf(n: int, top: int): int {
+        var at = n;
+        while (at >= 0 and at != top) {
+            if (self.isBlock(at)) { return at; }
+            at = self.doc.parent(at);
+        }
+        return top;
+    }
+
+    ## The place one character away inside `top`; None at its end.
+    pub func step(at: Place, forward: bool, top: int): Place? {
+        let n = at.node;
+        if (self.doc.isText(n)) {
+            match (self.insideText(n, at.offset, forward)) {
+                Some(p) => { return Some(p); }
+                None => { return self.walk(n, false, forward, top, false); }
+            }
+        }
+        var c = -1;
+        if (self.doc.isElement(n)) {
+            c = self.doc.firstChild(n);
+            var i = 0;
+            while (i < at.offset and c >= 0) {
+                let next = self.doc.nextSibling(c);
+                if (!forward and i + 1 == at.offset) { break; }
+                c = next;
+                i = i + 1;
+            }
+            if (!forward and at.offset == 0) { c = -1; }
+        }
+        return if (c >= 0) { self.walk(c, true, forward, top, false) } else { self.walk(n, false, forward, top, false) };
+    }
+
+    func insideText(n: int, offset: int, forward: bool): Place? {
+        let s = self.doc.data(n);
+        let size = unitLength(s);
+        let folds = self.collapses(self.doc.parent(n));
+        if (forward) {
+            if (offset >= size) { return None; }
+            var to = nextStop(s, offset);
+            if (folds and isSpaceAt(s, offset)) {
+                while (to < size and isSpaceAt(s, to)) { to = to + 1; }
+                if (to == size and unitSlice(s, offset, size).contains("\n")) { return None; }
+            }
+            return Some(Place(node = n, offset = to));
+        }
+        if (offset <= 0) { return None; }
+        var to = previousStop(s, offset);
+        if (folds and isSpaceAt(s, to)) {
+            while (to > 0 and isSpaceAt(s, to - 1)) { to = to - 1; }
+            if (to == 0 and unitSlice(s, 0, offset).contains("\n")) { return None; }
+        }
+        return Some(Place(node = n, offset = to));
+    }
+
+    # The first or last place in a text that is not collapsed white space.
+    func textEdge(n: int, start: bool): Place {
+        let s = self.doc.data(n);
+        let size = unitLength(s);
+        var i = if (start) { 0 } else { size };
+        if (self.collapses(self.doc.parent(n)) and trimSpaces(s) != "") {
+            if (start) { while (i < size and isSpaceAt(s, i)) { i = i + 1; } } else {
+                while (i > 0 and isSpaceAt(s, i - 1)) { i = i - 1; }
+            }
+        }
+        return Place(node = n, offset = i);
+    }
+
+    # Goes on from entering or leaving a node. `crossed`: a line's end lies behind, so the next place is a stop itself.
+    func walk(first: int, enters: bool, forward: bool, top: int, over: bool): Place? {
+        let doc = self.doc;
+        var n = first;
+        var entering = enters;
+        var crossed = over;
+        while (true) {
+            if (!entering and n == top) { return None; }
+            if (entering) {
+                if (doc.isText(n)) {
+                    if (self.isShownText(n)) {
+                        if (crossed) { return Some(self.textEdge(n, forward)); }
+                        let inner = self.insideText(n, if (forward) { 0 } else { unitLength(doc.data(n)) }, forward);
+                        if (inner.is_some()) { return inner; }
+                    }
+                    entering = false;
+                } else if (!doc.isElement(n)) {
+                    entering = false;
+                } else if (self.view.displayOf(n) == DISPLAY_NONE) {
+                    entering = false;
+                    n = self.beyond(n, forward);
+                    if (n >= 0) { entering = true; } else { return None; }
+                    continue;
+                } else if (doc.isHtml(n, "br")) {
+                    let at = doc.indexOf(n);
+                    if (crossed) {
+                        if (forward) { return Some(Place(node = doc.parent(n), offset = at)); }
+                        if (doc.nextSibling(n) >= 0) { return Some(Place(node = doc.parent(n), offset = at + 1)); }
+                        if (at == 0) { return Some(Place(node = doc.parent(n), offset = 0)); }
+                        if (doc.isHtml(doc.previousSibling(n), "br")) { return Some(Place(node = doc.parent(n), offset = at)); }
+                    }
+                    crossed = true;
+                    entering = false;
+                } else if (self.isAtom(n)) {
+                    let at = doc.indexOf(n);
+                    return Some(Place(node = doc.parent(n), offset = if (crossed == forward) { at } else { at + 1 }));
+                } else {
+                    if (self.isBlock(n)) { crossed = true; }
+                    let c = if (forward) { doc.firstChild(n) } else { doc.lastChild(n) };
+                    if (c >= 0) {
+                        n = c;
+                        continue;
+                    }
+                    entering = false;
+                }
+            } else if (self.isBlock(n)) {
+                crossed = true;
+            }
+            let s = if (forward) { doc.nextSibling(n) } else { doc.previousSibling(n) };
+            if (s >= 0) {
+                n = s;
+                entering = true;
+            } else {
+                n = doc.parent(n);
+                if (n < 0) { return None; }
+            }
+        }
+        return None;
+    }
+
+    # The node after one with all that is in it.
+    func beyond(n: int, forward: bool): int {
+        var at = n;
+        while (at >= 0) {
+            let s = if (forward) { self.doc.nextSibling(at) } else { self.doc.previousSibling(at) };
+            if (s >= 0) { return s; }
+            at = self.doc.parent(at);
+        }
+        return -1;
+    }
+
+    ## The first or last place in an element.
+    pub func edge(n: int, end: bool): Place {
+        let c = if (end) { self.doc.lastChild(n) } else { self.doc.firstChild(n) };
+        let none = Place(node = n, offset = if (end) { self.doc.lengthOf(n) } else { 0 });
+        if (c < 0) { return none; }
+        return self.walk(c, true, !end, n, true) ?? none;
+    }
+
+    ## The place a word away.
+    pub func word(at: Place, forward: bool, top: int): Place {
+        var p = at;
+        for (var turns = 0; turns < 64; turns = turns + 1) {
+            if (self.doc.isText(p.node)) {
+                let to = wordStop(self.doc.data(p.node), p.offset, forward);
+                if (to != p.offset) { return Place(node = p.node, offset = to); }
+            }
+            match (self.step(p, forward, top)) {
+                Some(q) => {
+                    if (self.blockOf(q.node, top) != self.blockOf(p.node, top)) { return q; }
+                    p = q;
+                }
+                None => { return p; }
+            }
+        }
+        return p;
+    }
+}
+
+pub class Selection {
+    pub let doc: Document;
+    # The live range, or -1 when nothing is selected and there is no caret.
+    var range: int;
+    # Whether the focus is at the range's start.
+    var backward: bool;
+    ## Set by every change: fire `selectionchange` at the document, and clear it.
+    pub var changed: bool;
+
+    pub func constructor(doc: Document) {
+        self.doc = doc;
+        self.range = -1;
+        self.backward = false;
+        self.changed = false;
+    }
+
+    ## The number of the document's range, for `fezzik.dom.ranges`; -1 for none.
+    pub func rangeNumber(): int { return self.range; }
+
+    pub func exists(): bool { return self.range >= 0; }
+
+    pub func start(): Place {
+        if (self.range < 0) { return Place(node = -1, offset = 0); }
+        return Place(node = self.doc.rangeStart[self.range], offset = self.doc.rangeStartAt[self.range]);
+    }
+
+    pub func end(): Place {
+        if (self.range < 0) { return Place(node = -1, offset = 0); }
+        return Place(node = self.doc.rangeEnd[self.range], offset = self.doc.rangeEndAt[self.range]);
+    }
+
+    ## Where the user began, and where the caret is; node is -1 for none.
+    pub func anchor(): Place { return if (self.backward) { self.end() } else { self.start() }; }
+    pub func focus(): Place { return if (self.backward) { self.start() } else { self.end() }; }
+
+    pub func isCollapsed(): bool { return samePlace(self.start(), self.end()); }
+
+    ## "None", "Caret" or "Range".
+    pub func type_(): string { return if (self.range < 0) { "None" } else if (self.isCollapsed()) { "Caret" } else { "Range" }; }
+
+    pub func direction(): string {
+        return if (self.isCollapsed()) { "none" } else if (self.backward) { "backward" } else { "forward" };
+    }
+
+    pub safe modifier func clear(): void {
+        if (self.range < 0) { return; }
+        self.doc.freeRange(self.range);
+        self.range = -1;
+        self.backward = false;
+        self.changed = true;
+    }
+
+    ## setBaseAndExtent.
+    pub safe modifier func select(anchor: Place, focus: Place): Result[int, DomProblem] {
+        for (p in [anchor, focus]) {
+            if (self.doc.tree.kind[p.node] == HTML_DOCTYPE) {
+                return Err(problem("InvalidNodeTypeError", "a doctype holds no place"));
+            }
+            if (p.offset < 0 or p.offset > self.doc.lengthOf(p.node)) {
+                return Err(problem("IndexSizeError", "the offset is outside the node"));
+            }
+        }
+        if (!self.doc.isConnected(anchor.node) or !self.doc.isConnected(focus.node)) { return Ok(self.range); }
+        var back = false;
+        if (self.doc.rootOf(anchor.node) != self.doc.rootOf(focus.node)) { return self.select(focus, focus); }
+        back = comparePlaces(self.doc, focus.node, focus.offset, anchor.node, anchor.offset) < 0;
+        if (self.range >= 0 and samePlace(self.anchor(), anchor) and samePlace(self.focus(), focus)) { return Ok(self.range); }
+        let a = if (back) { focus } else { anchor };
+        let b = if (back) { anchor } else { focus };
+        if (self.range < 0) { self.range = self.doc.newRange(a.node, a.offset); }
+        self.doc.setRange(self.range, a.node, a.offset, b.node, b.offset);
+        self.backward = back;
+        self.changed = true;
+        return Ok(self.range);
+    }
+
+    pub safe modifier func collapse(p: Place): Result[int, DomProblem] { return self.select(p, p); }
+
+    pub safe modifier func extend(p: Place): Result[int, DomProblem] {
+        if (self.range < 0) { return Err(problem("InvalidStateError", "nothing is selected")); }
+        return self.select(self.anchor(), p);
+    }
+
+    pub safe modifier func selectAllChildren(n: int): Result[int, DomProblem] {
+        return self.select(Place(node = n, offset = 0), Place(node = n, offset = self.doc.lengthOf(n)));
+    }
+
+    pub safe modifier func deleteFromDocument(): void {
+        if (self.range >= 0) {
+            deleteContents(edits: self.doc, self.range);
+            self.changed = true;
+        }
+    }
+
+    ## `partly`: also when only a part of the node is selected.
+    pub func contains(n: int, partly: bool): bool {
+        if (self.range < 0) { return false; }
+        return if (partly) { intersectsNode(self.doc, self.range, n) } else { containsNode(self.doc, self.range, n) };
+    }
+
+    ## The text of the nodes; `Editor.selectedText` gives it as it is shown.
+    pub func text(): string { return if (self.range < 0) { "" } else { textOfRange(self.doc, self.range) }; }
+}
