@@ -81,3 +81,8 @@ the code type-checks. The large suites (WPT, test262) come when the parts stand 
 ## Each package's README.md
 
 What it does, its public functions with one line each, "Not yet", and the sources. Under a page.
+
+## Building fast
+
+A native build spends most of its time in link-time optimisation. While working, set `LOUP_NATIVE_LTO=off` (and `LOUP_NATIVE_CODEGEN_UNITS=2`);
+measure speed only with it on. `LOUP_BUILD_ENTRY_ONLY=1` checks each module once and not again as an entry of its own.
