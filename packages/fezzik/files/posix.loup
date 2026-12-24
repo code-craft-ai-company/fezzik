@@ -1,0 +1,545 @@
+@mode(host.native)
+
+# Files by the calls that Linux and macOS share. Folders are open descriptors and each name is looked up in the one above it, never through a link,
+# so nothing that is changed meanwhile leads out of them. Where the two systems differ, a `PosixFileCalls` knows.
+#
+# The calls here answer -errno for a fault.
+
+from fezzik.sandbox.memory import (cText, freeBlock, get8, getSigned32, newBlock, newCText, put8);
+from .fault import (FAULT_EXISTS, FAULT_FULL, FAULT_IN_USE, FAULT_LINK, FAULT_MISSING, FAULT_NAME, FAULT_OTHER, FAULT_REFUSED, FileFault);
+from .files import (Folder, FolderEntry, Loaded, PartFile);
+from .names import (isFileName, partName, splitPath);
+
+@symbol("close") extern native "c" func c_close(fd: int32): int32;
+@symbol("read") extern native "c" func c_read(fd: int32, to: int, n: int): int;
+@symbol("write") extern native "c" func c_write(fd: int32, from_: int, n: int): int;
+@symbol("mkdirat") extern native "c" func c_mkdirat(dir: int32, name: int, mode: uint32): int32;
+@symbol("unlinkat") extern native "c" func c_unlinkat(dir: int32, name: int, flags: int32): int32;
+@symbol("renameat") extern native "c" func c_renameat(dir: int32, name: int, toDir: int32, to: int): int32;
+@symbol("linkat") extern native "c" func c_linkat(dir: int32, name: int, toDir: int32, to: int, flags: int32): int32;
+@symbol("fchmod") extern native "c" func c_fchmod(fd: int32, mode: uint32): int32;
+@symbol("flock") extern native "c" func c_flock(fd: int32, what: int32): int32;
+@symbol("fdopendir") extern native "c" func c_fdopendir(fd: int32): int;
+@symbol("readdir") extern native "c" func c_readdir(d: int): int;
+@symbol("closedir") extern native "c" func c_closedir(d: int): int32;
+
+# Ways to open; `openAt` of the system has the numbers.
+pub const OPEN_READ: int = 1;
+pub const OPEN_FOLDER: int = 2;
+## The same, but a link at the end of the path is followed.
+pub const OPEN_FOLDER_THROUGH: int = 3;
+## For writing; there must be nothing of that name.
+pub const OPEN_NEW: int = 4;
+## For a lock: made when it is not there.
+pub const OPEN_LOCK: int = 5;
+
+pub const KIND_FILE: int = 1;
+pub const KIND_FOLDER: int = 2;
+pub const KIND_OTHER: int = 3;
+
+const EINTR: int = 4;
+const EEXIST: int = 17;
+const EINVAL: int = 22;
+const ENOENT: int = 2;
+const ENOTDIR: int = 20;
+const CHUNK: int = 65536;
+## Longer than any value that a store writes; a list of numbers in memory takes eight times as much.
+const MOST_READ: int = 536870912;
+const LOCK_NAME: string = "lock";
+const NEW_NAME: string = "new";
+const PART_TRIES: int = 100;
+
+pub interface PosixFileCalls {
+    func isMac(): bool;
+    func errno(): int;
+    ## So that the end of a folder and a fault can be told apart.
+    func clearErrno(): void;
+    ## `name` is the address of a C text; `dir` a descriptor or `here()`.
+    func openAt(dir: int, name: int, how: int, mode: int): int;
+    ## Stands for the working folder; paths that begin with "/" do not use it.
+    func here(): int;
+    ## KIND_* of a name, a link not followed.
+    func kindAt(dir: int, name: int): int;
+    ## The size of an open file, -1 when it is no plain file.
+    func sizeOf(fd: int): int;
+    ## Until it is on the disk itself.
+    func sync(fd: int): int;
+    ## Fails when `to` is there. -EINVAL when the file system has no such call.
+    func moveNew(dir: int, name: int, to: int): int;
+    ## Notes that a file came from the internet, where the system wants to know.
+    func mark(fd: int): void;
+}
+
+pub func answer(system: PosixFileCalls, r: int): int { return if (r < 0) { -system.errno() } else { r }; }
+
+func faultOf(mac: bool, code: int, doing: string): FileFault {
+    let e = if (code < 0) { -code } else { code };
+    var kind = FAULT_OTHER;
+    if (e == ENOENT) { kind = FAULT_MISSING; }
+    else if (e == EEXIST) { kind = FAULT_EXISTS; }
+    # ENOSPC, EDQUOT
+    else if (e == 28 or e == (if (mac) { 69 } else { 122 })) { kind = FAULT_FULL; }
+    # EPERM, EACCES, EROFS
+    else if (e == 1 or e == 13 or e == 30) { kind = FAULT_REFUSED; }
+    # ENOTDIR, EISDIR, ELOOP
+    else if (e == ENOTDIR or e == 21 or e == (if (mac) { 62 } else { 40 })) { kind = FAULT_LINK; }
+    # ENAMETOOLONG
+    else if (e == (if (mac) { 63 } else { 36 })) { kind = FAULT_NAME; }
+    return FileFault(kind = kind, code = e, doing = doing);
+}
+
+func openName(system: PosixFileCalls, dir: int, name: string, how: int, mode: int): int {
+    let c = newCText(name);
+    var fd = -EINTR;
+    while (fd == -EINTR) { fd = system.openAt(dir, c, how, mode); }
+    freeBlock(c);
+    return fd;
+}
+
+func makeFolder(system: PosixFileCalls, dir: int, name: string, mode: int): int {
+    let c = newCText(name);
+    let r = answer(system, c_mkdirat(dir as int32, c, mode as uint32) as int);
+    freeBlock(c);
+    return r;
+}
+
+func removeName(system: PosixFileCalls, dir: int, name: string, isFolder: bool): int {
+    let c = newCText(name);
+    # AT_REMOVEDIR
+    let how = if (!isFolder) { 0 } else if (system.isMac()) { 128 } else { 512 };
+    let r = answer(system, c_unlinkat(dir as int32, c, how as int32) as int);
+    freeBlock(c);
+    return r;
+}
+
+# Some file systems cannot sync a folder and say EINVAL.
+func syncFolder(system: PosixFileCalls, dir: int): int {
+    let r = system.sync(dir);
+    return if (r == -EINVAL) { 0 } else { r };
+}
+
+func writeAll(system: PosixFileCalls, fd: int, data: bytes): int {
+    let n = data.len();
+    let room = newBlock(if (n < CHUNK) { n + 1 } else { CHUNK });
+    var at = 0;
+    var bad = 0;
+    while (at < n and bad == 0) {
+        let many = if (n - at < CHUNK) { n - at } else { CHUNK };
+        var i = 0;
+        while (i < many) {
+            put8(room + i, data[at + i] as int);
+            i = i + 1;
+        }
+        var done = 0;
+        while (done < many) {
+            let r = answer(system, c_write(fd as int32, room + done, many - done));
+            if (r == -EINTR) { continue; }
+            if (r <= 0) {
+                # Nothing written and no reason: as on a full disk.
+                bad = if (r == 0) { -28 } else { r };
+                break;
+            }
+            done = done + r;
+        }
+        at = at + many;
+    }
+    freeBlock(room);
+    return bad;
+}
+
+# 0 or -errno.
+func readAll(system: PosixFileCalls, fd: int, to: Loaded): int {
+    let room = newBlock(CHUNK);
+    var bad = 0;
+    while (true) {
+        let r = answer(system, c_read(fd as int32, room, CHUNK));
+        if (r == -EINTR) { continue; }
+        if (r <= 0) {
+            bad = r;
+            break;
+        }
+        # EFBIG
+        if (to.size() + r > MOST_READ) {
+            bad = -27;
+            break;
+        }
+        var i = 0;
+        while (i < r) {
+            to.add(get8(room + i));
+            i = i + 1;
+        }
+    }
+    freeBlock(room);
+    return bad;
+}
+
+## Makes a folder and those above it.
+pub func makePath(system: PosixFileCalls, path: string, mode: int): int {
+    var so = "";
+    var r = 0;
+    for (part in path.split("/")) {
+        if (part == "") { continue; }
+        so = so + "/" + part;
+        r = makeFolder(system, system.here(), so, mode);
+        # A folder that is there may also answer that nothing can be made (EROFS, EACCES, EISDIR): opening it tells.
+    }
+    return if (r == -EEXIST) { 0 } else { r };
+}
+
+## The names in an open folder, with their KIND_*; links are KIND_OTHER. Leaves `dir` open.
+pub func namesIn(system: PosixFileCalls, dir: int): Result[list[(string, int)], int] {
+    var out: list[(string, int)] = [];
+    # A descriptor of its own, for the reading moves it and the closing ends it.
+    let own = openName(system, dir, ".", OPEN_FOLDER, 0);
+    if (own < 0) { return Err(own); }
+    let d = c_fdopendir(own as int32);
+    if (d == 0) {
+        let e = system.errno();
+        c_close(own as int32);
+        return Err(-e);
+    }
+    # struct dirent: d_name comes after the lengths and d_type.
+    let at = if (system.isMac()) { 21 } else { 19 };
+    var bad = 0;
+    while (true) {
+        system.clearErrno();
+        let e = c_readdir(d);
+        if (e == 0) {
+            bad = system.errno();
+            break;
+        }
+        let name = cBytes(e + at);
+        if (name == "." or name == ".." or name == "") { continue; }
+        let t = get8(e + at - 1);
+        # DT_DIR, DT_REG, DT_UNKNOWN
+        let kind = if (t == 4) { KIND_FOLDER } else if (t == 8) { KIND_FILE } else if (t == 0) { system.kindAt(own, e + at) } else { KIND_OTHER };
+        out.push((name, kind));
+    }
+    c_closedir(d);
+    if (bad != 0) { return Err(-bad); }
+    return Ok(out);
+}
+
+# A name as text; "" when it is not UTF-8, and then it is not ours.
+func cBytes(at: int): string {
+    try {
+        return cText(at, 256);
+    } catch (Exception as e) {
+        return "";
+    }
+}
+
+pub class PosixFolder implements Folder {
+    let system: PosixFileCalls;
+    let path: string;
+    var root: int;
+    var lock: int;
+
+    ## Both descriptors are the folder's from here on.
+    pub func constructor(system: PosixFileCalls, path: string, root: int, lock: int) {
+        self.system = system;
+        self.path = path;
+        self.root = root;
+        self.lock = lock;
+    }
+
+    func fault(code: int, what: string, place: list[string]): FileFault {
+        return faultOf(self.system.isMac(), code, what + " " + self.path + "/" + place.join("/"));
+    }
+
+    # Opens the folder that `many` names lead to, or answers -errno. The caller gives it to `leave`.
+    func enter(place: list[string], many: int, make: bool): int {
+        var dir = self.root;
+        # EBADF: closed.
+        if (dir < 0) { return -9; }
+        var k = 0;
+        while (k < many) {
+            var next = openName(self.system, dir, place[k], OPEN_FOLDER, 0);
+            if (next == -ENOENT and make) {
+                next = makeFolder(self.system, dir, place[k], 448);
+                if (next >= 0 or next == -EEXIST) {
+                    let r = syncFolder(self.system, dir);
+                    next = if (r < 0) { r } else { openName(self.system, dir, place[k], OPEN_FOLDER, 0) };
+                }
+            }
+            self.leave(dir);
+            if (next < 0) { return next; }
+            dir = next;
+            k = k + 1;
+        }
+        return dir;
+    }
+
+    func leave(dir: int): void { if (dir >= 0 and dir != self.root) { c_close(dir as int32); } }
+
+    pub func load(place: list[string]): Result[Loaded, FileFault] {
+        let last = place.length() - 1;
+        let dir = self.enter(place, last, false);
+        if (dir == -ENOENT) { return Ok(Loaded(false)); }
+        if (dir < 0) { return Err(self.fault(dir, "reading", place)); }
+        let fd = openName(self.system, dir, place[last], OPEN_READ, 0);
+        self.leave(dir);
+        if (fd == -ENOENT) { return Ok(Loaded(false)); }
+        if (fd < 0) { return Err(self.fault(fd, "reading", place)); }
+        if (self.system.sizeOf(fd) < 0) {
+            c_close(fd as int32);
+            return Err(FileFault(kind = FAULT_LINK, doing = "reading " + self.path + "/" + place.join("/")));
+        }
+        let got = Loaded(true);
+        let r = readAll(self.system, fd, got);
+        c_close(fd as int32);
+        return if (r != 0) { Err(self.fault(r, "reading", place)) } else { Ok(got) };
+    }
+
+    # The new file under its passing name: only one process writes here, and one file at a time.
+    func fresh(data: bytes): int {
+        var fd = openName(self.system, self.root, NEW_NAME, OPEN_NEW, 384);
+        if (fd == -EEXIST) {
+            removeName(self.system, self.root, NEW_NAME, false);
+            fd = openName(self.system, self.root, NEW_NAME, OPEN_NEW, 384);
+        }
+        if (fd < 0) { return fd; }
+        var r = writeAll(self.system, fd, data);
+        if (r == 0) { r = self.system.sync(fd); }
+        # Some network file systems tell of a full disk only now.
+        let closed = answer(self.system, c_close(fd as int32) as int);
+        if (r >= 0 and closed < 0 and closed != -EINTR) { r = closed; }
+        return if (r < 0) { r } else { 0 };
+    }
+
+    pub func replace(place: list[string], data: bytes): Result[void, FileFault] {
+        let last = place.length() - 1;
+        let dir = self.enter(place, last, true);
+        if (dir < 0) { return Err(self.fault(dir, "writing", place)); }
+        var r = self.fresh(data);
+        if (r == 0) {
+            let from_ = newCText(NEW_NAME);
+            let to = newCText(place[last]);
+            r = answer(self.system, c_renameat(self.root as int32, from_, dir as int32, to) as int);
+            freeBlock(from_);
+            freeBlock(to);
+        }
+        if (r < 0) {
+            removeName(self.system, self.root, NEW_NAME, false);
+            self.leave(dir);
+            self.prune(place, last);
+            return Err(self.fault(r, "writing", place));
+        }
+        r = syncFolder(self.system, dir);
+        self.leave(dir);
+        return if (r < 0) { Err(self.fault(r, "writing", place)) } else { Ok() };
+    }
+
+    # Removes the folders on the way to a place that are empty now: their names tell which sites somebody visited.
+    func prune(place: list[string], many: int): void {
+        var k = many;
+        while (k > 0) {
+            let dir = self.enter(place, k - 1, false);
+            if (dir < 0 and dir != -ENOENT) { return; }
+            if (dir >= 0) {
+                let r = removeName(self.system, dir, place[k - 1], true);
+                self.leave(dir);
+                if (r < 0 and r != -ENOENT) { return; }
+            }
+            k = k - 1;
+        }
+    }
+
+    pub func remove(place: list[string]): Result[void, FileFault] {
+        let last = place.length() - 1;
+        let dir = self.enter(place, last, false);
+        if (dir == -ENOENT) { return Ok(); }
+        if (dir < 0) { return Err(self.fault(dir, "removing", place)); }
+        let r = removeName(self.system, dir, place[last], false);
+        self.leave(dir);
+        if (r < 0 and r != -ENOENT) { return Err(self.fault(r, "removing", place)); }
+        self.prune(place, last);
+        return Ok();
+    }
+
+    pub func entries(place: list[string]): Result[list[FolderEntry], FileFault] {
+        var out: list[FolderEntry] = [];
+        let dir = self.enter(place, place.length(), false);
+        if (dir == -ENOENT) { return Ok(out); }
+        if (dir < 0) { return Err(self.fault(dir, "listing", place)); }
+        let got = namesIn(self.system, dir);
+        self.leave(dir);
+        match got {
+            Ok(all) => {
+                for ((name, kind) in all) {
+                    if (kind != KIND_OTHER) { out.push(FolderEntry(name = name, isFolder = kind == KIND_FOLDER)); }
+                }
+                return Ok(out);
+            }
+            Err(e) => { return Err(self.fault(e, "listing", place)); }
+        }
+    }
+
+    pub safe func close(): void {
+        let me = self;
+        if (self.root >= 0) { c_close(self.root as int32); }
+        if (self.lock >= 0) { c_close(self.lock as int32); }
+        me.root = -1;
+        me.lock = -1;
+    }
+}
+
+pub func openPosixFolder(system: PosixFileCalls, path: string): Result[Folder, FileFault] {
+    let mac = system.isMac();
+    let doing = "opening " + path;
+    if (!path.startsWith("/")) { return Err(FileFault(kind = FAULT_NAME, doing = doing)); }
+    let made = makePath(system, path, 448);
+    let root = openName(system, system.here(), path, OPEN_FOLDER_THROUGH, 0);
+    if (root < 0) { return Err(faultOf(mac, if (made < 0 and root == -ENOENT) { made } else { root }, doing)); }
+    let lock = openName(system, root, LOCK_NAME, OPEN_LOCK, 384);
+    if (lock < 0) {
+        c_close(root as int32);
+        return Err(faultOf(mac, lock, doing));
+    }
+    # LOCK_EX, LOCK_NB. The system frees it with the last descriptor, and no program that we start inherits this one.
+    var r = -EINTR;
+    while (r == -EINTR) { r = answer(system, c_flock(lock as int32, 6 as int32) as int); }
+    if (r < 0) {
+        c_close(lock as int32);
+        c_close(root as int32);
+        # EWOULDBLOCK
+        if (r == (if (mac) { -35 } else { -11 })) { return Err(FileFault(kind = FAULT_IN_USE, code = -r, doing = doing)); }
+        return Err(faultOf(mac, r, "locking " + path));
+    }
+    # It may have been there with other rights. Where a file system has none this fails, and nothing is to be done.
+    c_fchmod(root as int32, 448 as uint32);
+    # Left by a process that was ended while it wrote.
+    removeName(system, root, NEW_NAME, false);
+    return Ok(PosixFolder(system, path, root, lock));
+}
+
+pub func posixExists(system: PosixFileCalls, path: string): bool {
+    let c = newCText(path);
+    let k = system.kindAt(system.here(), c);
+    freeBlock(c);
+    return k != -ENOENT and k != -ENOTDIR;
+}
+
+class PosixPart implements PartFile {
+    let system: PosixFileCalls;
+    let folder: string;
+    # The names it is to have and has now; `now_` is "" when nothing is left to do.
+    let wanted: string;
+    var now_: string;
+    var dir: int;
+    var fd: int;
+    # The first fault; a file with a hole in it never gets its name.
+    var bad: int;
+
+    pub func constructor(system: PosixFileCalls, folder: string, wanted: string, now_: string, dir: int, fd: int) {
+        self.system = system;
+        self.folder = folder;
+        self.wanted = wanted;
+        self.now_ = now_;
+        self.dir = dir;
+        self.fd = fd;
+        self.bad = 0;
+    }
+
+    pub func path(): string { return if (self.folder == "/") { "/" + self.now_ } else { self.folder + "/" + self.now_ }; }
+
+    func fault(code: int): FileFault { return faultOf(self.system.isMac(), code, "writing " + self.path()); }
+
+    pub safe func append(data: bytes): Result[void, FileFault] {
+        let me = self;
+        if (self.bad == 0) { me.bad = if (self.fd < 0) { -9 } else { writeAll(self.system, self.fd, data) }; }
+        return if (self.bad != 0) { Err(self.fault(self.bad)) } else { Ok() };
+    }
+
+    pub safe func finish(name: string): Result[void, FileFault] {
+        let me = self;
+        let last = if (name == "") { self.wanted } else { name };
+        if (!isFileName(last, false)) { return Err(FileFault(kind = FAULT_NAME, doing = "writing " + self.path())); }
+        if (self.dir < 0) { return Err(self.fault(-9)); }
+        if (self.bad == 0 and self.fd >= 0) {
+            let r = self.system.sync(self.fd);
+            let closed = answer(self.system, c_close(self.fd as int32) as int);
+            me.fd = -1;
+            me.bad = if (r < 0) { r } else if (closed < 0 and closed != -EINTR) { closed } else { 0 };
+        }
+        if (self.bad != 0) { return Err(self.fault(self.bad)); }
+        let from_ = newCText(self.now_);
+        let to = newCText(last);
+        var r = self.system.moveNew(self.dir, from_, to);
+        if (r == -EINVAL) {
+            # A second name also fails when there is one; then the first goes.
+            r = answer(self.system, c_linkat(self.dir as int32, from_, self.dir as int32, to, 0 as int32) as int);
+            if (r >= 0) { removeName(self.system, self.dir, self.now_, false); }
+        }
+        freeBlock(from_);
+        freeBlock(to);
+        if (r < 0) { return Err(faultOf(self.system.isMac(), r, "naming " + self.folder + "/" + last)); }
+        syncFolder(self.system, self.dir);
+        c_close(self.dir as int32);
+        me.dir = -1;
+        me.now_ = last;
+        return Ok();
+    }
+
+    pub safe func cancel(): void {
+        let me = self;
+        if (self.fd >= 0) { c_close(self.fd as int32); }
+        me.fd = -1;
+        if (self.dir < 0) { return; }
+        removeName(self.system, self.dir, self.now_, false);
+        c_close(self.dir as int32);
+        me.dir = -1;
+    }
+}
+
+pub func startPosixDownload(system: PosixFileCalls, path: string): Result[PartFile, FileFault] {
+    let mac = system.isMac();
+    let (folder, name) = splitPath(path, false);
+    let doing = "writing " + path;
+    if (!path.startsWith("/") or !isFileName(name, false)) { return Err(FileFault(kind = FAULT_NAME, doing = doing)); }
+    if (posixExists(system, path)) { return Err(FileFault(kind = FAULT_EXISTS, doing = doing)); }
+    # 0777 and 0666: the user's umask decides, as for the files of other programs.
+    makePath(system, folder, 511);
+    # The user may have put the folder elsewhere by a link; what is in it is reached by no link.
+    let dir = openName(system, system.here(), folder, OPEN_FOLDER_THROUGH, 0);
+    if (dir < 0) { return Err(faultOf(mac, dir, doing)); }
+    var turn = 0;
+    var fd = -EEXIST;
+    var now_ = "";
+    while (fd == -EEXIST and turn < PART_TRIES) {
+        now_ = partName(name, turn);
+        fd = openName(system, dir, now_, OPEN_NEW, 438);
+        turn = turn + 1;
+    }
+    if (fd < 0) {
+        c_close(dir as int32);
+        return Err(faultOf(mac, fd, doing));
+    }
+    system.mark(fd);
+    return Ok(PosixPart(system, folder, name, now_, dir, fd));
+}
+
+## A small text of the system's or the user's, through links; "" when it cannot be read.
+pub func readSmall(system: PosixFileCalls, path: string): string {
+    let (folder, name) = splitPath(path, false);
+    let dir = openName(system, system.here(), folder, OPEN_FOLDER_THROUGH, 0);
+    if (dir < 0) { return ""; }
+    let fd = openName(system, dir, name, OPEN_READ, 0);
+    c_close(dir as int32);
+    if (fd < 0) { return ""; }
+    var out = "";
+    let size = system.sizeOf(fd);
+    if (size > 0 and size < 1000000) {
+        let got = Loaded(true);
+        if (readAll(system, fd, got) == 0) {
+            let b = got.data();
+            try {
+                out = b.decode();
+            } catch (Exception as e) {
+                out = "";
+            }
+        }
+    }
+    c_close(fd as int32);
+    return out;
+}

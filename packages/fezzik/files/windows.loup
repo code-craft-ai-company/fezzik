@@ -1,0 +1,537 @@
+@mode(host.native)
+
+# UNVERIFIED: type-checked only; it has never run on Windows.
+#
+# Files on Windows, by paths that begin with \\?\: they may be long, and nothing in them is rewritten. Windows opens nothing relative to an open folder without
+# its kernel's own interface, so each folder below ours is looked at for links before it is passed. Somebody who may write in the user's own
+# AppData could still put one there in between; that is the user, or a program with their rights.
+#
+# Rights: a folder in AppData\Local lets in only the user, the system and administrators, and what is made in it does too.
+
+from fezzik.sandbox.memory import (freeBlock, get16, get32, get8, newBlock, newCText, newWideText, put16, put32, put8);
+from .fault import (FAULT_EXISTS, FAULT_FULL, FAULT_IN_USE, FAULT_LINK, FAULT_MISSING, FAULT_NAME, FAULT_OTHER, FAULT_REFUSED, FileFault);
+from .files import (Files, Folder, FolderEntry, Loaded, PartFile);
+from .names import (isFileName, partName, splitPath);
+from .places import (Places, windowsPlaces);
+
+extern native "kernel32" func GetLastError(): uint32;
+extern native "kernel32" func Sleep(ms: uint32): void;
+extern native "kernel32" func CloseHandle(h: int): int32;
+extern native "kernel32" func CreateFileW(name: int, access: uint32, share: uint32, security: int, how: uint32, flags: uint32, template_: int): int;
+extern native "kernel32" func ReadFile(h: int, out: int, n: uint32, done: int, overlapped: int): int32;
+extern native "kernel32" func WriteFile(h: int, data: int, n: uint32, done: int, overlapped: int): int32;
+extern native "kernel32" func FlushFileBuffers(h: int): int32;
+extern native "kernel32" func GetFileInformationByHandle(h: int, out: int): int32;
+extern native "kernel32" func GetFileAttributesW(name: int): uint32;
+extern native "kernel32" func CreateDirectoryW(name: int, security: int): int32;
+extern native "kernel32" func RemoveDirectoryW(name: int): int32;
+extern native "kernel32" func DeleteFileW(name: int): int32;
+extern native "kernel32" func MoveFileExW(name: int, to: int, flags: uint32): int32;
+extern native "kernel32" func FindFirstFileW(name: int, out: int): int;
+extern native "kernel32" func FindNextFileW(h: int, out: int): int32;
+extern native "kernel32" func FindClose(h: int): int32;
+extern native "kernel32" func LockFileEx(h: int, flags: uint32, zero: uint32, low: uint32, high: uint32, overlapped: int): int32;
+extern native "shell32" func SHGetKnownFolderPath(id: int, flags: uint32, token: int, out: int): int32;
+extern native "ole32" func CoTaskMemFree(p: int): void;
+
+const NO_HANDLE: int = -1;
+const GENERIC_READ: int = 2147483648;
+const GENERIC_WRITE: int = 1073741824;
+const CREATE_NEW: int = 1;
+const OPEN_EXISTING: int = 3;
+const OPEN_ALWAYS: int = 4;
+# FILE_FLAG_OPEN_REPARSE_POINT: the link itself, not what it points to.
+const FLAG_NO_FOLLOW: int = 2097152;
+const ATTRIBUTE_FOLDER: int = 16;
+const ATTRIBUTE_LINK: int = 1024;
+const NO_ATTRIBUTES: int = 4294967295;
+const MOVE_REPLACE: int = 1;
+const MOVE_THROUGH: int = 8;
+const E_FILE: int = 2;
+const E_PATH: int = 3;
+const E_ACCESS: int = 5;
+const E_SHARING: int = 32;
+const E_LOCKED: int = 33;
+const E_THERE: int = 183;
+const CHUNK: int = 65536;
+const MOST_READ: int = 536870912;
+const TRIES: int = 20;
+const PART_TRIES: int = 100;
+const NEW_NAMES: int = 8;
+
+func lastError(): int { return GetLastError() as int; }
+
+func faultOf(e: int, doing: string): FileFault {
+    var kind = FAULT_OTHER;
+    if (e == E_FILE or e == E_PATH) { kind = FAULT_MISSING; }
+    # ERROR_FILE_EXISTS
+    else if (e == 80 or e == E_THERE) { kind = FAULT_EXISTS; }
+    # ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED
+    else if (e == 39 or e == 112 or e == 1295) { kind = FAULT_FULL; }
+    # ERROR_WRITE_PROTECT
+    else if (e == E_ACCESS or e == 19) { kind = FAULT_REFUSED; }
+    # ERROR_INVALID_NAME, ERROR_FILENAME_EXCED_RANGE
+    else if (e == 123 or e == 206) { kind = FAULT_NAME; }
+    return FileFault(kind = kind, code = e, doing = doing);
+}
+
+## A path as the calls here take it; "" when it is not absolute or has "." or ".." in it.
+func longPath(path: string): string {
+    let p = path.replace("/", "\\");
+    if (p.startsWith("\\\\?\\")) { return p; }
+    var parts: list[string] = [];
+    for (part in p.split("\\")) {
+        if (part == "." or part == "..") { return ""; }
+        if (part != "") { parts.push(part); }
+    }
+    if (parts.length() == 0) { return ""; }
+    if (p.startsWith("\\\\")) { return "\\\\?\\UNC\\" + parts.join("\\"); }
+    if (parts[0].byteLength() != 2 or !parts[0].endsWith(":")) { return ""; }
+    return "\\\\?\\" + parts.join("\\") + (if (parts.length() == 1) { "\\" } else { "" });
+}
+
+# The attributes, or -error.
+func attributes(path: string): int {
+    let c = newWideText(path);
+    let a = GetFileAttributesW(c) as int;
+    let e = if (a == NO_ATTRIBUTES) { lastError() } else { 0 };
+    freeBlock(c);
+    return if (e != 0) { -e } else { a };
+}
+
+# A handle, or -error.
+func openPath(path: string, access: int, share: int, how: int): int {
+    let c = newWideText(path);
+    let h = CreateFileW(c, access as uint32, share as uint32, 0, how as uint32, (128 + FLAG_NO_FOLLOW) as uint32, 0);
+    let e = if (h == NO_HANDLE) { lastError() } else { 0 };
+    freeBlock(c);
+    return if (e != 0) { -e } else { h };
+}
+
+# These answer 0 or -error.
+
+func makeFolder(path: string): int {
+    let c = newWideText(path);
+    let e = if (CreateDirectoryW(c, 0) as int == 0) { lastError() } else { 0 };
+    freeBlock(c);
+    return -e;
+}
+
+func removePath(path: string, isFolder: bool): int {
+    let c = newWideText(path);
+    let done = (if (isFolder) { RemoveDirectoryW(c) } else { DeleteFileW(c) }) as int;
+    let e = if (done == 0) { lastError() } else { 0 };
+    freeBlock(c);
+    return -e;
+}
+
+# Virus scanners and indexers open new files for a moment, and then they cannot be moved.
+func movePath(from_: string, to: string, flags: int): int {
+    let a = newWideText(from_);
+    let b = newWideText(to);
+    var e = 0;
+    var turn = 0;
+    while (turn < TRIES) {
+        e = if (MoveFileExW(a, b, flags as uint32) as int == 0) { lastError() } else { 0 };
+        if (e != E_ACCESS and e != E_SHARING) { break; }
+        Sleep(10 as uint32);
+        turn = turn + 1;
+    }
+    freeBlock(a);
+    freeBlock(b);
+    return -e;
+}
+
+func makePath(path: string): int {
+    var so = "";
+    var r = 0;
+    for ((i, part) in path.split("\\").enumerate()) {
+        so = if (i == 0) { part } else { so + "\\" + part };
+        # After "\\?\C:" or "\\?\UNC\server\share".
+        if (i > 3) { r = makeFolder(so); }
+    }
+    return if (r == -E_THERE) { 0 } else { r };
+}
+
+func writeAll(h: int, data: bytes): int {
+    let n = data.len();
+    let room = newBlock(CHUNK + 8);
+    var at = 0;
+    var bad = 0;
+    while (at < n and bad == 0) {
+        let many = if (n - at < CHUNK) { n - at } else { CHUNK };
+        var i = 0;
+        while (i < many) {
+            put8(room + i, data[at + i] as int);
+            i = i + 1;
+        }
+        if (WriteFile(h, room, many as uint32, room + CHUNK, 0) as int == 0) {
+            bad = -lastError();
+        } else if (get32(room + CHUNK) != many) {
+            # A file on a disk takes all, unless the disk is full.
+            bad = -112;
+        }
+        at = at + many;
+    }
+    freeBlock(room);
+    return bad;
+}
+
+func flushAndClose(h: int): int {
+    let e = if (FlushFileBuffers(h) as int == 0) { lastError() } else { 0 };
+    CloseHandle(h);
+    return -e;
+}
+
+# UTF-16 at an address as text. Half a pair becomes U+FFFD.
+func wideText(p: int, most: int): string {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < most) {
+        var c = get16(p + 2 * i);
+        if (c == 0) { break; }
+        i = i + 1;
+        if (c >= 55296 and c < 57344) {
+            let low = if (i < most) { get16(p + 2 * i) } else { 0 };
+            if (c < 56320 and low >= 56320 and low < 57344) {
+                c = 65536 + ((c - 55296) << 10) + (low - 56320);
+                i = i + 1;
+            } else { c = 65533; }
+        }
+        if (c < 128) { out.push(c); }
+        else if (c < 2048) {
+            out.push(192 | (c >> 6));
+            out.push(128 | (c & 63));
+        } else if (c < 65536) {
+            out.push(224 | (c >> 12));
+            out.push(128 | ((c >> 6) & 63));
+            out.push(128 | (c & 63));
+        } else {
+            out.push(240 | (c >> 18));
+            out.push(128 | ((c >> 12) & 63));
+            out.push(128 | ((c >> 6) & 63));
+            out.push(128 | (c & 63));
+        }
+    }
+    let made = bytesFromInts(out);
+    return made.decode();
+}
+
+class WindowsFolder implements Folder {
+    # As `longPath` gives it, and "" after the end.
+    var root: string;
+    var lock: int;
+    var turn: int;
+
+    pub func constructor(root: string, lock: int) {
+        self.root = root;
+        self.lock = lock;
+        self.turn = 0;
+    }
+
+    func pathOf(place: list[string], many: int): string {
+        var out = self.root;
+        var k = 0;
+        while (k < many) {
+            out = out + "\\" + place[k];
+            k = k + 1;
+        }
+        return out;
+    }
+
+    # 0 when the folders on the way are there and are folders, else -error; ERROR_CANT_ACCESS_FILE (1920) for a link.
+    func enter(place: list[string], many: int, make: bool): int {
+        # ERROR_INVALID_HANDLE: closed.
+        if (self.root == "") { return -6; }
+        var k = 1;
+        while (k <= many) {
+            let path = self.pathOf(place, k);
+            var a = attributes(path);
+            if (a == -E_FILE and make) {
+                let r = makeFolder(path);
+                a = if (r == 0 or r == -E_THERE) { attributes(path) } else { r };
+            }
+            if (a < 0) { return a; }
+            if ((a & ATTRIBUTE_LINK) != 0 or (a & ATTRIBUTE_FOLDER) == 0) { return -1920; }
+            k = k + 1;
+        }
+        return 0;
+    }
+
+    func fault(e: int, what: string, place: list[string]): FileFault {
+        let doing = what + " " + self.pathOf(place, place.length());
+        if (e == -1920) { return FileFault(kind = FAULT_LINK, doing = doing); }
+        return faultOf(-e, doing);
+    }
+
+    pub func load(place: list[string]): Result[Loaded, FileFault] {
+        let last = place.length() - 1;
+        let way = self.enter(place, last, false);
+        if (way == -E_FILE or way == -E_PATH) { return Ok(Loaded(false)); }
+        if (way < 0) { return Err(self.fault(way, "reading", place)); }
+        # FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE
+        let h = openPath(self.pathOf(place, last + 1), GENERIC_READ, 7, OPEN_EXISTING);
+        if (h == -E_FILE or h == -E_PATH) { return Ok(Loaded(false)); }
+        if (h < 0) { return Err(self.fault(h, "reading", place)); }
+        let room = newBlock(CHUNK + 8);
+        var bad = 0;
+        # BY_HANDLE_FILE_INFORMATION: 52 bytes, the attributes first.
+        if (GetFileInformationByHandle(h, room) as int == 0) { bad = -lastError(); }
+        else if ((get32(room) & (ATTRIBUTE_LINK + ATTRIBUTE_FOLDER)) != 0) { bad = -1920; }
+        let got = Loaded(true);
+        while (bad == 0) {
+            if (ReadFile(h, room, CHUNK as uint32, room + CHUNK, 0) as int == 0) {
+                bad = -lastError();
+                break;
+            }
+            let n = get32(room + CHUNK);
+            if (n == 0) { break; }
+            # ERROR_FILE_TOO_LARGE
+            if (got.size() + n > MOST_READ) {
+                bad = -223;
+                break;
+            }
+            var i = 0;
+            while (i < n) {
+                got.add(get8(room + i));
+                i = i + 1;
+            }
+        }
+        freeBlock(room);
+        CloseHandle(h);
+        if (bad != 0) { return Err(self.fault(bad, "reading", place)); }
+        return Ok(got);
+    }
+
+    pub safe func replace(place: list[string], data: bytes): Result[void, FileFault] {
+        let me = self;
+        let last = place.length() - 1;
+        let way = self.enter(place, last, true);
+        if (way < 0) { return Err(self.fault(way, "writing", place)); }
+        # A file that somebody still looks at keeps its name after it was deleted, so there are several.
+        var h = -E_THERE;
+        var fresh = "";
+        var tries = 0;
+        while (h < 0 and tries < NEW_NAMES) {
+            me.turn = (self.turn + 1) % NEW_NAMES;
+            fresh = self.root + "\\new" + self.turn.to_string();
+            removePath(fresh, false);
+            h = openPath(fresh, GENERIC_WRITE, 0, CREATE_NEW);
+            tries = tries + 1;
+        }
+        if (h < 0) { return Err(self.fault(h, "writing", place)); }
+        var r = writeAll(h, data);
+        let flushed = flushAndClose(h);
+        if (r == 0) { r = flushed; }
+        if (r == 0) { r = movePath(fresh, self.pathOf(place, last + 1), MOVE_REPLACE + MOVE_THROUGH); }
+        if (r < 0) {
+            removePath(fresh, false);
+            self.prune(place, last);
+            return Err(self.fault(r, "writing", place));
+        }
+        return Ok();
+    }
+
+    # Empty folders tell which sites somebody visited. Windows removes none that has something in it.
+    func prune(place: list[string], many: int): void {
+        var k = many;
+        while (k > 0) {
+            let r = removePath(self.pathOf(place, k), true);
+            if (r != 0 and r != -E_FILE and r != -E_PATH) { return; }
+            k = k - 1;
+        }
+    }
+
+    pub func remove(place: list[string]): Result[void, FileFault] {
+        let last = place.length() - 1;
+        let way = self.enter(place, last, false);
+        if (way == -E_FILE or way == -E_PATH) { return Ok(); }
+        if (way < 0) { return Err(self.fault(way, "removing", place)); }
+        let r = removePath(self.pathOf(place, last + 1), false);
+        if (r != 0 and r != -E_FILE and r != -E_PATH) { return Err(self.fault(r, "removing", place)); }
+        self.prune(place, last);
+        return Ok();
+    }
+
+    pub func entries(place: list[string]): Result[list[FolderEntry], FileFault] {
+        var out: list[FolderEntry] = [];
+        let way = self.enter(place, place.length(), false);
+        if (way == -E_FILE or way == -E_PATH) { return Ok(out); }
+        if (way < 0) { return Err(self.fault(way, "listing", place)); }
+        # WIN32_FIND_DATAW: the attributes at 0, the name at 44.
+        let found = newBlock(600);
+        let c = newWideText(self.pathOf(place, place.length()) + "\\*");
+        let h = FindFirstFileW(c, found);
+        var e = if (h == NO_HANDLE) { lastError() } else { 0 };
+        freeBlock(c);
+        while (e == 0) {
+            let a = get32(found);
+            let name = wideText(found + 44, 260);
+            if (name != "." and name != ".." and (a & ATTRIBUTE_LINK) == 0) { out.push(FolderEntry(name = name, isFolder = (a & ATTRIBUTE_FOLDER) != 0)); }
+            if (FindNextFileW(h, found) as int == 0) { e = lastError(); }
+        }
+        if (h != NO_HANDLE) { FindClose(h); }
+        freeBlock(found);
+        # ERROR_NO_MORE_FILES
+        return if (e == 18 or e == E_FILE) { Ok(out) } else { Err(self.fault(-e, "listing", place)) };
+    }
+
+    pub safe func close(): void {
+        let me = self;
+        if (self.lock != 0) { CloseHandle(self.lock); }
+        me.lock = 0;
+        me.root = "";
+    }
+}
+
+class WindowsPart implements PartFile {
+    # As `longPath` gives it, with a "\" at its end.
+    let folder: string;
+    let wanted: string;
+    var now_: string;
+    # 0 when it is closed.
+    var h: int;
+    var bad: int;
+    var over: bool;
+
+    pub func constructor(folder: string, wanted: string, now_: string, h: int) {
+        self.folder = folder;
+        self.wanted = wanted;
+        self.now_ = now_;
+        self.h = h;
+        self.bad = 0;
+        self.over = false;
+    }
+
+    pub func path(): string { return self.folder + self.now_; }
+
+    pub safe func append(data: bytes): Result[void, FileFault] {
+        let me = self;
+        if (self.bad == 0) { me.bad = if (self.h == 0) { -6 } else { writeAll(self.h, data) }; }
+        return if (self.bad != 0) { Err(faultOf(-self.bad, "writing " + self.path())) } else { Ok() };
+    }
+
+    pub safe func finish(name: string): Result[void, FileFault] {
+        let me = self;
+        let last = if (name == "") { self.wanted } else { name };
+        if (!isFileName(last, true)) { return Err(FileFault(kind = FAULT_NAME, doing = "writing " + self.path())); }
+        if (self.over) { return Err(faultOf(6, "writing " + self.path())); }
+        if (self.h != 0) {
+            let r = flushAndClose(self.h);
+            me.h = 0;
+            if (self.bad == 0) { me.bad = r; }
+        }
+        if (self.bad != 0) { return Err(faultOf(-self.bad, "writing " + self.path())); }
+        # Without MOVE_REPLACE it fails when there is one.
+        let r = movePath(self.path(), self.folder + last, MOVE_THROUGH);
+        if (r != 0) { return Err(faultOf(-r, "naming " + self.folder + last)); }
+        me.now_ = last;
+        me.over = true;
+        return Ok();
+    }
+
+    pub safe func cancel(): void {
+        let me = self;
+        if (self.h != 0) { CloseHandle(self.h); }
+        me.h = 0;
+        if (!self.over) { removePath(self.path(), false); }
+        me.over = true;
+    }
+}
+
+# Windows and its programs ask before they open a file with this mark. It moves with the file; FAT has no such thing.
+func mark(path: string): void {
+    let h = openPath(path + ":Zone.Identifier", GENERIC_WRITE, 0, OPEN_ALWAYS);
+    if (h < 0) { return; }
+    let text = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    let n = text.byteLength();
+    let c = newCText(text);
+    let done = newBlock(8);
+    WriteFile(h, c, n as uint32, done, 0);
+    freeBlock(done);
+    freeBlock(c);
+    CloseHandle(h);
+}
+
+# The path of one of the user's folders, by the parts of its GUID; "" when there is none.
+func knownFolder(a: int, b: int, c: int, rest: list[int]): string {
+    let id = newBlock(16);
+    put32(id, a);
+    put16(id + 4, b);
+    put16(id + 6, c);
+    for ((i, v) in rest.enumerate()) { put8(id + 8 + i, v); }
+    let out = newBlock(8);
+    let r = SHGetKnownFolderPath(id, 0 as uint32, 0, out) as int;
+    let p = Volatile[int].at(out).read();
+    let path = if (r == 0) { wideText(p, 32000) } else { "" };
+    # It is to be freed after a fault too.
+    CoTaskMemFree(p);
+    freeBlock(out);
+    freeBlock(id);
+    return path;
+}
+
+class WindowsFiles implements Files {
+    pub func constructor() {}
+
+    pub func openFolder(path: string): Result[Folder, FileFault] {
+        let doing = "opening " + path;
+        let root = longPath(path);
+        if (root == "" or root.endsWith("\\")) { return Err(FileFault(kind = FAULT_NAME, doing = doing)); }
+        let made = makePath(root);
+        # Everybody may open it; the lock is on its first byte and goes with the handle, however the process ends.
+        let h = openPath(root + "\\lock", GENERIC_READ + GENERIC_WRITE, 3, OPEN_ALWAYS);
+        if (h < 0) { return Err(faultOf(if (made < 0) { -made } else { -h }, doing)); }
+        let overlapped = newBlock(32);
+        # LOCKFILE_FAIL_IMMEDIATELY, LOCKFILE_EXCLUSIVE_LOCK
+        let e = if (LockFileEx(h, 3 as uint32, 0 as uint32, 1 as uint32, 0 as uint32, overlapped) as int == 0) { lastError() } else { 0 };
+        freeBlock(overlapped);
+        if (e != 0) {
+            CloseHandle(h);
+            # ERROR_IO_PENDING
+            if (e == E_LOCKED or e == 997) { return Err(FileFault(kind = FAULT_IN_USE, code = e, doing = doing)); }
+            return Err(faultOf(e, "locking " + path));
+        }
+        # Left by a process that was ended while it wrote.
+        for (i in 0..NEW_NAMES) { removePath(root + "\\new" + i.to_string(), false); }
+        return Ok(WindowsFolder(root, h));
+    }
+
+    pub func exists(path: string): bool {
+        let p = longPath(path);
+        if (p == "") { return true; }
+        let a = attributes(p);
+        return a != -E_FILE and a != -E_PATH;
+    }
+
+    pub func startDownload(path: string): Result[PartFile, FileFault] {
+        let doing = "writing " + path;
+        let (head, name) = splitPath(path, true);
+        # "C:" alone is not the root of the disk to Windows, but `longPath` makes it that.
+        let folder = longPath(head);
+        if (folder == "" or !isFileName(name, true)) { return Err(FileFault(kind = FAULT_NAME, doing = doing)); }
+        if (self.exists(path)) { return Err(FileFault(kind = FAULT_EXISTS, doing = doing)); }
+        makePath(folder);
+        let start = if (folder.endsWith("\\")) { folder } else { folder + "\\" };
+        var turn = 0;
+        var h = -80;
+        var now_ = "";
+        while ((h == -80 or h == -E_THERE) and turn < PART_TRIES) {
+            now_ = partName(name, turn);
+            h = openPath(start + now_, GENERIC_WRITE, 1, CREATE_NEW);
+            turn = turn + 1;
+        }
+        if (h < 0) { return Err(faultOf(-h, doing)); }
+        mark(start + now_);
+        return Ok(WindowsPart(start, name, now_, h));
+    }
+
+    pub func places(name: string): Result[Places, FileFault] {
+        # FOLDERID_LocalAppData, FOLDERID_Downloads
+        let local_ = knownFolder(4055050117, 28602, 20431, [157, 85, 123, 142, 127, 21, 112, 145]);
+        let downloads = knownFolder(927851152, 4671, 17765, [145, 100, 57, 196, 146, 94, 70, 123]);
+        return windowsPlaces(name, local_, downloads);
+    }
+}
+
+pub func windowsFiles(): Files { return WindowsFiles(); }

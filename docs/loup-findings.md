@@ -64,3 +64,8 @@ Reported by the author of `fezzik.style`, not reproduced by a small program: on 
 
 Natively, `runtime.entropy()` and `io.fs` handles need `loup build . --runtime libos` (Linux only; reported by the author of `fezzik.engine`), and
 `system.env.get` has no implementation: use `runtime.env("NAME")`. macOS and Windows need entropy by `extern native` (getentropy, BCryptGenRandom).
+
+Bytes leak natively, with both compilers, about eight bytes for each byte: `let m = bytesFromInts(list); return m;` loses the list, and so does
+`Some(bytes)` or `Ok(bytes)` (200 values of 100 KB: 156 MB instead of 13). `return bytesFromInts(localList);` is clean. Measured with
+`docs/loup-findings/bytes_in_option.loup` (W=direct, copied or some). Perhaps loup#3050. `fezzik.base.bytes` now uses the clean form. For large
+values, hand out an object that holds the bytes, or a plain `bytes` with a flag beside it, if measuring shows that this is clean.

@@ -1,0 +1,128 @@
+@mode(host.native)
+
+# UNVERIFIED: type-checked only; it has never run on a Mac.
+#
+# Files on macOS, arm64.
+
+from fezzik.sandbox.memory import (cText, freeBlock, get16, get64, getSigned32, newBlock, newCText, put32);
+from .fault import (FileFault);
+from .files import (Files, Folder, PartFile);
+from .places import (Places, macPlaces);
+from .posix import (KIND_FILE, KIND_FOLDER, KIND_OTHER, OPEN_FOLDER, OPEN_FOLDER_THROUGH, OPEN_LOCK, OPEN_NEW, PosixFileCalls, answer, openPosixFolder, posixExists,
+    startPosixDownload);
+
+# These two are variadic, and arm64 macOS passes what `...` stands for on the stack: the numbers between fill the eight registers.
+@symbol("openat") extern native "c" func c_openat(dir: int, name: int, flags: int, r3: int, r4: int, r5: int, r6: int, r7: int, mode: int): int32;
+@symbol("fcntl") extern native "c" func c_fcntl(fd: int, what: int, r2: int, r3: int, r4: int, r5: int, r6: int, r7: int, value: int): int32;
+@symbol("fsync") extern native "c" func c_fsync(fd: int32): int32;
+@symbol("fstat") extern native "c" func c_fstat(fd: int32, out: int): int32;
+@symbol("fstatat") extern native "c" func c_fstatat(dir: int32, name: int, out: int, flags: int32): int32;
+@symbol("renameatx_np") extern native "c" func c_renameatx(dir: int32, name: int, toDir: int32, to: int, flags: uint32): int32;
+@symbol("fsetxattr") extern native "c" func c_fsetxattr(fd: int32, name: int, value: int, size: int, position: uint32, options: int32): int32;
+@symbol("time") extern native "c" func c_time(out: int): int;
+@symbol("getenv") extern native "c" func c_getenv(name: int): int;
+@symbol("__error") extern native "c" func c_errno(): int;
+
+const AT_FDCWD: int = -2;
+const AT_SYMLINK_NOFOLLOW: int = 32;
+const O_NOFOLLOW: int = 256;
+const O_DIRECTORY: int = 1048576;
+const O_CLOEXEC: int = 16777216;
+const F_FULLFSYNC: int = 51;
+const EINVAL: int = 22;
+
+func hexNumber(n: int): string {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var v = n;
+    while (v > 0) {
+        out = digits.slice(v & 15, (v & 15) + 1) + out;
+        v = v >> 4;
+    }
+    return out;
+}
+
+pub class MacFileCalls implements PosixFileCalls {
+    pub func constructor() {}
+
+    pub func isMac(): bool { return true; }
+    pub func errno(): int { return getSigned32(c_errno()); }
+    pub func clearErrno(): void { put32(c_errno(), 0); }
+    pub func here(): int { return AT_FDCWD; }
+
+    pub func openAt(dir: int, name: int, how: int, mode: int): int {
+        # O_NONBLOCK is 4, O_CREAT 512, O_EXCL 2048.
+        let flags = if (how == OPEN_FOLDER) { O_DIRECTORY + O_NOFOLLOW }
+            else if (how == OPEN_FOLDER_THROUGH) { O_DIRECTORY }
+            else if (how == OPEN_NEW) { 1 + 512 + 2048 + O_NOFOLLOW }
+            else if (how == OPEN_LOCK) { 2 + 4 + 512 + O_NOFOLLOW }
+            else { 4 + O_NOFOLLOW };
+        return answer(self, c_openat(dir, name, flags + O_CLOEXEC, 0, 0, 0, 0, 0, mode) as int);
+    }
+
+    # st_mode of a struct stat.
+    func kindIn(out: int): int {
+        let t = get16(out + 4) & 61440;
+        return if (t == 32768) { KIND_FILE } else if (t == 16384) { KIND_FOLDER } else { KIND_OTHER };
+    }
+
+    pub func kindAt(dir: int, name: int): int {
+        let out = newBlock(256);
+        let r = answer(self, c_fstatat(dir as int32, name, out, AT_SYMLINK_NOFOLLOW as int32) as int);
+        let kind = self.kindIn(out);
+        freeBlock(out);
+        return if (r < 0) { r } else { kind };
+    }
+
+    pub func sizeOf(fd: int): int {
+        let out = newBlock(256);
+        let ok = (c_fstat(fd as int32, out) as int) == 0;
+        let size = if (ok and self.kindIn(out) == KIND_FILE) { get64(out + 96) } else { -1 };
+        freeBlock(out);
+        return size;
+    }
+
+    # fsync leaves the bytes in the drive's own memory. Not every file system has the stronger call.
+    pub func sync(fd: int): int {
+        if ((c_fcntl(fd, F_FULLFSYNC, 0, 0, 0, 0, 0, 0, 0) as int) >= 0) { return 0; }
+        return answer(self, c_fsync(fd as int32) as int);
+    }
+
+    pub func moveNew(dir: int, name: int, to: int): int {
+        # RENAME_EXCL; ENOTSUP
+        let r = answer(self, c_renameatx(dir as int32, name, dir as int32, to, 4 as uint32) as int);
+        return if (r == -45) { -EINVAL } else { r };
+    }
+
+    # Gatekeeper asks before it opens a file with this mark.
+    pub func mark(fd: int): void {
+        let value = "0081;" + hexNumber(c_time(0)) + ";Fezzik;";
+        let name = newCText("com.apple.quarantine");
+        let text = newCText(value);
+        c_fsetxattr(fd as int32, name, text, value.byteLength(), 0 as uint32, 0 as int32);
+        freeBlock(name);
+        freeBlock(text);
+    }
+}
+
+class MacFiles implements Files {
+    let calls: MacFileCalls;
+    pub func constructor() { self.calls = MacFileCalls(); }
+    pub func openFolder(path: string): Result[Folder, FileFault] { return openPosixFolder(self.calls, path); }
+    pub func exists(path: string): bool { return posixExists(self.calls, path); }
+    pub func startDownload(path: string): Result[PartFile, FileFault] { return startPosixDownload(self.calls, path); }
+    pub func places(name: string): Result[Places, FileFault] {
+        let c = newCText("HOME");
+        let at = c_getenv(c);
+        freeBlock(c);
+        var home = "";
+        try {
+            home = cText(at, 4096);
+        } catch (Exception as e) {
+            home = "";
+        }
+        return macPlaces(name, home);
+    }
+}
+
+pub func macFiles(): Files { return MacFiles(); }
