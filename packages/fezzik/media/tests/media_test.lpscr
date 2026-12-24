@@ -1,0 +1,291 @@
+@mode(host.scripted)
+
+# The main paths: each container and decoder with a tiny file, data that arrives in parts, the mixer, the player, damaged data.
+
+from core.math import (cos, sin, sqrt);
+from debug.assert import (expect, expectEq);
+from fezzik.media.audio import (AudioBlock, Mixer, Resampler, audioDecoder);
+from fezzik.media.canplay import (canPlayType);
+from fezzik.media.demux import (BytesSource, GrowingSource, MediaFile, NOT_YET, openMedia);
+from fezzik.media.player import (AudioSink, MediaClock, Player);
+from fezzik.media.tests.samples import (tone_flac, tone_mp3, tone_opus, tone_vorbis, tone_wav, vp8_webm, vp9_mp4, vp9_webm);
+from fezzik.media.video import (VideoFrame, videoDecoder);
+
+func open(data: bytes): MediaFile { return openMedia(BytesSource(data)).unwrap(); }
+
+safe func sound(data: bytes): AudioBlock {
+    var f = open(data);
+    for (t in f.tracks) {
+        if (t.kind != "audio") { continue; }
+        var d = audioDecoder(t).unwrap();
+        var all: list[float] = [];
+        var rate = 0;
+        while (true) {
+            match f.read(t.id).unwrap() {
+                Some(p) => {
+                    let b = d.decode(p).unwrap();
+                    rate = b.rate;
+                    for (v in b.samples) {
+                        all.push(v);
+                    }
+                },
+                None => { return AudioBlock(0, rate, t.channels, all); },
+            }
+        }
+    }
+    return AudioBlock(0, 1, 1, []);
+}
+
+# How strong a frequency is in the middle half of mono sound.
+func strength(b: AudioBlock, frequency: float): float {
+    let n = b.samples.len();
+    var re = 0.0;
+    var im = 0.0;
+    for (i in n / 4..3 * n / 4) {
+        let a = 6.283185307179586 * frequency * (i as float) / (b.rate as float);
+        re = re + b.samples[i] * cos(a);
+        im = im + b.samples[i] * sin(a);
+    }
+    return sqrt(re * re + im * im) * 4.0 / (n as float);
+}
+
+func isTone(b: AudioBlock, rate: int, seconds: float): void {
+    expectEq(b.rate, rate, "");
+    let s = (b.samples.len() as float) / (rate as float);
+    expect(s > seconds - 0.001 and s < seconds + 0.001, i"the length is {$ s $}");
+    let a = strength(b, 440.0);
+    expect(a > 0.47 and a < 0.53, i"the tone's strength is {$ a $}");
+    expect(strength(b, 1000.0) < 0.02, "no other tone");
+}
+
+func test_wav_and_flac_are_exact() {
+    safe {
+        let a = sound(tone_wav()).toInt16();
+        expectEq(a.len(), 4000, "");
+        expectEq(a[0:6], [0, 2816, 5548, 8116, 10440, 12456], "");
+        expectEq(sound(tone_flac()).toInt16(), a, "");
+    }
+}
+
+func test_vorbis() { safe { isTone(sound(tone_vorbis()), 16000, 0.25); } }
+
+func test_opus() { safe { isTone(sound(tone_opus()), 48000, 0.25); } }
+
+func test_mp3() { safe { isTone(sound(tone_mp3()), 16000, 0.25); } }
+
+# Adler-32 over the pixels shown, as ffmpeg's decoder gives them.
+func sumOf(f: VideoFrame): int {
+    var a = 1;
+    var b = 0;
+    for (p in f.planes) {
+        for (y in 0..p.height) {
+            for (x in 0..p.width) {
+                a = (a + (p.data[p.start + y * p.stride + x] as int)) % 65521;
+                b = (b + a) % 65521;
+            }
+        }
+    }
+    return (b << 16) | a;
+}
+
+safe func pictures(data: bytes): list[int] {
+    var f = open(data);
+    var out: list[int] = [];
+    for (t in f.tracks) {
+        if (t.kind != "video") { continue; }
+        expectEq([t.width, t.height], [50, 34], "");
+        var d = videoDecoder(t).unwrap();
+        while (true) {
+            match f.read(t.id).unwrap() {
+                Some(p) => {
+                    match d.decode(p).unwrap() {
+                        Some(v) => { out.push(sumOf(v)); },
+                        None => {},
+                    }
+                },
+                None => { return out; },
+            }
+        }
+    }
+    return out;
+}
+
+func test_vp8() { safe { expectEq(pictures(vp8_webm()), [2676965913, 3551281697, 189940085, 3877650757], ""); } }
+
+func test_vp9() {
+    safe {
+        expectEq(pictures(vp9_webm()), [3018015168, 3018015168, 4086251778, 4086251778], "");
+        expectEq(pictures(vp9_mp4()).len(), 4, "");
+    }
+}
+
+func test_tracks_and_seeking() {
+    safe {
+        var f = open(vp9_webm());
+        expectEq(f.container, "webm", "");
+        expectEq([t.codec for t in f.tracks], ["vp9", "opus"], "");
+        expect(f.duration >= 400000 and f.duration < 420000, i"the duration is {$ f.duration $}");
+        let id = f.tracks[0].id;
+        expectEq(f.seek(id, 250000).unwrap(), 0, "");
+        expect(f.read(id).unwrap().unwrap().key, "a key packet");
+        var w = open(tone_wav());
+        let at = w.seek(w.tracks[0].id, 125000).unwrap();
+        expect(at > 0 and at <= 125000, i"the place is {$ at $}");
+        expectEq(w.read(w.tracks[0].id).unwrap().unwrap().time, at, "");
+    }
+}
+
+func test_data_arrives() {
+    safe {
+        let d = vp8_webm();
+        var s = GrowingSource(d.len());
+        s.put(0, d[0:20]);
+        match openMedia(s) {
+            Ok(f) => { expect(false, "opened too early"); },
+            Err(e) => { expectEq(e, NOT_YET, ""); },
+        }
+        s.put(20, d[20:900]);
+        var f = openMedia(s).unwrap();
+        let id = f.tracks[0].id;
+        var n = 0;
+        var waits = 0;
+        while (waits < 2) {
+            match f.read(id) {
+                Ok(Some(p)) => { n = n + 1; },
+                Ok(None) => { break; },
+                Err(e) => {
+                    expectEq(e, NOT_YET, "");
+                    waits = waits + 1;
+                    s.put(900, d[900:d.len()]);
+                },
+            }
+        }
+        expectEq([n, waits], [4, 1], "");
+    }
+}
+
+func test_resampler_and_mixer() {
+    safe {
+        let b = AudioBlock(0, 16000, 1, sound(tone_wav()).samples[0:1600]);
+        var r = Resampler(16000.0, 44100.0, 1);
+        isTone(AudioBlock(0, 44100, 1, r.run(b.samples)), 44100, 0.1);
+        var m = Mixer(16000, 2);
+        var v = m.add();
+        v.gain = 0.5;
+        v.push(b);
+        v.finish();
+        let out = m.mix(1600);
+        expectEq(out.len(), 3200, "");
+        let a = strength(AudioBlock(0, 16000, 1, [out[2 * i] for i in 0..1600]), 440.0);
+        expect(a > 0.23 and a < 0.27, i"half as strong: {$ a $}");
+    }
+}
+
+class Clock implements MediaClock {
+    pub var time: int = 0;
+
+    pub func constructor() {}
+
+    pub func now(): int { return self.time; }
+}
+
+class Device : AudioSink {
+    pub var queued: int = 0;
+    pub var on: bool = false;
+
+    pub func constructor() {}
+
+    pub override func rate(): int { return 48000; }
+
+    pub override func channels(): int { return 1; }
+
+    pub override func room(): int { return 4800 - self.queued; }
+
+    pub override func waiting(): int { return self.queued; }
+
+    pub safe modifier override func write(s: list[float]): void { self.queued = self.queued + s.len(); }
+
+    pub safe modifier override func flush(): void { self.queued = 0; }
+
+    pub safe modifier override func setPaused(p: bool): void { self.on = !p; }
+
+    pub safe modifier func pass(us: int): void {
+        let n = if (self.on) { 48000 * us / 1000000 } else { 0 };
+        self.queued = if (n > self.queued) { 0 } else { self.queued - n };
+    }
+}
+
+func test_player() {
+    safe {
+        var clock = Clock();
+        var device = Device();
+        var p = Player(BytesSource(vp9_webm()), clock, Some(device));
+        var seen: list[string] = [];
+        for (k in 0..60) {
+            if (k == 2) { p.play(); }
+            p.tick();
+            for (e in p.takeEvents()) {
+                if (e != "timeupdate" and e != "progress" and e != "suspend") { seen.push(e); }
+            }
+            clock.time = clock.time + 20000;
+            device.pass(20000);
+        }
+        expectEq(seen, ["loadstart", "durationchange", "resize", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "play", "playing", "pause", "ended"], "");
+        expect(p.ended and p.currentTime() == p.duration(), "it stands at the end");
+        expect(p.frameNumber >= 2, "pictures were shown");
+        expectEq(p.currentFrame().unwrap().width, 50, "");
+        p.seek(0.1);
+        p.tick();
+        expect(!p.ended and p.currentTime() == 0.1, "it went back");
+    }
+}
+
+func test_can_play() {
+    expectEq(canPlayType("video/webm"), "maybe", "");
+    expectEq(canPlayType("video/webm; codecs=\"vp9, opus\""), "probably", "");
+    expectEq(canPlayType("video/webm; codecs=\"av01.0.04M.08\""), "", "");
+    expectEq(canPlayType("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""), "", "");
+    expectEq(canPlayType("audio/ogg; codecs=vorbis"), "probably", "");
+}
+
+func test_damaged_data() {
+    safe {
+        expect(openMedia(BytesSource(b"this is not a media file at all")).is_err(), "not a file");
+        var bad = 0;
+        for (seed in 0..6) {
+            let whole = if (seed % 2 == 0) { vp9_mp4() } else { tone_vorbis() };
+            var l = [whole[i] as int for i in 0..whole.len()];
+            for (k in 1..9) {
+                let at = (k * 7919 * (seed + 3)) % l.len();
+                l[at] = (l[at] + 91 * k) & 255;
+            }
+            match openMedia(BytesSource(bytesFromInts(l))) {
+                Ok(f0) => {
+                    var f = f0;
+                    for (t in f.tracks) {
+                        for (n in 0..10) {
+                            match f.read(t.id) {
+                                Ok(Some(p)) => {
+                                    if (t.kind == "video") {
+                                        match videoDecoder(t) {
+                                            Ok(d) => { d.decode(p); },
+                                            Err(e) => { bad = bad + 1; },
+                                        }
+                                    } else {
+                                        match audioDecoder(t) {
+                                            Ok(d) => { d.decode(p); },
+                                            Err(e) => { bad = bad + 1; },
+                                        }
+                                    }
+                                },
+                                Ok(None) => { break; },
+                                Err(e) => { break; },
+                            }
+                        }
+                    }
+                },
+                Err(e) => { bad = bad + 1; },
+            }
+        }
+    }
+}

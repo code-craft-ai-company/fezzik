@@ -1,0 +1,289 @@
+@mode(host.dual)
+
+# Changing the rate of sound, and mixing.
+
+from core.math import (cos, sin, sqrt, PI);
+from fezzik.media.decoder import (AudioBlock);
+
+const ONE = 4294967296;
+const PHASES = 256;
+
+func silence(n: int): list[float] { return [0.0 for i in 0..n]; }
+
+## Changes the rate of sound that comes in pieces, by a windowed sinc. What comes out lags by `delay` input frames.
+pub final class Resampler {
+    pub let channels: int;
+    # Input frames for each output frame, in 1 / 2^32.
+    var step: int = 0;
+    # The filter: half its length; PHASES + 1 rows of 2 * half.
+    var half: int = 0;
+    var table: list[float] = [];
+    var tableRatio: float = 0.0;
+    # Input not used up, and the place in it.
+    var past: list[float] = [];
+    var at: int = 0;
+
+    pub safe func constructor(from1: float, to: float, channels: int) {
+        self.channels = channels;
+        self.setRates(from1, to);
+        self.reset();
+    }
+
+    ## Input frames that lie ahead of the place that comes out next.
+    pub func delay(): int { return self.half; }
+
+    ## May change while sound runs.
+    pub safe modifier func setRates(from1: float, to: float): void {
+        var ratio = from1 / to;
+        if (!(ratio > 0.0001)) { ratio = 0.0001; }
+        if (ratio > 64.0) { ratio = 64.0; }
+        self.step = (ratio * (ONE as float) + 0.5) as int;
+        # Going down, what the new rate cannot hold must be cut off.
+        let cut = if (ratio > 1.0) { ratio } else { 1.0 };
+        if (cut == self.tableRatio) { return; }
+        self.tableRatio = cut;
+        let before = self.half;
+        let half = (16.0 * cut + 0.999) as int;
+        self.half = half;
+        var table: list[float] = [];
+        for (p in 0..PHASES + 1) {
+            let start = table.len();
+            var sum = 0.0;
+            for (k in 0..2 * half) {
+                let x = ((k - half + 1) as float) - (p as float) / 256.0;
+                let y = x / (half as float);
+                let a = PI * 0.95 * x / cut;
+                let s = if (a > -0.000001 and a < 0.000001) { 1.0 } else { sin(a) / a };
+                let w = if (y <= -1.0 or y >= 1.0) { 0.0 } else { 0.42 + 0.5 * cos(PI * y) + 0.08 * cos(2.0 * PI * y) };
+                table.push(s * w);
+                sum = sum + s * w;
+            }
+            for (k in start..table.len()) {
+                table[k] = table[k] / sum;
+            }
+        }
+        self.table = table;
+        if (before == 0) { return; }
+        # The place in the input stays the same.
+        if (half > before) {
+            self.past = silence((half - before) * self.channels) + self.past;
+        } else {
+            self.at = self.at + (before - half) * ONE;
+        }
+    }
+
+    pub safe modifier func reset(): void {
+        self.past = silence((self.half - 1) * self.channels);
+        self.at = 0;
+    }
+
+    ## All output that the input so far allows.
+    pub safe modifier func run(x: list[float]): list[float] {
+        let channels = self.channels;
+        let all = self.past + x;
+        let frames = all.len() / channels;
+        let taps = 2 * self.half;
+        var out: list[float] = [];
+        var at = self.at;
+        if (self.step == ONE and at % ONE == 0) {
+            # The same rate: only the lag.
+            var i = at / ONE + self.half - 1;
+            while (i + self.half < frames) {
+                for (c in 0..channels) {
+                    out.push(all[i * channels + c]);
+                }
+                i = i + 1;
+            }
+            at = (i - self.half + 1) * ONE;
+        } else {
+            let table = self.table;
+            while (at / ONE + taps <= frames) {
+                let first = at / ONE;
+                let p = (at % ONE) * PHASES;
+                let row = p / ONE * taps;
+                let f = (p % ONE) as float / (ONE as float);
+                for (c in 0..channels) {
+                    var sum = 0.0;
+                    var k = first * channels + c;
+                    for (j in row..row + taps) {
+                        sum = sum + all[k] * (table[j] + f * (table[j + taps] - table[j]));
+                        k = k + channels;
+                    }
+                    out.push(sum);
+                }
+                at = at + self.step;
+            }
+        }
+        var used = at / ONE;
+        if (used > frames) { used = frames; }
+        self.past = all[used * channels:all.len()];
+        self.at = at - used * ONE;
+        return out;
+    }
+}
+
+## Interleaved sound with another number of channels, by the rules of Web Audio ("speakers").
+pub func remix(x: list[float], from1: int, to: int): list[float] {
+    if (from1 == to or from1 < 1) { return x; }
+    let n = x.len() / from1;
+    let h = sqrt(0.5);
+    var out: list[float] = [];
+    for (i in 0..n) {
+        let p = i * from1;
+        if (from1 == 6 and to <= 2) {
+            let l = x[p] + h * (x[p + 2] + x[p + 4]);
+            let r = x[p + 1] + h * (x[p + 2] + x[p + 5]);
+            if (to == 2) {
+                out.push(l);
+                out.push(r);
+            } else {
+                out.push(h * (x[p] + x[p + 1]) + x[p + 2] + 0.5 * (x[p + 4] + x[p + 5]));
+            }
+        } else if (from1 == 4 and to == 2) {
+            out.push(0.5 * (x[p] + x[p + 2]));
+            out.push(0.5 * (x[p + 1] + x[p + 3]));
+        } else if (to == 1) {
+            var sum = 0.0;
+            for (c in 0..from1) {
+                sum = sum + x[p + c];
+            }
+            out.push(sum / (from1 as float));
+        } else if (from1 == 1) {
+            # One channel goes to the centre when there is one, else to left and right.
+            for (c in 0..to) {
+                out.push(if (to >= 6) { if (c == 2) { x[p] } else { 0.0 } } else if (c < 2) { x[p] } else { 0.0 });
+            }
+        } else {
+            for (c in 0..to) {
+                out.push(if (c < from1) { x[p + c] } else { 0.0 });
+            }
+        }
+    }
+    return out;
+}
+
+## One sound of a mixer.
+pub final class Voice {
+    let rate: int;
+    let channels: int;
+    pub var gain: float = 1.0;
+    ## How fast it plays; the pitch follows.
+    pub var speed: float = 1.0;
+    # The gain at the end of the last mix; it moves to a new one within one mix, so that nothing clicks.
+    var gainNow: float = -1.0;
+    var resampler: Option[Resampler] = None;
+    var inputRate: int = 0;
+    var inputSpeed: float = 0.0;
+    var queue: list[float] = [];
+    var at: int = 0;
+    pub var ended: bool = false;
+
+    pub func constructor(rate: int, channels: int) {
+        self.rate = rate;
+        self.channels = channels;
+    }
+
+    ## Adds sound behind what waits.
+    pub safe modifier func push(b: AudioBlock): void {
+        let x = remix(b.samples, b.channels, self.channels);
+        var r = match self.resampler {
+            Some(r) => r,
+            None => Resampler((b.rate as float) * self.speed, self.rate as float, self.channels),
+        };
+        if (self.inputRate != b.rate or self.inputSpeed != self.speed) {
+            r.setRates((b.rate as float) * self.speed, self.rate as float);
+            self.inputRate = b.rate;
+            self.inputSpeed = self.speed;
+        }
+        self.resampler = Some(r);
+        self.queue = self.queue[self.at:self.queue.len()] + r.run(x);
+        self.at = 0;
+    }
+
+    ## Nothing more will come: what the filter holds back is let out.
+    pub safe modifier func finish(): void {
+        match self.resampler {
+            Some(r0) => {
+                var r = r0;
+                self.queue = self.queue[self.at:self.queue.len()] + r.run(silence(r.delay() * self.channels));
+                self.at = 0;
+            },
+            None => {},
+        }
+        self.ended = true;
+    }
+
+    ## Frames ready to be mixed.
+    pub func waiting(): int { return (self.queue.len() - self.at) / self.channels; }
+
+    pub safe modifier func flush(): void {
+        self.queue = [];
+        self.at = 0;
+        self.resampler = None;
+        self.gainNow = -1.0;
+        self.ended = false;
+    }
+
+    ## Adds up to `frames` frames to `out`; answers how many there were.
+    pub safe modifier func mixInto(edits out: list[float], frames: int): int {
+        var n = self.waiting();
+        if (n > frames) { n = frames; }
+        if (n == 0) { return 0; }
+        var g = if (self.gainNow < 0.0) { self.gain } else { self.gainNow };
+        let step = (self.gain - g) / (n as float);
+        var p = self.at;
+        var q = 0;
+        for (i in 0..n) {
+            g = g + step;
+            for (c in 0..self.channels) {
+                out[q] = out[q] + g * self.queue[p];
+                p = p + 1;
+                q = q + 1;
+            }
+        }
+        self.at = p;
+        self.gainNow = self.gain;
+        return n;
+    }
+}
+
+pub final class Mixer {
+    pub let rate: int;
+    pub let channels: int;
+    var voices: list[Voice] = [];
+
+    pub func constructor(rate: int, channels: int) {
+        self.rate = rate;
+        self.channels = channels;
+    }
+
+    pub safe modifier func add(): Voice {
+        let v = Voice(self.rate, self.channels);
+        self.voices.push(v);
+        return v;
+    }
+
+    pub safe modifier func remove(v: Voice): void {
+        var rest: list[Voice] = [];
+        for (w in self.voices) {
+            if (w != v) { rest.push(w); }
+        }
+        self.voices = rest;
+    }
+
+    ## The sum of all voices, `frames` frames, within -1 .. 1; silence where they have nothing.
+    pub safe modifier func mix(frames: int): list[float] {
+        var out: list[float] = silence(frames * self.channels);
+        for (v in self.voices) {
+            v.mixInto(edits: out, frames);
+        }
+        for (i in 0..out.len()) {
+            if (out[i] > 1.0) {
+                out[i] = 1.0;
+            } else if (out[i] < -1.0) {
+                out[i] = -1.0;
+            }
+        }
+        return out;
+    }
+}

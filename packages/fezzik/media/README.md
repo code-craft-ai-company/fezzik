@@ -20,3 +20,20 @@ access: the data, the clock and the sound device come from the caller through in
 | | `play()`, `pause()`, `seek(s)`, `setRate(r)`, `setVolume(v)`, `setMuted(b)`, `setLoop(b)`; `readyState`, `networkState`, `paused`, `ended`, `seeking`, `error`, `currentTime()`, `duration()`, `buffered()`, `videoWidth`, `videoHeight` | |
 | | `interface MediaClock { now(): int }`, `interface AudioSink { rate(); channels(); room(); write(samples); waiting(); flush(); setPaused(on) }` | sound is the master clock |
 | `fezzik.media.canplay` | `canPlayType(kind: string): string` | `""`, `"maybe"` or `"probably"` |
+
+A `MediaSource.read` that answers `None` is a request: the source may start a range request there. Decoders keep state: one for each
+track, fed in order. `MediaFile.refresh()` looks for a duration that was not known at first. AudioBlocks keep the file's rate and
+channels; `Mixer` voices convert both.
+
+Codecs: PCM (8 to 32 bits, float, A-law, µ-law), FLAC, Vorbis, Opus, MP3; VP8, VP9 profile 0 with scaled references.
+
+**Not yet:** AV1; VP9 profiles 1 to 3 (4:2:2, 4:4:4, more than 8 bits); Opus packet-loss concealment; negative playback rate; pitch
+kept at other rates (`preservesPitch`); subtitle tracks; Media Source Extensions; alpha planes; colour matrices other than those of
+`VideoFrame.toBitmap`; threads for large pictures.
+
+**Sources.** Written from RFC 6716 (Opus), RFC 9639 (FLAC), RFC 6386 (VP8), RFC 9559 (Matroska), RFC 3533 (Ogg) and the Vorbis I
+specification. Ported or tables taken from: libopus (BSD 3-clause, `LICENSE-opus.txt`), libvpx (BSD 3-clause, `LICENSE-libvpx.txt`),
+minimp3 (CC0). Nothing comes from FFmpeg. `tooling/gen_tables.py` makes the `*_tables.loup` files from those sources. VP8's tables are
+those of `fezzik.codec`. loup.game's Vorbis decoder is not used: it wants whole files and at most two channels.
+
+`tools/t media` runs the tests; their files, in `tests/samples.loup`, were made with ffmpeg.
