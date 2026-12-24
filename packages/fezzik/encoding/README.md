@@ -26,5 +26,5 @@ the encoding of a page. Names of encodings are the standard's in lower case (`ut
 
 ## Sources
 
-The `*_data.loup` modules are written by `tooling/gen_encoding.py` from the standard's `indexes.json` and `encodings.json`
+The `*_data.lphc` modules are written by `tooling/gen_encoding.py` from the standard's `indexes.json` and `encodings.json`
 (WHATWG, CC BY 4.0; in source code BSD-3-Clause). The prescan follows Ladybird (BSD-2-Clause, `LICENSES/ladybird.txt`).

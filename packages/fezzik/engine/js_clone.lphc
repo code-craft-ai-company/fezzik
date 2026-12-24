@@ -1,0 +1,295 @@
+@mode(host.native)
+
+# Structured clone between the scripts' heap and `fezzik.engine.clone`, and bytes in and out of ArrayBuffers.
+
+from fezzik.engine.clone import (CLONE_BIGINT, CLONE_BOOL, CLONE_BOX, CLONE_BYTES, CLONE_DATE, CLONE_ERROR, CLONE_HOLE, CLONE_LIST, CLONE_MAP,
+    CLONE_NULL, CLONE_NUMBER, CLONE_OBJECT, CLONE_REF, CLONE_REGEXP, CLONE_SET, CLONE_STRING, CLONE_VIEW, CloneData, parseClone);
+from fezzik.engine.js_base import (numberOf);
+from fezzik.engine.js_bindings import (JsBindings);
+from fezzik.engine.scripting import (ScriptHost);
+from fezzik.js.engine import (JsLimits);
+from fezzik.js.exotics import (E_UINT8, elementSize);
+from fezzik.js.objects import (A_ENUM, D0, D1, D2, D3, F_EXOTIC, I_BUFFER, I_TYPED_FIRST, O_ARRAY, O_BUFFER, O_DATAVIEW, O_DATE, O_ERROR, O_MAP,
+    O_OBJECT, O_PRIMITIVE, O_REGEXP, O_SET, O_STRING, O_TYPED);
+from fezzik.js.value import (ADDR, HOLE, NULL, TRUE, UNDEF, isBig, isBool, isNum, isObj, isStr, isSym, numOf, ofBool, ofFloat, ofInt, ofNum);
+
+pub func typedNames(): list[string] {
+    return ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+        "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"];
+}
+
+pub abstract class JsClone : JsBindings {
+    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }
+
+    # ---------------------------------------------------------------- bytes
+
+    ## An ArrayBuffer.
+    pub safe func bufferOf(data: bytes): int {
+        let vm = self.vm;
+        let n = data.length();
+        let raw = vm.newBytes(n);
+        let a = raw & ADDR;
+        var i = 0;
+        while (i < n) {
+            var u = 0;
+            var k = 0;
+            while (k < 8 and i + k < n) {
+                u = u | ((data[i + k] as int) << (k * 8));
+                k = k + 1;
+            }
+            vm.mem[a + 1 + i / 8] = u;
+            i = i + 8;
+        }
+        let o = vm.newKind(O_BUFFER, 9, vm.rootShape(vm.intrinsic(I_BUFFER)));
+        vm.setWord(o, D0, raw);
+        vm.setWord(o, D1, n);
+        vm.setWord(o, D2, 0);
+        vm.setWord(o, D3, 0);
+        return o;
+    }
+
+    ## A typed array over a buffer: `t` is E_*, `n` counts elements.
+    pub safe func typedOf(buffer: int, t: int, at: int, n: int): int {
+        let vm = self.vm;
+        let o = vm.newKind(O_TYPED, 9, vm.rootShape(vm.intrinsic(I_TYPED_FIRST + t)));
+        vm.setFlag(o, F_EXOTIC);
+        vm.setWord(o, D0, buffer);
+        vm.setWord(o, D1, at);
+        vm.setWord(o, D2, n);
+        vm.setWord(o, D3, t);
+        return o;
+    }
+
+    pub safe func uint8Array(data: bytes): int { return self.typedOf(self.bufferOf(data), E_UINT8, 0, data.length()); }
+
+    ## The bytes of an ArrayBuffer or of a view of one; None for anything else.
+    pub safe func bytesIn(v: int): bytes? {
+        let vm = self.vm;
+        if (!isObj(v)) { return None; }
+        var buffer = v;
+        var at = 0;
+        var n = 0;
+        match (vm.kind(v)) {
+            O_BUFFER => { n = vm.word(v, D1); }
+            O_TYPED => {
+                buffer = vm.word(v, D0);
+                at = vm.word(v, D1);
+                n = vm.viewLength(v) * elementSize(vm.word(v, D3));
+            }
+            O_DATAVIEW => {
+                buffer = vm.word(v, D0);
+                at = vm.word(v, D1);
+                n = vm.viewLength(v);
+            }
+            _ => { return None; }
+        }
+        let raw = vm.word(buffer, D0);
+        var out: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { out.push(vm.load(raw, at + i, 1)); }
+        return Some(bytesFromInts(out));
+    }
+
+    # ---------------------------------------------------------------- clones
+
+    ## A value as text for `fezzik.engine.clone`; a DataCloneError for what cannot be cloned.
+    pub safe func cloneOf(v: int): string {
+        let data = CloneData();
+        var seen: dict[int, int] = {};
+        data.setRoot(self.write(data, edits: seen, v, 0));
+        return data.toText();
+    }
+
+    safe func write(into: CloneData, edits seen: dict[int, int], v: int, depth: int): int {
+        let data = into;
+        let vm = self.vm;
+        if (v == UNDEF or v == HOLE) { return data.undefined(); }
+        if (v == NULL) { return data.null_(); }
+        if (isBool(v)) { return data.bool_(v == TRUE); }
+        if (isNum(v)) { return data.number_(numOf(v)); }
+        if (isStr(v)) { return data.string_(vm.text(v)); }
+        if (isBig(v)) { return data.add(CLONE_BIGINT, 0.0, vm.toText(v)); }
+        if (!isObj(v) or vm.isCallable(v)) { return self.notCloned(v); }
+        let known = seen.get(v) ?? -1;
+        if (known >= 0) { return data.ref(known); }
+        if (depth > 190) { return vm.throwRange("Maximum call stack size exceeded"); }
+        match (vm.kind(v)) {
+            O_ARRAY => {
+                let h = data.holder(CLONE_LIST);
+                seen[v] = h;
+                let n = vm.lengthOf(v);
+                if (n > 5000000) { return vm.throwRange("The array is too long to clone"); }
+                for (var i = 0; i < n; i = i + 1) {
+                    let k = vm.indexKey(i);
+                    data.part(h, if (vm.hasProperty(v, k)) { self.write(data, edits: seen, vm.get(v, k), depth + 1) } else { data.add(CLONE_HOLE, 0.0, "") });
+                }
+                return h;
+            }
+            O_PRIMITIVE => {
+                let h = data.holder(CLONE_BOX);
+                seen[v] = h;
+                data.part(h, self.write(data, edits: seen, vm.word(v, D0), depth + 1));
+                return h;
+            }
+            O_STRING => {
+                let h = data.holder(CLONE_BOX);
+                seen[v] = h;
+                data.part(h, data.string_(vm.text(vm.word(v, D0))));
+                return h;
+            }
+            O_DATE => {
+                let h = data.add(CLONE_DATE, vm.toFloat(self.callNamed(v, "getTime", [])), "");
+                seen[v] = h;
+                return h;
+            }
+            O_REGEXP => {
+                let h = data.add(CLONE_REGEXP, 0.0, vm.toText(vm.get(v, vm.key("source"))));
+                data.name(h, vm.toText(vm.get(v, vm.kFlags)));
+                seen[v] = h;
+                return h;
+            }
+            O_MAP => {
+                let h = data.holder(CLONE_MAP);
+                seen[v] = h;
+                for (pair in vm.listOf(v)) {
+                    data.part(h, self.write(data, edits: seen, vm.get(pair, ofInt(0)), depth + 1));
+                    data.part(h, self.write(data, edits: seen, vm.get(pair, ofInt(1)), depth + 1));
+                }
+                return h;
+            }
+            O_SET => {
+                let h = data.holder(CLONE_SET);
+                seen[v] = h;
+                for (x in vm.listOf(v)) { data.part(h, self.write(data, edits: seen, x, depth + 1)); }
+                return h;
+            }
+            O_BUFFER => {
+                let h = data.bytes_(self.bytesIn(v) ?? b"");
+                seen[v] = h;
+                return h;
+            }
+            O_TYPED => { return self.writeView(data, edits: seen, v, typedNames()[vm.word(v, D3)], depth); }
+            O_DATAVIEW => { return self.writeView(data, edits: seen, v, "DataView", depth); }
+            O_ERROR => {
+                let h = data.add(CLONE_ERROR, 0.0, "");
+                seen[v] = h;
+                let name = vm.toText(vm.get(v, vm.kName));
+                data.name(h, if (["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"].contains(name)) { name } else { "Error" });
+                data.name(h, vm.toText(vm.get(v, vm.kMessage)));
+                data.name(h, vm.stackText(v));
+                return h;
+            }
+            O_OBJECT => {
+                let h = data.holder(CLONE_OBJECT);
+                seen[v] = h;
+                for (k in vm.ownKeys(v)) {
+                    if (isSym(k)) { continue; }
+                    if ((vm.ownDesc(v, k).attrs & A_ENUM) == 0) { continue; }
+                    data.named(h, vm.keyText(k), self.write(data, edits: seen, vm.get(v, k), depth + 1));
+                }
+                return h;
+            }
+            _ => { return self.notCloned(v); }
+        }
+    }
+
+    safe func writeView(into: CloneData, edits seen: dict[int, int], v: int, name: string, depth: int): int {
+        let data = into;
+        let h = data.add(CLONE_VIEW, 0.0, name);
+        seen[v] = h;
+        data.part(h, self.write(data, edits: seen, self.vm.word(v, D0), depth + 1));
+        data.name(h, self.vm.word(v, D1).to_string());
+        data.name(h, self.vm.viewLength(v).to_string());
+        return h;
+    }
+
+    safe func notCloned(v: int): int { return self.fail("DataCloneError", self.vm.show(v) + " could not be cloned."); }
+
+    ## The value of a clone; undefined when the text is wrong.
+    pub safe func revived(text: string): int {
+        if (text == "") { return UNDEF; }
+        match (parseClone(text)) {
+            Ok(data) => {
+                var made: dict[int, int] = {};
+                return self.read(data, edits: made, data.root);
+            }
+            Err(e) => { return UNDEF; }
+        }
+    }
+
+    safe func read(data: CloneData, edits made: dict[int, int], n: int): int {
+        let vm = self.vm;
+        match (data.kind[n]) {
+            CLONE_NULL => { return NULL; }
+            CLONE_BOOL => { return ofBool(data.number[n] != 0.0); }
+            CLONE_NUMBER => { return ofFloat(data.number[n]); }
+            CLONE_BIGINT => { return vm.strToBig(vm.str(data.text[n])); }
+            CLONE_STRING => { return vm.str(data.text[n]); }
+            CLONE_HOLE => { return HOLE; }
+            CLONE_REF => { return made.get(data.number[n] as int) ?? UNDEF; }
+            CLONE_LIST => {
+                let o = vm.newArray(data.parts[n].length());
+                made[n] = o;
+                for (p in data.parts[n]) { vm.push(o, self.read(data, edits: made, p)); }
+                return o;
+            }
+            CLONE_OBJECT => {
+                let o = vm.newObject();
+                made[n] = o;
+                for ((i, p) in data.parts[n].enumerate()) { vm.create(o, vm.key(data.names[n][i]), self.read(data, edits: made, p)); }
+                return o;
+            }
+            CLONE_MAP => {
+                let o = self.make("Map", []);
+                made[n] = o;
+                let all = data.parts[n];
+                for (var i = 0; i + 1 < all.length(); i = i + 2) {
+                    let k = self.read(data, edits: made, all[i]);
+                    self.callNamed(o, "set", [k, self.read(data, edits: made, all[i + 1])]);
+                }
+                return o;
+            }
+            CLONE_SET => {
+                let o = self.make("Set", []);
+                made[n] = o;
+                for (p in data.parts[n]) { self.callNamed(o, "add", [self.read(data, edits: made, p)]); }
+                return o;
+            }
+            CLONE_DATE => {
+                made[n] = self.make("Date", [ofFloat(data.number[n])]);
+                return made[n];
+            }
+            CLONE_REGEXP => {
+                made[n] = self.make("RegExp", [vm.str(data.text[n]), vm.str(data.names[n].join(""))]);
+                return made[n];
+            }
+            CLONE_BOX => {
+                made[n] = vm.toObject(self.read(data, edits: made, data.parts[n][0]));
+                return made[n];
+            }
+            CLONE_BYTES => {
+                made[n] = self.bufferOf(data.data[n]);
+                return made[n];
+            }
+            CLONE_VIEW => {
+                let buffer = self.read(data, edits: made, data.parts[n][0]);
+                made[n] = self.make(data.text[n], [buffer, ofNum(numberOf(data.names[n][0])), ofNum(numberOf(data.names[n][1]))]);
+                return made[n];
+            }
+            CLONE_ERROR => {
+                let o = self.make(data.names[n][0], [vm.str(data.names[n][1])]);
+                made[n] = o;
+                return o;
+            }
+            _ => { return UNDEF; }
+        }
+    }
+
+    # `new name(…)` for a constructor of the language.
+    safe func make(name: string, args: list[int]): int {
+        let c = self.vm.get(self.window, self.vm.key(name));
+        if (!self.vm.isCtor(c)) { return UNDEF; }
+        return self.vm.construct(c, args, c);
+    }
+
+    pub safe func callNamed(o: int, name: string, args: list[int]): int { return self.vm.call(self.vm.get(o, self.vm.key(name)), o, args); }
+}

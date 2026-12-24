@@ -1,0 +1,1232 @@
+@mode(host.native)
+
+# VP8 (RFC 6386). The names of the modes and of the headers' fields are the RFC's.
+
+from fezzik.codec.webp_tables import (vp8AcSteps, vp8CoefProbs, vp8DcSteps, vp8ModeProbs, vp8UpdateProbs);
+from fezzik.media.boolcoder import (BoolReader);
+from fezzik.media.file import (MediaError, Packet, le16);
+from fezzik.media.picture import (Plane, Sheet, VideoDecoder, VideoFrame);
+
+const DC_PRED: int = 0;
+const TM_PRED: int = 1;
+const V_PRED: int = 2;
+const H_PRED: int = 3;
+const B_PRED: int = 4;
+const ZEROMV: int = 5;
+const NEARESTMV: int = 6;
+const NEARMV: int = 7;
+const NEWMV: int = 8;
+const SPLITMV: int = 9;
+
+const MV_UPDATE: list[int] = [237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254,
+    231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254];
+const MV_DEFAULT: list[int] = [162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254,
+    164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254];
+const MODE_CONTEXTS: list[int] = [7, 1, 1, 143, 14, 18, 14, 107, 135, 64, 57, 68, 60, 56, 128, 65, 159, 134, 128, 34, 234, 188, 128, 28];
+const SUB_MV: list[int] = [147, 136, 18, 223, 1, 34, 106, 145, 1, 208, 1, 1, 179, 121, 1, 223, 1, 34, 179, 121, 1, 208, 1, 1];
+const B_MODES: list[int] = [120, 90, 79, 133, 87, 85, 80, 111, 151];
+const SIXTAP: list[int] = [0, 0, 128, 0, 0, 0, 0, -6, 123, 12, -1, 0, 2, -11, 108, 36, -8, 1, 0, -9, 93, 50, -6, 0,
+    3, -16, 77, 77, -16, 3, 0, -6, 50, 93, -9, 0, 1, -8, 36, 108, -11, 2, 0, -1, 12, 123, -6, 0];
+# For each way to split a macroblock the part that each 4x4 block belongs to.
+const SPLITS: list[list[int]] = [[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1], [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1],
+    [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]];
+const BANDS: list[int] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+const ZIGZAG: list[int] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+const BIG: list[list[int]] = [[173, 148, 140], [176, 155, 140, 135], [180, 157, 141, 134, 130], [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]];
+
+# The three planes of a whole number of macroblocks.
+final class Picture {
+    pub let y: Sheet;
+    pub let u: Sheet;
+    pub let v: Sheet;
+
+    pub func constructor(y: list[uint8], u: list[uint8], v: list[uint8]) {
+        self.y = Sheet(y);
+        self.u = Sheet(u);
+        self.v = Sheet(v);
+    }
+}
+
+# A vector as one number, to compare and copy: row and column of 16 bits each, in eighths of a pixel of brightness.
+pub func vector(row: int, col: int): int { return ((row & 0xFFFF) << 16) | (col & 0xFFFF); }
+
+pub func rowOf(v: int): int { return ((v >> 16) ^ 0x8000) - 0x8000; }
+
+pub func colOf(v: int): int { return ((v & 0xFFFF) ^ 0x8000) - 0x8000; }
+
+func small(v: int): int { return if (v < -128) { -128 } else if (v > 127) { 127 } else { v }; }
+
+func gap(a: int, b: int): int { return if (a > b) { a - b } else { b - a }; }
+
+pub func clamp8(v: int): uint8 { return if (v < 0) { 0 as uint8 } else if (v > 255) { 255 as uint8 } else { v as uint8 }; }
+
+func index(q: int): int { return if (q < 0) { 0 } else if (q > 127) { 127 } else { q }; }
+
+pub final class Vp8Decoder : VideoDecoder {
+    var width: int = 0;
+    var height: int = 0;
+    var across: int = 0;
+    var down: int = 0;
+    # The pictures that others are made from: last, golden, altref; and the one in work.
+    var refs: list[Picture] = [];
+    var now: Picture = Picture([], [], []);
+    var blankY: list[uint8] = [];
+    var blankC: list[uint8] = [];
+    let modeProbs: list[int];
+    let updates: list[int];
+    let dcSteps: list[int];
+    let acSteps: list[int];
+    # What stays from picture to picture.
+    var coefProbs: list[int] = [];
+    var mvProbs: list[int] = [];
+    var yModes: list[int] = [];
+    var uvModes: list[int] = [];
+    var segments: list[int];
+    var absolute: bool = false;
+    var refDeltas: list[int];
+    var modeDeltas: list[int];
+    var segmentMap: list[int] = [];
+    var signBias: list[bool];
+    # Of the picture in work.
+    var key: bool = false;
+    var bilinear: bool = false;
+    var fullPixel: bool = false;
+    # Quantizer steps by segment: Y1 dc, ac, Y2 dc, ac, UV dc, ac.
+    var steps: list[int] = [];
+    # Whether a block above or to the left had coefficients: 4 for Y, 2 for U, 2 for V, 1 for Y2.
+    var aboveSet: list[int] = [];
+    var leftSet: list[int];
+    var aboveModes: list[int] = [];
+    var leftModes: list[int];
+    # For each macroblock, with a border of one above and to the left: mode, picture it comes from, vector; for split ones 16 more.
+    var mbModes: list[int] = [];
+    var mbRefs: list[int] = [];
+    var mbMvs: list[int] = [];
+    var blockMvs: list[int] = [];
+    var modes: list[int];
+    var coefs: list[int];
+    # For each block of a macroblock how much of it is not zero: 0 nothing, 1 only the first one, 2 more.
+    var filled: list[int];
+    var y2: list[int];
+    var near: list[int];
+    var counts: list[int];
+    # The pixels around a block: 32 to the left from the bottom up, the corner at 32, then those above.
+    var edgePixels: list[int];
+    var tmp: list[int];
+    var patch: Sheet;
+    # For each macroblock the filter's level, and whether its inner edges are filtered.
+    var levels: list[int] = [];
+    var inner: list[bool] = [];
+    var simple: bool = false;
+    var sharpness: int = 0;
+
+    pub func constructor() {
+        self.modeProbs = vp8ModeProbs();
+        self.updates = vp8UpdateProbs();
+        self.dcSteps = vp8DcSteps();
+        self.acSteps = vp8AcSteps();
+        self.segments = [0 for i in 0..8];
+        self.refDeltas = [0, 0, 0, 0];
+        self.modeDeltas = [0, 0, 0, 0];
+        self.signBias = [false, false, false, false];
+        self.leftSet = [0 for i in 0..9];
+        self.leftModes = [0 for i in 0..4];
+        self.modes = [0 for i in 0..16];
+        self.coefs = [0 for i in 0..400];
+        self.filled = [0 for i in 0..25];
+        self.y2 = [0 for i in 0..16];
+        self.near = [0 for i in 0..4];
+        self.counts = [0 for i in 0..4];
+        self.edgePixels = [0 for i in 0..64];
+        self.tmp = [0 for i in 0..16 * 21];
+        self.patch = Sheet([0 as uint8 for i in 0..21 * 21]);
+    }
+
+    pub safe modifier override func reset(): void { self.refs = []; }
+
+    safe modifier override func run(p: Packet): Option[VideoFrame] {
+        let d = p.data;
+        if (d.len() < 3) { return None; }
+        let tag = (d[0] as int) | ((d[1] as int) << 8) | ((d[2] as int) << 16);
+        self.key = tag & 1 == 0;
+        let version = (tag >> 1) & 7;
+        let show = (tag >> 4) & 1 == 1;
+        self.bilinear = version != 0;
+        self.fullPixel = version == 3;
+        var first = 3;
+        if (self.key) {
+            if (d.len() < 10 or d[3] != 0x9D or d[4] != 1 or d[5] != 0x2A) { throw MediaError("damaged VP8 header"); }
+            self.start(le16(d, 6) & 0x3FFF, le16(d, 8) & 0x3FFF);
+            first = 10;
+        } else if (self.refs.len() == 0) {
+            throw MediaError("no key frame before this picture");
+        }
+        let firstEnd = first + (tag >> 5);
+        if (firstEnd > d.len()) { throw MediaError("the picture is cut short"); }
+        let yLen = self.blankY.len();
+        let cLen = self.blankC.len();
+        # Named: a slice made for a call is never freed in a native build (docs/loup-findings.md).
+        let y = self.blankY[0:yLen];
+        let u = self.blankC[0:cLen];
+        let v = self.blankC[0:cLen];
+        self.now = Picture(y, u, v);
+        let r = BoolReader(d, first, firstEnd);
+        self.picture(edits: r, d, firstEnd);
+        if (!show) { return None; }
+        let w = self.width;
+        let h = self.height;
+        let cw = (w + 1) / 2;
+        let ch = (h + 1) / 2;
+        let n = self.now;
+        let planes = [Plane(w, h, self.across * 16, 0, n.y.s), Plane(cw, ch, self.across * 8, 0, n.u.s), Plane(cw, ch, self.across * 8, 0, n.v.s)];
+        return Some(VideoFrame(p.time, w, h, planes, 1, 1));
+    }
+
+    # What a key frame sets back, section 9.
+    safe modifier func start(width: int, height: int): void {
+        if (width == 0 or height == 0) { throw MediaError("the picture is empty"); }
+        if (width * height > 40000000) { throw MediaError("the picture is too large"); }
+        if (width != self.width or height != self.height) {
+            self.width = width;
+            self.height = height;
+            self.across = (width + 15) / 16;
+            self.down = (height + 15) / 16;
+            let count = self.across * self.down;
+            self.blankY = [0 as uint8 for i in 0..count * 256];
+            self.blankC = [0 as uint8 for i in 0..count * 64];
+            let all = (self.across + 1) * (self.down + 1);
+            self.mbModes = [DC_PRED for i in 0..all];
+            self.mbRefs = [0 for i in 0..all];
+            self.mbMvs = [0 for i in 0..all];
+            self.blockMvs = [0 for i in 0..all * 16];
+            self.segmentMap = [0 for i in 0..count];
+            self.levels = [0 for i in 0..count];
+            self.inner = [false for i in 0..count];
+        }
+        self.coefProbs = vp8CoefProbs();
+        self.mvProbs = MV_DEFAULT[0:38];
+        self.yModes = [112, 86, 140, 37];
+        self.uvModes = [162, 101, 204];
+        self.absolute = false;
+        for (i in 0..8) {
+            self.segments[i] = 0;
+        }
+        for (i in 0..4) {
+            self.refDeltas[i] = 0;
+            self.modeDeltas[i] = 0;
+            self.signBias[i] = false;
+        }
+    }
+
+    safe modifier func picture(edits r: BoolReader, d: bytes, firstEnd: int): void {
+        # Colour space and clamping: neither changes what is decoded here.
+        if (self.key) { r.number(2); }
+        var updateMap = false;
+        var treeProbs = [255, 255, 255];
+        let segmented = r.flag();
+        if (segmented) {
+            updateMap = r.flag();
+            if (r.flag()) {
+                self.absolute = r.flag();
+                for (i in 0..8) {
+                    self.segments[i] = r.optional(if (i < 4) { 7 } else { 6 });
+                }
+            }
+            if (updateMap) {
+                for (i in 0..3) {
+                    if (r.flag()) { treeProbs[i] = r.number(8); }
+                }
+            }
+        }
+        self.simple = r.flag();
+        let level = r.number(6);
+        self.sharpness = r.number(3);
+        let deltas = r.flag();
+        if (deltas and r.flag()) {
+            for (i in 0..8) {
+                if (r.flag()) {
+                    var v = r.number(6);
+                    if (r.flag()) { v = -v; }
+                    if (i < 4) { self.refDeltas[i] = v; } else { self.modeDeltas[i - 4] = v; }
+                }
+            }
+        }
+        let count = 1 << r.number(2);
+        let base = r.number(7);
+        var q: list[int] = [];
+        for (i in 0..5) {
+            q.push(r.optional(4));
+        }
+        self.quantizers(base, q, segmented);
+        var newGolden = true;
+        var newAlt = true;
+        var toGolden = 0;
+        var toAlt = 0;
+        if (!self.key) {
+            newGolden = r.flag();
+            newAlt = r.flag();
+            if (!newGolden) { toGolden = r.number(2); }
+            if (!newAlt) { toAlt = r.number(2); }
+            self.signBias[2] = r.flag();
+            self.signBias[3] = r.flag();
+        }
+        let keep = r.flag();
+        let kept = [self.coefProbs, self.mvProbs, self.yModes, self.uvModes];
+        if (!keep) {
+            self.coefProbs = self.coefProbs[0:1056];
+            self.mvProbs = self.mvProbs[0:38];
+            self.yModes = self.yModes[0:4];
+            self.uvModes = self.uvModes[0:3];
+        }
+        let newLast = self.key or r.flag();
+        for (i in 0..1056) {
+            if (r.bit(self.updates[i]) == 1) { self.coefProbs[i] = r.number(8); }
+        }
+        let skipProb = if (r.flag()) { r.number(8) } else { -1 };
+        var probIntra = 0;
+        var probLast = 0;
+        var probGolden = 0;
+        if (!self.key) {
+            probIntra = r.number(8);
+            probLast = r.number(8);
+            probGolden = r.number(8);
+            if (r.flag()) {
+                for (i in 0..4) {
+                    self.yModes[i] = r.number(8);
+                }
+            }
+            if (r.flag()) {
+                for (i in 0..3) {
+                    self.uvModes[i] = r.number(8);
+                }
+            }
+            for (i in 0..38) {
+                if (r.bit(MV_UPDATE[i]) == 1) {
+                    let x = r.number(7);
+                    self.mvProbs[i] = if (x > 0) { x << 1 } else { 1 };
+                }
+            }
+        }
+        let parts = partitions(d, firstEnd, count);
+        let across = self.across;
+        self.aboveSet = [0 for i in 0..9 * across];
+        self.aboveModes = [DC_PRED for i in 0..4 * across];
+        for (my in 0..self.down) {
+            let part = parts[my & (count - 1)];
+            for (i in 0..9) {
+                self.leftSet[i] = 0;
+            }
+            for (i in 0..4) {
+                self.leftModes[i] = DC_PRED;
+            }
+            for (mx in 0..across) {
+                let at = my * across + mx;
+                if (updateMap) {
+                    self.segmentMap[at] = if (r.bit(treeProbs[0]) == 0) { r.bit(treeProbs[1]) } else { 2 + r.bit(treeProbs[2]) };
+                } else if (self.key) {
+                    self.segmentMap[at] = 0;
+                }
+                let segment = if (segmented) { self.segmentMap[at] } else { 0 };
+                let skip = skipProb >= 0 and r.bit(skipProb) == 1;
+                let m = (my + 1) * (across + 1) + mx + 1;
+                var from1 = 0;
+                var mode = 0;
+                var chroma = 0;
+                if (self.key) {
+                    mode = self.keyMode(edits: r, mx);
+                    chroma = uvMode(edits: r, 142, 114, 183);
+                } else if (r.bit(probIntra) == 0) {
+                    mode = self.intraMode(edits: r);
+                    chroma = uvMode(edits: r, self.uvModes[0], self.uvModes[1], self.uvModes[2]);
+                } else {
+                    from1 = if (r.bit(probLast) == 0) { 1 } else { 2 + r.bit(probGolden) };
+                }
+                self.mbRefs[m] = from1;
+                self.mbMvs[m] = 0;
+                if (from1 > 0) { mode = self.interMode(edits: r, mx, my, m, from1); }
+                self.mbModes[m] = mode;
+                var some = false;
+                let whole = mode != B_PRED and mode != SPLITMV;
+                if (skip) {
+                    self.setNone(mx, whole);
+                } else {
+                    some = self.residual(edits: part, mx, whole, segment);
+                }
+                if (from1 == 0) {
+                    self.intra(edits: self.now, mx, my, mode, chroma, some);
+                } else {
+                    self.inter(edits: self.now, self.refs[from1 - 1], mx, my, m, mode);
+                    if (some) { self.addAll(edits: self.now, mx, my); }
+                }
+                var l = level;
+                if (segmented) {
+                    l = if (self.absolute) { self.segments[4 + segment] } else { l + self.segments[4 + segment] };
+                    l = if (l < 0) { 0 } else if (l > 63) { 63 } else { l };
+                }
+                if (deltas) {
+                    l = l + self.refDeltas[from1];
+                    if (mode == B_PRED) { l = l + self.modeDeltas[0]; }
+                    if (from1 > 0) { l = l + self.modeDeltas[if (mode == ZEROMV) { 1 } else if (mode == SPLITMV) { 3 } else { 2 }]; }
+                }
+                self.levels[at] = if (l < 0) { 0 } else if (l > 63) { 63 } else { l };
+                self.inner[at] = some or !whole;
+            }
+        }
+        if (level > 0) { self.filter(edits: self.now); }
+        if (!keep) {
+            self.coefProbs = kept[0];
+            self.mvProbs = kept[1];
+            self.yModes = kept[2];
+            self.uvModes = kept[3];
+        }
+        # Which pictures the next ones are made from, section 9.7.
+        if (self.key) {
+            self.refs = [self.now, self.now, self.now];
+        } else {
+            let last = self.refs[0];
+            let golden = self.refs[1];
+            let alt = self.refs[2];
+            if (toGolden == 1) { self.refs[1] = last; }
+            if (toGolden == 2) { self.refs[1] = alt; }
+            if (toAlt == 1) { self.refs[2] = last; }
+            if (toAlt == 2) { self.refs[2] = golden; }
+            if (newGolden) { self.refs[1] = self.now; }
+            if (newAlt) { self.refs[2] = self.now; }
+            if (newLast) { self.refs[0] = self.now; }
+        }
+    }
+
+    # Section 9.6 and 14.1.
+    safe modifier func quantizers(base: int, deltas: list[int], segmented: bool): void {
+        self.steps = [];
+        for (s in 0..4) {
+            var q = base;
+            if (segmented) { q = index(if (self.absolute) { self.segments[s] } else { q + self.segments[s] }); }
+            self.steps.push(self.dcSteps[index(q + deltas[0])]);
+            self.steps.push(self.acSteps[index(q)]);
+            self.steps.push(self.dcSteps[index(q + deltas[1])] * 2);
+            let y2ac = self.acSteps[index(q + deltas[2])] * 155 / 100;
+            self.steps.push(if (y2ac < 8) { 8 } else { y2ac });
+            let uvdc = self.dcSteps[index(q + deltas[3])];
+            self.steps.push(if (uvdc > 132) { 132 } else { uvdc });
+            self.steps.push(self.acSteps[index(q + deltas[4])]);
+        }
+    }
+
+    # ---- Modes, sections 11 and 16 ----
+
+    safe modifier func keyMode(edits r: BoolReader, mx: int): int {
+        if (r.bit(145) == 1) {
+            var mode = 0;
+            if (r.bit(156) == 0) {
+                mode = if (r.bit(163) == 0) { DC_PRED } else { V_PRED };
+            } else {
+                mode = if (r.bit(128) == 0) { H_PRED } else { TM_PRED };
+            }
+            for (i in 0..4) {
+                self.aboveModes[4 * mx + i] = mode;
+                self.leftModes[i] = mode;
+            }
+            return mode;
+        }
+        for (y in 0..4) {
+            for (x in 0..4) {
+                let p = (self.aboveModes[4 * mx + x] * 10 + self.leftModes[y]) * 9;
+                let m = blockMode(edits: r, self.modeProbs, p);
+                self.modes[4 * y + x] = m;
+                self.aboveModes[4 * mx + x] = m;
+                self.leftModes[y] = m;
+            }
+        }
+        return B_PRED;
+    }
+
+    safe modifier func intraMode(edits r: BoolReader): int {
+        if (r.bit(self.yModes[0]) == 0) { return DC_PRED; }
+        if (r.bit(self.yModes[1]) == 0) { return if (r.bit(self.yModes[2]) == 0) { V_PRED } else { H_PRED }; }
+        if (r.bit(self.yModes[3]) == 0) { return TM_PRED; }
+        for (i in 0..16) {
+            self.modes[i] = blockMode(edits: r, B_MODES, 0);
+        }
+        return B_PRED;
+    }
+
+    # Counts a neighbour's vector; `n` is the last place used in `near`.
+    safe modifier func count(m: int, from1: int, n: int, weight: int): int {
+        let ref = self.mbRefs[m];
+        if (ref == 0) { return n; }
+        var v = self.mbMvs[m];
+        if (v == 0) {
+            self.counts[0] = self.counts[0] + weight;
+            return n;
+        }
+        if (self.signBias[ref] != self.signBias[from1]) { v = vector(-rowOf(v), -colOf(v)); }
+        if (n > 0 and self.near[n] == v) {
+            self.counts[n] = self.counts[n] + weight;
+            return n;
+        }
+        self.near[n + 1] = v;
+        self.counts[n + 1] = weight;
+        return n + 1;
+    }
+
+    safe modifier func interMode(edits r: BoolReader, mx: int, my: int, m: int, from1: int): int {
+        for (i in 0..4) {
+            self.near[i] = 0;
+            self.counts[i] = 0;
+        }
+        let above = m - self.across - 1;
+        var n = self.count(above, from1, 0, 2);
+        n = self.count(m - 1, from1, n, 2);
+        n = self.count(above - 1, from1, n, 1);
+        if (r.bit(MODE_CONTEXTS[4 * self.counts[0]]) == 0) { return ZEROMV; }
+        if (n == 3 and self.near[3] == self.near[1]) { self.counts[1] = self.counts[1] + 1; }
+        if (self.counts[2] > self.counts[1]) {
+            let c = self.counts[1];
+            self.counts[1] = self.counts[2];
+            self.counts[2] = c;
+            let v = self.near[1];
+            self.near[1] = self.near[2];
+            self.near[2] = v;
+        }
+        # Vectors may point at most this far out of the picture.
+        let left = -128 * mx - 128;
+        let right = 128 * (self.across - 1 - mx) + 128;
+        let top = -128 * my - 128;
+        let bottom = 128 * (self.down - 1 - my) + 128;
+        if (r.bit(MODE_CONTEXTS[4 * self.counts[1] + 1]) == 0) {
+            self.mbMvs[m] = clampVector(self.near[1], left, right, top, bottom);
+            return NEARESTMV;
+        }
+        if (r.bit(MODE_CONTEXTS[4 * self.counts[2] + 2]) == 0) {
+            self.mbMvs[m] = clampVector(self.near[2], left, right, top, bottom);
+            return NEARMV;
+        }
+        let best = clampVector(if (self.counts[1] >= self.counts[0]) { self.near[1] } else { 0 }, left, right, top, bottom);
+        let split = (if (self.mbModes[above] == SPLITMV) { 2 } else { 0 }) + (if (self.mbModes[m - 1] == SPLITMV) { 2 } else { 0 })
+            + (if (self.mbModes[above - 1] == SPLITMV) { 1 } else { 0 });
+        if (r.bit(MODE_CONTEXTS[4 * split + 3]) == 0) {
+            self.mbMvs[m] = self.newVector(edits: r, best);
+            return NEWMV;
+        }
+        self.splitVectors(edits: r, m, above, best);
+        return SPLITMV;
+    }
+
+    safe modifier func newVector(edits r: BoolReader, best: int): int {
+        let row = rowOf(best) + 2 * self.component(edits: r, 0);
+        let col = colOf(best) + 2 * self.component(edits: r, 19);
+        return vector(row, col);
+    }
+
+    safe modifier func splitVectors(edits r: BoolReader, m: int, above: int, best: int): void {
+        var kind = 3;
+        var count = 16;
+        if (r.bit(110) == 1) {
+            kind = 2;
+            count = 4;
+            if (r.bit(111) == 1) {
+                kind = r.bit(150);
+                count = 2;
+            }
+        }
+        let parts = SPLITS[kind];
+        let at = 16 * m;
+        for (j in 0..count) {
+            var k = 0;
+            while (parts[k] != j) {
+                k = k + 1;
+            }
+            var left = 0;
+            if (k & 3 != 0) {
+                left = self.blockMvs[at + k - 1];
+            } else {
+                left = if (self.mbModes[m - 1] == SPLITMV) { self.blockMvs[at - 16 + k + 3] } else { self.mbMvs[m - 1] };
+            }
+            var up = 0;
+            if (k >= 4) {
+                up = self.blockMvs[at + k - 4];
+            } else {
+                up = if (self.mbModes[above] == SPLITMV) { self.blockMvs[16 * above + k + 12] } else { self.mbMvs[above] };
+            }
+            let p = 3 * ((if (up == 0) { 4 } else { 0 }) + (if (left == 0) { 2 } else { 0 }) + (if (left == up) { 1 } else { 0 }));
+            var v = left;
+            if (r.bit(SUB_MV[p]) == 1) {
+                v = up;
+                if (r.bit(SUB_MV[p + 1]) == 1) {
+                    v = 0;
+                    if (r.bit(SUB_MV[p + 2]) == 1) { v = self.newVector(edits: r, best); }
+                }
+            }
+            for (i in k..16) {
+                if (parts[i] == j) { self.blockMvs[at + i] = v; }
+            }
+        }
+        self.mbMvs[m] = self.blockMvs[at + 15];
+    }
+
+    # One half of a vector, section 17.2.
+    safe modifier func component(edits r: BoolReader, p: int): int {
+        var x = 0;
+        if (r.bit(self.mvProbs[p]) == 1) {
+            for (i in 0..3) {
+                x = x + (r.bit(self.mvProbs[p + 9 + i]) << i);
+            }
+            var i = 9;
+            while (i > 3) {
+                x = x + (r.bit(self.mvProbs[p + 9 + i]) << i);
+                i = i - 1;
+            }
+            if (x < 16 or r.bit(self.mvProbs[p + 12]) == 1) { x = x + 8; }
+        } else if (r.bit(self.mvProbs[p + 2]) == 0) {
+            x = if (r.bit(self.mvProbs[p + 3]) == 0) { r.bit(self.mvProbs[p + 4]) } else { 2 + r.bit(self.mvProbs[p + 5]) };
+        } else {
+            x = if (r.bit(self.mvProbs[p + 6]) == 0) { 4 + r.bit(self.mvProbs[p + 7]) } else { 6 + r.bit(self.mvProbs[p + 8]) };
+        }
+        if (x != 0 and r.bit(self.mvProbs[p + 1]) == 1) { x = -x; }
+        return x;
+    }
+
+    # ---- Coefficients, section 13 ----
+
+    safe modifier func setNone(mx: int, withY2: bool): void {
+        let count = if (withY2) { 9 } else { 8 };
+        for (i in 0..count) {
+            self.aboveSet[9 * mx + i] = 0;
+            self.leftSet[i] = 0;
+        }
+    }
+
+    # Reads one block into `coefs` at `at`; answers the place after its last coefficient, 0 when it has none.
+    safe modifier func tokens(edits r: BoolReader, kind: int, start: int, context: int, at: int, dc: int, ac: int): int {
+        var n = start;
+        var p = (kind * 24 + BANDS[n] * 3 + context) * 11;
+        while (true) {
+            if (r.bit(self.coefProbs[p]) == 0) { return if (n > start) { n } else { 0 }; }
+            while (r.bit(self.coefProbs[p + 1]) == 0) {
+                n = n + 1;
+                if (n == 16) { return 16; }
+                p = (kind * 24 + BANDS[n] * 3) * 11;
+            }
+            var v = 1;
+            var next = 1;
+            if (r.bit(self.coefProbs[p + 2]) == 1) {
+                next = 2;
+                if (r.bit(self.coefProbs[p + 3]) == 0) {
+                    v = if (r.bit(self.coefProbs[p + 4]) == 0) { 2 } else { 3 + r.bit(self.coefProbs[p + 5]) };
+                } else if (r.bit(self.coefProbs[p + 6]) == 0) {
+                    if (r.bit(self.coefProbs[p + 7]) == 0) {
+                        v = 5 + r.bit(159);
+                    } else {
+                        v = 7 + 2 * r.bit(165);
+                        v = v + r.bit(145);
+                    }
+                } else {
+                    let high = r.bit(self.coefProbs[p + 8]);
+                    let k = 2 * high + r.bit(self.coefProbs[p + 9 + high]);
+                    v = 0;
+                    for (prob in BIG[k]) {
+                        v = 2 * v + r.bit(prob);
+                    }
+                    v = v + 3 + (8 << k);
+                }
+            }
+            if (r.bit(128) == 1) { v = -v; }
+            self.coefs[at + ZIGZAG[n]] = v * (if (n == 0) { dc } else { ac });
+            n = n + 1;
+            if (n == 16) { return 16; }
+            p = (kind * 24 + BANDS[n] * 3 + next) * 11;
+        }
+        return 0;
+    }
+
+    # All blocks of a macroblock: 16 of Y, 4 of U, 4 of V. Answers whether any coefficient is there.
+    safe modifier func residual(edits r: BoolReader, mx: int, whole: bool, segment: int): bool {
+        let q = segment * 6;
+        let a = 9 * mx;
+        var kind = 3;
+        var start = 0;
+        var some = false;
+        if (whole) {
+            kind = 0;
+            start = 1;
+            let n = self.tokens(edits: r, 1, 0, self.aboveSet[a + 8] + self.leftSet[8], 384, self.steps[q + 2], self.steps[q + 3]);
+            let set = if (n > 0) { 1 } else { 0 };
+            self.aboveSet[a + 8] = set;
+            self.leftSet[8] = set;
+            if (n > 0) {
+                self.spreadY2();
+                some = true;
+            }
+        }
+        for (i in 0..24) {
+            var up = a;
+            var side = 0;
+            var dc = self.steps[q];
+            var ac = self.steps[q + 1];
+            if (i < 16) {
+                up = a + (i & 3);
+                side = i >> 2;
+            } else {
+                if (i == 16) {
+                    kind = 2;
+                    start = 0;
+                }
+                let of1 = if (i < 20) { 4 } else { 6 };
+                up = a + of1 + (i & 1);
+                side = of1 + ((i >> 1) & 1);
+                dc = self.steps[q + 4];
+                ac = self.steps[q + 5];
+            }
+            let n = self.tokens(edits: r, kind, start, self.aboveSet[up] + self.leftSet[side], 16 * i, dc, ac);
+            let set = if (n > 0) { 1 } else { 0 };
+            self.aboveSet[up] = set;
+            self.leftSet[side] = set;
+            if (n > 0) { some = true; }
+            self.filled[i] = if (n > 1) { 2 } else if (self.coefs[16 * i] != 0) { 1 } else { 0 };
+        }
+        return some;
+    }
+
+    # The inverse Walsh-Hadamard transform: the Y2 block gives the first coefficient of every Y block. Section 14.3.
+    safe modifier func spreadY2(): void {
+        for (i in 0..4) {
+            let c0 = self.coefs[384 + i];
+            let c1 = self.coefs[388 + i];
+            let c2 = self.coefs[392 + i];
+            let c3 = self.coefs[396 + i];
+            self.y2[i] = c0 + c3 + c1 + c2;
+            self.y2[8 + i] = c0 + c3 - c1 - c2;
+            self.y2[4 + i] = c0 - c3 + c1 - c2;
+            self.y2[12 + i] = c0 - c3 - c1 + c2;
+        }
+        for (i in 0..4) {
+            let c0 = self.y2[4 * i] + 3;
+            let c1 = self.y2[4 * i + 1];
+            let c2 = self.y2[4 * i + 2];
+            let c3 = self.y2[4 * i + 3];
+            self.coefs[64 * i] = (c0 + c3 + c1 + c2) >> 3;
+            self.coefs[64 * i + 16] = (c0 - c3 + c1 - c2) >> 3;
+            self.coefs[64 * i + 32] = (c0 + c3 - c1 - c2) >> 3;
+            self.coefs[64 * i + 48] = (c0 - c3 - c1 + c2) >> 3;
+        }
+        for (i in 384..400) {
+            self.coefs[i] = 0;
+        }
+    }
+
+    # Adds the inverse DCT (section 14.4) of block i to the plane at `at`, and clears the block.
+    safe modifier func addBlock(edits s: list[uint8], at: int, stride: int, i: int): void {
+        let how = self.filled[i];
+        if (how == 0) { return; }
+        self.filled[i] = 0;
+        let c = 16 * i;
+        if (how == 1) {
+            let v = (self.coefs[c] + 4) >> 3;
+            self.coefs[c] = 0;
+            for (y in 0..4) {
+                let p = at + y * stride;
+                for (x in p..p + 4) {
+                    s[x] = clamp8((s[x] as int) + v);
+                }
+            }
+            return;
+        }
+        for (x in c..c + 4) {
+            let c0 = self.coefs[x];
+            let c1 = self.coefs[4 + x];
+            let c2 = self.coefs[8 + x];
+            let c3 = self.coefs[12 + x];
+            let a = c0 + c2;
+            let b = c0 - c2;
+            let e = ((c1 * 35468) >> 16) - (((c3 * 20091) >> 16) + c3);
+            let f = ((c1 * 20091) >> 16) + c1 + ((c3 * 35468) >> 16);
+            self.coefs[x] = a + f;
+            self.coefs[4 + x] = b + e;
+            self.coefs[8 + x] = b - e;
+            self.coefs[12 + x] = a - f;
+        }
+        for (y in 0..4) {
+            let r = c + 4 * y;
+            let c0 = self.coefs[r] + 4;
+            let c1 = self.coefs[r + 1];
+            let c2 = self.coefs[r + 2];
+            let c3 = self.coefs[r + 3];
+            let a = c0 + c2;
+            let b = c0 - c2;
+            let e = ((c1 * 35468) >> 16) - (((c3 * 20091) >> 16) + c3);
+            let f = ((c1 * 20091) >> 16) + c1 + ((c3 * 35468) >> 16);
+            let p = at + y * stride;
+            s[p] = clamp8((s[p] as int) + ((a + f) >> 3));
+            s[p + 1] = clamp8((s[p + 1] as int) + ((b + e) >> 3));
+            s[p + 2] = clamp8((s[p + 2] as int) + ((b - e) >> 3));
+            s[p + 3] = clamp8((s[p + 3] as int) + ((a - f) >> 3));
+            self.coefs[r] = 0;
+            self.coefs[r + 1] = 0;
+            self.coefs[r + 2] = 0;
+            self.coefs[r + 3] = 0;
+        }
+    }
+
+    safe modifier func addAll(edits to: Picture, mx: int, my: int): void {
+        self.addLuma(edits: to.y.s, mx, my);
+        self.addChroma(edits: to.u.s, mx, my, 16);
+        self.addChroma(edits: to.v.s, mx, my, 20);
+    }
+
+    safe modifier func addLuma(edits s: list[uint8], mx: int, my: int): void {
+        let stride = self.across * 16;
+        let at = 16 * my * stride + 16 * mx;
+        for (i in 0..16) {
+            self.addBlock(edits: s, at + (i >> 2) * 4 * stride + (i & 3) * 4, stride, i);
+        }
+    }
+
+    safe modifier func addChroma(edits s: list[uint8], mx: int, my: int, first: int): void {
+        let stride = self.across * 8;
+        let at = 8 * my * stride + 8 * mx;
+        for (i in 0..4) {
+            self.addBlock(edits: s, at + (i >> 1) * 4 * stride + (i & 1) * 4, stride, first + i);
+        }
+    }
+
+    # ---- Prediction within the picture, section 12 ----
+
+    safe modifier func intra(edits to: Picture, mx: int, my: int, mode: int, chroma: int, some: bool): void {
+        self.predictChroma(edits: to.u.s, mx, my, chroma);
+        self.predictChroma(edits: to.v.s, mx, my, chroma);
+        if (mode != B_PRED) {
+            self.whole(edits: to.y.s, 16 * mx, 16 * my, self.across * 16, 16, mode);
+            if (some) { self.addAll(edits: to, mx, my); }
+            return;
+        }
+        self.smallBlocks(edits: to.y.s, mx, my);
+        self.addChroma(edits: to.u.s, mx, my, 16);
+        self.addChroma(edits: to.v.s, mx, my, 20);
+    }
+
+    safe modifier func predictChroma(edits s: list[uint8], mx: int, my: int, mode: int): void {
+        self.whole(edits: s, 8 * mx, 8 * my, self.across * 8, 8, mode);
+    }
+
+    # Gathers the pixels around the block of `size` at (x, y): above the picture is 127, to the left of it 129.
+    safe modifier func gather(edits s: list[uint8], x: int, y: int, stride: int, size: int): void {
+        let at = y * stride + x;
+        for (i in 0..size) {
+            self.edgePixels[31 - i] = if (x > 0) { s[at + i * stride - 1] as int } else { 129 };
+            self.edgePixels[33 + i] = if (y > 0) { s[at - stride + i] as int } else { 127 };
+        }
+        self.edgePixels[32] = if (y == 0) { 127 } else if (x == 0) { 129 } else { s[at - stride - 1] as int };
+    }
+
+    safe modifier func whole(edits s: list[uint8], x: int, y: int, stride: int, size: int, mode: int): void {
+        self.gather(edits: s, x, y, stride, size);
+        let at = y * stride + x;
+        if (mode == TM_PRED) {
+            let corner = self.edgePixels[32];
+            for (j in 0..size) {
+                let d = self.edgePixels[31 - j] - corner;
+                let p = at + j * stride;
+                for (i in 0..size) {
+                    s[p + i] = clamp8(self.edgePixels[33 + i] + d);
+                }
+            }
+            return;
+        }
+        var v = 128;
+        if (mode == DC_PRED and (x > 0 or y > 0)) {
+            var sum = 0;
+            for (i in 0..size) {
+                if (y > 0) { sum = sum + self.edgePixels[33 + i]; }
+                if (x > 0) { sum = sum + self.edgePixels[31 - i]; }
+            }
+            let n = if (x > 0 and y > 0) { 2 * size } else { size };
+            v = (sum + n / 2) / n;
+        }
+        for (j in 0..size) {
+            let p = at + j * stride;
+            if (mode == H_PRED) { v = self.edgePixels[31 - j]; }
+            for (i in 0..size) {
+                s[p + i] = (if (mode == V_PRED) { self.edgePixels[33 + i] } else { v }) as uint8;
+            }
+        }
+    }
+
+    safe modifier func smallBlocks(edits s: list[uint8], mx: int, my: int): void {
+        let stride = self.across * 16;
+        let x = 16 * mx;
+        let y = 16 * my;
+        # The four pixels up and to the right belong to the row of macroblocks above, for all rows of blocks; past the last
+        # macroblock its last pixel is repeated.
+        var corner: list[int] = [127, 127, 127, 127];
+        if (my > 0) {
+            for (i in 0..4) {
+                corner[i] = s[(y - 1) * stride + x + (if (mx + 1 < self.across) { 16 + i } else { 15 })] as int;
+            }
+        }
+        for (i in 0..16) {
+            let bx = x + (i & 3) * 4;
+            let by = y + (i >> 2) * 4;
+            self.gather(edits: s, bx, by, stride, 4);
+            for (k in 0..4) {
+                self.edgePixels[37 + k] = if (i & 3 == 3) { corner[k] } else if (by > 0) { s[(by - 1) * stride + bx + 4 + k] as int } else { 127 };
+            }
+            smallBlock(edits: s, by * stride + bx, stride, self.edgePixels, self.modes[i]);
+            self.addBlock(edits: s, by * stride + bx, stride, i);
+        }
+    }
+
+    # ---- Prediction from other pictures, section 18 ----
+
+    safe modifier func inter(edits to: Picture, from1: Picture, mx: int, my: int, m: int, mode: int): void {
+        let mask = if (self.fullPixel) { -8 } else { -1 };
+        if (mode != SPLITMV) {
+            let row = rowOf(self.mbMvs[m]);
+            let col = colOf(self.mbMvs[m]);
+            self.move(from1.y, edits: to.y.s, 16 * mx, 16 * my, 16, self.across * 16, self.down * 16, row, col);
+            # Luma vectors are even here, so that nothing is lost.
+            self.move(from1.u, edits: to.u.s, 8 * mx, 8 * my, 8, self.across * 8, self.down * 8, (row / 2) & mask, (col / 2) & mask);
+            self.move(from1.v, edits: to.v.s, 8 * mx, 8 * my, 8, self.across * 8, self.down * 8, (row / 2) & mask, (col / 2) & mask);
+            return;
+        }
+        let at = 16 * m;
+        for (i in 0..16) {
+            let v = self.blockMvs[at + i];
+            self.move(from1.y, edits: to.y.s, 16 * mx + 4 * (i & 3), 16 * my + 4 * (i >> 2), 4, self.across * 16, self.down * 16, rowOf(v), colOf(v));
+        }
+        for (i in 0..4) {
+            var row = 0;
+            var col = 0;
+            for (k in [0, 1, 4, 5]) {
+                let v = self.blockMvs[at + (i >> 1) * 8 + (i & 1) * 2 + k];
+                row = row + rowOf(v);
+                col = col + colOf(v);
+            }
+            row = (if (row < 0) { row - 4 } else { row + 4 }) / 8 & mask;
+            col = (if (col < 0) { col - 4 } else { col + 4 }) / 8 & mask;
+            let x = 8 * mx + 4 * (i & 1);
+            let y = 8 * my + 4 * (i >> 1);
+            self.move(from1.u, edits: to.u.s, x, y, 4, self.across * 8, self.down * 8, row, col);
+            self.move(from1.v, edits: to.v.s, x, y, 4, self.across * 8, self.down * 8, row, col);
+        }
+    }
+
+    # Predicts the block of `size` at (x, y) from the place that the vector points to; the edges of the picture go on for ever.
+    safe modifier func move(src: Sheet, edits dst: list[uint8], x: int, y: int, size: int, width: int, height: int, row: int, col: int): void {
+        let fx = col & 7;
+        let fy = row & 7;
+        let sx = x + (col >> 3);
+        let sy = y + (row >> 3);
+        let to = y * width + x;
+        if (sx >= 2 and sy >= 2 and sx + size + 3 <= width and sy + size + 3 <= height) {
+            filterBlock(src, sy * width + sx, width, edits: dst, to, width, size, fx, fy, self.bilinear, edits: self.tmp);
+            return;
+        }
+        let n = size + 5;
+        for (j in 0..n) {
+            var py = sy - 2 + j;
+            py = if (py < 0) { 0 } else if (py >= height) { height - 1 } else { py };
+            for (i in 0..n) {
+                let px = sx - 2 + i;
+                self.patch.s[j * n + i] = src.s[py * width + (if (px < 0) { 0 } else if (px >= width) { width - 1 } else { px })];
+            }
+        }
+        filterBlock(self.patch, 2 * n + 2, n, edits: dst, to, width, size, fx, fy, self.bilinear, edits: self.tmp);
+    }
+
+    # ---- The loop filter, section 15 ----
+
+    safe modifier func filter(edits to: Picture): void {
+        for (my in 0..self.down) {
+            for (mx in 0..self.across) {
+                let level = self.levels[my * self.across + mx];
+                if (level == 0) { continue; }
+                var inside = level;
+                if (self.sharpness > 0) {
+                    inside = inside >> (if (self.sharpness > 4) { 2 } else { 1 });
+                    if (inside > 9 - self.sharpness) { inside = 9 - self.sharpness; }
+                }
+                if (inside < 1) { inside = 1; }
+                var hev = if (level >= 40) { 2 } else if (level >= 15) { 1 } else { 0 };
+                if (!self.key and level >= 20) { hev = hev + 1; }
+                self.filterPlane(edits: to.y.s, mx, my, 16, level, inside, hev);
+                if (!self.simple) {
+                    self.filterPlane(edits: to.u.s, mx, my, 8, level, inside, hev);
+                    self.filterPlane(edits: to.v.s, mx, my, 8, level, inside, hev);
+                }
+            }
+        }
+    }
+
+    safe modifier func filterPlane(edits s: list[uint8], mx: int, my: int, size: int, level: int, inside: int, hev: int): void {
+        let stride = self.across * size;
+        let at = my * size * stride + mx * size;
+        let limit = 2 * level + inside;
+        let inner = self.inner[my * self.across + mx];
+        if (mx > 0) { edge(edits: s, at, 1, stride, size, limit + 4, inside, hev, true, self.simple); }
+        if (inner) {
+            var i = 4;
+            while (i < size) {
+                edge(edits: s, at + i, 1, stride, size, limit, inside, hev, false, self.simple);
+                i = i + 4;
+            }
+        }
+        if (my > 0) { edge(edits: s, at, stride, 1, size, limit + 4, inside, hev, true, self.simple); }
+        if (inner) {
+            var i = 4;
+            while (i < size) {
+                edge(edits: s, at + i * stride, stride, 1, size, limit, inside, hev, false, self.simple);
+                i = i + 4;
+            }
+        }
+    }
+}
+
+# The partitions with the coefficients, after a table of all sizes but the last.
+func partitions(d: bytes, start: int, count: int): list[BoolReader] {
+    var parts: list[BoolReader] = [];
+    var at = start + 3 * (count - 1);
+    if (at > d.len()) { throw MediaError("the picture is cut short"); }
+    for (i in 0..count) {
+        var stop = d.len();
+        if (i < count - 1) {
+            let p = start + 3 * i;
+            stop = at + ((d[p] as int) | ((d[p + 1] as int) << 8) | ((d[p + 2] as int) << 16));
+        }
+        if (stop > d.len()) { stop = d.len(); }
+        parts.push(BoolReader(d, at, stop));
+        at = stop;
+    }
+    return parts;
+}
+
+func clampVector(v: int, left: int, right: int, top: int, bottom: int): int {
+    var row = rowOf(v);
+    var col = colOf(v);
+    row = if (row < top) { top } else if (row > bottom) { bottom } else { row };
+    col = if (col < left) { left } else if (col > right) { right } else { col };
+    return vector(row, col);
+}
+
+safe func uvMode(edits r: BoolReader, p0: int, p1: int, p2: int): int {
+    if (r.bit(p0) == 0) { return DC_PRED; }
+    if (r.bit(p1) == 0) { return V_PRED; }
+    return if (r.bit(p2) == 0) { H_PRED } else { TM_PRED };
+}
+
+# The tree of section 11.2; 4 .. 9 are LD, RD, VR, VL, HD and HU.
+safe func blockMode(edits r: BoolReader, probs: list[int], p: int): int {
+    if (r.bit(probs[p]) == 0) { return DC_PRED; }
+    if (r.bit(probs[p + 1]) == 0) { return TM_PRED; }
+    if (r.bit(probs[p + 2]) == 0) { return V_PRED; }
+    if (r.bit(probs[p + 3]) == 0) {
+        if (r.bit(probs[p + 4]) == 0) { return H_PRED; }
+        return if (r.bit(probs[p + 5]) == 0) { 5 } else { 6 };
+    }
+    if (r.bit(probs[p + 6]) == 0) { return 4; }
+    if (r.bit(probs[p + 7]) == 0) { return 7; }
+    return if (r.bit(probs[p + 8]) == 0) { 8 } else { 9 };
+}
+
+# A block moved by a part of a pixel: rows first, then columns, each rounded.
+safe func filterBlock(src: Sheet, at: int, stride: int, edits dst: list[uint8], to: int, toStride: int, size: int, fx: int, fy: int,
+        bilinear: bool, edits tmp: list[int]): void {
+    if (fx == 0 and fy == 0) {
+        for (y in 0..size) {
+            let p = at + y * stride;
+            let q = to + y * toStride;
+            for (x in 0..size) {
+                dst[q + x] = src.s[p + x];
+            }
+        }
+        return;
+    }
+    # The rows that the second pass needs: two before the block and three after it.
+    let from1 = if (fy == 0) { 2 } else { 0 };
+    let end = if (fy == 0) { size + 2 } else { size + 5 };
+    let f = 6 * fx;
+    let a0 = SIXTAP[f];
+    let a1 = SIXTAP[f + 1];
+    let a2 = if (bilinear) { 128 - 16 * fx } else { SIXTAP[f + 2] };
+    let a3 = if (bilinear) { 16 * fx } else { SIXTAP[f + 3] };
+    let a4 = SIXTAP[f + 4];
+    let a5 = SIXTAP[f + 5];
+    for (y in from1..end) {
+        let p = at + (y - 2) * stride;
+        let q = y * size;
+        if (fx == 0) {
+            for (x in 0..size) {
+                tmp[q + x] = src.s[p + x] as int;
+            }
+        } else if (bilinear) {
+            for (x in 0..size) {
+                tmp[q + x] = ((src.s[p + x] as int) * a2 + (src.s[p + x + 1] as int) * a3 + 64) >> 7;
+            }
+        } else {
+            for (x in 0..size) {
+                let v = ((src.s[p + x - 2] as int) * a0 + (src.s[p + x - 1] as int) * a1 + (src.s[p + x] as int) * a2 + (src.s[p + x + 1] as int) * a3
+                    + (src.s[p + x + 2] as int) * a4 + (src.s[p + x + 3] as int) * a5 + 64) >> 7;
+                tmp[q + x] = if (v < 0) { 0 } else if (v > 255) { 255 } else { v };
+            }
+        }
+    }
+    let g = 6 * fy;
+    let b0 = SIXTAP[g];
+    let b1 = SIXTAP[g + 1];
+    let b2 = if (bilinear) { 128 - 16 * fy } else { SIXTAP[g + 2] };
+    let b3 = if (bilinear) { 16 * fy } else { SIXTAP[g + 3] };
+    let b4 = SIXTAP[g + 4];
+    let b5 = SIXTAP[g + 5];
+    for (y in 0..size) {
+        let p = (y + 2) * size;
+        let q = to + y * toStride;
+        if (fy == 0) {
+            for (x in 0..size) {
+                dst[q + x] = tmp[p + x] as uint8;
+            }
+        } else if (bilinear) {
+            for (x in 0..size) {
+                dst[q + x] = ((tmp[p + x] * b2 + tmp[p + size + x] * b3 + 64) >> 7) as uint8;
+            }
+        } else {
+            for (x in 0..size) {
+                let k = p + x;
+                dst[q + x] = clamp8((tmp[k - 2 * size] * b0 + tmp[k - size] * b1 + tmp[k] * b2 + tmp[k + size] * b3 + tmp[k + 2 * size] * b4
+                    + tmp[k + 3 * size] * b5 + 64) >> 7);
+            }
+        }
+    }
+}
+
+# Filters an edge of n pixels. `across` steps over the edge, `along` to its next pixel; `outer`: between macroblocks.
+safe func edge(edits s: list[uint8], at: int, across: int, along: int, n: int, limit: int, inside: int, hev: int, outer: bool, simple: bool): void {
+    let most = 2 * limit + 1;
+    var p = at;
+    let end = at + n * along;
+    while (p < end) {
+        let here = p;
+        p = p + along;
+        let p1 = s[here - 2 * across] as int;
+        let p0 = s[here - across] as int;
+        let q0 = s[here] as int;
+        let q1 = s[here + across] as int;
+        if (4 * gap(p0, q0) + gap(p1, q1) > most) { continue; }
+        if (simple) {
+            pair(edits: s, here, across, p1, p0, q0, q1);
+            continue;
+        }
+        let p2 = s[here - 3 * across] as int;
+        let q2 = s[here + 2 * across] as int;
+        if (gap(s[here - 4 * across] as int, p2) > inside or gap(p2, p1) > inside or gap(p1, p0) > inside or gap(q1, q0) > inside
+            or gap(q2, q1) > inside or gap(s[here + 3 * across] as int, q2) > inside) { continue; }
+        if (gap(p1, p0) > hev or gap(q1, q0) > hev) {
+            pair(edits: s, here, across, p1, p0, q0, q1);
+        } else if (outer) {
+            let a = small(3 * (q0 - p0) + small(p1 - q1));
+            let a1 = (27 * a + 63) >> 7;
+            let a2 = (18 * a + 63) >> 7;
+            let a3 = (9 * a + 63) >> 7;
+            s[here - 3 * across] = clamp8(p2 + a3);
+            s[here - 2 * across] = clamp8(p1 + a2);
+            s[here - across] = clamp8(p0 + a1);
+            s[here] = clamp8(q0 - a1);
+            s[here + across] = clamp8(q1 - a2);
+            s[here + 2 * across] = clamp8(q2 - a3);
+        } else {
+            let a = 3 * (q0 - p0);
+            let a1 = small(a + 4) >> 3;
+            let a2 = small(a + 3) >> 3;
+            let a3 = (a1 + 1) >> 1;
+            s[here - 2 * across] = clamp8(p1 + a3);
+            s[here - across] = clamp8(p0 + a2);
+            s[here] = clamp8(q0 - a1);
+            s[here + across] = clamp8(q1 - a3);
+        }
+    }
+}
+
+safe func pair(edits s: list[uint8], p: int, across: int, p1: int, p0: int, q0: int, q1: int): void {
+    let a = 3 * (q0 - p0) + small(p1 - q1);
+    s[p - across] = clamp8(p0 + (small(a + 3) >> 3));
+    s[p] = clamp8(q0 - (small(a + 4) >> 3));
+}
+
+func avg3(a: int, b: int, c: int): int { return (a + 2 * b + c + 2) >> 2; }
+
+func avg2(a: int, b: int): int { return (a + b + 1) >> 1; }
+
+# One of the ten 4x4 modes, section 12.3. `e` holds the pixels around: the corner at 32, before it those to the left, after it
+# the eight above.
+safe func smallBlock(edits s: list[uint8], at: int, stride: int, e: list[int], mode: int): void {
+    if (mode == TM_PRED or mode == DC_PRED) {
+        var dc = 4;
+        for (i in 1..5) {
+            dc = dc + e[32 - i] + e[32 + i];
+        }
+        for (y in 0..4) {
+            let d = e[31 - y] - e[32];
+            for (x in 0..4) {
+                s[at + y * stride + x] = if (mode == DC_PRED) { (dc >> 3) as uint8 } else { clamp8(e[33 + x] + d) };
+            }
+        }
+        return;
+    }
+    for (y in 0..4) {
+        for (x in 0..4) {
+            var v = 0;
+            if (mode == V_PRED) {
+                v = avg3(e[32 + x], e[33 + x], e[34 + x]);
+            } else if (mode == H_PRED) {
+                v = if (y == 3) { avg3(e[29], e[28], e[28]) } else { avg3(e[32 - y], e[31 - y], e[30 - y]) };
+            } else if (mode == 4) {
+                # LD: along the diagonals down to the left.
+                let i = 33 + x + y;
+                v = avg3(e[i], e[i + 1], e[if (i < 39) { i + 2 } else { 40 }]);
+            } else if (mode == 5) {
+                # RD: down to the right.
+                let i = 32 + x - y;
+                v = avg3(e[i - 1], e[i], e[i + 1]);
+            } else if (mode == 6) {
+                # VR
+                let i = 2 * x - y;
+                if (i == -1) {
+                    v = avg3(e[31], e[32], e[33]);
+                } else if (i < 0) {
+                    v = avg3(e[34 - y], e[33 - y], e[32 - y]);
+                } else {
+                    let k = 32 + x - (y >> 1);
+                    v = if (y & 1 == 0) { avg2(e[k], e[k + 1]) } else { avg3(e[k - 1], e[k], e[k + 1]) };
+                }
+            } else if (mode == 7) {
+                # VL, whose last column does not follow the rule.
+                let k = 33 + x + (y >> 1);
+                if (x == 3 and y >= 2) {
+                    v = if (y == 2) { avg3(e[37], e[38], e[39]) } else { avg3(e[38], e[39], e[40]) };
+                } else {
+                    v = if (y & 1 == 0) { avg2(e[k], e[k + 1]) } else { avg3(e[k], e[k + 1], e[k + 2]) };
+                }
+            } else if (mode == 8) {
+                # HD
+                let i = 2 * y - x;
+                if (i < 0) {
+                    v = if (i == -1) { avg3(e[31], e[32], e[33]) } else { avg3(e[30 + x], e[31 + x], e[32 + x]) };
+                } else {
+                    let k = 32 - y + (x >> 1);
+                    v = if (x & 1 == 0) { avg2(e[k - 1], e[k]) } else { avg3(e[k - 1], e[k], e[k + 1]) };
+                }
+            } else {
+                # HU
+                let i = 2 * y + x;
+                let k = 31 - y - (x >> 1);
+                if (i > 5) {
+                    v = e[28];
+                } else if (i == 5) {
+                    v = avg3(e[29], e[28], e[28]);
+                } else {
+                    v = if (x & 1 == 0) { avg2(e[k], e[k - 1]) } else { avg3(e[k], e[k - 1], e[k - 2]) };
+                }
+            }
+            s[at + y * stride + x] = v as uint8;
+        }
+    }
+}

@@ -25,7 +25,7 @@ parent's tracks and count in their sizes; vertical text is laid out as horizonta
 (`fezzik.layout.turn`); `rectsOf` and `hitTest` answer in the page's own axes. In quirks mode percentage
 heights look through auto ones and `body` fills the window. `Box.language` goes to the fonts with each text.
 
-`tests/joined.loup` puts parser, style, layout and paint together: `Joined(html, fonts, width, height).picture(...)`.
+`tests/joined.lphc` puts parser, style, layout and paint together: `Joined(html, fonts, width, height).picture(...)`.
 
 Speed, native, an article of 187 KB, 12,000 nodes and 56,000 px: style 0.05 s, layout 0.5 s (nearly all of it shaping) and 0.12 s when
 the fonts still have the runs, display list 0.03 s, painting a window of 1000 x 700 0.005 s.

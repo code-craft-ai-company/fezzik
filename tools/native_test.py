@@ -38,11 +38,11 @@ def main():
     imports, calls = [], []
     for f in sorted(tests.iterdir()):
         if f.is_file() and f.name.endswith("_test.lpscr"):
-            text = re.sub(r"@mode\(host\.scripted\)", "@mode(host.dual)", f.read_text(), count=1)
+            text = re.sub(r"@mode\(host\.scripted\)", "@mode(host.native)", f.read_text(), count=1)
             module = f.name[: -len(".lpscr")]
             names = [n for n in re.findall(r"^(?:safe )?func (test_\w+)\(\)", text, re.M) if part in n]
             text = re.sub(r"^(safe )?func (test_\w+)\(\)", r"pub \1func \2()", text, flags=re.M)
-            (src / (module + ".loup")).write_text(text)
+            (src / (module + ".lphc")).write_text(text)
             if names:
                 imports.append("from %s import (%s);" % (module, ", ".join("%s as %s_%s" % (n, module, n) for n in names)))
                 calls += [(module, n) for n in names]
@@ -55,12 +55,12 @@ def main():
     body = "\n".join(
         "    try {\n        %s_%s();\n        println(\"  ok    %s::%s\");\n    } catch (BaseException as e) {\n"
         "        println(\"  FAIL  %s::%s: \" + e.message);\n        failed = failed + 1;\n    }" % ((m, n) * 3) for m, n in calls)
-    (src / "main.loup").write_text(
-        "@mode(host.dual)\n\n%s\n\nsafe func main(): int {\n    var failed = 0;\n%s\n"
+    (src / "main.lphc").write_text(
+        "@mode(host.native)\n\n%s\n\nsafe func main(): int {\n    var failed = 0;\n%s\n"
         "    println(\"Tests: %d total, \" + failed.to_string() + \" failed (native)\");\n"
         "    return if (failed == 0) { 0 } else { 1 };\n}\n" % ("\n".join(imports), body, len(calls)))
     (work / "tests.lppkg").write_text(
-        'name = "fezzik-tests"\nversion = "0.1.0"\n[build]\nentry = "src/main.loup"\nmode = "host.dual"\ndelivery = "native"\n')
+        'name = "fezzik-tests"\nversion = "0.1.0"\n[build]\nentry = "src/main.lphc"\nmode = "host.native"\ndelivery = "native"\n')
     env = dict(os.environ, LOUPPATH=os.pathsep.join([str(ROOT / "packages"), str(loup / "source/packages")]))
     env.setdefault("LOUP_NATIVE_LTO", "off")
     env.setdefault("LOUP_NATIVE_CODEGEN_UNITS", "2")

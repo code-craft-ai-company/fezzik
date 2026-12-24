@@ -1,0 +1,190 @@
+@mode(host.native)
+
+# Both ends of a connection in one process.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.base.bitmap import (Bitmap);
+from .transport import (Handle, MemorySource, Packet, SharedMemory, Transport, closeAll, isInside);
+
+const MOST_WAITING: int = 65536;
+
+## Lets the other end work, when this one waits for it: in one process nothing goes on by itself.
+pub interface Pump {
+    func pump(): void;
+}
+
+class Queue {
+    pub var packets: list[Packet];
+    pub var at: int;
+    pub var closed: bool;
+    pub func constructor() {
+        self.packets = [];
+        self.at = 0;
+        self.closed = false;
+    }
+    pub safe modifier func push(p: Packet): void { self.packets.push(p); }
+    pub func waiting(): int { return self.packets.length() - self.at; }
+    pub safe modifier func pop(): Packet {
+        let p = self.packets[self.at];
+        self.at = self.at + 1;
+        if (self.at == self.packets.length()) {
+            self.packets = [];
+            self.at = 0;
+        }
+        return p;
+    }
+    pub safe modifier func close(): void { self.closed = true; }
+}
+
+pub class LocalTransport implements Transport {
+    let incoming: Queue;
+    let outgoing: Queue;
+    var pump: Pump?;
+
+    pub func constructor(incoming: Queue, outgoing: Queue) {
+        self.incoming = incoming;
+        self.outgoing = outgoing;
+        self.pump = None;
+    }
+
+    ## Who handles the messages of the other end.
+    pub safe modifier func whileWaiting(pump: Pump): void { self.pump = Some(pump); }
+
+    pub func expect(limits: list[int]): void {}
+
+    pub safe modifier func send(p: Packet): Result[void, string] {
+        if (self.outgoing.closed or self.outgoing.waiting() >= MOST_WAITING) {
+            closeAll(p.handles);
+            return Err(if (self.outgoing.closed) { "the other end is closed" } else { "the other end does not read" });
+        }
+        self.outgoing.push(p);
+        return Ok();
+    }
+
+    pub safe modifier func receive(): Result[Packet?, string] {
+        if (self.incoming.waiting() > 0) { return Ok(Some(self.incoming.pop())); }
+        return if (self.incoming.closed) { Err("the other end is closed") } else { Ok(None) };
+    }
+
+    pub safe modifier func wait(ms: int): bool {
+        if (self.incoming.waiting() > 0 or self.incoming.closed) { return true; }
+        match (self.pump) {
+            Some(p) => { p.pump(); }
+            None => {}
+        }
+        return self.incoming.waiting() > 0 or self.incoming.closed;
+    }
+
+    pub func handle(): Result[Handle, string] { return Ok(LocalHandle(None, Some(self))); }
+
+    pub safe modifier func close(): void {
+        self.incoming.close();
+        self.outgoing.close();
+    }
+}
+
+pub func localPair(): (LocalTransport, LocalTransport) {
+    let a = Queue();
+    let b = Queue();
+    return (LocalTransport(a, b), LocalTransport(b, a));
+}
+
+class LocalHandle implements Handle {
+    let held: LocalMemory?;
+    let end: LocalTransport?;
+    pub func constructor(held: LocalMemory?, end: LocalTransport?) {
+        self.held = held;
+        self.end = end;
+    }
+    pub func memory(frozen: bool): Result[SharedMemory, string] {
+        match (self.held) {
+            Some(m) => { return if (frozen and !m.frozen) { Err("shared memory can still be written") } else { Ok(m) }; }
+            None => { return Err("a handle is no memory"); }
+        }
+    }
+    pub func channel(): Result[Transport, string] {
+        match (self.end) {
+            Some(t) => { return Ok(t); }
+            None => { return Err("a handle is no channel"); }
+        }
+    }
+    pub func descriptor(): int { return -1; }
+    pub func close(): void {}
+}
+
+class LocalMemory implements SharedMemory {
+    let bytes_: int;
+    var words: list[uint32];
+    pub var frozen: bool;
+
+    pub func constructor(size: int) {
+        self.bytes_ = size;
+        var words: list[uint32] = [];
+        for (i in 0..(size + 3) // 4) { words.push(0 as uint32); }
+        self.words = words;
+        self.frozen = false;
+    }
+
+    pub func size(): int { return self.bytes_; }
+
+    pub safe modifier func store(at: int, data: bytes): bool {
+        let n = data.len();
+        if (self.frozen or at < 0 or n > self.bytes_ - at) { return false; }
+        for (i in 0..n) {
+            let w = (at + i) // 4;
+            let shift = ((at + i) % 4) * 8;
+            self.words[w] = (((self.words[w] as int) & (4294967295 - (255 << shift))) | ((data[i] as int) << shift)) as uint32;
+        }
+        return true;
+    }
+
+    pub func load(at: int, count: int): bytes {
+        if (at < 0 or count < 0 or count > self.bytes_ - at) { return b""; }
+        var out: list[int] = [];
+        for (i in at..at + count) { out.push(((self.words[i // 4] as int) >> ((i % 4) * 8)) & 255); }
+        return copiedBytes(out);
+    }
+
+    func holds(b: Bitmap, x: int, y: int, w: int, h: int): bool { return isInside(b.width, b.height, x, y, w, h) and b.width * b.height * 4 <= self.bytes_; }
+
+    pub safe modifier func putRect(from_: Bitmap, x: int, y: int, w: int, h: int): bool {
+        if (self.frozen or !self.holds(from_, x, y, w, h)) { return false; }
+        for (row in y..y + h) {
+            var i = row * from_.width + x;
+            let end = i + w;
+            while (i < end) {
+                self.words[i] = from_.pixels[i];
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    pub safe func takeRect(edits to: Bitmap, x: int, y: int, w: int, h: int): bool {
+        if (!self.holds(to, x, y, w, h)) { return false; }
+        for (row in y..y + h) {
+            var i = row * to.width + x;
+            let end = i + w;
+            while (i < end) {
+                to.pixels[i] = ((self.words[i] as int) | 4278190080) as uint32;
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    pub safe modifier func freeze(): Result[void, string] {
+        self.frozen = true;
+        return Ok();
+    }
+    pub func handle(): Result[Handle, string] { return Ok(LocalHandle(Some(self), None)); }
+    pub func close(): void {}
+}
+
+pub class LocalMemorySource implements MemorySource {
+    pub func constructor() {}
+    pub func make(size: int): Result[SharedMemory, string] {
+        if (size < 1) { return Err("Memory needs a size."); }
+        return Ok(LocalMemory(size));
+    }
+}

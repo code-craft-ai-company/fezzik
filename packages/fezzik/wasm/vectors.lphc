@@ -1,0 +1,348 @@
+@mode(host.native)
+
+# The operations on 128 bits, lane by lane: a vector is two slots, the low half first. Numbers of operations are those of the binary format
+# after 0xFD. Those on whole numbers come in four groups of 32, for lanes of 8, 16, 32 and 64 bits, with the same places in each.
+
+from core.math import (sqrt);
+from fezzik.wasm.memory import (WasmMemory);
+from fezzik.wasm.ops import (FN_ABS, FN_NEG, FN_CEIL, FN_FLOOR, FN_TRUNC, FN_NEAREST, FN_SQRT, FN_MIN, FN_MAX);
+from fezzik.wasm.numbers import (M32, NAN64, NAN32, SIGN, floatOf, bitsOf, float32Of, bits32, wrap, below, shru, popcount, unary64, unary32, binary64,
+    binary32, saturate);
+
+@overflowWrapping
+func signedLane(v: int, bits: int): int { return (v << (64 - bits)) >> (64 - bits); }
+@overflowWrapping
+func maskOf(bits: int): int { return if (bits == 64) { -1 } else { (1 << bits) - 1 }; }
+
+func clampSigned(v: int, bits: int): int {
+    let high = (1 << (bits - 1)) - 1;
+    return if (v > high) { high } else if (v < -high - 1) { -high - 1 } else { v };
+}
+func clampUnsigned(v: int, bits: int): int {
+    let high = (1 << bits) - 1;
+    return if (v > high) { high } else if (v < 0) { 0 } else { v };
+}
+
+pub abstract class Vectors {
+    ## The slots of all frames.
+    pub var st: list[int] = [];
+    # The result that is being put together.
+    var low: int = 0;
+    var high: int = 0;
+
+    func constructor() {
+        self.st = [];
+    }
+
+    # Lane i of the vector at `at`, unsigned (of 64 bits: its bits).
+    @overflowWrapping
+    func lane(at: int, i: int, bits: int): int {
+        let p = i * bits;
+        return shru(self.st[at + (p >> 6)], p & 63) & maskOf(bits);
+    }
+
+    @overflowWrapping
+    safe modifier func put(i: int, bits: int, v: int): void {
+        let p = i * bits;
+        let w = (v & maskOf(bits)) << (p & 63);
+        if (p < 64) { self.low = self.low | w; } else { self.high = self.high | w; }
+    }
+
+    ## `word` has the operation and, from bit 10 on, a lane or an offset. The result goes to d; the operands stand at b and c, or, when there are
+    ## three, from d on. `at` is the place of the word in `code`.
+    @overflowWrapping
+    pub safe modifier func vector(word: int, d: int, b: int, c: int, at: int, edits mem: WasmMemory): void {
+        let op = word & 1023;
+        let extra = word >> 10;
+        self.low = 0;
+        self.high = 0;
+        if (op <= 11 or (op >= 84 and op <= 93)) {
+            if (self.access(op, extra, b, c, edits: mem)) { return; }
+        } else if (op == 13) {
+            let from_ = self.shuffleLanes(at);
+            for (i in 0..16) {
+                let x = (from_[i >> 3] >> ((i & 7) * 8)) & 31;
+                self.put(i, 8, if (x < 16) { self.lane(b, x, 8) } else { self.lane(c, x - 16, 8) });
+            }
+        } else if (op == 14) {
+            for (i in 0..16) {
+                let x = self.lane(c, i, 8);
+                if (x < 16) { self.put(i, 8, self.lane(b, x, 8)); }
+            }
+        } else if (op <= 20) {
+            let bits = [8, 16, 32, 64, 32, 64][op - 15];
+            for (i in 0..128 / bits) { self.put(i, bits, self.st[b]); }
+        } else if (op <= 34) {
+            let bits = [8, 8, 8, 16, 16, 16, 32, 32, 64, 64, 32, 32, 64, 64][op - 21];
+            if (op == 23 or op == 26 or op == 28 or op == 30 or op == 32 or op == 34) {
+                for (i in 0..128 / bits) { self.put(i, bits, if (i == extra) { self.st[c] } else { self.lane(b, i, bits) }); }
+            } else {
+                let v = self.lane(b, extra, bits);
+                self.st[d] = if (op == 22 or op == 25) { v } else { signedLane(v, bits) };
+                return;
+            }
+        } else if (op <= 64) {
+            let bits = if (op < 45) { 8 } else if (op < 55) { 16 } else { 32 };
+            let how = (op - 35) % 10;
+            for (i in 0..128 / bits) {
+                var x = self.lane(b, i, bits);
+                var y = self.lane(c, i, bits);
+                if (how == 2 or how == 4 or how == 6 or how == 8) {
+                    x = signedLane(x, bits);
+                    y = signedLane(y, bits);
+                }
+                let yes = if (how == 0) { x == y } else if (how == 1) { x != y } else if (how <= 3) { x < y } else if (how <= 5) { x > y } else if (how <= 7) { x <= y } else { x >= y };
+                if (yes) { self.put(i, bits, -1); }
+            }
+        } else if (op <= 76) {
+            let wide = op > 70;
+            let bits = if (wide) { 64 } else { 32 };
+            let how = (op - 65) % 6;
+            for (i in 0..128 / bits) {
+                let x = self.real(b, i, wide);
+                let y = self.real(c, i, wide);
+                let yes = if (how == 0) { x == y } else if (how == 1) { x != y } else if (how == 2) { x < y } else if (how == 3) { x > y } else if (how == 4) { x <= y } else { x >= y };
+                if (yes) { self.put(i, bits, -1); }
+            }
+        } else if (op <= 83) {
+            if (op == 83) {
+                self.st[d] = if ((self.st[b] | self.st[b + 1]) != 0) { 1 } else { 0 };
+                return;
+            }
+            var out = [0, 0];
+            for (i in 0..2) {
+                if (op == 82) {
+                    let m = self.st[d + 4 + i];
+                    out[i] = (self.st[d + i] & m) | (self.st[d + 2 + i] & bnot m);
+                    continue;
+                }
+                let x = self.st[b + i];
+                let y = self.st[c + i];
+                out[i] = if (op == 77) { bnot x } else if (op == 78) { x & y } else if (op == 79) { x & bnot y } else if (op == 80) { x | y } else { x ^ y };
+            }
+            self.low = out[0];
+            self.high = out[1];
+        } else if (op == 94) {
+            for (i in 0..2) { self.put(i, 32, demote(self.st[b + i])); }
+        } else if (op == 95) {
+            for (i in 0..2) { self.put(i, 64, promote(self.lane(b, i, 32))); }
+        } else if (op >= 224) {
+            if (op >= 248) { self.conversion(op, b); } else { self.floats(op, b, c); }
+        } else if (op >= 103 and op <= 106) {
+            for (i in 0..4) { self.put(i, 32, unary32([FN_CEIL, FN_FLOOR, FN_TRUNC, FN_NEAREST][op - 103], self.lane(b, i, 32))); }
+        } else if (op == 116 or op == 117 or op == 122 or op == 148) {
+            let how = if (op == 116) { FN_CEIL } else if (op == 117) { FN_FLOOR } else if (op == 122) { FN_TRUNC } else { FN_NEAREST };
+            for (i in 0..2) { self.put(i, 64, unary64(how, self.st[b + i])); }
+        } else if (op >= 124 and op <= 127) {
+            # extadd_pairwise
+            let bits = if (op < 126) { 8 } else { 16 };
+            for (i in 0..64 / bits) {
+                let x = self.lane(b, 2 * i, bits);
+                let y = self.lane(b, 2 * i + 1, bits);
+                self.put(i, bits * 2, if ((op & 1) == 0) { signedLane(x, bits) + signedLane(y, bits) } else { x + y });
+            }
+        } else {
+            if (self.integers(op, d, b, c)) { return; }
+        }
+        self.st[d] = self.low;
+        self.st[d + 1] = self.high;
+    }
+
+    # Loads and stores. True when there is no vector to answer.
+    @overflowWrapping
+    safe modifier func access(op: int, extra: int, b: int, c: int, edits mem: WasmMemory): bool {
+        let lanes = op >= 84 and op <= 91;
+        let ea = (self.st[b] & M32) + (if (lanes) { extra >> 4 } else { extra });
+        let size = if (lanes) { 1 << ((op - 84) & 3) } else if (op == 0 or op == 11) { 16 } else if (op <= 6) { 8 } else if (op <= 10) { 1 << (op - 7) } else if (op == 92) { 4 } else { 8 };
+        mem.touch(ea + size);
+        if (op == 0) {
+            self.low = mem.load(ea, 8);
+            self.high = mem.load(ea + 8, 8);
+        } else if (op == 11) {
+            let high = self.st[c + 1];
+            mem.store(ea, 8, self.st[c]);
+            mem.store(ea + 8, 8, high);
+            return true;
+        } else if (op <= 6) {
+            let bits = 8 << ((op - 1) >> 1);
+            let v = mem.load(ea, 8);
+            for (i in 0..64 / bits) {
+                let x = shru(v, i * bits) & maskOf(bits);
+                self.put(i, bits * 2, if ((op & 1) == 1) { signedLane(x, bits) } else { x });
+            }
+        } else if (op <= 10) {
+            let v = mem.load(ea, size);
+            for (i in 0..16 / size) { self.put(i, size * 8, v); }
+        } else if (op >= 92) {
+            self.low = mem.load(ea, size);
+        } else if (op >= 88) {
+            mem.store(ea, size, self.lane(c, extra & 15, size * 8));
+            return true;
+        } else {
+            let v = mem.load(ea, size);
+            for (i in 0..16 / size) { self.put(i, size * 8, if (i == (extra & 15)) { v } else { self.lane(c, i, size * 8) }); }
+        }
+        return false;
+    }
+
+    abstract func shuffleLanes(at: int): list[int];
+
+    func real(at: int, i: int, wide: bool): float { return if (wide) { floatOf(self.st[at + i]) } else { float32Of(self.lane(at, i, 32)) }; }
+
+    @overflowWrapping
+    safe modifier func floats(op: int, b: int, c: int): void {
+        let wide = op >= 236;
+        let bits = if (wide) { 64 } else { 32 };
+        let how = op - (if (wide) { 236 } else { 224 });
+        for (i in 0..128 / bits) {
+            let x = self.lane(b, i, bits);
+            var r = 0;
+            if (how <= 3) {
+                let f = if (how == 0) { FN_ABS } else if (how == 1) { FN_NEG } else { FN_SQRT };
+                r = if (wide) { unary64(f, x) } else { unary32(f, x) };
+            } else {
+                let y = self.lane(c, i, bits);
+                if (how == 8 or how == 9) {
+                    let f = if (how == 8) { FN_MIN } else { FN_MAX };
+                    r = if (wide) { binary64(f, x, y) } else { binary32(f, x, y) };
+                } else {
+                    let p = self.real(b, i, wide);
+                    let q = self.real(c, i, wide);
+                    if (how == 10) {
+                        r = if (q < p) { y } else { x };
+                    } else if (how == 11) {
+                        r = if (p < q) { y } else { x };
+                    } else {
+                        let z = if (how == 4) { p + q } else if (how == 5) { p - q } else if (how == 6) { p * q } else { p / q };
+                        r = if (z == z) { if (wide) { bitsOf(z) } else { bits32(z) } } else { if (wide) { NAN64 } else { NAN32 } };
+                    }
+                }
+            }
+            self.put(i, bits, r);
+        }
+    }
+
+    safe modifier func conversion(op: int, b: int): void {
+        let unsigned = (op & 1) == 1;
+        if (op < 250) {
+            for (i in 0..4) { self.put(i, 32, saturate(self.real(b, i, false), unsigned, false)); }
+        } else if (op < 252) {
+            for (i in 0..4) {
+                let x = self.lane(b, i, 32);
+                self.put(i, 32, bits32((if (unsigned) { x } else { wrap(x) }) as float));
+            }
+        } else if (op < 254) {
+            for (i in 0..2) { self.put(i, 32, saturate(self.real(b, i, true), unsigned, false)); }
+        } else {
+            for (i in 0..2) {
+                let x = self.lane(b, i, 32);
+                self.put(i, 64, bitsOf((if (unsigned) { x } else { wrap(x) }) as float));
+            }
+        }
+    }
+
+    # The four groups from 96 on. True when the result is an i32 and is there.
+    @overflowWrapping
+    safe modifier func integers(op: int, d: int, b: int, c: int): bool {
+        let group = (op - 96) >> 5;
+        let how = (op - 96) & 31;
+        let bits = 8 << group;
+        let n = 128 / bits;
+        if (how == 3 or how == 4) {
+            var r = if (how == 3) { 1 } else { 0 };
+            for (i in 0..n) {
+                let x = self.lane(b, i, bits);
+                if (how == 3) {
+                    if (x == 0) { r = 0; }
+                } else if (signedLane(x, bits) < 0) {
+                    r = r | (1 << i);
+                }
+            }
+            self.st[d] = r;
+            return true;
+        }
+        if (how == 5 or how == 6) {
+            # narrow: from lanes twice as wide
+            for (i in 0..n) {
+                let half = n / 2;
+                let x = signedLane(if (i < half) { self.lane(b, i, bits * 2) } else { self.lane(c, i - half, bits * 2) }, bits * 2);
+                self.put(i, bits, if (how == 5) { clampSigned(x, bits) } else { clampUnsigned(x, bits) });
+            }
+            return false;
+        }
+        if ((how >= 7 and how <= 10) or how >= 28) {
+            # extend and extmul: low_s high_s low_u high_u, from lanes half as wide
+            let mul = how >= 28;
+            let k = if (mul) { how - 28 } else { how - 7 };
+            let h = bits / 2;
+            for (i in 0..n) {
+                let j = if ((k & 1) == 1) { i + n } else { i };
+                var x = self.lane(b, j, h);
+                if (k < 2) { x = signedLane(x, h); }
+                if (mul) {
+                    let y = self.lane(c, j, h);
+                    x = x * (if (k < 2) { signedLane(y, h) } else { y });
+                }
+                self.put(i, bits, x);
+            }
+            return false;
+        }
+        if (how >= 11 and how <= 13) {
+            let s = self.st[c] & (bits - 1);
+            for (i in 0..n) {
+                let x = self.lane(b, i, bits);
+                self.put(i, bits, if (how == 11) { x << s } else if (how == 12) { signedLane(x, bits) >> s } else { shru(x, s) });
+            }
+            return false;
+        }
+        if (group == 2 and how == 26) {
+            for (i in 0..4) {
+                self.put(i, 32, signedLane(self.lane(b, 2 * i, 16), 16) * signedLane(self.lane(c, 2 * i, 16), 16)
+                    + signedLane(self.lane(b, 2 * i + 1, 16), 16) * signedLane(self.lane(c, 2 * i + 1, 16), 16));
+            }
+            return false;
+        }
+        let one = how < 2 or (group == 0 and how == 2);
+        for (i in 0..n) {
+            let u = self.lane(b, i, bits);
+            let x = signedLane(u, bits);
+            let v = if (one) { 0 } else { self.lane(c, i, bits) };
+            let y = signedLane(v, bits);
+            var r = 0;
+            if (group == 3 and how >= 22) {
+                let yes = if (how == 22) { x == y } else if (how == 23) { x != y } else if (how == 24) { x < y } else if (how == 25) { x > y } else if (how == 26) { x <= y } else { x >= y };
+                r = if (yes) { -1 } else { 0 };
+            } else {
+                r = match how {
+                    0 => if (x < 0) { -x } else { x },
+                    1 => -x,
+                    2 => if (group == 0) { popcount(u) } else { clampSigned((x * y + 16384) >> 15, 16) },
+                    14 => x + y,
+                    15 => clampSigned(x + y, bits),
+                    16 => clampUnsigned(u + v, bits),
+                    17 => x - y,
+                    18 => clampSigned(x - y, bits),
+                    19 => clampUnsigned(u - v, bits),
+                    21 => x * y,
+                    22 => if (x < y) { x } else { y },
+                    23 => if (u < v) { u } else { v },
+                    24 => if (x > y) { x } else { y },
+                    25 => if (u > v) { u } else { v },
+                    _ => (u + v + 1) >> 1,
+                };
+            }
+            self.put(i, bits, r);
+        }
+        return false;
+    }
+}
+
+func demote(b: int): int {
+    let f = floatOf(b);
+    return if (f == f) { bits32(f) } else { NAN32 };
+}
+
+func promote(b: int): int {
+    let f = float32Of(b);
+    return if (f == f) { bitsOf(f) } else { NAN64 };
+}

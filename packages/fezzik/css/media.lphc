@@ -1,0 +1,806 @@
+@mode(host.native)
+
+# Media Queries 5: lists of queries, and the conditions that @media, @supports and @container share. A condition is a tree;
+# what a leaf of it says is asked of a LeafCheck, with the three answers of the standard: no, yes and unknown.
+
+from fezzik.css.tokens import (T_COLON, T_DELIM, T_DIMENSION, T_FUNCTION, T_IDENT, T_LEFT_PAREN, T_NUMBER, Token,
+    TokenStream, identText, isDelim, isFunction, isWord, lowerAscii, splitCommas, tokensText, trimTokens);
+
+## The screen, or the sheet of paper, that the queries ask about. Lengths are CSS px.
+pub struct MediaEnvironment {
+    pub let width: int = 1280;
+    pub let height: int = 720;
+    ## Device pixels for one px.
+    pub let resolution: float = 1.0;
+    pub let dark: bool = false;
+    pub let reducedMotion: bool = false;
+    ## Whether there is a pointer that can hover; it is then also a fine one.
+    pub let hover: bool = true;
+    pub let print: bool = false;
+    pub let scripting: bool = true;
+    ## The size of the screen; 0 for that of the window.
+    pub let screenWidth: int = 0;
+    pub let screenHeight: int = 0;
+}
+
+pub const NO: int = 0;
+pub const YES: int = 1;
+pub const UNKNOWN: int = 2;
+
+pub const COND_NOT: int = 0;
+pub const COND_AND: int = 1;
+pub const COND_OR: int = 2;
+## `(name)`, `(name: value)` or a range.
+pub const COND_FEATURE: int = 3;
+## `(name: value)` of @supports.
+pub const COND_DECLARATION: int = 4;
+## A function such as `selector(…)` or `style(…)`: `name` and `value`.
+pub const COND_FUNCTION: int = 5;
+## Anything else in brackets: valid, and never known.
+pub const COND_UNKNOWN: int = 6;
+
+# What the brackets of a condition can hold.
+pub const FOR_MEDIA: int = 0;
+pub const FOR_SUPPORTS: int = 1;
+pub const FOR_CONTAINER: int = 2;
+
+# Comparisons, as `feature OP value`.
+pub const OP_NONE: int = 0;
+pub const OP_EQUAL: int = 1;
+pub const OP_LESS: int = 2;
+pub const OP_AT_MOST: int = 3;
+pub const OP_GREATER: int = 4;
+pub const OP_AT_LEAST: int = 5;
+
+# How deep brackets may stand in each other.
+const DEPTH_LIMIT: int = 32;
+
+pub class Condition {
+    pub let kind: int;
+    ## Of COND_NOT one, of COND_AND and COND_OR two or more.
+    pub let parts: list[Condition];
+    ## In lower case, but for a custom property. A feature's name has lost its `min-` or `max-`.
+    pub let name: string;
+    pub let op: int;
+    pub let value: list[Token];
+    ## The second comparison of a range such as `(1px < width < 2px)`.
+    pub let op2: int;
+    pub let value2: list[Token];
+    ## The text of a leaf.
+    pub let text: string;
+
+    pub func constructor(kind: int, parts: list[Condition], name: string, op: int, value: list[Token], op2: int,
+            value2: list[Token], text: string) {
+        self.kind = kind;
+        self.parts = parts;
+        self.name = name;
+        self.op = op;
+        self.value = value;
+        self.op2 = op2;
+        self.value2 = value2;
+        self.text = text;
+    }
+
+    pub func toString(): string {
+        if (self.kind == COND_NOT) { return "not " + self.parts[0].inBrackets(); }
+        if (self.kind == COND_AND or self.kind == COND_OR) {
+            var out: list[string] = [];
+            for (p in self.parts) { out.push(p.inBrackets()); }
+            return out.join(if (self.kind == COND_AND) { " and " } else { " or " });
+        }
+        return self.text;
+    }
+
+    func inBrackets(): string {
+        if (self.kind <= COND_OR) { return "(" + self.toString() + ")"; }
+        return self.text;
+    }
+}
+
+func leaf(kind: int, name: string, value: list[Token], text: string): Condition {
+    return Condition(kind, [], name, OP_NONE, value, OP_NONE, [], text);
+}
+
+func branch(kind: int, parts: list[Condition]): Condition {
+    return Condition(kind, parts, "", OP_NONE, [], OP_NONE, [], "");
+}
+
+pub interface LeafCheck {
+    ## What a condition says that has no parts: NO, YES or UNKNOWN.
+    func check(c: Condition): int;
+}
+
+## What a condition says as a whole.
+pub func evaluateCondition(c: Condition, leaves: LeafCheck): int {
+    if (c.kind == COND_NOT) {
+        let r = evaluateCondition(c.parts[0], leaves);
+        return if (r == UNKNOWN) { UNKNOWN } else { 1 - r };
+    }
+    if (c.kind == COND_AND) {
+        var all = YES;
+        for (p in c.parts) {
+            let r = evaluateCondition(p, leaves);
+            if (r == NO) { return NO; }
+            if (r == UNKNOWN) { all = UNKNOWN; }
+        }
+        return all;
+    }
+    if (c.kind == COND_OR) {
+        var any = NO;
+        for (p in c.parts) {
+            let r = evaluateCondition(p, leaves);
+            if (r == YES) { return YES; }
+            if (r == UNKNOWN) { any = UNKNOWN; }
+        }
+        return any;
+    }
+    if (c.kind == COND_UNKNOWN) { return UNKNOWN; }
+    return leaves.check(c);
+}
+
+# ---------------------------------------------------------------- conditions
+
+## Reads a condition up to where it can go on no more; None where there is none. `mode` is one of FOR_*.
+pub safe func parseCondition(edits s: TokenStream, mode: int, allowOr: bool): Condition? {
+    return conditionAt(edits: s, mode, allowOr, 0);
+}
+
+## The condition that all of `tokens` are, or None.
+pub safe func conditionOf(tokens: list[Token], mode: int): Condition? {
+    return wholeCondition(tokens, mode, 0);
+}
+
+safe func wholeCondition(tokens: list[Token], mode: int, depth: int): Condition? {
+    let s = TokenStream(tokens);
+    let c = conditionAt(edits: s, mode, true, depth);
+    s.skipSpace();
+    if (!s.atEnd()) { return None; }
+    return c;
+}
+
+safe func conditionAt(edits s: TokenStream, mode: int, allowOr: bool, depth: int): Condition? {
+    if (depth > DEPTH_LIMIT) { return None; }
+    s.skipSpace();
+    if (s.takeWord("not")) {
+        s.skipSpace();
+        match (bracketAt(edits: s, mode, depth)) {
+            Some(c) => { return Some(branch(COND_NOT, [c])); }
+            None => { return None; }
+        }
+    }
+    var parts: list[Condition] = [];
+    match (bracketAt(edits: s, mode, depth)) {
+        Some(c) => { parts.push(c); }
+        None => { return None; }
+    }
+    var kind = -1;
+    while (true) {
+        let mark = s.pos;
+        s.skipSpace();
+        var next = -1;
+        if (isWord(s.peek(), "and")) { next = COND_AND; }
+        if (isWord(s.peek(), "or") and allowOr) { next = COND_OR; }
+        if (next < 0 or (kind >= 0 and next != kind)) {
+            s.seek(mark);
+            break;
+        }
+        kind = next;
+        s.next();
+        s.skipSpace();
+        match (bracketAt(edits: s, mode, depth)) {
+            Some(c) => { parts.push(c); }
+            None => { return None; }
+        }
+    }
+    if (parts.length() == 1) { return Some(parts[0]); }
+    return Some(branch(kind, parts));
+}
+
+# What stands in brackets, or a function.
+safe func bracketAt(edits s: TokenStream, mode: int, depth: int): Condition? {
+    let t = s.peek();
+    if (t.kind == T_FUNCTION) {
+        let name = lowerAscii(t.text);
+        let inside = trimTokens(s.block());
+        let text = name + "(" + tokensText(inside) + ")";
+        let known = if (mode == FOR_SUPPORTS) { name == "selector" or name == "font-tech" or name == "font-format" }
+            else { mode == FOR_CONTAINER and (name == "style" or name == "scroll-state") };
+        if (!known) { return Some(leaf(COND_UNKNOWN, name, inside, text)); }
+        return Some(leaf(COND_FUNCTION, name, inside, text));
+    }
+    if (t.kind != T_LEFT_PAREN) { return None; }
+    let inside = trimTokens(s.block());
+    let found = if (mode == FOR_SUPPORTS) { declarationOf(inside) } else { featureOf(inside, mode) };
+    if (found != None) { return found; }
+    let nested = wholeCondition(inside, mode, depth + 1);
+    if (nested != None) { return nested; }
+    if (inside.length() == 0) { return None; }
+    return Some(leaf(COND_UNKNOWN, "", inside, "(" + tokensText(inside) + ")"));
+}
+
+safe func declarationOf(inside: list[Token]): Condition? {
+    let s = TokenStream(inside);
+    let name = s.next();
+    s.skipSpace();
+    if (name.kind != T_IDENT or !s.take(T_COLON)) { return None; }
+    let key = if (name.text.startsWith("--")) { name.text } else { lowerAscii(name.text) };
+    let value = trimTokens(inside.slice(s.pos, inside.length()));
+    return Some(leaf(COND_DECLARATION, key, value, "(" + identText(key) + ": " + tokensText(value) + ")"));
+}
+
+func isRangeFeature(name: string, mode: int): bool {
+    if (name == "width" or name == "height" or name == "aspect-ratio") { return true; }
+    if (mode == FOR_CONTAINER) { return name == "inline-size" or name == "block-size"; }
+    match (name) {
+        "resolution" => { return true; }
+        "-webkit-device-pixel-ratio" => { return true; }
+        "color" => { return true; }
+        "color-index" => { return true; }
+        "monochrome" => { return true; }
+        "device-width" => { return true; }
+        "device-height" => { return true; }
+        "device-aspect-ratio" => { return true; }
+        "horizontal-viewport-segments" => { return true; }
+        "vertical-viewport-segments" => { return true; }
+        _ => { return false; }
+    }
+}
+
+# The values of a feature that has keywords, "" for no such feature. The first ones up to the `|` count as false.
+func featureWords(name: string, mode: int): string {
+    if (name == "orientation") { return "| portrait landscape"; }
+    if (mode == FOR_CONTAINER) { return ""; }
+    match (name) {
+        "any-hover" => { return "none | hover"; }
+        "hover" => { return "none | hover"; }
+        "any-pointer" => { return "none | coarse fine"; }
+        "pointer" => { return "none | coarse fine"; }
+        "color-gamut" => { return "| srgb p3 rec2020"; }
+        "video-color-gamut" => { return "| srgb p3 rec2020"; }
+        "display-mode" => { return "| fullscreen standalone minimal-ui browser picture-in-picture"; }
+        "dynamic-range" => { return "| standard high"; }
+        "video-dynamic-range" => { return "| standard high"; }
+        "environment-blending" => { return "| opaque additive subtractive"; }
+        "forced-colors" => { return "none | active"; }
+        "grid" => { return "0 | 1"; }
+        "-webkit-transform-3d" => { return "0 | 1"; }
+        "inverted-colors" => { return "none | inverted"; }
+        "nav-controls" => { return "none | back"; }
+        "overflow-block" => { return "none | scroll paged"; }
+        "overflow-inline" => { return "none | scroll"; }
+        "prefers-color-scheme" => { return "| light dark"; }
+        "prefers-contrast" => { return "no-preference | less more custom"; }
+        "prefers-reduced-data" => { return "no-preference | reduce"; }
+        "prefers-reduced-motion" => { return "no-preference | reduce"; }
+        "prefers-reduced-transparency" => { return "no-preference | reduce"; }
+        "scan" => { return "| interlace progressive"; }
+        "scripting" => { return "none | initial-only enabled"; }
+        "update" => { return "none | slow fast"; }
+        _ => { return ""; }
+    }
+}
+
+func compareOp(t: Token, next: Token): int {
+    if (t.kind != T_DELIM) { return OP_NONE; }
+    let equal = isDelim(next, "=");
+    if (t.text == "=") { return OP_EQUAL; }
+    if (t.text == "<") { return if (equal) { OP_AT_MOST } else { OP_LESS }; }
+    if (t.text == ">") { return if (equal) { OP_AT_LEAST } else { OP_GREATER }; }
+    return OP_NONE;
+}
+
+func turned(op: int): int {
+    match (op) {
+        2 => { return OP_GREATER; }
+        3 => { return OP_AT_LEAST; }
+        4 => { return OP_LESS; }
+        5 => { return OP_AT_MOST; }
+        _ => { return op; }
+    }
+}
+
+func opText(op: int): string {
+    match (op) {
+        1 => { return " = "; }
+        2 => { return " < "; }
+        3 => { return " <= "; }
+        4 => { return " > "; }
+        5 => { return " >= "; }
+        _ => { return ""; }
+    }
+}
+
+# The name when `part` is just a name that ranges have.
+func rangeName(part: list[Token], mode: int): string {
+    if (part.length() != 1) { return ""; }
+    if (part[0].kind != T_IDENT) { return ""; }
+    let name = lowerAscii(part[0].text);
+    return if (isRangeFeature(name, mode)) { name } else { "" };
+}
+
+safe func featureOf(inside: list[Token], mode: int): Condition? {
+    let s = TokenStream(inside);
+    let first = s.peek();
+    if (first.kind == T_IDENT) {
+        let name = lowerAscii(first.text);
+        if (inside.length() == 1) {
+            if (!isRangeFeature(name, mode) and featureWords(name, mode) == "") { return None; }
+            return Some(leaf(COND_FEATURE, name, [], "(" + name + ")"));
+        }
+        s.next();
+        s.skipSpace();
+        if (s.take(T_COLON)) {
+            let value = trimTokens(inside.slice(s.pos, inside.length()));
+            let text = "(" + name + ": " + tokensText(value) + ")";
+            if (value.length() == 0) { return None; }
+            var plain = name;
+            var op = OP_EQUAL;
+            if (name.startsWith("min-")) {
+                plain = name.substring(4, name.length());
+                op = OP_AT_LEAST;
+            } else if (name.startsWith("max-")) {
+                plain = name.substring(4, name.length());
+                op = OP_AT_MOST;
+            } else if (name.startsWith("-webkit-min-")) {
+                plain = "-webkit-" + name.substring(12, name.length());
+                op = OP_AT_LEAST;
+            } else if (name.startsWith("-webkit-max-")) {
+                plain = "-webkit-" + name.substring(12, name.length());
+                op = OP_AT_MOST;
+            }
+            let known = isRangeFeature(plain, mode) or (op == OP_EQUAL and featureWords(plain, mode) != "");
+            if (!known) { return None; }
+            return Some(Condition(COND_FEATURE, [], plain, op, value, OP_NONE, [], text));
+        }
+        s.seek(0);
+    }
+    var parts: list[list[Token]] = [];
+    var ops: list[int] = [];
+    var start = 0;
+    while (!s.atEnd()) {
+        let op = compareOp(s.peek(), s.peekAt(1));
+        if (op == OP_NONE) {
+            s.skipComponent();
+            continue;
+        }
+        parts.push(trimTokens(inside.slice(start, s.pos)));
+        ops.push(op);
+        s.next();
+        if (op == OP_AT_MOST or op == OP_AT_LEAST) { s.next(); }
+        start = s.pos;
+    }
+    parts.push(trimTokens(inside.slice(start, inside.length())));
+    for (p in parts) {
+        if (p.length() == 0) { return None; }
+    }
+    if (ops.length() == 1) {
+        let left = rangeName(parts[0], mode);
+        if (left != "") {
+            let text = "(" + left + opText(ops[0]) + tokensText(parts[1]) + ")";
+            return Some(Condition(COND_FEATURE, [], left, ops[0], parts[1], OP_NONE, [], text));
+        }
+        let right = rangeName(parts[1], mode);
+        if (right == "") { return None; }
+        let text = "(" + tokensText(parts[0]) + opText(ops[0]) + right + ")";
+        return Some(Condition(COND_FEATURE, [], right, turned(ops[0]), parts[0], OP_NONE, [], text));
+    }
+    if (ops.length() != 2) { return None; }
+    let name = rangeName(parts[1], mode);
+    let less = ops[0] == OP_LESS or ops[0] == OP_AT_MOST;
+    let less2 = ops[1] == OP_LESS or ops[1] == OP_AT_MOST;
+    if (name == "" or ops[0] == OP_EQUAL or ops[1] == OP_EQUAL or less != less2) { return None; }
+    let text = "(" + tokensText(parts[0]) + opText(ops[0]) + name + opText(ops[1]) + tokensText(parts[2]) + ")";
+    return Some(Condition(COND_FEATURE, [], name, turned(ops[0]), parts[0], ops[1], parts[2], text));
+}
+
+# ---------------------------------------------------------------- values
+
+pub const Q_NONE: int = 0;
+pub const Q_NUMBER: int = 1;
+## px
+pub const Q_LENGTH: int = 2;
+## Device pixels for one px.
+pub const Q_RESOLUTION: int = 3;
+pub const Q_WORD: int = 4;
+
+pub struct Quantity {
+    pub let kind: int;
+    pub let number: float = 0.0;
+    pub let word: string = "";
+}
+
+## What relative lengths in a query are measured by, in px.
+pub struct QueryUnits {
+    pub let fontSize: float = 16.0;
+    pub let rootFontSize: float = 16.0;
+    pub let viewWidth: float = 0.0;
+    pub let viewHeight: float = 0.0;
+}
+
+## A dimension as px or a resolution; Q_NONE for other units.
+pub func dimensionOf(number: float, unit: string, u: QueryUnits): Quantity {
+    let w = u.viewWidth / 100.0;
+    let h = u.viewHeight / 100.0;
+    var by = 0.0;
+    match (unit) {
+        "px" => { by = 1.0; }
+        "em" => { by = u.fontSize; }
+        "rem" => { by = u.rootFontSize; }
+        "ex" => { by = u.fontSize / 2.0; }
+        "ch" => { by = u.fontSize / 2.0; }
+        "ic" => { by = u.fontSize; }
+        "lh" => { by = u.fontSize * 1.2; }
+        "rlh" => { by = u.rootFontSize * 1.2; }
+        "in" => { by = 96.0; }
+        "cm" => { by = 96.0 / 2.54; }
+        "mm" => { by = 96.0 / 25.4; }
+        "q" => { by = 96.0 / 101.6; }
+        "pt" => { by = 96.0 / 72.0; }
+        "pc" => { by = 16.0; }
+        "dppx" => { return Quantity(kind = Q_RESOLUTION, number = number); }
+        "x" => { return Quantity(kind = Q_RESOLUTION, number = number); }
+        "dpi" => { return Quantity(kind = Q_RESOLUTION, number = number / 96.0); }
+        "dpcm" => { return Quantity(kind = Q_RESOLUTION, number = number * 2.54 / 96.0); }
+        _ => {
+            if (unit.endsWith("vw") or unit.endsWith("vi")) {
+                by = w;
+            } else if (unit.endsWith("vh") or unit.endsWith("vb")) {
+                by = h;
+            } else if (unit.endsWith("vmin")) {
+                by = if (w < h) { w } else { h };
+            } else if (unit.endsWith("vmax")) {
+                by = if (w > h) { w } else { h };
+            } else {
+                return Quantity(kind = Q_NONE);
+            }
+        }
+    }
+    return Quantity(kind = Q_LENGTH, number = number * by);
+}
+
+const NOTHING: int = Q_NONE;
+
+# A value of calc(): sums, products, min(), max(), clamp().
+safe func sumAt(edits s: TokenStream, u: QueryUnits, depth: int): Quantity {
+    var left = productAt(edits: s, u, depth);
+    while (left.kind != NOTHING) {
+        let mark = s.pos;
+        s.skipSpace();
+        let plus = isDelim(s.peek(), "+");
+        if (!plus and !isDelim(s.peek(), "-")) {
+            s.seek(mark);
+            break;
+        }
+        s.next();
+        let right = productAt(edits: s, u, depth);
+        if (right.kind != left.kind) { return Quantity(kind = NOTHING); }
+        left = Quantity(kind = left.kind, number = if (plus) { left.number + right.number } else {
+            left.number - right.number });
+    }
+    return left;
+}
+
+safe func productAt(edits s: TokenStream, u: QueryUnits, depth: int): Quantity {
+    var left = factorAt(edits: s, u, depth);
+    while (left.kind != NOTHING) {
+        let mark = s.pos;
+        s.skipSpace();
+        let times = isDelim(s.peek(), "*");
+        if (!times and !isDelim(s.peek(), "/")) {
+            s.seek(mark);
+            break;
+        }
+        s.next();
+        let right = factorAt(edits: s, u, depth);
+        if (right.kind == NOTHING) { return right; }
+        if (times) {
+            if (left.kind != Q_NUMBER and right.kind != Q_NUMBER) { return Quantity(kind = NOTHING); }
+            left = Quantity(kind = if (left.kind == Q_NUMBER) { right.kind } else { left.kind },
+                number = left.number * right.number);
+        } else {
+            if (right.kind != Q_NUMBER or right.number == 0.0) { return Quantity(kind = NOTHING); }
+            left = Quantity(kind = left.kind, number = left.number / right.number);
+        }
+    }
+    return left;
+}
+
+safe func factorAt(edits s: TokenStream, u: QueryUnits, depth: int): Quantity {
+    s.skipSpace();
+    let t = s.peek();
+    if (t.kind == T_NUMBER) {
+        s.next();
+        return Quantity(kind = Q_NUMBER, number = t.number);
+    }
+    if (t.kind == T_DIMENSION) {
+        s.next();
+        return dimensionOf(t.number, t.unit, u);
+    }
+    if ((t.kind != T_FUNCTION and t.kind != T_LEFT_PAREN) or depth > DEPTH_LIMIT) { return Quantity(kind = NOTHING); }
+    let inside = s.block();
+    if (t.kind == T_LEFT_PAREN or isFunction(t, "calc") or isFunction(t, "-webkit-calc")) {
+        let sub = TokenStream(inside);
+        let r = sumAt(edits: sub, u, depth + 1);
+        sub.skipSpace();
+        if (!sub.atEnd()) { return Quantity(kind = NOTHING); }
+        return r;
+    }
+    let least = isFunction(t, "min");
+    let most = isFunction(t, "max");
+    let clamp = isFunction(t, "clamp");
+    if (!least and !most and !clamp) { return Quantity(kind = NOTHING); }
+    var all: list[Quantity] = [];
+    for (part in splitCommas(inside)) {
+        let sub = TokenStream(part);
+        let r = sumAt(edits: sub, u, depth + 1);
+        sub.skipSpace();
+        if (r.kind == NOTHING or !sub.atEnd()) { return Quantity(kind = NOTHING); }
+        if (all.length() > 0) {
+            if (all[0].kind != r.kind) { return Quantity(kind = NOTHING); }
+        }
+        all.push(r);
+    }
+    if (all.length() == 0 or (clamp and all.length() != 3)) { return Quantity(kind = NOTHING); }
+    var best = all[0].number;
+    if (clamp) {
+        best = if (all[1].number < all[2].number) { all[1].number } else { all[2].number };
+        if (best < all[0].number) { best = all[0].number; }
+    } else {
+        for (q in all) {
+            if ((least and q.number < best) or (most and q.number > best)) { best = q.number; }
+        }
+    }
+    return Quantity(kind = all[0].kind, number = best);
+}
+
+## The value of a feature: a number, a ratio (as a number), a length, a resolution or a word.
+pub safe func quantityOf(tokens: list[Token], u: QueryUnits): Quantity {
+    if (tokens.length() == 1) {
+        if (tokens[0].kind == T_IDENT) { return Quantity(kind = Q_WORD, word = lowerAscii(tokens[0].text)); }
+    }
+    let s = TokenStream(tokens);
+    # A ratio is not a quotient: it may have a zero below.
+    let first = factorAt(edits: s, u, 0);
+    s.skipSpace();
+    if (s.atEnd() or first.kind == Q_NONE) { return first; }
+    if (first.kind == Q_NUMBER and s.takeDelim("/")) {
+        let below = factorAt(edits: s, u, 0);
+        s.skipSpace();
+        if (below.kind == Q_NUMBER and s.atEnd()) {
+            return Quantity(kind = Q_NUMBER, number = if (below.number == 0.0) { 1.0e300 } else {
+                first.number / below.number });
+        }
+    }
+    return Quantity(kind = Q_NONE);
+}
+
+func compares(have: float, op: int, want: float): bool {
+    let near = have - want < 0.0001 and want - have < 0.0001;
+    match (op) {
+        1 => { return near; }
+        2 => { return have < want and !near; }
+        3 => { return have <= want or near; }
+        4 => { return have > want and !near; }
+        5 => { return have >= want or near; }
+        _ => { return true; }
+    }
+}
+
+## Answers a feature's condition from what the feature is now.
+pub safe func compareFeature(have: Quantity, c: Condition, u: QueryUnits): int {
+    if (have.kind == Q_NONE) { return UNKNOWN; }
+    if (c.op == OP_NONE) {
+        if (have.kind != Q_WORD) { return if (have.number != 0.0) { YES } else { NO }; }
+        return if (have.word == "none" or have.word == "no-preference" or have.word == "0") { NO } else { YES };
+    }
+    if (have.kind == Q_WORD) {
+        let want = if (c.value.length() == 1) { lowerAscii(c.value[0].text) } else { "" };
+        if (!(" " + featureWords(c.name, FOR_MEDIA) + " ").contains(" " + want + " ") or want == "|") { return UNKNOWN; }
+        return if (have.word == want) { YES } else { NO };
+    }
+    var want = quantityOf(c.value, u);
+    if (!fits(have, want)) { return UNKNOWN; }
+    if (!compares(have.number, c.op, want.number)) { return NO; }
+    if (c.op2 == OP_NONE) { return YES; }
+    want = quantityOf(c.value2, u);
+    if (!fits(have, want)) { return UNKNOWN; }
+    return if (compares(have.number, c.op2, want.number)) { YES } else { NO };
+}
+
+func fits(have: Quantity, want: Quantity): bool {
+    return have.kind == want.kind or (have.kind == Q_LENGTH and want.kind == Q_NUMBER and want.number == 0.0);
+}
+
+func pick(yes: bool, a: string, b: string): Quantity { return Quantity(kind = Q_WORD, word = if (yes) { a } else { b }); }
+func numberOf(x: float): Quantity { return Quantity(kind = Q_NUMBER, number = x); }
+func lengthOf(x: int): Quantity { return Quantity(kind = Q_LENGTH, number = x as float); }
+
+func ratioOf(w: int, h: int): Quantity {
+    return numberOf(if (h == 0) { 1.0e300 } else { (w as float) / (h as float) });
+}
+
+## Answers media features from a MediaEnvironment.
+pub class MediaCheck implements LeafCheck {
+    pub let env: MediaEnvironment;
+    let units: QueryUnits;
+
+    pub func constructor(env: MediaEnvironment) {
+        self.env = env;
+        self.units = QueryUnits(viewWidth = env.width as float, viewHeight = env.height as float);
+    }
+
+    ## A feature as it is now; Q_NONE for one that there is not.
+    pub func feature(name: string): Quantity {
+        let e = self.env;
+        let screenWidth = if (e.screenWidth > 0) { e.screenWidth } else { e.width };
+        let screenHeight = if (e.screenHeight > 0) { e.screenHeight } else { e.height };
+        match (name) {
+            "width" => { return lengthOf(e.width); }
+            "height" => { return lengthOf(e.height); }
+            "aspect-ratio" => { return ratioOf(e.width, e.height); }
+            "orientation" => { return pick(e.height >= e.width, "portrait", "landscape"); }
+            "device-width" => { return lengthOf(screenWidth); }
+            "device-height" => { return lengthOf(screenHeight); }
+            "device-aspect-ratio" => { return ratioOf(screenWidth, screenHeight); }
+            "resolution" => { return Quantity(kind = Q_RESOLUTION, number = e.resolution); }
+            "-webkit-device-pixel-ratio" => { return numberOf(e.resolution); }
+            "-webkit-transform-3d" => { return pick(false, "1", "0"); }
+            "color" => { return numberOf(8.0); }
+            "color-index" => { return numberOf(0.0); }
+            "monochrome" => { return numberOf(0.0); }
+            "horizontal-viewport-segments" => { return numberOf(1.0); }
+            "vertical-viewport-segments" => { return numberOf(1.0); }
+            "hover" => { return pick(e.hover and !e.print, "hover", "none"); }
+            "any-hover" => { return pick(e.hover and !e.print, "hover", "none"); }
+            "pointer" => { return pick(e.print, "none", if (e.hover) { "fine" } else { "coarse" }); }
+            "any-pointer" => { return pick(e.print, "none", if (e.hover) { "fine" } else { "coarse" }); }
+            "color-gamut" => { return pick(true, "srgb", ""); }
+            "video-color-gamut" => { return pick(true, "srgb", ""); }
+            "display-mode" => { return pick(true, "browser", ""); }
+            "dynamic-range" => { return pick(true, "standard", ""); }
+            "video-dynamic-range" => { return pick(true, "standard", ""); }
+            "environment-blending" => { return pick(true, "opaque", ""); }
+            "forced-colors" => { return pick(true, "none", ""); }
+            "grid" => { return pick(true, "0", ""); }
+            "inverted-colors" => { return pick(true, "none", ""); }
+            "nav-controls" => { return pick(true, "back", ""); }
+            "overflow-block" => { return pick(e.print, "paged", "scroll"); }
+            "overflow-inline" => { return pick(e.print, "none", "scroll"); }
+            "prefers-color-scheme" => { return pick(e.dark, "dark", "light"); }
+            "prefers-contrast" => { return pick(true, "no-preference", ""); }
+            "prefers-reduced-data" => { return pick(true, "no-preference", ""); }
+            "prefers-reduced-motion" => { return pick(e.reducedMotion, "reduce", "no-preference"); }
+            "prefers-reduced-transparency" => { return pick(true, "no-preference", ""); }
+            "scan" => { return pick(true, "progressive", ""); }
+            "scripting" => { return pick(e.scripting, "enabled", "none"); }
+            "update" => { return pick(e.print, "none", "fast"); }
+            _ => { return Quantity(kind = Q_NONE); }
+        }
+    }
+
+    pub safe func check(c: Condition): int {
+        if (c.kind != COND_FEATURE) { return UNKNOWN; }
+        return compareFeature(self.feature(c.name), c, self.units);
+    }
+}
+
+## Answers the size features of @container. A side that the container does not contain is -1.
+pub class ContainerCheck implements LeafCheck {
+    let width: int;
+    let height: int;
+    let units: QueryUnits;
+
+    pub func constructor(width: int, height: int, units: QueryUnits) {
+        self.width = width;
+        self.height = height;
+        self.units = units;
+    }
+
+    pub safe func check(c: Condition): int {
+        if (c.kind != COND_FEATURE) { return UNKNOWN; }
+        let wide = c.name == "width" or c.name == "inline-size";
+        let high = c.name == "height" or c.name == "block-size";
+        if ((self.width < 0 and !high) or (self.height < 0 and !wide)) { return UNKNOWN; }
+        var have = lengthOf(if (wide) { self.width } else { self.height });
+        if (c.name == "aspect-ratio") { have = ratioOf(self.width, self.height); }
+        if (c.name == "orientation") { have = pick(self.height >= self.width, "portrait", "landscape"); }
+        return compareFeature(have, c, self.units);
+    }
+}
+
+# ---------------------------------------------------------------- media queries
+
+pub class MediaQuery {
+    pub let negated: bool;
+    pub let only: bool;
+    ## The media type in lower case; "" when the query gives none.
+    pub let medium: string;
+    pub let condition: Condition?;
+
+    pub func constructor(negated: bool, only: bool, medium: string, condition: Condition?) {
+        self.negated = negated;
+        self.only = only;
+        self.medium = medium;
+        self.condition = condition;
+    }
+
+    pub func matches(check: MediaCheck): bool {
+        var r = YES;
+        if (self.medium != "" and self.medium != "all") {
+            r = if (self.medium == (if (check.env.print) { "print" } else { "screen" })) { YES } else { NO };
+        }
+        if (r == YES) {
+            match (self.condition) {
+                Some(c) => { r = evaluateCondition(c, check); }
+                None => {}
+            }
+        }
+        if (r == UNKNOWN) { return false; }
+        return (r == YES) != self.negated;
+    }
+
+    pub func toString(): string {
+        var out = if (self.negated) { "not " } else if (self.only) { "only " } else { "" };
+        if (self.medium != "") { out = out + identText(self.medium); }
+        match (self.condition) {
+            Some(c) => { return out + (if (self.medium != "") { " and " } else { "" }) + c.toString(); }
+            None => { return out; }
+        }
+    }
+}
+
+pub class MediaList {
+    ## None match everything.
+    pub let queries: list[MediaQuery];
+
+    pub func constructor(queries: list[MediaQuery]) { self.queries = queries; }
+
+    pub func matches(check: MediaCheck): bool {
+        if (self.queries.length() == 0) { return true; }
+        for (q in self.queries) {
+            if (q.matches(check)) { return true; }
+        }
+        return false;
+    }
+
+    pub func toString(): string {
+        var out: list[string] = [];
+        for (q in self.queries) { out.push(q.toString()); }
+        return out.join(", ");
+    }
+}
+
+safe func queryOf(tokens: list[Token]): MediaQuery? {
+    let s = TokenStream(tokens);
+    var negated = false;
+    var only = false;
+    let whole = conditionOf(tokens, FOR_MEDIA);
+    if (whole != None) { return Some(MediaQuery(false, false, "", whole)); }
+    if (s.takeWord("not")) { negated = true; } else if (s.takeWord("only")) { only = true; }
+    s.skipSpace();
+    let medium = s.next();
+    if (medium.kind != T_IDENT) { return None; }
+    let name = lowerAscii(medium.text);
+    if (name == "not" or name == "only" or name == "and" or name == "or" or name == "layer") { return None; }
+    s.skipSpace();
+    if (s.atEnd()) { return Some(MediaQuery(negated, only, name, None)); }
+    if (!s.takeWord("and")) { return None; }
+    let c = parseCondition(edits: s, FOR_MEDIA, false);
+    s.skipSpace();
+    if (c == None or !s.atEnd()) { return None; }
+    return Some(MediaQuery(negated, only, name, c));
+}
+
+## Reads a list of media queries. A wrong one becomes `not all`.
+pub safe func parseMediaList(tokens: list[Token]): MediaList {
+    var out: list[MediaQuery] = [];
+    for (part in splitCommas(tokens)) {
+        match (queryOf(part)) {
+            Some(q) => { out.push(q); }
+            None => { out.push(MediaQuery(true, false, "all", None)); }
+        }
+    }
+    return MediaList(out);
+}
+
+pub func mediaMatches(media: MediaList, env: MediaEnvironment): bool { return media.matches(MediaCheck(env)); }

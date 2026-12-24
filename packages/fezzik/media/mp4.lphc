@@ -1,0 +1,563 @@
+@mode(host.native)
+
+# MP4 and its relatives, ISO/IEC 14496-12, whole and in fragments, for the open codecs: Opus, FLAC, MP3, VP8, VP9, AV1.
+
+from fezzik.media.file import (Input, MediaError, MediaFile, Packet, SECOND, Track, le16, scale, textOf);
+from fezzik.media.flac_file import (readStreamInfo);
+
+const SAMPLES_MAX = 20000000;
+const FOURCC_MOOV = 0x6D6F6F76;
+const FOURCC_MOOF = 0x6D6F6F66;
+const FOURCC_SIDX = 0x73696478;
+
+struct Box {
+    let kind: int;
+    let start: int;
+    let end: int;
+}
+
+# One track's samples, one entry of each list for each.
+final class Samples {
+    pub var number: int = 0;
+    pub var clock: int = 1;
+    ## What the edit list takes off all times, in the track's clock, and adds, in microseconds; where the sound ends, -1 for the end.
+    pub var skip: int = 0;
+    pub var delay: int = 0;
+    pub var stop: int = -1;
+    pub var offsets: list[int] = [];
+    pub var sizes: list[int] = [];
+    pub var times: list[int] = [];
+    ## Shown time less decoding time.
+    pub var shifts: list[int] = [];
+    pub var lengths: list[int] = [];
+    pub var keys: list[bool] = [];
+    pub var at: int = 0;
+    ## The decoding time after the last sample, for fragments that do not tell theirs.
+    pub var next: int = 0;
+    # What fragments leave out.
+    pub var usualLength: int = 0;
+    pub var usualSize: int = 0;
+    pub var usualFlags: int = 0;
+
+    pub func constructor() {
+    }
+}
+
+pub final class Mp4File : MediaFile {
+    var samples: list[Samples] = [];
+    var clock: int = 1000;
+    var fragmented: bool = false;
+    # Where to look for the next fragment.
+    var scanAt: int = 0;
+
+    pub safe func constructor(input: Input) {
+        super(input);
+        self.container = "mp4";
+        var at = 0;
+        while (true) {
+            if (input.byte(at) < 0) { throw MediaError("the MP4 file has no index"); }
+            let b = self.boxAt(at, input.end());
+            if (b.kind == FOURCC_MOOV) {
+                self.scanAt = b.end;
+                self.readMovie(b);
+                break;
+            }
+            at = b.end;
+        }
+        if (self.tracks.len() == 0) { throw MediaError("the MP4 file has no tracks"); }
+        if (self.fragmented and self.duration <= 0) { self.duration = -1; }
+        self.refresh();
+    }
+
+    # The time of the whole is in the segment index when the movie does not say it.
+    pub safe modifier override func refresh(): void {
+        if (!self.fragmented or self.duration > 0) { return; }
+        try {
+            if (self.input.byte(self.scanAt) < 0) { return; }
+            let b = self.boxAt(self.scanAt, self.input.end());
+            if (b.kind == FOURCC_SIDX) {
+                let wide = self.input.need(b.start) > 0;
+                let clock = self.input.be(b.start + 8, 4);
+                var p = b.start + (if (wide) { 28 } else { 20 });
+                let count = self.input.be(p + 2, 2);
+                p = p + 4;
+                var sum = 0;
+                for (i in 0..count) {
+                    sum = sum + self.input.be(p + 4, 4);
+                    p = p + 12;
+                }
+                if (clock > 0 and sum > 0) { self.duration = scale(sum, SECOND, clock); }
+            }
+        } catch (MediaError as e) {
+            # Another try comes with more data.
+        }
+    }
+
+    func boxAt(at: int, limit: int): Box {
+        let size = self.input.be(at, 4);
+        let kind = self.input.be(at + 4, 4);
+        var start = at + 8;
+        var end = at + size;
+        if (size == 1) {
+            start = at + 16;
+            let high = self.input.be(at + 8, 4);
+            if (high > 0xFFFF) { throw MediaError("damaged MP4 file"); }
+            end = at + ((high << 32) | self.input.be(at + 12, 4));
+        } else if (size == 0) {
+            end = limit;
+        }
+        if (end < start or end > limit and limit < 0x7FFFFFFFFFFFF and kind != 0x6D646174) { throw MediaError("damaged MP4 file"); }
+        return Box(kind = kind, start = start, end = end);
+    }
+
+    func boxes(start: int, end: int): list[Box] {
+        var out: list[Box] = [];
+        var at = start;
+        while (at + 8 <= end) {
+            let b = self.boxAt(at, end);
+            out.push(b);
+            at = b.end;
+        }
+        return out;
+    }
+
+    safe modifier func readMovie(movie: Box): void {
+        let all = self.boxes(movie.start, movie.end);
+        for (b in all) {
+            if (b.kind == 0x6D766864) {
+                # mvhd
+                let wide = self.input.need(b.start) == 1;
+                self.clock = self.input.be(b.start + (if (wide) { 20 } else { 12 }), 4);
+                if (self.clock == 0) { throw MediaError("damaged MP4 file"); }
+                self.duration = self.time(self.long(b.start + (if (wide) { 24 } else { 16 }), wide));
+            }
+        }
+        for (b in all) {
+            # trak
+            if (b.kind == 0x7472616B) { self.readTrack(b); }
+        }
+        for (b in all) {
+            # mvex
+            if (b.kind != 0x6D766578) { continue; }
+            self.fragmented = true;
+            for (c in self.boxes(b.start, b.end)) {
+                if (c.kind == 0x6D656864) {
+                    # mehd
+                    let wide = self.input.need(c.start) == 1;
+                    self.duration = self.time(self.long(c.start + 4, wide));
+                }
+                if (c.kind == 0x74726578) {
+                    # trex
+                    for (s in self.samples) {
+                        if (s.number != self.input.be(c.start + 4, 4)) { continue; }
+                        s.usualLength = self.input.be(c.start + 12, 4);
+                        s.usualSize = self.input.be(c.start + 16, 4);
+                        s.usualFlags = self.input.be(c.start + 20, 4);
+                    }
+                }
+            }
+        }
+    }
+
+    # A number of 4 or 8 bytes; all ones mean unknown.
+    func long(at: int, wide: bool): int {
+        if (!wide) {
+            let v = self.input.be(at, 4);
+            return if (v == 0xFFFFFFFF) { -1 } else { v };
+        }
+        let high = self.input.be(at, 4);
+        return if (high > 0xFFFF) { -1 } else { (high << 32) | self.input.be(at + 4, 4) };
+    }
+
+    func time(v: int): int { return if (v < 0) { -1 } else { scale(v, SECOND, self.clock) }; }
+
+    safe modifier func readTrack(b: Box): void {
+        let t = Track(self.tracks.len());
+        var s = Samples();
+        var edits1 = Box(kind = 0, start = 0, end = 0);
+        for (c in self.boxes(b.start, b.end)) {
+            if (c.kind == 0x746B6864) {
+                # tkhd
+                let wide = self.input.need(c.start) == 1;
+                t.enabled = (self.input.need(c.start + 3) & 1) == 1;
+                s.number = self.input.be(c.start + (if (wide) { 20 } else { 12 }), 4);
+            } else if (c.kind == 0x65647473) {
+                # edts, elst
+                for (d in self.boxes(c.start, c.end)) {
+                    if (d.kind == 0x656C7374) { edits1 = d; }
+                }
+            } else if (c.kind == 0x6D646961) {
+                self.readMedia(edits: t, edits: s, c);
+            }
+        }
+        if (edits1.kind != 0) { self.readEdits(edits: s, edits1); }
+        # The run-up of Opus is to be named by an edit list; some writers leave that out.
+        if (t.codec == "opus" and s.skip == 0 and t.setup.len() > 12) { s.skip = scale(le16(t.setup, 10), s.clock, 48000); }
+        self.tracks.push(t);
+        self.samples.push(s);
+    }
+
+    func readEdits(edits s: Samples, b: Box): void {
+        let wide = self.input.need(b.start) == 1;
+        let count = self.input.be(b.start + 4, 4);
+        var p = b.start + 8;
+        let each = if (wide) { 20 } else { 12 };
+        for (i in 0..count) {
+            if (p + each > b.end) { return; }
+            let length = self.long(p, wide);
+            let from1 = self.long(p + (if (wide) { 8 } else { 4 }), wide);
+            safe {
+                if (from1 >= 0) {
+                    # Only the first part of the media is used: files with more than one are made by editors, not for the web.
+                    s.skip = from1;
+                    if (length > 0) { s.stop = s.delay + self.time(length); }
+                    return;
+                }
+                if (length > 0) { s.delay = s.delay + self.time(length); }
+            }
+            p = p + each;
+        }
+    }
+
+    func readMedia(edits t: Track, edits s: Samples, b: Box): void {
+        safe {
+            for (c in self.boxes(b.start, b.end)) {
+                if (c.kind == 0x6D646864) {
+                    # mdhd
+                    let wide = self.input.need(c.start) == 1;
+                    let p = c.start + (if (wide) { 20 } else { 12 });
+                    s.clock = self.input.be(p, 4);
+                    if (s.clock == 0) { throw MediaError("damaged MP4 file"); }
+                    let length = self.long(p + 4, wide);
+                    if (length > 0) { t.duration = scale(length, SECOND, s.clock); }
+                    let code = self.input.be(p + (if (wide) { 12 } else { 8 }), 2);
+                    if (code >= 0x400 and code < 0x7FFF) {
+                        t.language = bytesFromInts([96 + ((code >> 10) & 31), 96 + ((code >> 5) & 31), 96 + (code & 31)]).decode();
+                        if (t.language == "und") { t.language = ""; }
+                    }
+                } else if (c.kind == 0x68646C72) {
+                    # hdlr
+                    let kind = self.input.be(c.start + 8, 4);
+                    t.kind = if (kind == 0x736F756E) { "audio" } else if (kind == 0x76696465) { "video" } else { "other" };
+                    if (c.end - c.start > 24 and c.end - c.start < 1024) { t.name = textOf(self.input.bytes(c.start + 24, c.end - c.start - 24)); }
+                } else if (c.kind == 0x6D696E66) {
+                    # minf, stbl
+                    for (d in self.boxes(c.start, c.end)) {
+                        if (d.kind == 0x7374626C) { self.readTable(edits: t, edits: s, d); }
+                    }
+                }
+            }
+        }
+    }
+
+    func readTable(edits t: Track, edits s: Samples, b: Box): void {
+        var parts = [0, 0, 0, 0, 0, 0, 0];
+        var wide = false;
+        safe {
+            for (c in self.boxes(b.start, b.end)) {
+                let room = c.end - c.start;
+                if (c.kind == 0x73747364) {
+                    # stsd: only the first description is used.
+                    if (room >= 16) { self.readEntry(edits: t, self.boxAt(c.start + 8, c.end)); }
+                    continue;
+                }
+                # stts, stsc, stsz, stco and co64, stss, ctts
+                let k = if (c.kind == 0x73747473) { 0 } else if (c.kind == 0x73747363) { 1 } else if (c.kind == 0x7374737A) { 2 } else if (c.kind == 0x7374636F or c.kind == 0x636F3634) { 3 } else if (c.kind == 0x73747373) { 4 } else if (c.kind == 0x63747473) { 5 } else { continue; };
+                if (room < 8 + (if (k == 2) { 4 } else { 0 })) { throw MediaError("damaged MP4 file"); }
+                parts[k] = c.start;
+                if (c.kind == 0x636F3634) { wide = true; }
+                # No table claims more entries than it has room for.
+                let count = self.input.be(c.start + (if (k == 2) { 8 } else { 4 }), 4);
+                let each = [8, 12, if (self.input.be(c.start + 4, 4) == 0) { 4 } else { 0 }, if (wide) { 8 } else { 4 }, 4, 8][k];
+                if (count * each > room or count > SAMPLES_MAX) { throw MediaError("damaged MP4 file"); }
+            }
+            if (parts[2] == 0 or parts[3] == 0 or parts[1] == 0 or parts[0] == 0) { return; }
+            let count = self.input.be(parts[2] + 8, 4);
+            let one = self.input.be(parts[2] + 4, 4);
+            for (i in 0..count) {
+                s.sizes.push(if (one > 0) { one } else { self.input.be(parts[2] + 12 + 4 * i, 4) });
+            }
+            # Times.
+            var time = 0;
+            for (i in 0..self.input.be(parts[0] + 4, 4)) {
+                let n = self.input.be(parts[0] + 8 + 8 * i, 4);
+                let step = self.input.be(parts[0] + 12 + 8 * i, 4);
+                for (k in 0..n) {
+                    if (s.times.len() >= count) { break; }
+                    s.times.push(time);
+                    s.lengths.push(step);
+                    time = time + step;
+                }
+            }
+            if (s.times.len() < count) { throw MediaError("damaged MP4 file"); }
+            s.next = time;
+            if (parts[5] > 0) {
+                for (i in 0..self.input.be(parts[5] + 4, 4)) {
+                    let n = self.input.be(parts[5] + 8 + 8 * i, 4);
+                    let shift = signed32(self.input.be(parts[5] + 12 + 8 * i, 4));
+                    for (k in 0..n) {
+                        if (s.shifts.len() >= count) { break; }
+                        s.shifts.push(shift);
+                    }
+                }
+            }
+            while (s.shifts.len() < count) {
+                s.shifts.push(0);
+            }
+            for (i in 0..count) {
+                s.keys.push(parts[4] == 0);
+            }
+            if (parts[4] > 0) {
+                for (i in 0..self.input.be(parts[4] + 4, 4)) {
+                    let k = self.input.be(parts[4] + 8 + 4 * i, 4) - 1;
+                    if (k >= 0 and k < count) { s.keys[k] = true; }
+                }
+            }
+            self.place(edits: s, parts[1], parts[3], wide, count);
+        }
+    }
+
+    # The samples' places, from the chunks'.
+    func place(edits s: Samples, runs: int, chunks: int, wide: bool, count: int): void {
+        let runCount = self.input.be(runs + 4, 4);
+        let chunkCount = self.input.be(chunks + 4, 4);
+        var run = 0;
+        var perChunk = 0;
+        safe {
+            for (c in 0..chunkCount) {
+                while (run < runCount and self.input.be(runs + 8 + 12 * run, 4) <= c + 1) {
+                    perChunk = self.input.be(runs + 12 + 12 * run, 4);
+                    run = run + 1;
+                }
+                var at = if (wide) { self.long(chunks + 8 + 8 * c, true) } else { self.input.be(chunks + 8 + 4 * c, 4) };
+                for (k in 0..perChunk) {
+                    let i = s.offsets.len();
+                    if (i >= count) { return; }
+                    s.offsets.push(at);
+                    at = at + s.sizes[i];
+                }
+            }
+            if (s.offsets.len() < count) { throw MediaError("damaged MP4 file"); }
+        }
+    }
+
+    func readEntry(edits t: Track, b: Box): void {
+        safe {
+            t.codec = textOf(self.input.bytes(b.start - 4, 4));
+            if (t.kind == "video") {
+                t.width = self.input.be(b.start + 24, 2);
+                t.height = self.input.be(b.start + 26, 2);
+                t.codec = if (t.codec == "vp08") { "vp8" } else if (t.codec == "vp09") { "vp9" } else if (t.codec == "av01") { "av1" } else { t.codec };
+                for (c in self.boxes(b.start + 78, b.end)) {
+                    # av1C
+                    if (c.kind == 0x61763143) { t.setup = self.input.bytes(c.start, c.end - c.start); }
+                }
+                return;
+            }
+            if (t.kind != "audio") { return; }
+            t.channels = self.input.be(b.start + 16, 2);
+            t.bits = self.input.be(b.start + 18, 2);
+            t.rate = self.input.be(b.start + 24, 2);
+            let version = self.input.be(b.start + 8, 2);
+            for (c in self.boxes(b.start + 28 + (if (version == 1) { 16 } else if (version == 2) { 36 } else { 0 }), b.end)) {
+                let d = self.input.bytes(c.start, c.end - c.start);
+                if (c.kind == 0x644F7073 and d.len() >= 11) {
+                    # dOps: the header of RFC 7845 with the bytes of its numbers turned round.
+                    t.codec = "opus";
+                    t.channels = d[1] as int;
+                    t.rate = 48000;
+                    var head: list[int] = [0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1];
+                    for (k in [1, 3, 2, 7, 6, 5, 4, 9, 8]) {
+                        head.push(d[k] as int);
+                    }
+                    for (k in 10..d.len()) {
+                        head.push(d[k] as int);
+                    }
+                    t.setup = bytesFromInts(head);
+                } else if (c.kind == 0x64664C61 and d.len() >= 42) {
+                    # dfLa
+                    readStreamInfo(edits: t, d.slice(8, 42));
+                } else if (c.kind == 0x65736473) {
+                    let kind = objectType(d);
+                    if (kind == 0x69 or kind == 0x6B) { t.codec = "mp3"; }
+                }
+            }
+        }
+    }
+
+    # Reads the next box of the file; what it says about samples is added. False at the end.
+    safe modifier func scan(): bool {
+        if (self.input.byte(self.scanAt) < 0) { return false; }
+        let b = self.boxAt(self.scanAt, self.input.end());
+        if (b.kind == FOURCC_MOOF) {
+            # All of it must be there before anything is added.
+            self.input.bytes(b.start, b.end - b.start);
+            for (c in self.boxes(b.start, b.end)) {
+                # traf
+                if (c.kind == 0x74726166) { self.readFragment(self.scanAt, c); }
+            }
+        }
+        self.scanAt = b.end;
+        return true;
+    }
+
+    safe modifier func readFragment(moof: int, b: Box): void {
+        var which = -1;
+        var base = moof;
+        var length = 0;
+        var size = 0;
+        var flags = 0;
+        var at = -1;
+        for (c in self.boxes(b.start, b.end)) {
+            let have = self.input.be(c.start, 4) & 0xFFFFFF;
+            if (c.kind == 0x74666864) {
+                # tfhd
+                let number = self.input.be(c.start + 4, 4);
+                for (i in 0..self.samples.len()) {
+                    if (self.samples[i].number == number) { which = i; }
+                }
+                if (which < 0) { return; }
+                let s = self.samples[which];
+                length = s.usualLength;
+                size = s.usualSize;
+                flags = s.usualFlags;
+                var p = c.start + 8;
+                if ((have & 1) != 0) {
+                    base = self.long(p, true);
+                    p = p + 8;
+                }
+                if ((have & 2) != 0) { p = p + 4; }
+                if ((have & 8) != 0) {
+                    length = self.input.be(p, 4);
+                    p = p + 4;
+                }
+                if ((have & 16) != 0) {
+                    size = self.input.be(p, 4);
+                    p = p + 4;
+                }
+                if ((have & 32) != 0) { flags = self.input.be(p, 4); }
+                at = base;
+            } else if (which >= 0 and c.kind == 0x74666474) {
+                # tfdt
+                let v = self.long(c.start + 4, self.input.need(c.start) == 1);
+                if (v >= 0) { self.samples[which].next = v; }
+            } else if (which >= 0 and c.kind == 0x7472756E) {
+                # trun
+                let count = self.input.be(c.start + 4, 4);
+                var p = c.start + 8;
+                if ((have & 1) != 0) {
+                    at = base + signed32(self.input.be(p, 4));
+                    p = p + 4;
+                }
+                var first = flags;
+                if ((have & 4) != 0) {
+                    first = self.input.be(p, 4);
+                    p = p + 4;
+                }
+                var s = self.samples[which];
+                if (count > SAMPLES_MAX - s.sizes.len() or p + 4 * popCount((have >> 8) & 15) * count > c.end) { throw MediaError("damaged MP4 file"); }
+                for (i in 0..count) {
+                    var l = length;
+                    var z = size;
+                    var f = if (i == 0) { first } else { flags };
+                    var shift = 0;
+                    if ((have & 0x100) != 0) {
+                        l = self.input.be(p, 4);
+                        p = p + 4;
+                    }
+                    if ((have & 0x200) != 0) {
+                        z = self.input.be(p, 4);
+                        p = p + 4;
+                    }
+                    if ((have & 0x400) != 0) {
+                        f = self.input.be(p, 4);
+                        p = p + 4;
+                    }
+                    if ((have & 0x800) != 0) {
+                        shift = signed32(self.input.be(p, 4));
+                        p = p + 4;
+                    }
+                    s.offsets.push(at);
+                    s.sizes.push(z);
+                    s.times.push(s.next);
+                    s.shifts.push(shift);
+                    s.lengths.push(l);
+                    s.keys.push((f & 0x10000) == 0);
+                    s.next = s.next + l;
+                    at = at + z;
+                }
+            }
+        }
+    }
+
+    # Microseconds as shown.
+    func timeOf(s: Samples, i: int): int {
+        let v = s.times[i] + s.shifts[i] - s.skip;
+        return s.delay + (if (v < 0) { -scale(-v, SECOND, s.clock) } else { scale(v, SECOND, s.clock) });
+    }
+
+    pub safe modifier override func next(track: int): Option[Packet] {
+        var s = self.samples[track];
+        while (s.at >= s.sizes.len()) {
+            if (!self.fragmented or !self.scan()) { return None; }
+        }
+        let i = s.at;
+        let time = self.timeOf(s, i);
+        let length = scale(s.lengths[i], SECOND, s.clock);
+        let p = Packet(track, time, length, s.keys[i], self.input.bytes(s.offsets[i], s.sizes[i]));
+        if (s.stop >= 0 and self.tracks[track].kind == "audio" and time + length > s.stop) {
+            let late = time + length - s.stop;
+            p.trim = scale(if (late < length) { late } else { length }, self.tracks[track].rate, SECOND);
+        }
+        s.at = i + 1;
+        return Some(p);
+    }
+
+    pub safe modifier override func find(track: int, us: int): int {
+        var s = self.samples[track];
+        while (self.fragmented and (s.sizes.len() == 0 or self.timeOf(s, s.sizes.len() - 1) <= us)) {
+            if (!self.scan()) { break; }
+        }
+        let n = s.sizes.len();
+        if (n == 0) { return 0; }
+        # The decoding times rise; the shown time of a key packet is behind none of the packets after it.
+        var lo = 0;
+        var hi = n;
+        while (hi - lo > 1) {
+            let mid = (lo + hi) / 2;
+            if (self.timeOf(s, mid) - scale(s.shifts[mid], SECOND, s.clock) <= us) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        while (lo > 0 and (!s.keys[lo] or self.timeOf(s, lo) > us)) {
+            lo = lo - 1;
+        }
+        s.at = lo;
+        return self.timeOf(s, lo);
+    }
+}
+
+func signed32(v: int): int { return if (v >= 0x80000000) { v - 0x100000000 } else { v }; }
+
+func popCount(v: int): int { return (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + ((v >> 3) & 1); }
+
+# What an esds box holds, by the number of ISO/IEC 14496-1; -1 when it cannot be read.
+func objectType(d: bytes): int {
+    var p = 4;
+    while (p + 2 < d.len()) {
+        let tag = d[p] as int;
+        p = p + 1;
+        while (p < d.len() and (d[p] as int) >= 128) {
+            p = p + 1;
+        }
+        p = p + 1;
+        if (p + 3 > d.len()) { return -1; }
+        if (tag == 4) { return d[p] as int; }
+        if (tag != 3) { return -1; }
+        let flags = d[p + 2] as int;
+        p = p + 3 + (if ((flags & 128) != 0) { 2 } else { 0 }) + (if ((flags & 32) != 0) { 2 } else { 0 });
+    }
+    return -1;
+}

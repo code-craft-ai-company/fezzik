@@ -1,0 +1,152 @@
+@mode(host.native)
+
+# The cipher suites and the key schedule of RFC 8446 §7, and the protection of records of §5.
+
+from loup.crypto.aead.aesgcm import (aesgcmOpen, aesgcmSeal);
+from loup.crypto.aead.chacha20poly1305 import (chacha20poly1305Open, chacha20poly1305Seal);
+from loup.crypto.hash.sha256 import (sha256);
+from loup.crypto.hash.sha512 import (sha384);
+from loup.crypto.kdf.hkdf import (hkdfExpand, hkdfExtract);
+from loup.crypto.mac.hmac import (hmacSha256, hmacSha384);
+from fezzik.tls.wire import (u16, utf8Bytes, vec8);
+
+pub const SUITE_AES_128_GCM: int = 0x1301;
+pub const SUITE_AES_256_GCM: int = 0x1302;
+pub const SUITE_CHACHA20: int = 0x1303;
+
+pub func knownSuite(suite: int): bool {
+    return suite >= SUITE_AES_128_GCM and suite <= SUITE_CHACHA20;
+}
+
+pub func suiteText(suite: int): string {
+    if (suite == SUITE_AES_128_GCM) {
+        return "TLS_AES_128_GCM_SHA256";
+    }
+    if (suite == SUITE_AES_256_GCM) {
+        return "TLS_AES_256_GCM_SHA384";
+    }
+    if (suite == SUITE_CHACHA20) {
+        return "TLS_CHACHA20_POLY1305_SHA256";
+    }
+    return "";
+}
+
+pub func hashLength(suite: int): int {
+    return if (suite == SUITE_AES_256_GCM) { 48 } else { 32 };
+}
+
+pub func suiteHash(suite: int, data: list[int]): list[int] {
+    if (suite == SUITE_AES_256_GCM) {
+        return sha384(data);
+    }
+    return sha256(data);
+}
+
+pub func suiteHmac(suite: int, key: list[int], data: list[int]): list[int] {
+    if (suite == SUITE_AES_256_GCM) {
+        return hmacSha384(key, data);
+    }
+    return hmacSha256(key, data);
+}
+
+pub func extract(suite: int, salt: list[int], secret: list[int]): list[int] {
+    if (suite == SUITE_AES_256_GCM) {
+        return hkdfExtract(func(k: list[int], m: list[int]): list[int] => hmacSha384(k, m), 48, salt, secret);
+    }
+    return hkdfExtract(func(k: list[int], m: list[int]): list[int] => hmacSha256(k, m), 32, salt, secret);
+}
+
+pub func expandLabel(suite: int, secret: list[int], label: string, context: list[int], length: int): list[int] {
+    let info = u16(length) + vec8(utf8Bytes("tls13 " + label)) + vec8(context);
+    if (suite == SUITE_AES_256_GCM) {
+        return hkdfExpand(func(k: list[int], m: list[int]): list[int] => hmacSha384(k, m), 48, secret, info, length);
+    }
+    return hkdfExpand(func(k: list[int], m: list[int]): list[int] => hmacSha256(k, m), 32, secret, info, length);
+}
+
+## Derive-Secret, given the hash of the messages.
+pub func deriveSecret(suite: int, secret: list[int], label: string, transcriptHash: list[int]): list[int] {
+    return expandLabel(suite, secret, label, transcriptHash, hashLength(suite));
+}
+
+pub func zeroBytes(n: int): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < n) {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+## The keys of one direction.
+pub class RecordKeys {
+    let suite: int;
+    var secret: list[int];
+    var key: list[int];
+    var iv: list[int];
+    ## Records protected so far with these keys.
+    pub var sequence: int;
+
+    pub func constructor(suite: int, secret: list[int]) {
+        self.suite = suite;
+        self.secret = secret;
+        self.key = expandLabel(suite, secret, "key", [], if (suite == SUITE_AES_128_GCM) { 16 } else { 32 });
+        self.iv = expandLabel(suite, secret, "iv", [], 12);
+        self.sequence = 0;
+    }
+
+    ## The next generation of the keys (KeyUpdate).
+    pub safe modifier func advance(): void {
+        self.secret = expandLabel(self.suite, self.secret, "traffic upd", [], hashLength(self.suite));
+        self.key = expandLabel(self.suite, self.secret, "key", [], if (self.suite == SUITE_AES_128_GCM) { 16 } else { 32 });
+        self.iv = expandLabel(self.suite, self.secret, "iv", [], 12);
+        self.sequence = 0;
+    }
+
+    ## The HMAC of a Finished message.
+    pub func finished(transcriptHash: list[int]): list[int] {
+        let k = expandLabel(self.suite, self.secret, "finished", [], hashLength(self.suite));
+        return suiteHmac(self.suite, k, transcriptHash);
+    }
+
+    func nonce(): list[int] {
+        var n: list[int] = self.iv.slice(0, 12);
+        var i = 0;
+        while (i < 8) {
+            n[11 - i] = n[11 - i] ^ ((self.sequence >> (8 * i)) & 255);
+            i = i + 1;
+        }
+        return n;
+    }
+
+    ## A whole record, header included, that holds `content` of the type `kind`.
+    pub safe modifier func seal(kind: int, content: list[int]): list[int] {
+        let inner = content + [kind];
+        let header = [23, 3, 3] + u16(inner.length() + 16);
+        let nonce = self.nonce();
+        self.sequence = self.sequence + 1;
+        if (self.suite == SUITE_CHACHA20) {
+            return header + chacha20poly1305Seal(self.key, nonce, header, inner);
+        }
+        return header + aesgcmSeal(self.key, nonce, header, inner);
+    }
+
+    ## The inner plaintext of a record, with its type and padding; None when it is not authentic.
+    pub safe modifier func open(header: list[int], sealed_: list[int]): Option[list[int]] {
+        let nonce = self.nonce();
+        self.sequence = self.sequence + 1;
+        # Named before it goes into the Option: what a call gives is never freed there in a native build (docs/loup-findings.md).
+        var plain: list[int] = [];
+        try {
+            if (self.suite == SUITE_CHACHA20) {
+                plain = chacha20poly1305Open(self.key, nonce, header, sealed_);
+            } else {
+                plain = aesgcmOpen(self.key, nonce, header, sealed_);
+            }
+        } catch (Exception as e) {
+            return None;
+        }
+        return Some(plain);
+    }
+}

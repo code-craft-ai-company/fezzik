@@ -1,0 +1,1556 @@
+@mode(host.native)
+
+# Editing text: in input and textarea by the controls' values, in contenteditable by the nodes; undo; and the commands
+# of document.execCommand. Every edit fires `beforeinput` and `input`.
+
+from loup.html.tree import (HTML_ELEMENT, HTML_TEXT, NS_HTML);
+from fezzik.dom.document import (Document, DomHook);
+from fezzik.dom.events import (DefaultAction, EventDetail, Events, NO_TARGET);
+from fezzik.dom.forms import (Forms, isTextType, TYPE_NONE, TYPE_PASSWORD, TYPE_TEXTAREA);
+from fezzik.dom.ranges import (cloneContents, comparePlaces, deleteContents, extractContents);
+from fezzik.dom.selection import (Caret, samePlace, Selection);
+from fezzik.dom.syntax import (asciiLower, isSpace, nextStop, parseNonNegative, previousStop, sameNoCase, trimSpaces,
+    unitLength, unitSlice, wordStop);
+from fezzik.dom.text import (shownText);
+from fezzik.dom.view import (Place, PlainView, View);
+
+const STEP_CHILDREN: int = 0;
+const STEP_ATTRIBUTE: int = 1;
+const STEP_TEXT: int = 2;
+const STEP_VALUE: int = 3;
+
+# One change. `added` and `removed` are the nodes of STEP_CHILDREN, between `previous` and `next`.
+struct Step {
+    let kind: int;
+    let node: int;
+    let added: list[int];
+    let removed: list[int];
+    let previous: int;
+    let next: int;
+    let name: string;
+    let ns: int;
+    let old: string?;
+    let now: string?;
+}
+
+# What was selected: in a control (`control` >= 0) by offsets, or in the document.
+struct SelectionMark {
+    let control: int;
+    let anchor: Place;
+    let focus: Place;
+}
+
+struct Group {
+    let kind: string;
+    let host: int;
+    let steps: list[Step];
+    let before: SelectionMark;
+    let after: SelectionMark;
+}
+
+const MOST_UNDO: int = 200;
+const NBSP: string = "\u{A0}";
+
+pub class Editor implements DomHook {
+    pub let doc: Document;
+    pub let forms: Forms;
+    pub let events: Events;
+    pub let selection: Selection;
+    pub let caret: Caret;
+    ## document.designMode = "on".
+    pub var designMode: bool;
+    ## The element that Enter makes for a new paragraph: "div" or "p".
+    pub var separator: string;
+    var recording: bool;
+    var steps: list[Step];
+    var before: SelectionMark;
+    var undoList: list[Group];
+    var redoList: list[Group];
+    # Whether the next typing may join the last group.
+    var joins: bool;
+    # Inline elements that the next typed text gets, by a command at a caret.
+    var typing: list[string];
+
+    ## Use `editorFor`.
+    pub func constructor(events: Events, view: View) {
+        self.doc = events.doc;
+        self.forms = events.forms;
+        self.events = events;
+        self.selection = Selection(events.doc);
+        self.caret = Caret(events.doc, view);
+        self.designMode = false;
+        self.separator = "div";
+        self.recording = false;
+        self.steps = [];
+        self.before = SelectionMark(control = -1, anchor = Place(node = -1, offset = 0), focus = Place(node = -1, offset = 0));
+        self.undoList = [];
+        self.redoList = [];
+        self.joins = false;
+        self.typing = [];
+    }
+
+    # ---------------------------------------------------------------- recording
+
+    pub func childList(doc: Document, parent: int, added: list[int], removed: list[int], prev: int, next: int): void {
+        if (!self.recording) { return; }
+        self.steps.push(Step(kind = STEP_CHILDREN, node = parent, added = added, removed = removed, previous = prev,
+            next = next, name = "", ns = 0, old = None, now = None));
+    }
+
+    pub func attribute(doc: Document, n: int, name: string, ns: int, old: string?): void {
+        if (!self.recording or ns != 0) { return; }
+        self.steps.push(Step(kind = STEP_ATTRIBUTE, node = n, added = [], removed = [], previous = -1, next = -1,
+            name = name, ns = ns, old = old, now = doc.attribute(n, name)));
+    }
+
+    pub func text(doc: Document, n: int, old: string): void {
+        if (!self.recording) { return; }
+        self.steps.push(Step(kind = STEP_TEXT, node = n, added = [], removed = [], previous = -1, next = -1, name = "",
+            ns = 0, old = Some(old), now = Some(doc.data(n))));
+    }
+
+    safe func mark(): SelectionMark {
+        let c = self.control();
+        if (c >= 0) {
+            let (a, b, d) = self.forms.selection(c);
+            let from_ = Place(node = c, offset = if (d < 0) { b } else { a });
+            return SelectionMark(control = c, anchor = from_, focus = Place(node = c, offset = if (d < 0) { a } else { b }));
+        }
+        return SelectionMark(control = -1, anchor = self.selection.anchor(), focus = self.selection.focus());
+    }
+
+    safe modifier func restore(m: SelectionMark): void {
+        if (m.control >= 0) {
+            let a = m.anchor.offset;
+            let b = m.focus.offset;
+            if (b < a) { self.forms.setSelection(m.control, b, a, -1); } else { self.forms.setSelection(m.control, a, b, 1); }
+            return;
+        }
+        if (m.anchor.node < 0 or m.focus.node < 0) { return; }
+        let done = self.selection.select(m.anchor, m.focus);
+    }
+
+    safe modifier func begin(): void {
+        self.steps = [];
+        self.before = self.mark();
+        self.recording = true;
+    }
+
+    safe modifier func commit(kind: string, host: int): void {
+        self.recording = false;
+        if (self.steps.length() == 0) { return; }
+        self.redoList = [];
+        let after = self.mark();
+        var g = Group(kind = kind, host = host, steps = self.steps, before = self.before, after = after);
+        let last = self.undoList.length() - 1;
+        if (last >= 0 and self.joins and (kind == "insertText" or kind.startsWith("deleteContent"))) {
+            let old = self.undoList[last];
+            if (old.kind == kind and old.host == host and old.steps.length() < 5000 and
+                samePlace(old.after.focus, self.before.focus) and samePlace(old.after.anchor, self.before.anchor)) {
+                g = Group(kind = kind, host = host, steps = old.steps + self.steps, before = old.before, after = after);
+                let gone = self.undoList.pop();
+            }
+        }
+        self.undoList.push(g);
+        if (self.undoList.length() > MOST_UNDO) { let gone = self.undoList.remove(0); }
+        self.steps = [];
+        self.joins = true;
+    }
+
+    ## Ends the run of typing that one undo takes back: the caret was moved, the focus left.
+    pub safe modifier func breakTyping(): void {
+        self.joins = false;
+        self.typing = [];
+    }
+
+    ## Nodes that undo may bring back: for `Document.sweep`.
+    pub func held(): list[int] {
+        let done = nodesOf(self.undoList);
+        let undone = nodesOf(self.redoList);
+        return [*done, *undone];
+    }
+
+    ## Drops the undo list: for another document state altogether.
+    pub safe modifier func forgetUndo(): void {
+        self.undoList = [];
+        self.redoList = [];
+    }
+
+    pub func canUndo(): bool { return self.undoList.length() > 0; }
+    pub func canRedo(): bool { return self.redoList.length() > 0; }
+
+    pub safe modifier func undo(): bool { return self.travel(true); }
+    pub safe modifier func redo(): bool { return self.travel(false); }
+
+    safe modifier func travel(back: bool): bool {
+        let from_ = if (back) { self.undoList } else { self.redoList };
+        if (from_.length() == 0) { return false; }
+        let g = from_[from_.length() - 1];
+        let kind = if (back) { "historyUndo" } else { "historyRedo" };
+        if (!self.allowed(g.host, kind, "", false)) { return true; }
+        if (back) {
+            if (self.undoList.length() == 0) { return false; }
+            let gone = self.undoList.pop();
+            var i = g.steps.length() - 1;
+            while (i >= 0) {
+                self.apply(g.steps[i], true);
+                i = i - 1;
+            }
+            self.redoList.push(g);
+            self.restore(g.before);
+        } else {
+            if (self.redoList.length() == 0) { return false; }
+            let gone = self.redoList.pop();
+            for (s in g.steps) { self.apply(s, false); }
+            self.undoList.push(g);
+            self.restore(g.after);
+        }
+        self.breakTyping();
+        self.told(g.host, kind, "", false);
+        return true;
+    }
+
+    # Does a step again, or takes it back. What a script has changed since is left as it is.
+    safe modifier func apply(s: Step, back: bool): void {
+        let doc = self.doc;
+        let value = if (back) { s.old } else { s.now };
+        match (s.kind) {
+            STEP_TEXT => { self.doc.setData(s.node, value ?? ""); }
+            STEP_VALUE => { self.forms.setTyped(s.node, value ?? ""); }
+            STEP_ATTRIBUTE => {
+                match (value) {
+                    Some(v) => { self.doc.putAttribute(s.node, s.name, v); }
+                    None => { self.doc.removeAttribute(s.node, s.name); }
+                }
+            }
+            _ => {
+                let out = if (back) { s.added } else { s.removed };
+                let in_ = if (back) { s.removed } else { s.added };
+                for (n in out) { if (doc.parent(n) == s.node) { self.doc.remove(n); } }
+                var at = -1;
+                if (s.next >= 0 and doc.parent(s.next) == s.node) { at = s.next; }
+                else if (s.previous >= 0 and doc.parent(s.previous) == s.node) { at = doc.nextSibling(s.previous); }
+                for (n in in_) {
+                    if (doc.parent(n) < 0 and !doc.containsComposed(n, s.node)) { self.doc.place(s.node, at, n); }
+                }
+            }
+        }
+    }
+
+    # ---------------------------------------------------------------- what is edited
+
+    ## The text control that has the focus, or -1.
+    pub func control(): int {
+        let n = self.doc.focused;
+        if (n < 0) { return -1; }
+        return if (isTextType(self.forms.typeOf(n))) { n } else { -1 };
+    }
+
+    ## The outermost editable element around a node, or -1 when the node is not editable.
+    pub func hostOf(n: int): int {
+        var host = -1;
+        var at = n;
+        while (at >= 0) {
+            if (self.doc.isElement(at)) {
+                match (self.doc.attribute(at, "contenteditable")) {
+                    Some(v) => {
+                        let k = asciiLower(v);
+                        if (k == "false") { return host; }
+                        if (k == "" or k == "true" or k == "plaintext-only") { host = at; }
+                    }
+                    None => {}
+                }
+            }
+            at = self.doc.parent(at);
+        }
+        if (self.designMode) { return self.doc.body(); }
+        return host;
+    }
+
+    ## The host of the selection, or -1.
+    pub func host(): int {
+        if (!self.selection.exists()) { return -1; }
+        let h = self.hostOf(self.selection.start().node);
+        if (h < 0) { return -1; }
+        return if (self.doc.contains(h, self.selection.end().node)) { h } else { -1 };
+    }
+
+    func isPlain(host: int): bool { return asciiLower(self.doc.attributeOr(host, "contenteditable", "")) == "plaintext-only"; }
+
+    safe modifier func allowed(n: int, kind: string, data: string, hasData: bool): bool {
+        return self.events.fireWith(n, "beforeinput", true, !kind.startsWith("history"), true,
+            EventDetail.Input(kind = kind, data = data, hasData = hasData, composing = false), NO_TARGET);
+    }
+
+    safe modifier func told(n: int, kind: string, data: string, hasData: bool): void {
+        let done = self.events.fireWith(n, "input", true, false, true,
+            EventDetail.Input(kind = kind, data = data, hasData = hasData, composing = false), NO_TARGET);
+    }
+
+    # ---------------------------------------------------------------- text controls
+
+    # Puts `text` in place of the units a to b of a control's text.
+    safe modifier func editControl(n: int, kind: string, a: int, b: int, text: string): bool {
+        let t = self.forms.typeOf(n);
+        var given = text.replace("\r\n", "\n").replace("\r", "\n");
+        if (t != TYPE_TEXTAREA and given.contains("\n")) { given = given.replace("\n", " "); }
+        let old = self.forms.shownText(n);
+        let most = parseNonNegative(self.doc.attributeOr(n, "maxlength", "")) ?? -1;
+        if (most >= 0 and given != "") {
+            var room = most - (unitLength(old) - (b - a));
+            if (room < 0) { room = 0; }
+            if (unitLength(given) > room) {
+                var cut = 0;
+                while (cut < room) {
+                    let next = nextStop(given, cut);
+                    if (next > room or next <= cut) { break; }
+                    cut = next;
+                }
+                given = unitSlice(given, 0, cut);
+            }
+        }
+        if (a == b and given == "") { return false; }
+        if (!self.allowed(n, kind, given, given != "")) { return true; }
+        # A listener may have changed it.
+        if (self.forms.shownText(n) != old or !self.forms.isMutable(n)) { return true; }
+        let now = unitSlice(old, 0, a) + given + unitSlice(old, b, unitLength(old));
+        self.begin();
+        self.steps.push(Step(kind = STEP_VALUE, node = n, added = [], removed = [], previous = -1, next = -1, name = "",
+            ns = 0, old = Some(old), now = Some(now)));
+        self.forms.setTyped(n, now);
+        let at = a + unitLength(given);
+        self.forms.setSelection(n, at, at, 0);
+        self.commit(kind, n);
+        self.told(n, kind, given, given != "");
+        return true;
+    }
+
+    # The place that a caret in a control's text moves to.
+    safe func controlMove(n: int, at: int, unit: string, forward: bool): int {
+        let s = self.forms.shownText(n);
+        let size = unitLength(s);
+        let area = self.forms.typeOf(n) == TYPE_TEXTAREA;
+        if (unit == "character") { return if (forward) { nextStop(s, at) } else { previousStop(s, at) }; }
+        if (unit == "word" and self.forms.typeOf(n) != TYPE_PASSWORD) { return wordStop(s, at, forward); }
+        let far = if (forward) { size } else { 0 };
+        if (!area or unit == "document" or unit == "word") { return far; }
+        # The lines that the text itself has.
+        var start = at;
+        while (start > 0) {
+            if (unitSlice(s, start - 1, start) == "\n") { break; }
+            start = start - 1;
+        }
+        var end = at;
+        while (end < size) {
+            if (unitSlice(s, end, end + 1) == "\n") { break; }
+            end = end + 1;
+        }
+        let here = Place(node = n, offset = at);
+        if (unit == "edge") {
+            match (self.caret.view.lineEdge(here, forward)) {
+                Some(p) => { return p.offset; }
+                None => { return if (forward) { end } else { start }; }
+            }
+        }
+        if (unit == "paragraph") { return if (forward) { if (at == end and end < size) { end + 1 } else { end } } else { start }; }
+        match (self.caret.view.lineAway(here, forward, None)) {
+            Some(p) => { return p.offset; }
+            None => {}
+        }
+        let column = at - start;
+        if (forward) {
+            if (end == size) { return size; }
+            var to = end + 1;
+            while (to < size and to - end - 1 < column) {
+                if (unitSlice(s, to, to + 1) == "\n") { break; }
+                to = to + 1;
+            }
+            return to;
+        }
+        if (start == 0) { return 0; }
+        var above = start - 1;
+        while (above > 0) {
+            if (unitSlice(s, above - 1, above) == "\n") { break; }
+            above = above - 1;
+        }
+        return if (above + column < start - 1) { above + column } else { start - 1 };
+    }
+
+    # ---------------------------------------------------------------- the caret
+
+    ## Moves the caret, or the selection's end (`extend`). `unit`: "character", "word", "line", "edge" (of the line),
+    ## "paragraph" or "document". False when there is no caret.
+    pub safe modifier func move(unit: string, forward: bool, extend: bool): bool {
+        self.breakTyping();
+        let c = self.control();
+        if (c >= 0) {
+            let (a, b, d) = self.forms.selection(c);
+            let fixed = if (d < 0) { b } else { a };
+            var at = if (d < 0) { a } else { b };
+            if (!extend and a != b and (unit == "character" or unit == "word")) {
+                at = if (forward) { b } else { a };
+            } else {
+                at = self.controlMove(c, at, unit, forward);
+            }
+            if (!extend) { self.forms.setSelection(c, at, at, 0); }
+            else if (at < fixed) { self.forms.setSelection(c, at, fixed, -1); }
+            else { self.forms.setSelection(c, fixed, at, 1); }
+            return true;
+        }
+        if (!self.selection.exists()) { return false; }
+        let host = self.hostOf(self.selection.focus().node);
+        if (host < 0 and !extend) { return false; }
+        if (!extend and !self.selection.isCollapsed() and unit == "character") {
+            let done = self.selection.collapse(if (forward) { self.selection.end() } else { self.selection.start() });
+            return true;
+        }
+        let to = self.away(self.selection.focus(), unit, forward, if (host >= 0) { host } else { self.doc.documentElement() });
+        let done = if (extend) { self.selection.extend(to) } else { self.selection.collapse(to) };
+        return true;
+    }
+
+    safe func away(at: Place, unit: string, forward: bool, top: int): Place {
+        match (unit) {
+            "character" => { return self.caret.step(at, forward, top) ?? at; }
+            "word" => { return self.caret.word(at, forward, top); }
+            "document" => { return self.caret.edge(top, forward); }
+            _ => {}
+        }
+        let block = self.caret.blockOf(at.node, top);
+        if (unit == "line") {
+            match (self.caret.view.lineAway(at, forward, None)) {
+                Some(p) => { return if (self.doc.contains(top, p.node)) { p } else { at }; }
+                None => {}
+            }
+            # Without lines, the next block is the next line.
+            return self.caret.step(self.caret.edge(block, forward), forward, top) ?? self.caret.edge(top, forward);
+        }
+        if (unit == "edge") {
+            match (self.caret.view.lineEdge(at, forward)) {
+                Some(p) => { return p; }
+                None => {}
+            }
+        }
+        return self.caret.edge(block, forward);
+    }
+
+    ## Ctrl+A.
+    pub safe modifier func selectAll(): void {
+        self.breakTyping();
+        let c = self.control();
+        if (c >= 0) {
+            self.forms.setSelection(c, 0, unitLength(self.forms.shownText(c)), 1);
+            return;
+        }
+        var top = self.host();
+        if (top < 0) { top = self.doc.body(); }
+        if (top < 0) { return; }
+        let done = self.selection.select(self.caret.edge(top, false), self.caret.edge(top, true));
+    }
+
+    ## The selected text as it is shown: for the clipboard.
+    pub safe modifier func selectedText(): string {
+        let c = self.control();
+        if (c >= 0) {
+            if (self.forms.typeOf(c) == TYPE_PASSWORD) { return ""; }
+            let (a, b, d) = self.forms.selection(c);
+            return unitSlice(self.forms.shownText(c), a, b);
+        }
+        if (!self.selection.exists() or self.selection.isCollapsed()) { return ""; }
+        match (cloneContents(edits: self.doc, self.selection.rangeNumber())) {
+            Ok(f) => { return shownText(self.doc, PlainView(self.doc), f); }
+            Err(p) => { return ""; }
+        }
+    }
+
+    pub safe modifier func selectedHtml(): string {
+        if (self.control() >= 0 or !self.selection.exists() or self.selection.isCollapsed()) { return ""; }
+        match (cloneContents(edits: self.doc, self.selection.rangeNumber())) {
+            Ok(f) => { return self.doc.innerHtml(f); }
+            Err(p) => { return ""; }
+        }
+    }
+
+    # ---------------------------------------------------------------- typing
+
+    ## Puts text in place of the selection; false when nothing here can be edited. `kind` is the inputType:
+    ## "insertText", "insertFromPaste", "insertFromDrop", "insertCompositionText".
+    pub safe modifier func insertText(text: string, kind: string): bool {
+        let c = self.control();
+        if (c >= 0) {
+            if (!self.forms.isMutable(c)) { return false; }
+            let (a, b, d) = self.forms.selection(c);
+            return self.editControl(c, kind, a, b, text);
+        }
+        let host = self.host();
+        if (host < 0 or text == "") { return false; }
+        if (!self.allowed(host, kind, text, true)) { return true; }
+        if (self.host() != host) { return true; }
+        self.begin();
+        self.deleteSelected(host);
+        let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+        for (var i = 0; i < lines.length(); i = i + 1) {
+            if (i > 0) { self.splitBlock(host); }
+            if (lines[i] != "") { self.typeText(host, lines[i]); }
+        }
+        self.typing = [];
+        self.commit(kind, host);
+        self.told(host, kind, text, true);
+        return true;
+    }
+
+    # Puts one line of text at the caret.
+    safe modifier func typeText(host: int, text: string): void {
+        var p = self.selection.start();
+        if (!self.doc.isText(p.node)) { p = self.textAt(p); }
+        if (self.typing.length() > 0) {
+            # The new text stands by itself, inside or outside the inline elements that were asked for.
+            var t = p.node;
+            if (p.offset > 0) {
+                if (p.offset < unitLength(self.doc.data(t))) { let rest = self.doc.splitText(t, p.offset); }
+                let own = self.doc.createText("");
+                self.doc.place(self.doc.parent(t), self.doc.nextSibling(t), own);
+                t = own;
+            }
+            for (name in self.typing) {
+                if (self.ancestorIn(t, namesLike(name), host) >= 0) { self.takeOff(t, namesLike(name), host); }
+                else { let e = self.wrap([t], name); }
+            }
+            p = Place(node = t, offset = 0);
+        }
+        let done = self.doc.replaceData(p.node, p.offset, 0, text);
+        let end = p.offset + unitLength(text);
+        if (self.caret.collapses(self.doc.parent(p.node))) {
+            self.balance(p.node, p.offset);
+            self.balance(p.node, end);
+        }
+        let there = self.selection.collapse(Place(node = p.node, offset = end));
+    }
+
+    # A text node at a place between nodes. A `br` that only kept an empty block open goes.
+    safe modifier func textAt(p: Place): Place {
+        let c = self.doc.childAt(p.node, p.offset);
+        let before = if (p.offset > 0) { self.doc.childAt(p.node, p.offset - 1) } else { -1 };
+        if (before >= 0) {
+            if (self.doc.isText(before)) { return Place(node = before, offset = unitLength(self.doc.data(before))); }
+        }
+        if (c >= 0) { if (self.doc.isText(c)) { return Place(node = c, offset = 0); } }
+        let t = self.doc.createText("");
+        self.doc.place(p.node, c, t);
+        if (c >= 0) { if (self.doc.isHtml(c, "br") and self.doc.nextSibling(c) < 0) { self.doc.remove(c); } }
+        return Place(node = t, offset = 0);
+    }
+
+    # Makes the white space around a place such that all of it shows: no two plain spaces together, none at an end.
+    safe modifier func balance(n: int, at: int): void {
+        let s = self.doc.data(n);
+        let size = unitLength(s);
+        var a = at;
+        while (a > 0) {
+            let c = unitSlice(s, a - 1, a);
+            if (c != " " and c != NBSP) { break; }
+            a = a - 1;
+        }
+        var b = at;
+        while (b < size) {
+            let c = unitSlice(s, b, b + 1);
+            if (c != " " and c != NBSP) { break; }
+            b = b + 1;
+        }
+        if (a == b) { return; }
+        var out: list[string] = [];
+        for (var i = a; i < b; i = i + 1) {
+            let hard = i == 0 or i == size - 1 or (if (i == a) { b - a > 1 } else { out[out.length() - 1] == " " });
+            out.push(if (hard) { NBSP } else { " " });
+        }
+        let now = out.join("");
+        if (now != unitSlice(s, a, b)) {
+            let m = self.mark();
+            let done = self.doc.replaceData(n, a, b - a, now);
+            self.restore(m);
+        }
+    }
+
+    ## Deletes the selection, or from the caret by a `unit` of `move`; false when nothing here can be edited.
+    pub safe modifier func delete(unit: string, forward: bool): bool {
+        let c = self.control();
+        let way = if (forward) { "Forward" } else { "Backward" };
+        let kind = if (unit == "word") { "deleteWord" + way } else if (unit == "edge") { "deleteSoftLine" + way } else {
+            "deleteContent" + way
+        };
+        if (c >= 0) {
+            if (!self.forms.isMutable(c)) { return false; }
+            var (a, b, d) = self.forms.selection(c);
+            if (a == b) {
+                let to = self.controlMove(c, a, unit, forward);
+                if (to < a) { a = to; } else { b = to; }
+            }
+            return self.editControl(c, kind, a, b, "");
+        }
+        let host = self.host();
+        if (host < 0) { return false; }
+        if (!self.allowed(host, kind, "", false)) { return true; }
+        if (self.host() != host) { return true; }
+        self.begin();
+        if (self.selection.isCollapsed()) {
+            let at = self.selection.focus();
+            if (!forward and samePlace(self.caret.edge(self.caret.blockOf(at.node, host), false), at)) {
+                # At the start of a list's item, it leaves the list first.
+                let item = self.ancestorIn(at.node, ["li"], host);
+                if (item >= 0) {
+                    if (samePlace(self.caret.edge(item, false), at)) {
+                        self.liftItem(item);
+                        self.commit(kind, host);
+                        self.told(host, kind, "", false);
+                        return true;
+                    }
+                }
+            }
+            let to = self.away(at, unit, forward, host);
+            let done = self.selection.select(at, to);
+        }
+        if (!self.selection.isCollapsed()) { self.deleteSelected(host); }
+        self.commit(kind, host);
+        self.told(host, kind, "", false);
+        return true;
+    }
+
+    # Deletes what is selected, and joins the blocks at its ends.
+    safe modifier func deleteSelected(host: int): void {
+        if (self.selection.isCollapsed()) { return; }
+        let a = self.selection.start();
+        let b = self.selection.end();
+        let first = self.caret.blockOf(a.node, host);
+        let last = self.caret.blockOf(b.node, host);
+        deleteContents(edits: self.doc, self.selection.rangeNumber());
+        if (first != last and self.doc.isConnected(last) and !self.doc.contains(last, first)) {
+            # The rest of the last block's first line goes behind the first one's.
+            var at = -1;
+            if (self.doc.contains(first, last)) {
+                at = last;
+                while (self.doc.parent(at) != first) { at = self.doc.parent(at); }
+            }
+            var c = self.doc.firstChild(last);
+            while (c >= 0) {
+                let next = self.doc.nextSibling(c);
+                if (self.caret.isBlock(c)) { break; }
+                self.doc.remove(c);
+                self.doc.place(first, at, c);
+                c = next;
+            }
+            self.removeEmpty(last, host);
+        }
+        if (self.doc.isText(a.node)) {
+            if (self.caret.collapses(self.doc.parent(a.node)) and a.offset <= unitLength(self.doc.data(a.node))) {
+                self.balance(a.node, a.offset);
+            }
+            if (self.doc.data(a.node) == "" and self.doc.parent(a.node) >= 0) {
+                let p = self.doc.parent(a.node);
+                let i = self.doc.indexOf(a.node);
+                self.doc.remove(a.node);
+                self.keepOpen(first);
+                let done = self.selection.collapse(Place(node = p, offset = i));
+                return;
+            }
+        }
+        self.keepOpen(first);
+        let done = self.selection.collapse(a);
+    }
+
+    # Removes a block that nothing is in any more, and those that only held it.
+    safe modifier func removeEmpty(n: int, host: int): void {
+        var at = n;
+        while (at >= 0 and at != host) {
+            if (!self.isBare(at)) { return; }
+            let p = self.doc.parent(at);
+            self.doc.remove(at);
+            at = p;
+        }
+    }
+
+    # Whether nothing in an element would show.
+    func isBare(n: int): bool {
+        var c = self.doc.following(n, n);
+        while (c >= 0) {
+            if (self.doc.isText(c)) {
+                let s = self.doc.data(c);
+                if (trimSpaces(s) != "" or (s != "" and !self.caret.collapses(self.doc.parent(c)))) { return false; }
+            } else if (self.doc.isHtml(c, "br") or self.doc.isHtml(c, "li") or self.doc.isHtml(c, "td")) {
+                return false;
+            } else if (self.doc.isElement(c)) { if (self.caret.isAtom(c)) { return false; } }
+            c = self.doc.following(c, n);
+        }
+        return true;
+    }
+
+    # An empty block gets a `br`, so that it has a line.
+    safe modifier func keepOpen(block: int): void {
+        if (self.isBare(block)) { self.doc.place(block, -1, self.make("br")); }
+    }
+
+    safe modifier func make(name: string): int {
+        let e = self.doc.newElement(name, NS_HTML);
+        self.doc.ready(e);
+        return e;
+    }
+
+    ## Enter: a new paragraph, or with `lineBreak` (Shift+Enter) a new line in this one.
+    pub safe modifier func insertBreak(lineBreak: bool): bool {
+        let c = self.control();
+        let kind = if (lineBreak) { "insertLineBreak" } else { "insertParagraph" };
+        if (c >= 0) {
+            if (self.forms.typeOf(c) != TYPE_TEXTAREA or !self.forms.isMutable(c)) { return false; }
+            let (a, b, d) = self.forms.selection(c);
+            return self.editControl(c, "insertLineBreak", a, b, "\n");
+        }
+        let host = self.host();
+        if (host < 0) { return false; }
+        if (!self.allowed(host, kind, "", false)) { return true; }
+        if (self.host() != host) { return true; }
+        self.begin();
+        self.deleteSelected(host);
+        if (lineBreak or self.isPlain(host)) { self.breakLine(host); } else { self.splitBlock(host); }
+        self.commit(kind, host);
+        self.told(host, kind, "", false);
+        return true;
+    }
+
+    safe modifier func breakLine(host: int): void {
+        let p = self.selection.start();
+        let parent = if (self.doc.isText(p.node)) { self.doc.parent(p.node) } else { p.node };
+        let block = self.caret.blockOf(parent, host);
+        let atEnd = samePlace(self.caret.edge(block, true), p);
+        if (!self.caret.collapses(parent)) {
+            var t = p;
+            if (!self.doc.isText(t.node)) { t = self.textAt(t); }
+            let done = self.doc.replaceData(t.node, t.offset, 0, if (atEnd) { "\n\n" } else { "\n" });
+            let there = self.selection.collapse(Place(node = t.node, offset = t.offset + 1));
+            return;
+        }
+        let before = self.nodeAt(p);
+        let br = self.make("br");
+        self.doc.place(parent, before, br);
+        if (atEnd and before < 0) { self.doc.place(parent, -1, self.make("br")); }
+        let there = self.selection.collapse(Place(node = parent, offset = self.doc.indexOf(br) + 1));
+    }
+
+    # Splits the text at a place if need be, and gives the child that comes after it, or -1.
+    safe modifier func nodeAt(p: Place): int {
+        if (!self.doc.isText(p.node)) { return self.doc.childAt(p.node, p.offset); }
+        if (p.offset == 0) { return p.node; }
+        if (p.offset >= unitLength(self.doc.data(p.node))) { return self.doc.nextSibling(p.node); }
+        match (self.doc.splitText(p.node, p.offset)) {
+            Ok(rest) => { return rest; }
+            Err(e) => { return self.doc.nextSibling(p.node); }
+        }
+    }
+
+    # The block of a place; text that stands in the host itself gets one.
+    safe modifier func ownBlock(p: Place, host: int): int {
+        let block = self.caret.blockOf(p.node, host);
+        if (block != host) { return block; }
+        var c = if (p.node == host) { self.doc.childAt(host, p.offset) } else { p.node };
+        if (c < 0 and p.node == host) { c = self.doc.lastChild(host); }
+        while (c >= 0 and c != host) {
+            if (self.doc.parent(c) == host) { break; }
+            c = self.doc.parent(c);
+        }
+        let e = self.make(self.separator);
+        if (c < 0) {
+            self.doc.place(host, -1, e);
+            self.keepOpen(e);
+            let done = self.selection.collapse(Place(node = e, offset = 0));
+            return e;
+        }
+        if (self.caret.isBlock(c)) {
+            self.doc.place(host, c, e);
+            self.keepOpen(e);
+            let done = self.selection.collapse(Place(node = e, offset = 0));
+            return e;
+        }
+        var first = c;
+        while (self.doc.previousSibling(first) >= 0) {
+            let q = self.doc.previousSibling(first);
+            if (self.caret.isBlock(q) or self.doc.isHtml(q, "br")) { break; }
+            first = q;
+        }
+        let m = self.mark();
+        let inHost = m.focus.node == host;
+        let start = self.doc.indexOf(first);
+        self.doc.place(host, first, e);
+        var n = first;
+        while (n >= 0) {
+            let next = self.doc.nextSibling(n);
+            if (self.caret.isBlock(n)) { break; }
+            let last = self.doc.isHtml(n, "br");
+            self.doc.remove(n);
+            self.doc.place(e, -1, n);
+            n = next;
+            if (last) { break; }
+        }
+        if (inHost) {
+            var at = m.focus.offset - start;
+            if (at < 0) { at = 0; }
+            if (at > self.doc.childCount(e)) { at = self.doc.childCount(e); }
+            let done = self.selection.collapse(Place(node = e, offset = at));
+        } else {
+            self.restore(m);
+        }
+        return e;
+    }
+
+    # Enter: the block of the caret becomes two.
+    safe modifier func splitBlock(host: int): void {
+        let block = self.ownBlock(self.selection.start(), host);
+        let p = self.selection.start();
+        let item = self.ancestorIn(p.node, ["li"], host);
+        if (item >= 0 and self.isBare(self.withoutBr(item))) {
+            self.liftItem(item);
+            return;
+        }
+        let whole = if (item >= 0) { item } else { block };
+        let parent = self.doc.parent(whole);
+        let atEnd = samePlace(self.caret.edge(whole, true), p) or self.isBare(self.withoutBr(whole));
+        if (atEnd and self.isHeading(whole)) {
+            let e = self.make(self.separator);
+            self.doc.place(parent, self.doc.nextSibling(whole), e);
+            self.keepOpen(e);
+            let done = self.selection.collapse(Place(node = e, offset = 0));
+            return;
+        }
+        if (self.doc.isHtml(whole, "td") or self.doc.isHtml(whole, "th") or self.doc.isHtml(whole, "caption")) {
+            self.breakLine(host);
+            return;
+        }
+        let r = self.doc.newRange(p.node, p.offset);
+        self.doc.setRange(r, p.node, p.offset, parent, self.doc.indexOf(whole) + 1);
+        let rest = extractContents(edits: self.doc, r);
+        self.doc.freeRange(r);
+        match (rest) {
+            Ok(f) => {
+                let made = self.doc.firstChild(f);
+                if (made < 0) { return; }
+                self.doc.removeAttribute(made, "id");
+                self.doc.put(parent, self.doc.nextSibling(whole), f);
+                self.dropEmptyTexts(whole);
+                self.dropEmptyTexts(made);
+                self.keepOpen(whole);
+                self.keepOpen(made);
+                let done = self.selection.collapse(self.caret.edge(made, false));
+            }
+            Err(e) => {}
+        }
+    }
+
+    safe modifier func dropEmptyTexts(n: int): void {
+        var gone: list[int] = [];
+        var c = self.doc.following(n, n);
+        while (c >= 0) {
+            if (self.doc.isText(c)) { if (self.doc.data(c) == "") { gone.push(c); } }
+            c = self.doc.following(c, n);
+        }
+        for (t in gone) { self.doc.remove(t); }
+    }
+
+    # A block without the `br` that keeps it open: the block itself, after the `br` went, when nothing else is in it.
+    safe modifier func withoutBr(block: int): int {
+        let c = self.doc.firstChild(block);
+        if (c >= 0) {
+            if (self.doc.isHtml(c, "br") and self.doc.nextSibling(c) < 0) {
+                self.doc.remove(c);
+                let bare = block;
+                return bare;
+            }
+        }
+        return block;
+    }
+
+    func isHeading(n: int): bool {
+        let name = self.doc.tree.name[n];
+        return name.length() == 2 and name >= "h1" and name <= "h6";
+    }
+
+    ## Puts HTML in place of the selection, without scripts and handlers; as text where only text can be.
+    pub safe modifier func insertHtml(html: string, text: string, kind: string): bool {
+        let host = self.host();
+        if (self.control() >= 0 or html == "" or host < 0) { return self.insertText(text, kind); }
+        if (self.isPlain(host)) { return self.insertText(text, kind); }
+        if (!self.allowed(host, kind, text, text != "")) { return true; }
+        if (self.host() != host) { return true; }
+        let f = self.doc.parseFragment(host, html);
+        self.cleanse(f);
+        self.begin();
+        self.deleteSelected(host);
+        self.putFragment(host, f);
+        self.commit(kind, host);
+        self.told(host, kind, text, text != "");
+        return true;
+    }
+
+    # Removes what must not come in from outside.
+    safe modifier func cleanse(f: int): void {
+        var gone: list[int] = [];
+        var n = self.doc.following(f, f);
+        while (n >= 0) {
+            if (self.doc.isElement(n)) {
+                let name = asciiLower(self.doc.tree.name[n]);
+                if (name == "script" or name == "style" or name == "meta" or name == "link" or name == "title" or
+                    name == "base" or name == "iframe" or name == "object" or name == "embed" or name == "template") {
+                    gone.push(n);
+                }
+                for (a in self.doc.attributeNames(n)) {
+                    let k = asciiLower(a);
+                    let v = asciiLower(self.doc.attributeOr(n, a, ""));
+                    var packed: list[int] = [];
+                    for (var i = 0; i < v.byteLength() and packed.length() < 16; i = i + 1) {
+                        let c = v.byteAt(i) as int;
+                        if (c > 32) { packed.push(c); }
+                    }
+                    let head = bytesFromInts(packed.slice(0, if (packed.length() < 11) { packed.length() } else { 11 })).toString();
+                    if (k.startsWith("on") or k == "srcdoc" or k == "is" or k == "attributename" or head == "javascript:") {
+                        self.doc.removeAttribute(n, a);
+                    }
+                }
+            } else if (!self.doc.isText(n)) {
+                gone.push(n);
+            }
+            n = self.doc.following(n, f);
+        }
+        for (g in gone) { if (self.doc.parent(g) >= 0) { self.doc.remove(g); } }
+    }
+
+    safe modifier func putFragment(host: int, f: int): void {
+        var nodes: list[int] = [];
+        var blocks = false;
+        for (c in self.doc.children(f)) {
+            nodes.push(c);
+            if (self.doc.isElement(c)) { if (self.caret.isBlock(c)) { blocks = true; } }
+        }
+        if (nodes.length() == 0) { return; }
+        let last = nodes[nodes.length() - 1];
+        let p = self.selection.start();
+        if (!blocks) {
+            let parent = if (self.doc.isText(p.node)) { self.doc.parent(p.node) } else { p.node };
+            let before = self.nodeAt(p);
+            self.doc.put(parent, before, f);
+            if (before >= 0) {
+                if (self.doc.isHtml(before, "br") and self.doc.nextSibling(before) < 0) { self.doc.remove(before); }
+            }
+        } else {
+            self.splitBlock(host);
+            let after = self.caret.blockOf(self.selection.start().node, host);
+            let first = self.doc.previousSibling(after);
+            self.doc.put(self.doc.parent(after), after, f);
+            if (first >= 0) { if (self.isBare(self.withoutBr(first))) { self.doc.remove(first); } }
+            if (self.isBare(self.withoutBr(after))) { self.doc.remove(after); }
+        }
+        var end = self.caret.edge(last, true);
+        if (self.doc.isText(last)) { end = Place(node = last, offset = unitLength(self.doc.data(last))); }
+        else if (self.caret.isAtom(last) or self.doc.isHtml(last, "br")) {
+            end = Place(node = self.doc.parent(last), offset = self.doc.indexOf(last) + 1);
+        }
+        let done = self.selection.collapse(end);
+    }
+
+    # ---------------------------------------------------------------- commands
+
+    # The nearest ancestor below the host, itself too, with one of the names; or -1.
+    func ancestorIn(n: int, names: list[string], host: int): int {
+        var at = n;
+        while (at >= 0 and at != host) {
+            if (self.doc.isElement(at) and self.doc.tree.ns[at] == NS_HTML) {
+                if (names.contains(self.doc.tree.name[at])) { return at; }
+            }
+            at = self.doc.parent(at);
+        }
+        return -1;
+    }
+
+    # The selected texts, split so that all of each is selected.
+    safe modifier func selectedTexts(): list[int] {
+        var out: list[int] = [];
+        if (self.selection.isCollapsed()) { return out; }
+        var a = self.selection.start();
+        var b = self.selection.end();
+        if (self.doc.isText(b.node) and b.offset > 0 and b.offset < unitLength(self.doc.data(b.node))) {
+            let rest = self.doc.splitText(b.node, b.offset);
+        }
+        if (self.doc.isText(a.node) and a.offset > 0 and a.offset < unitLength(self.doc.data(a.node))) {
+            match (self.doc.splitText(a.node, a.offset)) {
+                Ok(rest) => {
+                    if (b.node == a.node) { b = Place(node = rest, offset = b.offset - a.offset); }
+                    a = Place(node = rest, offset = 0);
+                }
+                Err(e) => {}
+            }
+        }
+        let done = self.selection.select(a, b);
+        out = self.textsNow();
+        return out;
+    }
+
+    # The texts that are selected in whole or in part.
+    func textsNow(): list[int] {
+        var out: list[int] = [];
+        let a = self.selection.start();
+        let b = self.selection.end();
+        var top = a.node;
+        while (!self.doc.contains(top, b.node)) { top = self.doc.parent(top); }
+        var n = top;
+        while (n >= 0) {
+            if (self.doc.isText(n)) {
+                let size = unitLength(self.doc.data(n));
+                if (size > 0 and comparePlaces(self.doc, n, size, a.node, a.offset) > 0 and
+                    comparePlaces(self.doc, n, 0, b.node, b.offset) < 0 and self.caret.isShownText(n)) { out.push(n); }
+            }
+            n = self.doc.following(n, top);
+        }
+        return out;
+    }
+
+    safe modifier func selectTexts(texts: list[int]): void {
+        if (texts.length() == 0) { return; }
+        let last = texts[texts.length() - 1];
+        let done = self.selection.select(Place(node = texts[0], offset = 0),
+            Place(node = last, offset = unitLength(self.doc.data(last))));
+    }
+
+    # Puts each text into a new inline element, or the one that its neighbour got; gives those made.
+    safe modifier func wrap(texts: list[int], name: string): list[int] {
+        var made: list[int] = [];
+        for (t in texts) {
+            let q = self.doc.previousSibling(t);
+            let p = self.doc.parent(t);
+            if (q >= 0 and made.length() > 0) {
+                if (q == made[made.length() - 1]) {
+                    self.doc.remove(t);
+                    self.doc.place(q, -1, t);
+                    continue;
+                }
+            }
+            let e = self.make(name);
+            self.doc.place(p, t, e);
+            self.doc.remove(t);
+            self.doc.place(e, -1, t);
+            made.push(e);
+        }
+        return made;
+    }
+
+    # Splits `a` so that nothing in it comes before the child `n`, or (`after`) after it.
+    safe modifier func splitAround(n: int, a: int, after: bool): void {
+        var c = n;
+        while (c != a) {
+            let p = self.doc.parent(c);
+            var s = if (after) { self.doc.nextSibling(c) } else { self.doc.firstChild(p) };
+            if (s >= 0 and s != c) {
+                let copy = self.doc.clone(p, false);
+                self.doc.removeAttribute(copy, "id");
+                self.doc.place(self.doc.parent(p), if (after) { self.doc.nextSibling(p) } else { p }, copy);
+                while (s >= 0 and s != c) {
+                    let next = self.doc.nextSibling(s);
+                    self.doc.remove(s);
+                    self.doc.place(copy, -1, s);
+                    s = next;
+                }
+            }
+            c = p;
+        }
+    }
+
+    # Puts an element's children in its place.
+    safe modifier func unwrap(e: int): void {
+        let p = self.doc.parent(e);
+        for (c in self.doc.children(e)) {
+            self.doc.remove(c);
+            self.doc.place(p, e, c);
+        }
+        self.doc.remove(e);
+    }
+
+    # Takes a text out of the inline elements with these names.
+    safe modifier func takeOff(t: int, names: list[string], host: int): void {
+        var turns = 0;
+        while (turns < 64) {
+            let a = self.ancestorIn(t, names, host);
+            if (a < 0) { return; }
+            self.splitAround(t, a, false);
+            self.splitAround(t, a, true);
+            self.unwrap(a);
+            turns = turns + 1;
+        }
+    }
+
+    safe modifier func rename(n: int, name: string): int {
+        let e = self.make(name);
+        for (a in self.doc.attributeNames(n)) { self.doc.putAttribute(e, a, self.doc.attributeOr(n, a, "")); }
+        self.doc.place(self.doc.parent(n), n, e);
+        for (c in self.doc.children(n)) {
+            self.doc.remove(c);
+            self.doc.place(e, -1, c);
+        }
+        self.doc.remove(n);
+        return e;
+    }
+
+    # The blocks that are selected; text in the host itself gets one.
+    safe modifier func selectedBlocks(host: int): list[int] {
+        var out: list[int] = [];
+        let texts = self.textsNow();
+        if (self.selection.isCollapsed() or texts.length() == 0) { return [self.ownBlock(self.selection.start(), host)]; }
+        for (t in texts) {
+            let m = self.mark();
+            let b = self.ownBlock(Place(node = t, offset = 0), host);
+            self.restore(m);
+            if (!out.contains(b)) { out.push(b); }
+        }
+        return out;
+    }
+
+    # Takes an item out of its list; it becomes a block after what came before it.
+    safe modifier func liftItem(item: int): void {
+        let list_ = self.doc.parent(item);
+        let m = self.mark();
+        if (!self.doc.isHtml(list_, "ul") and !self.doc.isHtml(list_, "ol")) {
+            let e = self.rename(item, self.separator);
+            self.restoreIn(m, item, e);
+            return;
+        }
+        self.splitAround(item, list_, false);
+        self.splitAround(item, list_, true);
+        let outer = self.doc.parent(list_);
+        self.doc.remove(item);
+        if (self.doc.isHtml(outer, "li")) {
+            # A nested list: the item goes one level up.
+            self.splitAround(list_, outer, true);
+            self.doc.place(self.doc.parent(outer), self.doc.nextSibling(outer), item);
+            self.doc.remove(list_);
+            self.keepOpen(item);
+            self.restoreIn(m, item, item);
+            return;
+        }
+        self.doc.place(outer, list_, item);
+        self.doc.remove(list_);
+        var e = item;
+        var blocks = false;
+        for (c in self.doc.children(item)) { if (self.caret.isBlock(c)) { blocks = true; } }
+        if (blocks) { self.unwrap(item); } else {
+            e = self.rename(item, self.separator);
+            self.keepOpen(e);
+        }
+        self.restoreIn(m, item, e);
+    }
+
+    # Selects what was selected, with `now` for `old`.
+    safe modifier func restoreIn(m: SelectionMark, old: int, now: int): void {
+        var ends: list[Place] = [];
+        for (p in [m.anchor, m.focus]) {
+            if (p.node != old) { ends.push(p); } else {
+                let most = self.doc.lengthOf(now);
+                ends.push(Place(node = now, offset = if (p.offset > most) { most } else { p.offset }));
+            }
+        }
+        for (p in ends) { if (p.node < 0 or !self.doc.isConnected(p.node)) { return; } }
+        let done = self.selection.select(ends[0], ends[1]);
+    }
+
+    ## Whether `exec` knows a command.
+    pub func isSupported(command: string): bool { return kindOf(asciiLower(command)) != ""; }
+
+    ## Whether `exec` would do something now.
+    pub safe modifier func isEnabled(command: string): bool {
+        let c = asciiLower(command);
+        if (kindOf(c) == "") { return false; }
+        if (c == "selectall") { return true; }
+        if (c == "undo") { return self.canUndo(); }
+        if (c == "redo") { return self.canRedo(); }
+        if (c == "copy") { return self.selectedText() != ""; }
+        if (self.control() >= 0) { return self.forms.isMutable(self.control()); }
+        return self.host() >= 0;
+    }
+
+    ## document.queryCommandState.
+    pub safe modifier func stateOf(command: string): bool {
+        let host = self.host();
+        if (host < 0) { return false; }
+        let c = asciiLower(command);
+        let at = self.selection.start().node;
+        if (c == "insertorderedlist" or c == "insertunorderedlist") {
+            let l = self.ancestorIn(at, ["ul", "ol"], host);
+            return if (l < 0) { false } else { self.doc.isHtml(l, if (c == "insertorderedlist") { "ol" } else { "ul" }) };
+        }
+        let name = inlineOf(c);
+        if (name == "") { return false; }
+        let texts = self.textsNow();
+        if (texts.length() == 0 or self.selection.isCollapsed()) {
+            return (self.ancestorIn(at, namesLike(name), host) >= 0) != self.typing.contains(name);
+        }
+        for (t in texts) { if (self.ancestorIn(t, namesLike(name), host) < 0) { return false; } }
+        return true;
+    }
+
+    ## document.queryCommandValue, for formatBlock, foreColor, fontName and fontSize.
+    pub safe modifier func valueOf(command: string): string {
+        let host = self.host();
+        if (host < 0) { return ""; }
+        let c = asciiLower(command);
+        let at = self.selection.start().node;
+        if (c == "formatblock") {
+            let b = self.caret.blockOf(at, host);
+            return if (b == host) { "" } else { self.doc.tree.name[b] };
+        }
+        let key = fontKey(c);
+        if (key == "") { return if (self.stateOf(command)) { "true" } else { "false" }; }
+        var f = self.ancestorIn(at, ["font"], host);
+        while (f >= 0) {
+            if (self.doc.hasAttribute(f, key)) { return self.doc.attributeOr(f, key, ""); }
+            f = self.ancestorIn(self.doc.parent(f), ["font"], host);
+        }
+        return "";
+    }
+
+    ## document.execCommand; false when it did nothing.
+    pub safe modifier func exec(command: string, value: string): bool {
+        let c = asciiLower(command);
+        let kind = kindOf(c);
+        if (kind == "" or !self.isEnabled(c)) { return false; }
+        match (c) {
+            "undo" => { return self.undo(); }
+            "redo" => { return self.redo(); }
+            "selectall" => {
+                self.selectAll();
+                return true;
+            }
+            "copy" => { return self.copy(false); }
+            "cut" => { return self.copy(true); }
+            "paste" => {
+                self.events.act(DefaultAction.RequestPaste);
+                return true;
+            }
+            "delete" => { return self.delete("character", false); }
+            "forwarddelete" => { return self.delete("character", true); }
+            "inserttext" => { return self.insertText(value, "insertText"); }
+            "insertparagraph" => { return self.insertBreak(false); }
+            "insertlinebreak" => { return self.insertBreak(true); }
+            "inserthtml" => { return self.insertHtml(value, "", "insertHTML"); }
+            "defaultparagraphseparator" => {
+                let v = asciiLower(value);
+                if (v == "div" or v == "p") { self.separator = v; }
+                return v == "div" or v == "p";
+            }
+            _ => {}
+        }
+        let host = self.host();
+        if (self.control() >= 0 or host < 0) { return false; }
+        if (self.isPlain(host)) { return false; }
+        if (!self.allowed(host, kind, value, value != "")) { return false; }
+        if (self.host() != host) { return false; }
+        self.begin();
+        self.change(host, c, value);
+        self.commit(kind, host);
+        self.told(host, kind, value, value != "");
+        return true;
+    }
+
+    safe modifier func change(host: int, c: string, value: string): void {
+        let name = inlineOf(c);
+        if (name != "") {
+            if (self.selection.isCollapsed()) {
+                let at = self.typing.indexOf(name);
+                if (at >= 0) { let gone = self.typing.remove(at); } else { self.typing.push(name); }
+                return;
+            }
+            let off = self.stateOf(c);
+            let texts = self.selectedTexts();
+            if (off) { for (t in texts) { self.takeOff(t, namesLike(name), host); } } else {
+                var bare: list[int] = [];
+                for (t in texts) { if (self.ancestorIn(t, namesLike(name), host) < 0) { bare.push(t); } }
+                let made = self.wrap(bare, name);
+            }
+            self.selectTexts(texts);
+            return;
+        }
+        let key = fontKey(c);
+        if (key != "" or c == "backcolor" or c == "hilitecolor" or c == "createlink") {
+            let texts = self.selectedTexts();
+            if (c == "createlink") { for (t in texts) { self.takeOff(t, ["a"], host); } }
+            for (e in self.wrap(texts, if (c == "createlink") { "a" } else if (key != "") { "font" } else { "span" })) {
+                if (c == "createlink") { self.doc.putAttribute(e, "href", value); }
+                else if (key != "") { self.doc.putAttribute(e, key, value); }
+                else { self.doc.putAttribute(e, "style", "background-color: " + withoutMarks(value)); }
+            }
+            self.selectTexts(texts);
+            return;
+        }
+        if (c == "unlink" or c == "removeformat") {
+            let texts = self.selectedTexts();
+            for (t in texts) { self.takeOff(t, if (c == "unlink") { ["a"] } else { FORMATS() }, host); }
+            self.selectTexts(texts);
+            return;
+        }
+        if (c == "insertimage" or c == "inserthorizontalrule") {
+            self.deleteSelected(host);
+            let f = self.doc.createFragment();
+            let e = self.make(if (c == "insertimage") { "img" } else { "hr" });
+            if (c == "insertimage") { self.doc.putAttribute(e, "src", value); }
+            self.doc.place(f, -1, e);
+            self.putFragment(host, f);
+            return;
+        }
+        let blocks = self.selectedBlocks(host);
+        let m = self.mark();
+        if (c == "formatblock") {
+            let want = asciiLower(value.replace("<", "").replace(">", ""));
+            if (!BLOCKS().contains(want)) { return; }
+            for (b in blocks) {
+                if (self.doc.isHtml(b, "li") or self.doc.isHtml(b, "td") or self.doc.isHtml(b, "th")) { continue; }
+                let e = self.rename(b, want);
+                self.restoreIn(m, b, e);
+            }
+            return;
+        }
+        if (c.startsWith("justify")) {
+            let to = if (c == "justifyfull") { "justify" } else { c.substring(7, c.length()) };
+            for (b in blocks) {
+                var kept: list[string] = [];
+                for (d in self.doc.attributeOr(b, "style", "").split(";")) {
+                    if (trimSpaces(d) != "" and !asciiLower(trimSpaces(d)).startsWith("text-align")) { kept.push(trimSpaces(d)); }
+                }
+                kept.push("text-align: " + to);
+                self.doc.putAttribute(b, "style", kept.join("; ") + ";");
+            }
+            return;
+        }
+        if (c == "insertorderedlist" or c == "insertunorderedlist") {
+            self.toggleList(host, blocks, if (c == "insertorderedlist") { "ol" } else { "ul" }, m);
+            return;
+        }
+        if (c == "indent" or c == "outdent") {
+            for (b in blocks) { self.shift(host, b, c == "indent", m); }
+        }
+    }
+
+    safe modifier func toggleList(host: int, blocks: list[int], name: string, m: SelectionMark): void {
+        var off = true;
+        for (b in blocks) {
+            let l = self.ancestorIn(b, ["ul", "ol"], host);
+            if (l < 0) { off = false; } else if (!self.doc.isHtml(l, name)) { off = false; }
+        }
+        var made = -1;
+        for (b in blocks) {
+            let item = self.ancestorIn(b, ["li"], host);
+            if (off) {
+                if (item >= 0) { self.liftItem(item); }
+                continue;
+            }
+            if (item >= 0) {
+                let l = self.doc.parent(item);
+                if (!self.doc.isHtml(l, name)) { made = self.rename(l, name); }
+                continue;
+            }
+            if (made < 0 or self.doc.previousSibling(b) != made) {
+                made = self.make(name);
+                self.doc.place(self.doc.parent(b), b, made);
+            }
+            let li = self.make("li");
+            self.doc.place(made, -1, li);
+            for (c in self.doc.children(b)) {
+                self.doc.remove(c);
+                self.doc.place(li, -1, c);
+            }
+            self.doc.remove(b);
+            self.restoreIn(m, b, li);
+        }
+    }
+
+    # indent and outdent of one block.
+    safe modifier func shift(host: int, b: int, deeper: bool, m: SelectionMark): void {
+        let item = self.ancestorIn(b, ["li"], host);
+        if (item >= 0) {
+            if (!deeper) {
+                self.liftItem(item);
+                return;
+            }
+            let before = self.doc.previousElement(item);
+            if (before < 0) { return; }
+            let last = self.doc.lastElementChild(before);
+            var inner = -1;
+            let name = self.doc.tree.name[self.doc.parent(item)];
+            if (last >= 0) { if (self.doc.isHtml(last, name)) { inner = last; } }
+            if (inner < 0) {
+                inner = self.make(name);
+                self.doc.place(before, -1, inner);
+            }
+            self.doc.remove(item);
+            self.doc.place(inner, -1, item);
+        } else if (deeper) {
+            let q = self.make("blockquote");
+            self.doc.place(self.doc.parent(b), b, q);
+            self.doc.remove(b);
+            self.doc.place(q, -1, b);
+        } else {
+            let q = self.ancestorIn(b, ["blockquote"], host);
+            if (q < 0 or q == b) { return; }
+            self.splitAround(b, q, false);
+            self.splitAround(b, q, true);
+            self.unwrap(q);
+        }
+        self.restoreIn(m, -1, -1);
+    }
+
+    # ---------------------------------------------------------------- clipboard
+
+    ## Ctrl+C and Ctrl+X: fires `copy` or `cut`, and hands the text over as an action. A listener that prevents the
+    ## default puts its own on the clipboard.
+    pub safe modifier func copy(cut: bool): bool {
+        let text = self.selectedText();
+        let html = self.selectedHtml();
+        var target = self.control();
+        if (target < 0) { target = self.selection.start().node; }
+        if (target >= 0 and !self.doc.isElement(target)) { target = self.doc.parent(target); }
+        if (target < 0) { target = self.doc.body(); }
+        if (target < 0) { return false; }
+        if (!self.events.fireWith(target, if (cut) { "cut" } else { "copy" }, true, true, true,
+            EventDetail.Clipboard(text = text, html = html), NO_TARGET)) { return true; }
+        if (text == "" and html == "") { return false; }
+        self.events.act(DefaultAction.Copy(text = text, html = html));
+        if (cut) {
+            let c = self.control();
+            if (c >= 0) {
+                if (self.forms.isMutable(c)) {
+                    let (a, b, d) = self.forms.selection(c);
+                    return self.editControl(c, "deleteByCut", a, b, "");
+                }
+                return true;
+            }
+            let host = self.host();
+            if (host >= 0) {
+                if (!self.allowed(host, "deleteByCut", "", false)) { return true; }
+                self.begin();
+                self.deleteSelected(host);
+                self.commit("deleteByCut", host);
+                self.told(host, "deleteByCut", "", false);
+            }
+        }
+        return true;
+    }
+
+    ## The clipboard's content: the answer to RequestPaste. `html` is "" when there is none.
+    pub safe modifier func paste(text: string, html: string): bool {
+        var target = self.control();
+        if (target < 0) { target = self.selection.start().node; }
+        if (target >= 0 and !self.doc.isElement(target)) { target = self.doc.parent(target); }
+        if (target < 0) { target = if (self.doc.focused >= 0) { self.doc.focused } else { self.doc.body() }; }
+        if (target < 0) { return false; }
+        if (!self.events.fireWith(target, "paste", true, true, true, EventDetail.Clipboard(text = text, html = html),
+            NO_TARGET)) { return true; }
+        self.breakTyping();
+        return self.insertHtml(html, text, "insertFromPaste");
+    }
+}
+
+func withoutMarks(s: string): string { return s.replace(";", "").replace("\"", ""); }
+
+func BLOCKS(): list[string] {
+    return ["address", "article", "aside", "blockquote", "div", "dd", "dt", "h1", "h2", "h3", "h4", "h5", "h6", "p", "pre",
+        "section"];
+}
+
+func FORMATS(): list[string] {
+    return ["b", "strong", "i", "em", "u", "s", "strike", "del", "sub", "sup", "font", "span", "code", "mark", "small", "big",
+        "tt", "kbd", "samp", "var", "cite", "dfn", "ins", "q"];
+}
+
+func inlineOf(c: string): string {
+    match (c) {
+        "bold" => { return "b"; }
+        "italic" => { return "i"; }
+        "underline" => { return "u"; }
+        "strikethrough" => { return "s"; }
+        "subscript" => { return "sub"; }
+        "superscript" => { return "sup"; }
+        _ => { return ""; }
+    }
+}
+
+func namesLike(name: string): list[string] {
+    match (name) {
+        "b" => { return ["b", "strong"]; }
+        "i" => { return ["i", "em"]; }
+        "s" => { return ["s", "strike", "del"]; }
+        _ => { return [name]; }
+    }
+}
+
+func fontKey(c: string): string {
+    match (c) {
+        "forecolor" => { return "color"; }
+        "fontname" => { return "face"; }
+        "fontsize" => { return "size"; }
+        _ => { return ""; }
+    }
+}
+
+# The inputType of a command, "" for an unknown one.
+func kindOf(c: string): string {
+    match (c) {
+        "undo" => { return "historyUndo"; }
+        "redo" => { return "historyRedo"; }
+        "selectall" => { return "none"; }
+        "copy" => { return "none"; }
+        "cut" => { return "deleteByCut"; }
+        "paste" => { return "insertFromPaste"; }
+        "delete" => { return "deleteContentBackward"; }
+        "forwarddelete" => { return "deleteContentForward"; }
+        "inserttext" => { return "insertText"; }
+        "insertparagraph" => { return "insertParagraph"; }
+        "insertlinebreak" => { return "insertLineBreak"; }
+        "inserthtml" => { return "insertHTML"; }
+        "defaultparagraphseparator" => { return "none"; }
+        "bold" => { return "formatBold"; }
+        "italic" => { return "formatItalic"; }
+        "underline" => { return "formatUnderline"; }
+        "strikethrough" => { return "formatStrikeThrough"; }
+        "subscript" => { return "formatSubscript"; }
+        "superscript" => { return "formatSuperscript"; }
+        "forecolor" => { return "formatFontColor"; }
+        "backcolor" => { return "formatBackColor"; }
+        "hilitecolor" => { return "formatBackColor"; }
+        "fontname" => { return "formatFontName"; }
+        "fontsize" => { return "formatFontSize"; }
+        "createlink" => { return "insertLink"; }
+        "unlink" => { return "insertLink"; }
+        "removeformat" => { return "formatRemove"; }
+        "insertimage" => { return "insertImage"; }
+        "inserthorizontalrule" => { return "insertHorizontalRule"; }
+        "formatblock" => { return "formatBlock"; }
+        "insertorderedlist" => { return "insertOrderedList"; }
+        "insertunorderedlist" => { return "insertUnorderedList"; }
+        "indent" => { return "formatIndent"; }
+        "outdent" => { return "formatOutdent"; }
+        "justifyleft" => { return "formatJustifyLeft"; }
+        "justifycenter" => { return "formatJustifyCenter"; }
+        "justifyright" => { return "formatJustifyRight"; }
+        "justifyfull" => { return "formatJustifyFull"; }
+        _ => { return ""; }
+    }
+}
+
+## An editor for the document of `events`, that hears of its changes.
+pub safe func editorFor(edits events: Events, view: View): Editor {
+    let e = Editor(events, view);
+    events.doc.addHook(e);
+    return e;
+}
+
+func nodesOf(groups: list[Group]): list[int] {
+    var out: list[int] = [];
+    for (g in groups) {
+        for (s in g.steps) {
+            out.push(s.node);
+            for (n in s.added) { out.push(n); }
+            for (n in s.removed) { out.push(n); }
+        }
+    }
+    return out;
+}

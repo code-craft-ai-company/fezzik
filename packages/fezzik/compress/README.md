@@ -21,5 +21,5 @@ small hostile input cannot fill the memory. Damaged input answers `Err` with a s
 **Not yet:** Zstandard dictionaries (a frame that needs one is an error), checking Zstandard's content checksum, large-window Brotli,
 Brotli and Zstandard compression, streaming for Brotli and Zstandard.
 
-**Sources:** written from the RFCs. `brotli_data.loup` (RFC 7932's dictionary and transforms) is made by `tooling/gen_brotli_data.py` from
+**Sources:** written from the RFCs. `brotli_data.lphc` (RFC 7932's dictionary and transforms) is made by `tooling/gen_brotli_data.py` from
 google/brotli 1.2.1, Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors, MIT licence: `LICENSE-brotli.txt`.

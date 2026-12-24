@@ -1,0 +1,1087 @@
+@mode(host.native)
+
+# A page: a tree of frames, the history of the top one, input, painting and time. It is a `PageView`, so that a window can show it.
+
+from fezzik.base.glyphs import (FontSource);
+from fezzik.base.units import (luToFloat);
+from fezzik.dom.events import (KeyData, WINDOW);
+from fezzik.dom.view import (Place);
+from fezzik.engine.bridge import (Bridge);
+from fezzik.engine.content import (Content);
+from fezzik.engine.embed import (ASK_ALERT, ASK_PERMISSION, ASK_PROMPT, Embedder, PageOptions, Question);
+from fezzik.engine.find import (findInPage);
+from fezzik.engine.frame import (Frame, FrameOwner, HISTORY_KEEP, HISTORY_PUSH, HISTORY_REPLACE, MENU_FRAMES, Navigation);
+from fezzik.engine.host import (FrameHost, PageServices);
+from fezzik.engine.loading import (LANGUAGES, Partition, USER_AGENT);
+from fezzik.engine.scripting import (Callback, ReplyCallback, ScriptHost, ScriptLanguage, ScriptWorld);
+from fezzik.paint.surface import (Surface);
+from fezzik.shell.view import (KeyInput, MOUSE_DOWN, MouseInput, PageView, PxRect, SCALE_ONE, WheelInput, pxRect);
+from fezzik.url.url import (Url, parseUrl);
+
+const MOST_FRAMES: int = 200;
+const MOST_ENTRIES: int = 100;
+# How long one call of `tick` works on loads and scripts, ms.
+const BUDGET: float = 8.0;
+const FRAME: float = 16.0;
+const BLINK: float = 500.0;
+# How often what scripts stored is given to the embedder.
+const SAVE: float = 1000.0;
+# How often a frame's layout may change its observers' minds.
+const MOST_DELIVERIES: int = 10;
+
+pub interface EngineServices {
+    func embedder(): Embedder;
+    func languages(): list[ScriptLanguage];
+    func systemFonts(): FontSource;
+    func newNumber(): int;
+    func openedBy(opener: int, options: PageOptions, url: string): int;
+    func frameByNumber(number: int): Frame?;
+    func forgetPage(number: int): void;
+    ## Closes the pages whose closing had to wait for a script.
+    func finish(): void;
+}
+
+## A question that waits for `answer`. `frame` and `node` are of a control, `reply` of a script.
+class AskedUser {
+    pub let question: Question;
+    pub let frame: Frame?;
+    pub let node: int;
+    pub let reply: ReplyCallback?;
+    pub func constructor(question: Question, frame: Frame?, node: int, reply: ReplyCallback?) {
+        self.question = question;
+        self.frame = frame;
+        self.node = node;
+        self.reply = reply;
+    }
+    pub func isBlocking(): bool { return self.reply != None and self.question.kind != ASK_PERMISSION; }
+}
+
+# The answer that a script waits for.
+class Awaited implements ReplyCallback {
+    pub var done: bool;
+    pub var text: string?;
+    pub func constructor() {
+        self.done = false;
+        self.text = None;
+    }
+    pub safe modifier func reply(result: Result[string, string]): void {
+        self.done = true;
+        match (result) {
+            Ok(v) => { self.text = Some(v); }
+            Err(e) => {}
+        }
+    }
+}
+
+class HistoryEntry {
+    pub var url: string;
+    pub var state: string;
+    pub var x: int;
+    pub var y: int;
+    ## The number of the document that it belongs to: going to an entry of the same one loads nothing.
+    pub var content: int;
+    ## A page given as text.
+    pub var html: string?;
+    pub func constructor(url: string, content: int, html: string?) {
+        self.url = url;
+        self.state = "";
+        self.x = 0;
+        self.y = 0;
+        self.content = content;
+        self.html = html;
+    }
+    pub safe modifier func scrolled(x: int, y: int): void {
+        self.x = x;
+        self.y = y;
+    }
+    pub safe modifier func own(content: int): void { self.content = content; }
+    pub safe modifier func change(state: string, url: string): void {
+        self.state = state;
+        self.url = url;
+    }
+}
+
+pub class Page implements FrameOwner, PageServices, PageView {
+    let number_: int;
+    let engine: EngineServices;
+    let options_: PageOptions;
+    let partition_: Partition;
+    let bridge: Bridge;
+    var frames: dict[int, Frame];
+    pub let top: Frame;
+    var hosts: dict[int, FrameHost];
+    pub var closed: bool;
+    # History of the top frame.
+    var entries: list[HistoryEntry];
+    var at: int;
+    var goingTo: int;
+    var document_: int;
+    var givenHtml: string?;
+    var states: dict[int, string];
+    # Scroll to here when the document that comes is ready.
+    var restore: HistoryEntry?;
+    var act_: float;
+    var questions: list[AskedUser];
+    # A script of the page stands in `askAndWait`. What would pull the page from under it is kept for later.
+    var waiting: bool;
+    var after: list[fn(): void];
+    # The top document that asked last, how often it did, and whether the user wants no more of it.
+    var asker: int;
+    var askedTimes: int;
+    var noDialogs: bool;
+    var lastQuestion: int;
+    var files: list[string];
+    var width: int;
+    var height: int;
+    var scale: float;
+    var nextFrame: float;
+    var blinkAt: float;
+    var saveAt: float;
+    var caretOn: bool;
+    var focused: bool;
+    var shownVersion: string;
+    var toldTitle: string;
+    var toldUrl: string;
+    var toldLoading: bool;
+    var toldIcon: string;
+    var toldLink: string;
+    var toldCursor: string;
+    var found: list[list[int]];
+    var foundAt: int;
+
+    pub func constructor(number: int, engine: EngineServices, options: PageOptions, partition: Partition) {
+        self.number_ = number;
+        self.engine = engine;
+        self.options_ = options;
+        self.partition_ = partition;
+        self.bridge = Bridge(number, engine.embedder(), options);
+        self.frames = {};
+        self.top = Frame(engine.newNumber(), None, -1, self, 800, 600, 1.0);
+        self.hosts = {};
+        self.closed = false;
+        self.entries = [];
+        self.at = -1;
+        self.goingTo = -1;
+        self.document_ = 0;
+        self.givenHtml = None;
+        self.states = {};
+        self.restore = None;
+        self.act_ = -1.0;
+        self.questions = [];
+        self.waiting = false;
+        self.after = [];
+        self.asker = -1;
+        self.askedTimes = 0;
+        self.noDialogs = false;
+        self.lastQuestion = 0;
+        self.files = [];
+        self.width = 800;
+        self.height = 600;
+        self.scale = 1.0;
+        self.nextFrame = 0.0;
+        self.blinkAt = 0.0;
+        self.saveAt = 0.0;
+        self.caretOn = true;
+        self.focused = true;
+        self.shownVersion = "";
+        self.toldTitle = "";
+        self.toldUrl = "";
+        self.toldLoading = false;
+        self.toldIcon = "";
+        self.toldLink = "";
+        self.toldCursor = "";
+        self.found = [];
+        self.foundAt = -1;
+        safe {
+            self.frames[self.top.number] = self.top;
+        }
+    }
+
+    # ---------------------------------------------------------------- for the embedder
+
+    ## Loads an address; false when it is none.
+    pub safe modifier func navigate(url: string): bool {
+        if (self.closed) { return false; }
+        match (parseUrl(url, None)) {
+            Some(u) => {
+                let me = self;
+                if (self.later(func(): void { safe { let good = me.navigate(url); } })) { return true; }
+                self.goingTo = -1;
+                self.givenHtml = None;
+                self.top.navigate(Navigation(url = u.href(), byUser = true));
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Shows a text as a page. It has no origin of its own; its relative addresses start at `baseUrl`.
+    pub safe modifier func loadHtml(text: string, baseUrl: string): void {
+        let me = self;
+        if (self.later(func(): void { safe { me.loadHtml(text, baseUrl); } })) { return; }
+        self.goingTo = -1;
+        self.givenHtml = Some(text);
+        self.top.navigate(Navigation(url = if (parseUrl(baseUrl, None) == None) { "about:blank" } else { baseUrl }, html = Some(text)));
+    }
+
+    pub safe modifier func reload(): void {
+        if (self.at < 0) { return; }
+        let me = self;
+        if (self.later(func(): void { safe { me.reload(); } })) { return; }
+        let e = self.entries[self.at];
+        self.goingTo = self.at;
+        self.top.navigate(Navigation(url = e.url, how = HISTORY_KEEP, html = e.html, reload = true));
+    }
+
+    pub safe modifier func stop(): void {
+        let me = self;
+        if (self.later(func(): void { safe { me.stop(); } })) { return; }
+        self.top.stop();
+    }
+    pub func canGoBack(): bool { return self.at > 0; }
+    pub func canGoForward(): bool { return self.at + 1 < self.entries.length(); }
+    pub safe modifier func back(): void { self.go(-1); }
+    pub safe modifier func forward(): void { self.go(1); }
+
+    pub safe modifier func go(delta: int): void {
+        if (delta == 0) {
+            self.reload();
+            return;
+        }
+        let to = self.at + delta;
+        if (to < 0 or to >= self.entries.length()) { return; }
+        let me = self;
+        if (self.later(func(): void { safe { me.go(delta); } })) { return; }
+        let e = self.entries[to];
+        if (e.content == self.document_ and self.top.content != None) {
+            self.traverse(to, e);
+            return;
+        }
+        self.goingTo = to;
+        self.top.navigate(Navigation(url = e.url, how = HISTORY_KEEP, html = e.html));
+    }
+
+    # Goes to an entry of the document that is shown.
+    safe modifier func traverse(to: int, e: HistoryEntry): void {
+        let c = self.top.content!;
+        let old = c.policy.url;
+        self.at = to;
+        match (parseUrl(e.url, None)) {
+            Some(u) => {
+                self.top.setAddress(u);
+                match (self.mainWorld(c)) {
+                    Some(w) => { w.popState(e.state); }
+                    None => {}
+                }
+                if (!c.closed) {
+                    let moved = c.rendering.scrollTo(0, e.x, e.y);
+                    if (u.href() != old.href() and u.withoutFragment() == old.withoutFragment()) { self.top.addressChanged(old.href(), u.href()); }
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## The address that is shown, or that a load is on its way to.
+    pub func url(): string {
+        match (self.top.content) {
+            Some(c) => { return c.policy.url.href(); }
+            None => { return self.top.waitingUrl(); }
+        }
+    }
+    pub func title(): string {
+        match (self.top.content) {
+            Some(c) => {
+                let t = c.doc.title();
+                return if (t == "") { c.policy.url.href() } else { t };
+            }
+            None => { return self.top.waitingUrl(); }
+        }
+    }
+    pub func isLoading(): bool { return self.top.isBusy() or self.top.framesBusy(); }
+    pub func hasContent(): bool { return self.top.content != None; }
+
+    pub func pixelRatio(): float { return self.scale; }
+
+    ## CSS px, and device px to the CSS px.
+    pub safe modifier func setView(width: int, height: int, scale: float): void {
+        self.scale = scale;
+        self.width = ((width as float) * scale + 0.5) as int;
+        self.height = ((height as float) * scale + 0.5) as int;
+        self.top.resize(width, height, scale);
+        self.shownVersion = "";
+    }
+    pub safe modifier func setScale(scale: float): void {
+        self.setView(((self.width as float) / scale + 0.5) as int, ((self.height as float) / scale + 0.5) as int, scale);
+    }
+    pub safe modifier func setDark(on: bool): void {
+        for (f in self.allFrames()) { f.setDark(on); }
+    }
+
+    ## The height of the whole document, CSS px.
+    pub safe modifier func contentHeight(): int {
+        match (self.top.content) {
+            Some(c) => {
+                match (c.rendering.freshLayout()) {
+                    Some(l) => { return (luToFloat(l.height) + 0.99) as int; }
+                    None => { return 0; }
+                }
+            }
+            None => { return 0; }
+        }
+    }
+
+    ## Works until nothing is left to load, or for `most` ms. True when all is loaded.
+    pub safe modifier func settle(most: float): bool {
+        let end = self.embedder().monotonic() + most;
+        while (self.isLoading() and self.embedder().monotonic() < end) { let next = self.tick(0); }
+        return !self.isLoading();
+    }
+
+    ## Answers a question of `Embedder.onAsk`. A number that nobody waits for is ignored.
+    pub safe modifier func answer(id: int, values: list[string]): void {
+        var left: list[AskedUser] = [];
+        var one: AskedUser? = None;
+        for (q in self.questions) { if (q.question.id == id) { one = Some(q); } else { left.push(q); } }
+        self.questions = left;
+        match (one) {
+            Some(q) => {
+                match (q.reply) {
+                    Some(r) => { r.reply(if (values.length() > 0) { Ok(values[0]) } else { Err("declined") }); }
+                    None => {}
+                }
+                match (q.frame) {
+                    Some(f) => { f.answered(q.node, q.question.kind, values); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## The user chose from the list that `Embedder.onSelectMenu` showed; `index` -1 for nothing.
+    pub safe modifier func pickOption(node: int, index: int): void {
+        match (self.frames.get(node // MENU_FRAMES)) {
+            Some(f) => { f.pickOption(node % MENU_FRAMES, index); }
+            None => {}
+        }
+    }
+
+    ## A message of the application to the page's top document, when that is a trusted one.
+    pub safe modifier func send(channel: string, data: string): bool {
+        match (self.top.content) {
+            Some(c) => {
+                if (!self.bridge.isTrusted(c.policy.origin)) { return false; }
+                if (self.isAsking()) {
+                    let me = self;
+                    self.after.push(func(): void { safe { let sent = me.send(channel, data); } });
+                    return true;
+                }
+                for (w in c.allWorlds()) { w.bridgeMessage(channel, data); }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Runs an expression in the top document: the clone of its value.
+    pub safe modifier func evaluate(language: int, text: string): Result[string, string] {
+        if (self.isAsking()) { return Err("The page waits for the user."); }
+        match (self.top.content) {
+            Some(c) => {
+                match (c.worldOf(language)) {
+                    Some(w) => { return w.evaluate(text); }
+                    None => { return Err("The page does not run this language."); }
+                }
+            }
+            None => { return Err("There is no document."); }
+        }
+    }
+
+    ## Marks all places of a text and goes to the next one, or the one before. Answers how many there are; "" ends the search.
+    pub safe modifier func find(text: string, forward: bool): int {
+        match (self.top.content) {
+            Some(c) => {
+                let all = if (text == "" or c.rendering.freshLayout() == None) { [] } else { findInPage(c.doc, c.view, text) };
+                let same = all.length() == self.found.length() and all.length() > 0 and all == self.found;
+                let n = all.length();
+                self.foundAt = if (n == 0) { -1 } else if (!same) { 0 } else { (self.foundAt + (if (forward) { 1 } else { n - 1 })) % n };
+                self.found = all;
+                c.rendering.setFound(all, self.foundAt);
+                if (n > 0) {
+                    let f = all[self.foundAt];
+                    match (c.rendering.freshLayout()) {
+                        Some(l) => {
+                            let rects = l.rangeRects(f[0], f[1], f[2], f[3]);
+                            if (rects.length() > 0) { c.rendering.reveal(f[0], rects[0], "center", "nearest"); }
+                        }
+                        None => {}
+                    }
+                }
+                return n;
+            }
+            None => { return 0; }
+        }
+    }
+
+    ## The selected text of the frame that has the focus.
+    pub safe modifier func selectedText(): string {
+        match (self.top.focusedFrame().content) {
+            Some(c) => { return c.editor.selectedText(); }
+            None => { return ""; }
+        }
+    }
+    pub safe modifier func selectAll(): void {
+        let f = self.top.focusedFrame();
+        match (f.content) {
+            Some(c) => {
+                c.editor.selectAll();
+                f.afterInput();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func paste(text: string): void {
+        if (self.isAsking()) { return; }
+        let f = self.top.focusedFrame();
+        match (f.content) {
+            Some(c) => {
+                let done = c.editor.paste(text, "");
+                f.afterInput();
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func close(): void {
+        if (self.closed) { return; }
+        let me = self;
+        if (self.later(func(): void { safe { me.close(); } })) { return; }
+        self.closed = true;
+        self.top.close();
+        self.frames = {};
+        self.hosts = {};
+        self.questions = [];
+        self.partition_.save();
+        self.partition_.storage.forgetPage(self.number_);
+        self.engine.forgetPage(self.number_);
+        self.embedder().onClosed(self.number_);
+    }
+
+    # ---------------------------------------------------------------- PageView
+
+    pub safe modifier func resize(width: int, height: int, scale: int): void {
+        self.width = width;
+        self.height = height;
+        self.scale = (scale as float) / (SCALE_ONE as float);
+        self.top.resize(((width as float) / self.scale + 0.5) as int, ((height as float) / self.scale + 0.5) as int, self.scale);
+        self.shownVersion = "";
+    }
+
+    pub safe modifier func paint(edits target: Surface, dirty: list[PxRect]): list[PxRect] {
+        let all = [pxRect(0, 0, self.width, self.height)];
+        match (self.top.content) {
+            Some(c) => {
+                # While a document has nothing to show yet, what was there stays.
+                if (!c.canPaint()) { return []; }
+                self.staleFrames(self.top);
+                let items = c.rendering.displayList();
+                let (sx, sy) = c.rendering.scrollOf(0);
+                let version = i"{$ c.number $} {$ c.rendering.pictureVersion $} {$ sx $} {$ sy $}";
+                if (version == self.shownVersion) {
+                    for (r in dirty) { c.rendering.paint(edits: target, r.x, r.y, r.w, r.h); }
+                    return dirty;
+                }
+                self.shownVersion = version;
+                c.rendering.paint(edits: target, 0, 0, self.width, self.height);
+                return all;
+            }
+            None => {
+                if (dirty.length() == 0) { return []; }
+                target.fillRect(0, 0, self.width, self.height, 4294967295);
+                return all;
+            }
+        }
+    }
+
+    # A frame that changed changes the one around it.
+    safe modifier func staleFrames(frame: Frame): bool {
+        var any = false;
+        for (f in frame.children) { if (self.staleFrames(f)) { any = true; } }
+        match (frame.content) {
+            Some(c) => {
+                if (any) { c.rendering.repaint(); }
+                return any or c.rendering.isStale();
+            }
+            None => { return any; }
+        }
+    }
+
+    pub safe modifier func mouse(e: MouseInput): void {
+        if (self.isAsking() or self.closed) { return; }
+        if (e.kind == MOUSE_DOWN) { self.act_ = self.embedder().monotonic(); }
+        self.top.mouse(e.kind, (e.x as float) / self.scale, (e.y as float) / self.scale, e);
+        self.news();
+    }
+
+    pub safe modifier func wheel(e: WheelInput): void {
+        if (self.isAsking() or self.closed) { return; }
+        let used = self.top.wheel((e.x as float) / self.scale, (e.y as float) / self.scale, (e.dx as float) / self.scale, (e.dy as float) / self.scale, e.mods);
+    }
+
+    pub safe modifier func key(e: KeyInput): bool {
+        if (self.isAsking() or self.closed) { return true; }
+        if (e.down) { self.act_ = self.embedder().monotonic(); }
+        self.showCaret();
+        return self.top.focusedFrame().key(e.down, KeyData(key = e.key, code = e.code, modifiers = e.mods, repeated = e.repeat));
+    }
+
+    pub safe modifier func text(s: string): void {
+        if (self.isAsking() or self.closed) { return; }
+        self.showCaret();
+        self.top.focusedFrame().text(s);
+    }
+
+    pub safe modifier func preedit(s: string, caret: int): void {
+        if (self.isAsking() or self.closed) { return; }
+        let f = self.top.focusedFrame();
+        match (f.content) {
+            Some(c) => {
+                c.input.compose(s);
+                f.afterInput();
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func focus(on: bool): void {
+        self.focused = on;
+        self.showCaret();
+        for (f in self.allFrames()) {
+            match (f.content) {
+                Some(c) => {
+                    c.rendering.setActive(on);
+                    if (!self.isAsking()) { c.input.windowFocus(on); }
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub func cursor(): string { return self.top.cursor; }
+
+    pub safe modifier func caret(): Option[PxRect] {
+        match (self.top.content) {
+            Some(c) => {
+                if (c.editor.host() < 0 or !c.editor.selection.exists()) { return None; }
+                match (c.view.caretAt(c.editor.selection.end())) {
+                    Some(r) => {
+                        let v = c.rendering.viewport();
+                        let k = self.scale / 64.0;
+                        return Some(pxRect((((r.x - v.x) as float) * k) as int, (((r.y - v.y) as float) * k) as int, 1, ((r.h as float) * k) as int));
+                    }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    safe modifier func showCaret(): void {
+        self.caretOn = true;
+        self.blinkAt = self.embedder().monotonic() + BLINK;
+    }
+
+    ## Works for some ms: loads, scripts, timers, frames.
+    pub safe modifier func tick(now: int): int {
+        self.engine.finish();
+        self.finish();
+        if (self.closed) { return -1; }
+        let e = self.embedder();
+        let start = e.monotonic();
+        var time = start;
+        var busy = false;
+        if (!self.isAsking()) {
+            while (true) {
+                busy = self.work(time);
+                time = e.monotonic();
+                if (!busy or self.closed or self.isAsking() or time - start >= BUDGET) { break; }
+            }
+        }
+        if (self.closed) { return -1; }
+        if (time >= self.nextFrame) {
+            self.nextFrame = time + FRAME;
+            self.frame(time);
+            if (self.closed) { return -1; }
+        }
+        self.news();
+        if (busy and !self.isAsking()) { return now; }
+        let due = self.nextDue(e.monotonic());
+        if (due < 0.0) { return -1; }
+        let wait = due - e.monotonic();
+        return if (wait <= 0.0) { now } else { now + (wait + 0.999) as int };
+    }
+
+    # One piece of work for each frame. False when nothing was to do.
+    safe modifier func work(now: float): bool {
+        var any = false;
+        for (f in self.allFrames()) {
+            if (f.step(now)) { any = true; }
+            if (self.closed or self.isAsking()) { return true; }
+            match (f.content) {
+                Some(c) => {
+                    c.events.now = c.now();
+                    if (c.events.hasTasks()) {
+                        let done = c.events.runTask();
+                        any = true;
+                    }
+                    if (self.isAsking()) { return true; }
+                    if (!c.closed) { if (c.tasks.runOne(c.now(), c.now())) { any = true; } }
+                    if (self.isAsking()) { return true; }
+                    if (!c.closed) { if (f.takeActions()) { any = true; } }
+                    if (!c.closed) { c.flush(); }
+                }
+                None => {}
+            }
+            if (self.closed) { return false; }
+        }
+        self.restoreScroll();
+        return any;
+    }
+
+    # What stands before each picture: animations, scroll events, animation frames, observers.
+    safe modifier func frame(now: float): void {
+        if (now >= self.saveAt) {
+            self.saveAt = now + SAVE;
+            self.partition_.save();
+        }
+        if (now >= self.blinkAt) {
+            self.caretOn = !self.caretOn;
+            self.blinkAt = now + BLINK;
+            match (self.top.focusedFrame().content) {
+                Some(c) => { if (c.editor.host() >= 0) { c.rendering.setCaret(self.caretOn); } }
+                None => {}
+            }
+        }
+        for (f in self.allFrames()) {
+            match (f.content) {
+                Some(c) => { if (c.canPaint()) { self.frameOf(edits: f, c); } }
+                None => {}
+            }
+            if (self.closed) { return; }
+        }
+    }
+
+    safe modifier func frameOf(edits f: Frame, content: Content): void {
+        let c = content;
+        let r = c.rendering;
+        let time = c.now();
+        c.events.now = time;
+        r.animate(time);
+        if (r.controls.pictures.takeChange(time as int)) { r.repaint(); }
+        let scrolled = r.takeScrolled();
+        if (scrolled.length() > 0 and self.at >= 0 and f.number == self.top.number) {
+            let (x, y) = r.scrollOf(0);
+            self.entries[self.at].scrolled(x, y);
+        }
+        if (self.isAsking()) { return; }
+        if (f.takeResized() and c.events.isHeard("resize")) { let heard = c.events.fire(WINDOW, "resize", false, false); }
+        if (self.isAsking()) { return; }
+        for (n in scrolled) {
+            if (c.closed) { return; }
+            let done = c.events.fire(n, "scroll", n == 0, false);
+        }
+        if (c.tasks.hasFrames()) { c.tasks.runFrames(time); }
+        if (c.closed or self.isAsking()) { return; }
+        var deeper = 0;
+        for (i in 0..MOST_DELIVERIES) {
+            deeper = c.resizes.deliver(c.view, deeper);
+            if (deeper < 0 or c.closed) { break; }
+        }
+        if (c.closed) { return; }
+        if (c.intersections.isActive()) { c.intersections.deliver(c.view, time); }
+        for (m in r.motion.takeEvents()) {
+            if (c.closed) { return; }
+            if (m.node >= 0) { let done = c.events.fire(m.node, m.type_, true, false); }
+        }
+        if (c.closed) { return; }
+        c.input.fixUp();
+        for (w in c.allWorlds()) { w.idle(); }
+        c.sweep();
+    }
+
+    func nextDue(now: float): float {
+        var best = -1.0;
+        for (f in self.allFrames()) {
+            best = sooner(best, f.nextRefresh());
+            match (f.content) {
+                Some(c) => {
+                    let base = now - c.now();
+                    let r = c.rendering;
+                    if (c.canPaint()) {
+                        if (r.motion.isMoving() or c.tasks.hasFrames() or r.isStale()) { best = sooner(best, self.nextFrame); }
+                        let p = r.controls.pictures.nextChange(c.now() as int);
+                        if (p >= 0) { best = sooner(best, base + p as float); }
+                        if (c.editor.host() >= 0 and self.focused) { best = sooner(best, self.blinkAt); }
+                    }
+                    if (!self.isAsking()) {
+                        let t = c.tasks.nextDue();
+                        if (t >= 0.0) { best = sooner(best, base + t); }
+                    }
+                }
+                None => {}
+            }
+        }
+        return best;
+    }
+
+    func allFrames(): list[Frame] {
+        var out: list[Frame] = [];
+        for (f in self.frames.values()) { out.push(f); }
+        return out;
+    }
+
+    # A question of alert, confirm or prompt is open.
+    func isAsking(): bool {
+        if (self.waiting) { return true; }
+        for (q in self.questions) { if (q.isBlocking()) { return true; } }
+        return false;
+    }
+
+    # Tells the embedder what changed.
+    safe modifier func news(): void {
+        if (self.closed) { return; }
+        let e = self.embedder();
+        let n = self.number_;
+        let loading = self.isLoading();
+        if (loading != self.toldLoading) {
+            self.toldLoading = loading;
+            e.onLoading(n, loading);
+        }
+        let u = self.url();
+        if (u != self.toldUrl) {
+            self.toldUrl = u;
+            e.onUrl(n, u);
+        }
+        let t = self.title();
+        if (t != self.toldTitle) {
+            self.toldTitle = t;
+            e.onTitle(n, t);
+        }
+        if (self.top.cursor != self.toldCursor) {
+            self.toldCursor = self.top.cursor;
+            e.onCursor(n, self.toldCursor);
+        }
+        if (self.top.hoverLink != self.toldLink) {
+            self.toldLink = self.top.hoverLink;
+            e.onHoverLink(n, self.toldLink);
+        }
+        match (self.top.content) {
+            Some(c) => {
+                if (c.iconUrl != self.toldIcon) {
+                    self.toldIcon = c.iconUrl;
+                    e.onIcon(n, self.toldIcon);
+                }
+                if (c.canPaint() and c.rendering.isStale()) { e.onNeedsPaint(n); }
+            }
+            None => {}
+        }
+    }
+
+    # ---------------------------------------------------------------- FrameOwner
+
+    pub func number(): int { return self.number_; }
+    pub func newNumber(): int { return self.engine.newNumber(); }
+    pub func embedder(): Embedder { return self.engine.embedder(); }
+    pub func options(): PageOptions { return self.options_; }
+    pub func partition(): Partition { return self.partition_; }
+    pub func languages(): list[ScriptLanguage] { return self.engine.languages(); }
+    pub func systemFonts(): FontSource { return self.engine.systemFonts(); }
+
+    pub safe modifier func hostFor(frame: Frame, content: Content): ScriptHost {
+        match (self.hosts.get(frame.number)) {
+            Some(h) => { if (h.contentNumber() == content.number) { return h; } }
+            None => {}
+        }
+        let h = FrameHost(self, frame, content);
+        self.hosts[frame.number] = h;
+        return h;
+    }
+
+    pub func grantsFor(origin: string): list[string] { return self.bridge.grantsFor(origin); }
+
+    pub safe modifier func addFrame(parent: Frame, node: int): Frame? {
+        if (self.closed or self.frames.len() >= MOST_FRAMES) { return None; }
+        let f = Frame(self.engine.newNumber(), Some(parent), node, self, 300, 150, self.scale);
+        f.setDark(parent.dark);
+        self.frames[f.number] = f;
+        return Some(f);
+    }
+
+    pub safe modifier func dropFrame(number: int): void {
+        self.frames.remove(number);
+        self.hosts.remove(number);
+        self.states.remove(number);
+    }
+
+    pub func frameNamed(name: string): Frame? {
+        if (name == "_top") { return Some(self.top); }
+        for (f in self.frames.values()) { if (f.name == name) { return Some(f); } }
+        return None;
+    }
+
+    pub safe modifier func openWindow(url: string, target: string, features: string): int {
+        if (target != "" and target != "_blank") {
+            match (self.frameNamed(target)) {
+                Some(f) => {
+                    f.navigate(Navigation(url = url));
+                    return f.number;
+                }
+                None => {}
+            }
+        }
+        # Only what the user does opens windows.
+        if (self.act_ < 0.0 or self.embedder().monotonic() - self.act_ > 5000.0) { return -1; }
+        match (self.embedder().onNewWindow(self.number_, url, features)) {
+            Some(options) => { return self.engine.openedBy(self.number_, options, url); }
+            None => { return -1; }
+        }
+    }
+
+    pub safe modifier func committed(frame: Frame, how: int): void {
+        match (frame.content) {
+            Some(c) => {
+                self.states.remove(frame.number);
+                if (frame.number != self.top.number) { return; }
+                let fresh = c.number != self.document_;
+                self.document_ = c.number;
+                let html = if (fresh or self.at < 0) { self.givenHtml } else { self.entries[self.at].html };
+                self.givenHtml = None;
+                let url = c.policy.url.href();
+                if (fresh) {
+                    self.found = [];
+                    self.foundAt = -1;
+                    self.restore = None;
+                }
+                if (how == HISTORY_KEEP and self.goingTo >= 0 and self.goingTo < self.entries.length()) {
+                    self.at = self.goingTo;
+                    self.goingTo = -1;
+                    let e = self.entries[self.at];
+                    e.own(c.number);
+                    self.restore = Some(e);
+                    return;
+                }
+                self.goingTo = -1;
+                let e = HistoryEntry(url, c.number, html);
+                if (how == HISTORY_PUSH or self.at < 0) {
+                    self.entries = self.entries.slice(0, self.at + 1);
+                    self.entries.push(e);
+                    if (self.entries.length() > MOST_ENTRIES) { self.entries = self.entries.slice(1); }
+                    self.at = self.entries.length() - 1;
+                } else { self.entries[self.at] = e; }
+            }
+            None => {}
+        }
+    }
+
+    # Goes back to where the user was, when the document has become long enough, or is complete.
+    safe modifier func restoreScroll(): void {
+        match (self.restore) {
+            Some(e) => {
+                match (self.top.content) {
+                    Some(c) => {
+                        if (!c.complete) { return; }
+                        self.restore = None;
+                        if (e.x != 0 or e.y != 0) { let moved = c.rendering.scrollTo(0, e.x, e.y); }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub func failed(url: string, reason: string): void { self.embedder().onLoadFailed(self.number_, url, reason); }
+
+    pub safe modifier func loaded(frame: Frame): void {
+        if (frame.number == self.top.number and self.restore == None and frame.content != None) {
+            let c = frame.content!;
+            let f = frame;
+            if (c.policy.url.fragment != None and c.rendering.scrollOf(0) == (0, 0)) { f.goToFragment(); }
+        }
+    }
+
+    pub safe modifier func askFor(frame: Frame, node: int, question: Question): void { let asked = self.put(question, Some(frame), node, None); }
+
+    # True when the answer came already.
+    safe modifier func put(question: Question, frame: Frame?, node: int, reply: ReplyCallback?): bool {
+        self.lastQuestion = self.lastQuestion + 1;
+        let id = self.lastQuestion;
+        let q = question with (id = id);
+        self.questions.push(AskedUser(q, frame, node, reply));
+        if (!self.embedder().onAsk(q)) { self.answer(id, []); }
+        for (x in self.questions) { if (x.question.id == id) { return false; } }
+        return true;
+    }
+
+    pub safe modifier func fileToken(path: string): int {
+        self.files.push(path);
+        return self.files.length() - 1;
+    }
+    pub func filePath(token: int): string { return if (token >= 0 and token < self.files.length()) { self.files[token] } else { "" }; }
+
+    # ---------------------------------------------------------------- PageServices
+
+    pub func userAgent(): string { return USER_AGENT; }
+    pub func languageTags(): list[string] {
+        var out: list[string] = [];
+        for (part in LANGUAGES.split(",")) { out.push(part.split(";")[0].trim()); }
+        return out;
+    }
+    pub func frameByNumber(number: int): Frame? { return self.frames.get(number); }
+    pub safe modifier func hostOfFrame(number: int): ScriptHost? {
+        match (self.frames.get(number)) {
+            Some(f) => {
+                match (f.content) {
+                    Some(c) => { return Some(self.hostFor(f, c)); }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    func mainWorld(content: Content): ScriptWorld? {
+        for (w in content.worlds) { if (w != None) { return w; } }
+        return None;
+    }
+
+    pub safe modifier func post(from_: Frame, to: int, data: string, targetOrigin: string): void {
+        match (self.engine.frameByNumber(to)) {
+            Some(f) => {
+                match (f.content) {
+                    Some(c) => {
+                        if (targetOrigin != "*" and targetOrigin != c.policy.origin) { return; }
+                        c.tasks.queueTask(MessageTask(c, data, from_.content!.policy.origin, from_.number));
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub func isTrusted(origin: string): bool { return self.bridge.isTrusted(origin); }
+    ## Declines all further alerts, confirms and prompts, until another document is shown.
+    pub safe modifier func stopDialogs(): void { self.noDialogs = true; }
+    # False: the user wants no more dialogs of this document. Its frames count as one with it.
+    safe modifier func mayAsk(): bool {
+        let shown = match (self.top.content) {
+            Some(c) => c.number,
+            None => -1,
+        };
+        if (shown != self.asker) {
+            self.asker = shown;
+            self.askedTimes = 0;
+            self.noDialogs = false;
+        }
+        self.askedTimes = self.askedTimes + 1;
+        return !self.noDialogs;
+    }
+    pub safe modifier func ask(kind: int, origin: string, text: string, initial: string, reply: ReplyCallback): bool {
+        if (!self.mayAsk()) {
+            reply.reply(Err("declined"));
+            return true;
+        }
+        return self.put(Question(id = 0, page = self.number_, origin = origin, kind = kind, text = text, initial = initial, repeated = self.askedTimes > 1), None, -1, Some(reply));
+    }
+    pub safe modifier func askAndWait(kind: int, origin: string, text: string, initial: string): string? {
+        # One at a time; and none once the page is to go.
+        if (self.closed or self.isAsking() or self.after.length() > 0 or !self.mayAsk()) { return None; }
+        let answer = Awaited();
+        self.waiting = true;
+        let early = self.put(Question(id = 0, page = self.number_, origin = origin, kind = kind, text = text, initial = initial, repeated = self.askedTimes > 1), None, -1, Some(answer));
+        if (!early) {
+            let e = self.embedder();
+            if (e.canWait()) { e.waitFor(func(): bool { return answer.done; }); }
+            # An alert that cannot be waited for stays, as nothing hangs on its answer.
+            if (!answer.done and (kind != ASK_ALERT or e.canWait())) { self.takeBack(); }
+        }
+        self.waiting = false;
+        return answer.text;
+    }
+    # Declines what a script asks.
+    safe modifier func takeBack(): void {
+        for (q in self.questions.slice(0)) {
+            if (q.isBlocking()) {
+                self.answer(q.question.id, []);
+                self.embedder().onAskOver(self.number_, q.question.id);
+            }
+        }
+    }
+    # While a script waits for the user: takes its question back and does this when the script has ended. False: do it now.
+    safe modifier func later(action: fn(): void): bool {
+        if (!self.waiting) { return false; }
+        self.after.push(action);
+        self.takeBack();
+        return true;
+    }
+    pub safe modifier func finish(): void {
+        if (self.isAsking()) { return; }
+        let all = self.after;
+        self.after = [];
+        for (f in all) { f(); }
+    }
+    pub safe modifier func askPermission(permission: int, origin: string, reply: ReplyCallback): bool {
+        return self.put(Question(id = 0, page = self.number_, origin = origin, kind = ASK_PERMISSION, permission = permission), None, -1, Some(reply));
+    }
+    ## `send` of a script; the page's own `send` goes the other way.
+    pub func tell(origin: string, channel: string, data: string): void { self.bridge.send(origin, channel, data); }
+    pub func invoke(origin: string, channel: string, data: string): Result[string, string] { return self.bridge.invoke(origin, channel, data); }
+    pub func requestClose(): void { self.embedder().onCloseRequest(self.number_); }
+    pub func historyLength(): int { return if (self.entries.length() == 0) { 1 } else { self.entries.length() }; }
+    pub func historyState(frame: Frame): string {
+        if (frame.number == self.top.number and self.at >= 0) { return self.entries[self.at].state; }
+        return self.states.get(frame.number) ?? "";
+    }
+    pub safe modifier func setHistory(frame: Frame, state: string, url: Url?, replace: bool): void {
+        let f = frame;
+        match (url) {
+            Some(u) => { f.setAddress(u); }
+            None => {}
+        }
+        if (f.number != self.top.number) {
+            self.states[f.number] = state;
+            return;
+        }
+        if (!replace) { self.committed(f, HISTORY_PUSH); }
+        self.entries[self.at].change(state, f.content!.policy.url.href());
+    }
+    pub func lastAct(): float { return self.act_; }
+}
+
+class MessageTask implements Callback {
+    let content: Content;
+    let data: string;
+    let origin: string;
+    let source: int;
+    pub func constructor(content: Content, data: string, origin: string, source: int) {
+        self.content = content;
+        self.data = data;
+        self.origin = origin;
+        self.source = source;
+    }
+    pub safe modifier func call(time: float): void {
+        for (w in self.content.worlds) {
+            match (w) {
+                Some(x) => {
+                    x.message(self.data, self.origin, self.source);
+                    return;
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+func sooner(a: float, b: float): float { return if (a < 0.0) { b } else if (b < 0.0 or a < b) { a } else { b }; }

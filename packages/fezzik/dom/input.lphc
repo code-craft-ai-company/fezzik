@@ -1,0 +1,1135 @@
+@mode(host.native)
+
+# From the user's mouse and keys to events and what they do: hover, press, click counting, focus, typing, the caret,
+# form controls by keyboard. The embedder says which node is hit, and where a caret would stand there.
+
+from loup.html.tree import (HTML_ELEMENT, NS_HTML, NS_SVG);
+from fezzik.dom.document import (Document, S_ACTIVE, S_HOVER);
+from fezzik.dom.editing import (Editor);
+from fezzik.dom.events import (DefaultAction, Event, EventDetail, Events, KeyData, MouseData, MOD_ALT, MOD_CTRL, MOD_META,
+    MOD_SHIFT, mouseOf, NO_TARGET, PointerData, WINDOW);
+from fezzik.dom.forms import (Forms, isButtonType, isTextType, numberToValue, TYPE_CHECKBOX, TYPE_COLOR, TYPE_DATE,
+    TYPE_DATETIME, TYPE_FIELDSET, TYPE_FILE, TYPE_HIDDEN, TYPE_NONE, TYPE_NUMBER, TYPE_OBJECT, TYPE_OUTPUT, TYPE_RADIO,
+    TYPE_RANGE, TYPE_SELECT, TYPE_TEXTAREA);
+from fezzik.dom.syntax import (asciiLower, parseInteger, unitLength, wordAround);
+from fezzik.dom.view import (Box, Place, View);
+
+pub const MOUSE_MOVE: int = 0;
+pub const MOUSE_DOWN: int = 1;
+pub const MOUSE_UP: int = 2;
+## The pointer left the window; `node` is -1.
+pub const MOUSE_LEAVE: int = 3;
+
+pub class PageInput {
+    pub let doc: Document;
+    pub let forms: Forms;
+    pub let events: Events;
+    pub let editor: Editor;
+    pub let view: View;
+    ## Whether shortcuts use Command, as on a Mac.
+    pub var mac: bool;
+    ## Milliseconds and px within which clicks count together.
+    pub var clickTime: float;
+    pub var clickReach: float;
+    # The element under the pointer, or -1, and where the pointer is.
+    var hovered: int;
+    var lastX: float;
+    var lastY: float;
+    # What each button (0 to 4) was pressed on.
+    var pressed: list[int];
+    var clicks: int;
+    var clickedAt: float;
+    var clickX: float;
+    var clickY: float;
+    var clickButton: int;
+    # What gets the pointer's events wherever it is: setPointerCapture; -1 for none.
+    var captured: int;
+    # Mouse events are not fired after a prevented pointerdown until the button is up.
+    var quiet: bool;
+    # A selection is being drawn: 1 by character, 2 by word, 3 by paragraph; 0 for none. In a control or the document.
+    var drawing: int;
+    var drawIn: int;
+    var drawFrom: Place;
+    var drawTo: Place;
+    # A range control whose knob is held, or -1.
+    var sliding: int;
+    # Something that may be dragged was pressed: -1 when not.
+    var dragFrom: int;
+    # The value that a control had when it got the focus or last fired `change`.
+    var valueBefore: string;
+    var spaceOn: int;
+    var composing: bool;
+    var composed: string;
+    # What was typed to find an option of a select, and when.
+    var typedAhead: string;
+    var typedAt: float;
+
+    pub func constructor(events: Events, editor: Editor, view: View) {
+        self.doc = events.doc;
+        self.forms = events.forms;
+        self.events = events;
+        self.editor = editor;
+        self.view = view;
+        self.mac = false;
+        self.clickTime = 500.0;
+        self.clickReach = 4.0;
+        self.hovered = -1;
+        self.lastX = 0.0;
+        self.lastY = 0.0;
+        self.pressed = [-1, -1, -1, -1, -1];
+        self.clicks = 0;
+        self.clickedAt = -1.0e9;
+        self.clickX = 0.0;
+        self.clickY = 0.0;
+        self.clickButton = -1;
+        self.captured = -1;
+        self.quiet = false;
+        self.drawing = 0;
+        self.drawIn = -1;
+        self.drawFrom = Place(node = -1, offset = 0);
+        self.drawTo = Place(node = -1, offset = 0);
+        self.sliding = -1;
+        self.dragFrom = -1;
+        self.valueBefore = "";
+        self.spaceOn = -1;
+        self.composing = false;
+        self.composed = "";
+        self.typedAhead = "";
+        self.typedAt = -1.0e9;
+    }
+
+    ## What the embedder is to do. Moves of the focus are done here already.
+    pub safe modifier func takeActions(): list[DefaultAction] {
+        var out: list[DefaultAction] = [];
+        for (a in self.events.takeActions()) {
+            match (a) {
+                FocusMove(n) => { self.focusInto(n); }
+                _ => { out.push(a); }
+            }
+        }
+        for (a in self.events.takeActions()) { out.push(a); }
+        self.tellSelection();
+        return out;
+    }
+
+    safe modifier func tellSelection(): void {
+        if (!self.editor.selection.changed) { return; }
+        self.editor.selection.changed = false;
+        if (self.events.isHeard("selectionchange")) {
+            let e = Event("selectionchange", false, false, false, EventDetail.Plain, self.events.now);
+            e.trust();
+            self.events.fireLater(0, e);
+        }
+    }
+
+    ## Nodes that are held here: for `Document.sweep`.
+    pub func held(): list[int] {
+        var out = [self.hovered, self.captured, self.sliding, self.dragFrom, self.drawIn, self.drawFrom.node, self.spaceOn];
+        for (n in self.pressed) { out.push(n); }
+        return out;
+    }
+
+    # ---------------------------------------------------------------- focus
+
+    ## Whether an element is in an inert part of the document: `inert`, or outside the modal dialog on top.
+    pub safe modifier func isInert(n: int): bool {
+        let top = self.events.topDialog();
+        if (top >= 0) { if (!self.doc.containsComposed(top, n)) { return true; } }
+        var at = n;
+        while (at >= 0) {
+            if (self.doc.isElement(at)) { if (self.doc.hasAttribute(at, "inert")) { return true; } }
+            let p = self.doc.parent(at);
+            at = if (p < 0) { self.doc.hostElement(at) } else { p };
+        }
+        return false;
+    }
+
+    ## tabIndex: the attribute's, 0 for what takes the focus by itself, or None for what cannot be focused.
+    pub safe modifier func tabIndex(n: int): int? {
+        let doc = self.doc;
+        if (!doc.isElement(n)) { return None; }
+        if (doc.hasAttribute(n, "tabindex")) {
+            match (parseInteger(doc.attributeOr(n, "tabindex", ""))) {
+                Some(i) => { return Some(i); }
+                None => {}
+            }
+        }
+        if (doc.hasAttribute(n, "contenteditable")) { if (self.editor.hostOf(n) == n) { return Some(0); } }
+        if (doc.tree.ns[n] == NS_SVG) { return if (doc.tree.name[n] == "a" and doc.hasAttribute(n, "href")) { Some(0) } else { None }; }
+        if (doc.tree.ns[n] != NS_HTML) { return None; }
+        let t = self.forms.typeOf(n);
+        if (t != TYPE_NONE) { return if (t == TYPE_HIDDEN or t == TYPE_FIELDSET or t == TYPE_OUTPUT or t == TYPE_OBJECT) { None } else { Some(0) }; }
+        var yes = false;
+        match (doc.tree.name[n]) {
+            "a" => { yes = doc.hasAttribute(n, "href"); }
+            "area" => { yes = doc.hasAttribute(n, "href"); }
+            "iframe" => { yes = true; }
+            "audio" => { yes = doc.hasAttribute(n, "controls"); }
+            "video" => { yes = doc.hasAttribute(n, "controls"); }
+            "summary" => {
+                let p = doc.parentElement(n);
+                yes = if (p < 0) { false } else { doc.isHtml(p, "details") };
+            }
+            _ => {}
+        }
+        return if (yes) { Some(0) } else { None };
+    }
+
+    pub safe modifier func isFocusable(n: int): bool {
+        if (n < 0) { return false; }
+        if (self.tabIndex(n).is_none() or !self.doc.isConnected(n) or self.forms.isDisabled(n)) { return false; }
+        return self.view.isRendered(n) and self.view.isVisible(n) and !self.isInert(n);
+    }
+
+    ## element.focus(), and a click's: gives an element the focus, or nothing (-1). `visible`: show the ring, as for
+    ## the keyboard. False when the element cannot have it.
+    pub safe modifier func focus(target: int, visible: bool): bool {
+        var n = target;
+        if (n >= 0) {
+            let root = self.doc.shadowRoot(n);
+            if (root >= 0) {
+                if (self.doc.shadowRootInfo(root).delegatesFocus) {
+                    if (self.doc.focused >= 0) { if (self.doc.containsComposed(n, self.doc.focused)) { return true; } }
+                    n = self.firstFocusable(root, n);
+                }
+            }
+            if (!self.isFocusable(n)) { return false; }
+        }
+        let old = self.doc.focused;
+        if (old == n) { return true; }
+        self.cancelComposition();
+        self.editor.breakTyping();
+        self.fireChange(old);
+        self.doc.setFocused(n, visible or (if (n >= 0) { isTextType(self.forms.typeOf(n)) } else { false }));
+        if (old >= 0) {
+            self.fireFocus(old, "blur", false, n);
+            self.fireFocus(old, "focusout", true, n);
+        }
+        if (n < 0 or self.doc.focused != n) { return self.doc.focused == n; }
+        self.valueBefore = self.forms.value(n);
+        if (self.editor.hostOf(n) == n) {
+            var inside = false;
+            if (self.editor.selection.exists()) { inside = self.doc.contains(n, self.editor.selection.focus().node); }
+            if (!inside) { let done = self.editor.selection.collapse(self.editor.caret.edge(n, false)); }
+        }
+        self.fireFocus(n, "focus", false, old);
+        if (self.doc.focused == n) { self.fireFocus(n, "focusin", true, old); }
+        return true;
+    }
+
+    safe modifier func fireFocus(n: int, type_: string, bubbles: bool, other: int): void {
+        let done = self.events.fireWith(n, type_, bubbles, false, true, EventDetail.Focus, if (other < 0) { NO_TARGET } else { other });
+    }
+
+    # The first element inside `top` that can have the focus, `autofocus` before all; `other` if there is none.
+    safe modifier func firstFocusable(top: int, other: int): int {
+        var first = other;
+        for (n in self.flatOrder(top)) {
+            if (n == top) { continue; }
+            if (!self.isFocusable(n)) { continue; }
+            if (self.doc.hasAttribute(n, "autofocus")) { return n; }
+            if (first == other) { first = n; }
+        }
+        return first;
+    }
+
+    ## Gives the focus to an element, or, for a dialog, to the first in it that takes it.
+    pub safe modifier func focusInto(n: int): void {
+        if (self.focus(n, false)) { return; }
+        let inner = self.firstFocusable(n, -1);
+        let done = self.focus(inner, false);
+    }
+
+    # The elements in the order in which they are shown: shadow trees for their hosts, slotted nodes in their slots.
+    safe modifier func flatOrder(top: int): list[int] {
+        var out: list[int] = [];
+        var work: list[int] = [top];
+        while (work.length() > 0) {
+            let n = work.pop();
+            if (self.doc.isElement(n)) { out.push(n); }
+            let inner = self.doc.flatChildren(n);
+            var i = inner.length() - 1;
+            while (i >= 0) {
+                if (!self.doc.isText(inner[i])) { work.push(inner[i]); }
+                i = i - 1;
+            }
+        }
+        return out;
+    }
+
+    ## Tab, and Shift+Tab: the next element in the order of tabIndex. False at the end: the focus goes to the
+    ## embedder's own controls then, and nothing has it here.
+    pub safe modifier func moveFocus(forward: bool): bool {
+        var top = self.events.topDialog();
+        if (top < 0) { top = self.doc.documentElement(); }
+        if (top < 0) { return false; }
+        var order: list[(int, int)] = [];
+        var stops: list[int] = [];
+        let now = self.doc.focused;
+        var from_ = now;
+        if (now < 0 and self.editor.selection.exists()) { from_ = self.editor.selection.focus().node; }
+        # Where the focus is: after the last element that is not behind it.
+        var nowIndex = 0;
+        var passed = -1;
+        var at = 0;
+        for (n in self.flatOrder(top)) {
+            at = at + 1;
+            if (n == now) { nowIndex = self.tabIndex(n) ?? 0; }
+            if (n == from_ or (from_ >= 0 and passed < 0 and self.doc.parent(from_) == n)) { passed = at; }
+            let index = self.tabIndex(n) ?? -1;
+            if (index < 0) { continue; }
+            if (self.forms.typeOf(n) == TYPE_RADIO and n != now and !self.isGroupStop(n)) { continue; }
+            if (!self.isFocusable(n)) { continue; }
+            order.push((if (index == 0) { 1000000000 } else { index }, at * 1000000 + order.length()));
+            stops.push(n);
+        }
+        order.sort(func(a: (int, int), b: (int, int)): int {
+            return if (a.0 != b.0) { a.0 - b.0 } else { a.1 - b.1 };
+        });
+        let key = if (nowIndex <= 0) { 1000000000 } else { nowIndex };
+        var found = -1;
+        for (o in order) {
+            let place = o.1 // 1000000;
+            let n = stops[o.1 - place * 1000000];
+            if (n == now) { continue; }
+            let behind = if (passed < 0) { true } else { o.0 > key or (o.0 == key and place > passed) };
+            if (forward and behind) {
+                found = n;
+                break;
+            }
+            if (!forward and (!behind or passed < 0)) { found = n; }
+        }
+        if (found < 0) {
+            let done = self.focus(-1, false);
+            return false;
+        }
+        if (!self.focus(found, true)) { return false; }
+        let t = self.forms.typeOf(found);
+        if (isTextType(t) and t != TYPE_TEXTAREA) { self.editor.selectAll(); }
+        self.events.act(DefaultAction.Reveal(node = found));
+        return true;
+    }
+
+    # Whether Tab stops at a radio button: at the one that is on, or the first when none is.
+    safe modifier func isGroupStop(n: int): bool {
+        if (self.forms.isChecked(n)) { return true; }
+        let group = self.forms.radioGroup(n);
+        for (r in group) { if (self.forms.isChecked(r) or r == self.doc.focused) { return false; } }
+        return if (group.length() == 0) { true } else { group[0] == n };
+    }
+
+    ## After scripts have run: what has the focus, the hover or the pointer's capture but is gone or disabled loses it.
+    pub safe modifier func fixUp(): void {
+        let f = self.doc.focused;
+        if (f >= 0) { if (!self.isFocusable(f)) { self.doc.setFocused(-1, false); } }
+        if (self.hovered >= 0) { if (!self.doc.isConnected(self.hovered)) { self.hovered = -1; } }
+        if (self.captured >= 0) { if (!self.doc.isConnected(self.captured)) { self.captured = -1; } }
+        self.tellSelection();
+    }
+
+    ## The window got or lost the keyboard.
+    pub safe modifier func windowFocus(on: bool): void {
+        let n = self.doc.focused;
+        if (!on) {
+            self.cancelComposition();
+            if (n >= 0) {
+                self.fireChange(n);
+                self.fireFocus(n, "blur", false, -1);
+                self.fireFocus(n, "focusout", true, -1);
+            }
+            self.fireFocus(WINDOW, "blur", false, -1);
+            return;
+        }
+        self.fireFocus(WINDOW, "focus", false, -1);
+        if (n >= 0) {
+            self.fireFocus(n, "focus", false, -1);
+            self.fireFocus(n, "focusin", true, -1);
+        }
+    }
+
+    # Fires `change` when the user has changed a text control since it got the focus.
+    safe modifier func fireChange(n: int): void {
+        if (n < 0) { return; }
+        if (!isTextType(self.forms.typeOf(n))) { return; }
+        let now = self.forms.value(n);
+        if (now != self.valueBefore) {
+            self.valueBefore = now;
+            let done = self.events.fire(n, "change", true, false);
+        }
+    }
+
+    # ---------------------------------------------------------------- the mouse
+
+    ## The mouse did something (MOUSE_*). `node` is what is under it, a text's element or -1; `place` where a caret
+    ## would stand: in a text control, the control and the offset in its text. False when a listener prevented what
+    ## would follow.
+    pub safe modifier func mouse(what: int, node: int, place: Place?, data: MouseData): bool {
+        var n = node;
+        while (n >= 0) {
+            if (self.doc.isElement(n)) { break; }
+            n = self.doc.parent(n);
+        }
+        if (n >= 0) { if (self.isInert(n)) { n = self.doc.documentElement(); } }
+        let real = n;
+        if (self.captured >= 0) { n = self.captured; }
+        self.hover(n, data);
+        var good = true;
+        if (what == MOUSE_MOVE and n >= 0) {
+            let moved = data.clientX != self.lastX or data.clientY != self.lastY;
+            if (moved) {
+                self.pointer(n, "pointermove", data);
+                if (!self.quiet) { good = self.fireMouse(n, "mousemove", data, NO_TARGET); }
+                self.dragOn(place, data);
+            }
+        }
+        self.lastX = data.clientX;
+        self.lastY = data.clientY;
+        if (what == MOUSE_DOWN and n >= 0) { good = self.down(n, place, data); }
+        if (what == MOUSE_UP) { good = self.up(n, real, data); }
+        self.tellSelection();
+        return good;
+    }
+
+    # Below a disabled control, the user's presses and clicks reach nothing.
+    func isMuted(n: int): bool {
+        var at = n;
+        while (at >= 0) {
+            if (self.doc.isElement(at)) {
+                let t = self.forms.typeOf(at);
+                if (t != TYPE_NONE and t != TYPE_FIELDSET and t != TYPE_OBJECT) { if (self.forms.isDisabled(at)) { return true; } }
+            }
+            at = self.doc.parent(at);
+        }
+        return false;
+    }
+
+    safe modifier func fireMouse(n: int, type_: string, data: MouseData, other: int): bool {
+        let press = type_ == "mousedown" or type_ == "mouseup" or type_ == "click" or type_ == "dblclick" or type_ == "auxclick";
+        if (press and self.isMuted(n)) { return false; }
+        let bubbles = type_ != "mouseenter" and type_ != "mouseleave";
+        let detail = if (type_ == "click" or type_ == "auxclick" or type_ == "contextmenu") {
+            EventDetail.Pointer(mouse = data, pointer = PointerData())
+        } else {
+            EventDetail.Mouse(mouse = data)
+        };
+        return self.events.fireWith(n, type_, bubbles, bubbles, bubbles, detail, other);
+    }
+
+    safe modifier func pointer(n: int, type_: string, data: MouseData): bool {
+        return self.pointerWith(n, type_, data, NO_TARGET);
+    }
+
+    safe modifier func pointerWith(n: int, type_: string, data: MouseData, other: int): bool {
+        if (!self.events.isHeard(type_)) { return true; }
+        let bubbles = type_ != "pointerenter" and type_ != "pointerleave";
+        let p = PointerData(pressure = if (data.buttons != 0) { 0.5 } else { 0.0 });
+        return self.events.fireWith(n, type_, bubbles, bubbles and type_ != "pointercancel", bubbles,
+            EventDetail.Pointer(mouse = data, pointer = p), other);
+    }
+
+    # The flat tree's ancestors of an element, itself first.
+    safe modifier func line(n: int): list[int] {
+        var out: list[int] = [];
+        var at = n;
+        while (at >= 0) {
+            if (self.doc.isElement(at)) { out.push(at); }
+            at = self.doc.flatParent(at);
+        }
+        return out;
+    }
+
+    safe modifier func hover(n: int, data: MouseData): void {
+        let old = self.hovered;
+        if (old == n) { return; }
+        self.hovered = n;
+        let before = self.line(old);
+        let after = self.line(n);
+        var left: list[int] = [];
+        var entered: list[int] = [];
+        for (e in before) { if (!after.contains(e)) { left.push(e); } }
+        for (e in after) { if (!before.contains(e)) { entered.push(e); } }
+        for (e in left) { self.doc.setState(e, S_HOVER, false); }
+        for (e in entered) { self.doc.setState(e, S_HOVER, true); }
+        let from_ = if (old < 0) { NO_TARGET } else { old };
+        let to = if (n < 0) { NO_TARGET } else { n };
+        for (kind in ["pointer", "mouse"]) {
+            if (kind == "mouse" and self.quiet) { continue; }
+            let isPointer = kind == "pointer";
+            if (old >= 0) {
+                self.cross(isPointer, old, kind + "out", data, to);
+                for (e in left) { self.cross(isPointer, e, kind + "leave", data, to); }
+            }
+            if (n >= 0) {
+                self.cross(isPointer, n, kind + "over", data, from_);
+                var i = entered.length() - 1;
+                while (i >= 0) {
+                    self.cross(isPointer, entered[i], kind + "enter", data, from_);
+                    i = i - 1;
+                }
+            }
+        }
+    }
+
+    safe modifier func cross(isPointer: bool, n: int, type_: string, data: MouseData, other: int): void {
+        if (!self.events.isHeard(type_)) { return; }
+        let done = if (isPointer) { self.pointerWith(n, type_, data, other) } else { self.fireMouse(n, type_, data, other) };
+    }
+
+    ## The element under the pointer, or -1.
+    pub func hoveredElement(): int { return self.hovered; }
+
+    ## element.setPointerCapture; -1 for releasePointerCapture.
+    pub safe modifier func capture(n: int): void {
+        let old = self.captured;
+        if (old == n) { return; }
+        self.captured = n;
+        let data = MouseData(clientX = self.lastX, clientY = self.lastY);
+        if (old >= 0) { let done = self.pointer(old, "lostpointercapture", data); }
+        if (n >= 0) { let done = self.pointer(n, "gotpointercapture", data); }
+    }
+
+    safe modifier func setActive(n: int, on: bool): void {
+        for (e in self.line(n)) { self.doc.setState(e, S_ACTIVE, on); }
+    }
+
+    safe modifier func down(n: int, place: Place?, data: MouseData): bool {
+        let b = if (data.button >= 0 and data.button < 5) { data.button } else { 0 };
+        let dx = data.clientX - self.clickX;
+        let dy = data.clientY - self.clickY;
+        let near = dx * dx + dy * dy <= self.clickReach * self.clickReach;
+        let again = near and b == self.clickButton and self.events.now - self.clickedAt <= self.clickTime;
+        self.clicks = if (again) { self.clicks + 1 } else { 1 };
+        self.clickedAt = self.events.now;
+        self.clickX = data.clientX;
+        self.clickY = data.clientY;
+        self.clickButton = b;
+        self.pressed[b] = n;
+        self.drawing = 0;
+        self.dragFrom = -1;
+        let counted = withClicks(data, self.clicks);
+        if (b == 0) { self.setActive(n, true); }
+        if (!self.pointer(n, "pointerdown", data)) { self.quiet = true; }
+        if (self.quiet) { return false; }
+        if (!self.doc.isConnected(n)) { return true; }
+        # A press outside takes popovers away.
+        self.events.hidePopoversAround(n);
+        let good = self.fireMouse(n, "mousedown", counted, NO_TARGET);
+        if (good and self.doc.isConnected(n)) { self.pressDefault(n, place, counted, b); }
+        if (b == 2 and self.doc.isConnected(n)) {
+            if (self.fireMouse(n, "contextmenu", counted, NO_TARGET)) {
+                self.events.act(DefaultAction.ContextMenu(node = n, x = data.clientX, y = data.clientY));
+            }
+        }
+        return good;
+    }
+
+    # What a press does when nobody prevented it: the focus, the caret, controls that act at once.
+    safe modifier func pressDefault(n: int, place: Place?, data: MouseData, b: int): void {
+        # A label gives the focus to its control when it is clicked.
+        var f = n;
+        var onLabel = false;
+        while (f >= 0) {
+            if (self.isFocusable(f)) { break; }
+            if (self.doc.isHtml(f, "label")) { onLabel = true; }
+            f = self.doc.flatParent(f);
+        }
+        if (!onLabel or f >= 0) { let done = self.focus(f, false); }
+        if (b > 1) { return; }
+        let t = if (f >= 0) { self.forms.typeOf(f) } else { TYPE_NONE };
+        if (t == TYPE_SELECT and b == 0) {
+            if (self.forms.displaySize(f) == 1) { self.events.act(DefaultAction.OpenPicker(node = f, type_ = TYPE_SELECT)); }
+            else if (self.doc.isHtml(n, "option")) { self.pickInList(f, n, data.modifiers); }
+            return;
+        }
+        if (t == TYPE_RANGE and b == 0) {
+            if (self.forms.isMutable(f)) {
+                self.sliding = f;
+                self.slide(data.clientX);
+            }
+            return;
+        }
+        var at = place ?? Place(node = -1, offset = 0);
+        if (b != 0 or at.node < 0) { return; }
+        if (self.doc.isElement(n)) {
+            # A press on something that can be dragged waits for the move.
+            var d = n;
+            while (d >= 0) {
+                if (self.doc.isElement(d)) {
+                    let a = asciiLower(self.doc.attributeOr(d, "draggable", ""));
+                    if (a == "true" or (a != "false" and (self.doc.isHtml(d, "img") or
+                        (self.doc.isHtml(d, "a") and self.doc.hasAttribute(d, "href"))))) {
+                        if (self.editor.hostOf(d) < 0) {
+                            self.dragFrom = d;
+                            return;
+                        }
+                    }
+                }
+                d = self.doc.parent(d);
+            }
+        }
+        let extend = (data.modifiers & MOD_SHIFT) != 0;
+        self.editor.breakTyping();
+        self.drawing = if (data.clicks <= 1) { 1 } else { (data.clicks - 1) % 3 + 1 };
+        if (isTextType(self.forms.typeOf(at.node))) {
+            self.drawIn = at.node;
+            let (a, z, dir) = self.forms.selection(at.node);
+            let start = if (extend) { if (dir < 0) { z } else { a } } else { at.offset };
+            self.drawFrom = Place(node = at.node, offset = start);
+            self.drawTo = self.drawFrom;
+            self.draw(at);
+            return;
+        }
+        self.drawIn = -1;
+        # Buttons and the like do not begin a selection, nor what `selectstart` keeps from it.
+        if (t != TYPE_NONE and t != TYPE_OUTPUT and t != TYPE_OBJECT and t != TYPE_FIELDSET) {
+            self.drawing = 0;
+            return;
+        }
+        if (!self.events.fire(n, "selectstart", true, true)) {
+            self.drawing = 0;
+            return;
+        }
+        self.drawFrom = at;
+        if (extend and self.editor.selection.exists()) { self.drawFrom = self.editor.selection.anchor(); }
+        self.drawTo = self.drawFrom;
+        self.draw(at);
+    }
+
+    # Selects from where the press was to `to`, by whole words or paragraphs after a double or triple click.
+    safe modifier func draw(to: Place): void {
+        if (self.drawIn >= 0) {
+            if (to.node != self.drawIn) { return; }
+            let s = self.forms.shownText(self.drawIn);
+            let (a, b) = self.spread(s, self.drawFrom.offset);
+            let (c, d) = self.spread(s, to.offset);
+            if (c < a) { self.forms.setSelection(self.drawIn, c, b, -1); } else { self.forms.setSelection(self.drawIn, a, d, 1); }
+            return;
+        }
+        if (!self.doc.isConnected(self.drawFrom.node) or !self.doc.isConnected(to.node)) { return; }
+        let host = self.editor.hostOf(self.drawFrom.node);
+        if (host >= 0) { if (!self.doc.contains(host, to.node)) { return; } }
+        let (a, b) = self.spreadPlace(self.drawFrom);
+        let (c, d) = self.spreadPlace(to);
+        let done = self.editor.selection.select(a, d);
+        if (self.editor.selection.direction() == "backward") { let turned = self.editor.selection.select(b, c); }
+    }
+
+    func spread(s: string, at: int): (int, int) {
+        if (self.drawing == 2) { return wordAround(s, at); }
+        if (self.drawing == 3) { return (0, unitLength(s)); }
+        return (at, at);
+    }
+
+    func spreadPlace(p: Place): (Place, Place) {
+        if (self.drawing == 2 and self.doc.isText(p.node)) {
+            let (a, b) = wordAround(self.doc.data(p.node), p.offset);
+            return (Place(node = p.node, offset = a), Place(node = p.node, offset = b));
+        }
+        if (self.drawing == 3) {
+            let block = self.editor.caret.blockOf(p.node, self.doc.rootOf(p.node));
+            return (self.editor.caret.edge(block, false), self.editor.caret.edge(block, true));
+        }
+        return (p, p);
+    }
+
+    # The mouse moved with a button down.
+    safe modifier func dragOn(place: Place?, data: MouseData): void {
+        if ((data.buttons & 1) == 0) {
+            self.drawing = 0;
+            self.sliding = -1;
+            return;
+        }
+        if (self.sliding >= 0) {
+            self.slide(data.clientX);
+            return;
+        }
+        if (self.dragFrom >= 0) {
+            let dx = data.clientX - self.clickX;
+            let dy = data.clientY - self.clickY;
+            if (dx * dx + dy * dy < 16.0) { return; }
+            let n = self.dragFrom;
+            self.dragFrom = -1;
+            if (self.fireMouse(n, "dragstart", data, NO_TARGET)) { self.events.act(DefaultAction.StartDrag(node = n)); }
+            return;
+        }
+        if (self.drawing == 0) { return; }
+        match (place) {
+            Some(p) => { self.draw(p); }
+            None => {}
+        }
+    }
+
+    # Puts a range control's knob under the pointer.
+    safe modifier func slide(x: float): void {
+        let n = self.sliding;
+        match (self.view.boxOf(n)) {
+            Some(b) => {
+                if (b.width <= 0.0) { return; }
+                var part = (x - b.x) / b.width;
+                if (part < 0.0) { part = 0.0; }
+                if (part > 1.0) { part = 1.0; }
+                let low = self.forms.minimum(n, TYPE_RANGE) ?? 0.0;
+                let high = self.forms.maximum(n, TYPE_RANGE) ?? 100.0;
+                if (high > low) { self.userValue(n, numberToValue(TYPE_RANGE, low + (high - low) * part), false); }
+            }
+            None => {}
+        }
+    }
+
+    # The user gave a control another value.
+    safe modifier func userValue(n: int, value: string, done_: bool): void {
+        let old = self.forms.value(n);
+        self.forms.setTyped(n, value);
+        if (self.forms.value(n) != old) {
+            let done = self.events.fireWith(n, "input", true, false, true, EventDetail.Plain, NO_TARGET);
+            if (done_) { let more = self.events.fire(n, "change", true, false); }
+        }
+    }
+
+    ## The answer to OpenPicker for a date, time or colour.
+    pub safe modifier func setPicked(n: int, value: string): void { self.userValue(n, value, true); }
+
+    ## The user chose an option of a select, from the list that the embedder showed.
+    pub safe modifier func chooseOption(select: int, option: int): void {
+        if (self.forms.isDisabled(select) or self.forms.isDisabled(option)) { return; }
+        if (self.forms.selectedOptions(select).contains(option) and !self.forms.isMultiple(select)) { return; }
+        self.forms.selectOnly(select, option);
+        self.choiceMade(select);
+    }
+
+    safe modifier func choiceMade(select: int): void {
+        let done = self.events.fireWith(select, "input", true, false, true, EventDetail.Plain, NO_TARGET);
+        let more = self.events.fire(select, "change", true, false);
+    }
+
+    safe modifier func pickInList(select: int, option: int, modifiers: int): void {
+        if (self.forms.isDisabled(select) or self.forms.isDisabled(option)) { return; }
+        if (self.forms.isMultiple(select) and (modifiers & (MOD_CTRL + MOD_META)) != 0) {
+            self.forms.setSelected(option, !self.forms.isSelected(option));
+            self.choiceMade(select);
+        } else if (self.forms.isMultiple(select) and (modifiers & MOD_SHIFT) != 0) {
+            let all = self.forms.options(select);
+            var a = self.forms.selectedIndex(select);
+            var b = all.indexOf(option);
+            if (a < 0) { a = b; }
+            for (var i = 0; i < all.length(); i = i + 1) {
+                self.forms.setSelected(all[i], (i >= a and i <= b) or (i >= b and i <= a));
+            }
+            self.choiceMade(select);
+        } else {
+            self.chooseOption(select, option);
+        }
+    }
+
+    safe modifier func up(n: int, real: int, data: MouseData): bool {
+        let b = if (data.button >= 0 and data.button < 5) { data.button } else { 0 };
+        let start = self.pressed[b];
+        self.pressed[b] = -1;
+        let counted = withClicks(data, self.clicks);
+        var good = true;
+        if (n >= 0) {
+            let done = self.pointer(n, "pointerup", data);
+            if (!self.quiet) { good = self.fireMouse(n, "mouseup", counted, NO_TARGET); }
+        }
+        if (data.buttons == 0) {
+            self.quiet = false;
+            self.capture(-1);
+        }
+        if (b == 0) {
+            if (start >= 0) { self.setActive(start, false); }
+            self.drawing = 0;
+            self.dragFrom = -1;
+            if (self.sliding >= 0) {
+                let s = self.sliding;
+                self.sliding = -1;
+                let done = self.events.fire(s, "change", true, false);
+            }
+        }
+        if (start < 0 or n < 0) { return good; }
+        if (!self.doc.isConnected(start) or !self.doc.isConnected(n)) { return good; }
+        # A click goes to what holds both the press and the release.
+        let around = self.line(n);
+        var target = -1;
+        for (e in self.line(start)) { if (target < 0) { if (around.contains(e)) { target = e; } } }
+        if (target < 0) { return good; }
+        if (b == 0) {
+            good = self.fireMouse(target, "click", counted, NO_TARGET);
+            if (self.clicks % 2 == 0 and self.doc.isConnected(target)) {
+                let done = self.fireMouse(target, "dblclick", counted, NO_TARGET);
+            }
+        } else {
+            good = self.fireMouse(target, "auxclick", counted, NO_TARGET);
+            if (good and b == 1) {
+                var a = target;
+                while (a >= 0) {
+                    if (self.doc.isElement(a)) {
+                        if ((self.doc.isHtml(a, "a") or self.doc.isHtml(a, "area")) and self.doc.hasAttribute(a, "href")) {
+                            self.events.follow(a, counted);
+                            break;
+                        }
+                    }
+                    a = self.doc.flatParent(a);
+                }
+            }
+        }
+        return good;
+    }
+
+    ## The wheel; `mode` as in EventDetail.Wheel. Unprevented, it gives a Scroll action.
+    pub safe modifier func wheel(node: int, data: MouseData, dx: float, dy: float, mode: int): bool {
+        var n = node;
+        while (n >= 0) {
+            if (self.doc.isElement(n)) { break; }
+            n = self.doc.parent(n);
+        }
+        if (n < 0) { n = self.doc.documentElement(); }
+        if (n < 0) { return true; }
+        let good = self.events.fireWith(n, "wheel", true, true, true,
+            EventDetail.Wheel(mouse = data, dx = dx, dy = dy, dz = 0.0, mode = mode), NO_TARGET);
+        if (good) {
+            let size = if (mode == 1) { 40.0 } else if (mode == 2) { 600.0 } else { 1.0 };
+            self.events.act(DefaultAction.Scroll(node = n, dx = dx * size, dy = dy * size));
+        }
+        return good;
+    }
+
+    # ---------------------------------------------------------------- keys
+
+    ## A key went down (`down`) or up. `text` is what it types, "" for nothing. False when a listener prevented what
+    ## it does, or it did something here: the embedder's own shortcuts are for the rest.
+    pub safe modifier func key(down: bool, data: KeyData, text: string): bool {
+        var n = self.doc.focused;
+        if (n < 0) { n = self.doc.body(); }
+        if (n < 0) { n = self.doc.documentElement(); }
+        if (n < 0) { return true; }
+        if (!down) {
+            let good = self.events.fireWith(n, "keyup", true, true, true, EventDetail.Key(key = data), NO_TARGET);
+            let waiting = self.spaceOn;
+            self.spaceOn = -1;
+            if (waiting >= 0 and data.key == " ") {
+                self.setActive(waiting, false);
+                if (good and waiting == self.doc.focused) { self.press(waiting); }
+                return false;
+            }
+            return good;
+        }
+        if (!self.events.fireWith(n, "keydown", true, true, true, EventDetail.Key(key = data), NO_TARGET)) { return false; }
+        if (data.composing or self.composing) { return true; }
+        # A listener may have moved the focus.
+        if (self.doc.focused >= 0) { n = self.doc.focused; }
+        let command = (data.modifiers & (if (self.mac) { MOD_META } else { MOD_CTRL })) != 0 and
+            ((data.modifiers & MOD_ALT) == 0 or text == "");
+        let types = (text != "" or data.key == "Enter") and !command;
+        if (types) {
+            if (!self.events.fireWith(n, "keypress", true, true, true, EventDetail.Key(key = data), NO_TARGET)) { return false; }
+            if (self.doc.focused >= 0) { n = self.doc.focused; }
+        }
+        let did = if (command) { self.shortcut(data) or self.keyDefault(n, data, "") } else { self.keyDefault(n, data, text) };
+        self.tellSelection();
+        return !did;
+    }
+
+    # A click by the keyboard.
+    safe modifier func press(n: int): void {
+        let e = Event("click", true, true, true, EventDetail.Pointer(mouse = MouseData(), pointer = PointerData(id = -1, kind = "")),
+            self.events.now);
+        e.trust();
+        let done = self.events.dispatch(n, e);
+    }
+
+    safe modifier func shortcut(data: KeyData): bool {
+        let shift = (data.modifiers & MOD_SHIFT) != 0;
+        let editing = self.editor.control() >= 0 or self.editor.host() >= 0;
+        match (asciiLower(data.key)) {
+            "a" => {
+                self.editor.selectAll();
+                return true;
+            }
+            "c" => { return self.editor.copy(false); }
+            "x" => { return self.editor.copy(true); }
+            "v" => {
+                if (!editing) { return false; }
+                self.events.act(DefaultAction.RequestPaste);
+                return true;
+            }
+            "z" => { return if (!editing) { false } else if (shift) { self.editor.redo() } else { self.editor.undo() }; }
+            "y" => { return if (self.mac or !editing) { false } else { self.editor.redo() }; }
+            "b" => { return self.editor.exec("bold", ""); }
+            "i" => { return self.editor.exec("italic", ""); }
+            "u" => { return self.editor.exec("underline", ""); }
+            _ => { return false; }
+        }
+    }
+
+    # What a key does. Whether it did something.
+    safe modifier func keyDefault(n: int, data: KeyData, text: string): bool {
+        let shift = (data.modifiers & MOD_SHIFT) != 0;
+        let t = self.forms.typeOf(n);
+        let editing = self.editor.control() >= 0 or self.editor.host() >= 0;
+        if (data.key == "Tab" and (data.modifiers & (MOD_CTRL + MOD_ALT + MOD_META)) == 0) { return self.moveFocus(!shift); }
+        if (data.key == "Escape") {
+            if (self.events.hideTopPopover()) { return true; }
+            let d = self.events.topDialog();
+            if (d >= 0) {
+                self.events.requestClose(d, None);
+                return true;
+            }
+            return false;
+        }
+        if (self.controlKey(n, t, data, text)) { return true; }
+        if (editing) { if (self.editKey(n, t, data, text)) { return true; } }
+        if (data.key == "Enter") {
+            let name = self.doc.tree.name[n];
+            if (isButtonType(t) or name == "summary" or ((name == "a" or name == "area") and self.doc.hasAttribute(n, "href"))) {
+                self.press(n);
+                return true;
+            }
+            if (t != TYPE_NONE and t != TYPE_SELECT) { return self.submitFrom(n); }
+            return false;
+        }
+        if (editing) { return false; }
+        if ((data.modifiers & (MOD_CTRL + MOD_ALT + MOD_META)) != 0 and data.key != "Home" and data.key != "End") { return false; }
+        # Everything else scrolls.
+        var unit = "";
+        var way = 1;
+        match (data.key) {
+            "ArrowDown" => { unit = "line"; }
+            "ArrowUp" => {
+                unit = "line";
+                way = -1;
+            }
+            "ArrowRight" => { unit = "column"; }
+            "ArrowLeft" => {
+                unit = "column";
+                way = -1;
+            }
+            "PageDown" => { unit = "page"; }
+            "PageUp" => {
+                unit = "page";
+                way = -1;
+            }
+            " " => {
+                unit = "page";
+                way = if (shift) { -1 } else { 1 };
+            }
+            "End" => { unit = "end"; }
+            "Home" => {
+                unit = "end";
+                way = -1;
+            }
+            _ => { return false; }
+        }
+        self.events.act(DefaultAction.ScrollBy(node = n, unit = unit, direction = way));
+        return true;
+    }
+
+    # Enter in a field of a form.
+    safe modifier func submitFrom(n: int): bool {
+        self.fireChange(n);
+        let form = self.forms.ownerOf(n);
+        if (form < 0) { return false; }
+        match (self.forms.implicitSubmitter(form)) {
+            Some(b) => { if (b >= 0) { self.press(b); } else { self.events.submit(form, -1); } }
+            None => {}
+        }
+        return true;
+    }
+
+    # Keys of controls without a caret, and of number fields.
+    safe modifier func controlKey(n: int, t: int, data: KeyData, text: string): bool {
+        if (t == TYPE_NONE) {
+            if (data.key == " " and self.doc.isHtml(n, "summary")) {
+                self.spaceOn = n;
+                return true;
+            }
+            return false;
+        }
+        let key = data.key;
+        if (isButtonType(t) or t == TYPE_CHECKBOX or t == TYPE_RADIO or t == TYPE_FILE or t == TYPE_COLOR) {
+            if (key == " ") {
+                if (!data.repeated) {
+                    self.spaceOn = n;
+                    self.setActive(n, true);
+                }
+                return true;
+            }
+        }
+        var way = 0;
+        if (key == "ArrowDown" or key == "ArrowRight") { way = 1; }
+        if (key == "ArrowUp" or key == "ArrowLeft") { way = -1; }
+        if (t == TYPE_RADIO and way != 0) {
+            let group = self.forms.radioGroup(n);
+            var i = group.indexOf(n);
+            for (var turns = 0; turns < group.length(); turns = turns + 1) {
+                i = (i + way + group.length()) % group.length();
+                if (self.isFocusable(group[i])) { break; }
+            }
+            if (i >= 0 and group[i] != n) {
+                let done = self.focus(group[i], true);
+                self.press(group[i]);
+            }
+            return true;
+        }
+        if (t == TYPE_SELECT) { return self.selectKey(n, data, way, text); }
+        if ((t == TYPE_NUMBER and (key == "ArrowUp" or key == "ArrowDown")) or (t == TYPE_RANGE and way != 0) or
+            (t == TYPE_RANGE and (key == "PageUp" or key == "PageDown" or key == "Home" or key == "End"))) {
+            if (!self.forms.isMutable(n)) { return true; }
+            let old = self.forms.value(n);
+            let more = if (key == "ArrowUp" or key == "ArrowRight" or key == "PageUp") { 1 } else { -1 };
+            if (key == "Home" or key == "End") {
+                let end = if (key == "End") { self.forms.maximum(n, t) ?? 100.0 } else { self.forms.minimum(n, t) ?? 0.0 };
+                self.forms.setTyped(n, numberToValue(t, end));
+            } else {
+                let moved = self.forms.stepBy(n, if (key.startsWith("Page")) { more * 10 } else { more });
+            }
+            if (self.forms.value(n) != old) {
+                self.choiceMade(n);
+                self.valueBefore = self.forms.value(n);
+            }
+            return true;
+        }
+        if ((t >= TYPE_DATE and t <= TYPE_DATETIME) and (key == " " or key == "Enter")) {
+            if (key == "Enter") { return self.submitFrom(n); }
+            if (self.forms.isMutable(n)) { self.events.act(DefaultAction.OpenPicker(node = n, type_ = t)); }
+            return true;
+        }
+        return false;
+    }
+
+    safe modifier func selectKey(n: int, data: KeyData, way: int, text: string): bool {
+        let all = self.forms.options(n);
+        let drop = self.forms.displaySize(n) == 1;
+        if (drop and (data.key == " " or data.key == "Enter" or (way != 0 and (data.modifiers & MOD_ALT) != 0))) {
+            self.events.act(DefaultAction.OpenPicker(node = n, type_ = TYPE_SELECT));
+            return true;
+        }
+        var i = self.forms.selectedIndex(n);
+        var step = way;
+        if (data.key == "Home") {
+            i = -1;
+            step = 1;
+        } else if (data.key == "End") {
+            i = all.length();
+            step = -1;
+        }
+        if (step != 0) {
+            i = i + step;
+            while (i >= 0 and i < all.length()) {
+                if (!self.forms.isDisabled(all[i])) {
+                    self.chooseOption(n, all[i]);
+                    break;
+                }
+                i = i + step;
+            }
+            return true;
+        }
+        if (text == "" or data.key == "Enter") { return false; }
+        # Typing goes to the next option that begins so.
+        let fresh = self.events.now - self.typedAt > 1000.0;
+        self.typedAhead = (if (fresh) { "" } else { self.typedAhead }) + asciiLower(text);
+        self.typedAt = self.events.now;
+        let first = if (fresh) { i + 1 } else if (i < 0) { 0 } else { i };
+        for (var k = 0; k < all.length(); k = k + 1) {
+            let o = all[(first + k) % all.length()];
+            if (!self.forms.isDisabled(o) and asciiLower(self.forms.optionText(o)).startsWith(self.typedAhead)) {
+                self.chooseOption(n, o);
+                return true;
+            }
+        }
+        return true;
+    }
+
+    # Keys where there is a caret.
+    safe modifier func editKey(n: int, t: int, data: KeyData, text: string): bool {
+        let shift = (data.modifiers & MOD_SHIFT) != 0;
+        let byWord = (data.modifiers & (if (self.mac) { MOD_ALT } else { MOD_CTRL })) != 0;
+        let far = self.mac and (data.modifiers & MOD_META) != 0;
+        let across = if (far) { "edge" } else if (byWord) { "word" } else { "character" };
+        match (data.key) {
+            "ArrowLeft" => { return self.editor.move(across, false, shift); }
+            "ArrowRight" => { return self.editor.move(across, true, shift); }
+            "ArrowUp" => { return self.editor.move(if (far) { "document" } else if (byWord) { "paragraph" } else { "line" }, false, shift); }
+            "ArrowDown" => { return self.editor.move(if (far) { "document" } else if (byWord) { "paragraph" } else { "line" }, true, shift); }
+            "Home" => { return self.editor.move(if (byWord) { "document" } else { "edge" }, false, shift); }
+            "End" => { return self.editor.move(if (byWord) { "document" } else { "edge" }, true, shift); }
+            "Backspace" => {
+                let did = self.editor.delete(across, false);
+                return true;
+            }
+            "Delete" => {
+                let did = self.editor.delete(across, true);
+                return true;
+            }
+            "Enter" => {
+                if (self.editor.control() >= 0 and t != TYPE_TEXTAREA) { return self.submitFrom(n); }
+                let did = self.editor.insertBreak(shift);
+                return true;
+            }
+            _ => {}
+        }
+        if (text == "") { return false; }
+        let did = self.editor.insertText(text, "insertText");
+        return true;
+    }
+
+    # ---------------------------------------------------------------- input methods
+
+    ## An input method shows `text` that is not final yet.
+    pub safe modifier func compose(text: string): void {
+        let n = self.composeTarget();
+        if (n < 0) { return; }
+        if (!self.composing) {
+            self.composing = true;
+            self.composed = "";
+            self.editor.breakTyping();
+            let done = self.events.fireWith(n, "compositionstart", true, true, true, EventDetail.Composition(data = ""), NO_TARGET);
+        }
+        let done = self.events.fireWith(n, "compositionupdate", true, false, true, EventDetail.Composition(data = text), NO_TARGET);
+        self.replaceComposed(text);
+    }
+
+    ## It is done: `text` is what is typed, "" for nothing. Also for text that comes without a key.
+    pub safe modifier func commitText(text: string): void {
+        let n = self.composeTarget();
+        if (n < 0) { return; }
+        if (!self.composing) {
+            let done = self.editor.insertText(text, "insertText");
+            return;
+        }
+        self.replaceComposed(text);
+        self.composing = false;
+        self.composed = "";
+        self.editor.breakTyping();
+        let done = self.events.fireWith(n, "compositionend", true, false, true, EventDetail.Composition(data = text), NO_TARGET);
+        self.tellSelection();
+    }
+
+    safe modifier func cancelComposition(): void { if (self.composing) { self.commitText(self.composed); } }
+
+    func composeTarget(): int {
+        let c = self.editor.control();
+        return if (c >= 0) { c } else { self.editor.host() };
+    }
+
+    safe modifier func replaceComposed(text: string): void {
+        if (self.composed == text) { return; }
+        let size = unitLength(self.composed);
+        let c = self.editor.control();
+        if (c >= 0) {
+            let (a, b, d) = self.forms.selection(c);
+            if (size > 0) { self.forms.setSelection(c, a - size, a, 1); }
+        } else if (size > 0) {
+            let p = self.editor.selection.focus();
+            let done = self.editor.selection.select(Place(node = p.node, offset = if (p.offset > size) { p.offset - size } else { 0 }), p);
+        }
+        self.composed = text;
+        if (text != "") { let done = self.editor.insertText(text, "insertCompositionText"); }
+        else { let done = self.editor.delete("character", false); }
+    }
+}
+
+func withClicks(m: MouseData, clicks: int): MouseData {
+    return MouseData(clientX = m.clientX, clientY = m.clientY, pageX = m.pageX, pageY = m.pageY, screenX = m.screenX,
+        screenY = m.screenY, movementX = m.movementX, movementY = m.movementY, button = m.button, buttons = m.buttons,
+        modifiers = m.modifiers, clicks = clicks);
+}

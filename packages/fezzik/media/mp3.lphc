@@ -1,0 +1,815 @@
+@mode(host.native)
+
+# MPEG audio layer III (ISO 11172-3 and 13818-3), after minimp3 (CC0, https://github.com/lieff/minimp3).
+
+from core.math import (cos, pow, sin, PI);
+from fezzik.media.decoder import (AudioBlock, AudioDecoder, BitReader);
+from fezzik.media.file import (MediaError, Packet, Track);
+from fezzik.media.mp3_tables import (mp3Codes, mp3CodeStart, mp3Long, mp3Mixed, mp3Short, mp3Window);
+
+pub struct Mp3Header {
+    ## Bytes of the frame; 0: there is no layer III header here.
+    pub let size: int = 0;
+    pub let rate: int = 0;
+    pub let channels: int = 0;
+    ## Samples of each channel: 1152 or 576.
+    pub let samples: int = 0;
+    ## MPEG 1, not 2 or 2.5.
+    pub let first: bool = false;
+    pub let kbps: int = 0;
+    pub let crc: bool = false;
+    ## Bit 0: intensity stereo, bit 1: mid and side.
+    pub let joint: int = 0;
+    ## The row of the band tables.
+    pub let row: int = 0;
+}
+
+## The header in these 4 bytes (as one number).
+pub func mp3Header(h: int): Mp3Header {
+    let none = Mp3Header();
+    let version = (h >> 19) & 3;
+    let rateCode = (h >> 10) & 3;
+    let bitrate = (h >> 12) & 15;
+    if ((h >> 21) != 0x7FF or version == 1 or ((h >> 17) & 3) != 1 or rateCode == 3 or bitrate == 0 or bitrate == 15) { return none; }
+    let first = version == 3;
+    let kbps = if (first) {
+        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320][bitrate]
+    } else {
+        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160][bitrate]
+    };
+    let rate = [44100, 48000, 32000][rateCode] >> (if (first) { 0 } else if (version == 2) { 1 } else { 2 });
+    let samples = if (first) { 1152 } else { 576 };
+    let mode = (h >> 6) & 3;
+    # MPEG 2.5, 2 and 1 follow each other; the first row stands for two.
+    var row = rateCode + (if (first) { 6 } else if (version == 2) { 3 } else { 0 });
+    if (row > 0) { row = row - 1; }
+    return Mp3Header(size = samples / 8 * kbps * 1000 / rate + ((h >> 9) & 1), rate = rate, channels = if (mode == 3) { 1 } else { 2 },
+        samples = samples, first = first, kbps = kbps, crc = ((h >> 16) & 1) == 0, joint = if (mode == 1) { (h >> 4) & 3 } else { 0 }, row = row);
+}
+
+# The side information of one channel of a granule.
+final class Granule {
+    pub var length: int = 0;
+    pub var bigValues: int = 0;
+    pub var gain: int = 0;
+    pub var compress: int = 0;
+    # 0 long, 1 start, 2 short, 3 stop.
+    pub var blocks: int = 0;
+    pub var mixed: bool = false;
+    pub var tables: list[int] = [0, 0, 0];
+    pub var regions: list[int] = [0, 0, 255];
+    pub var subGains: list[int] = [0, 0, 0];
+    pub var preflag: bool = false;
+    pub var scaleShift: int = 1;
+    pub var countTable: int = 0;
+    pub var reuse: int = 0;
+    # The widths of the bands, up to a 0, and how many are long and short.
+    pub var bands: list[int] = [];
+    pub var longs: int = 22;
+    pub var shorts: int = 0;
+}
+
+pub final class Mp3Decoder : AudioDecoder {
+    let codes: list[int];
+    let starts: list[int];
+    let window: list[float];
+    let powers: list[float];
+    let quarters: list[float];
+    let longBands: list[int];
+    let shortBands: list[int];
+    let mixedBands: list[int];
+    let twist: list[float];
+    let shapes: list[list[float]];
+    let secants: list[float];
+    let alias: list[float];
+    # Bytes of main data that earlier frames left.
+    var reservoir: list[int] = [];
+    # The spectrum, then the subbands, of both channels.
+    var x: list[float];
+    var overlap: list[float];
+    # The synthesis filter's past (15 rows of 64), then this granule's 18 rows; four numbers for each place.
+    var line: list[float];
+    var out: list[float] = [];
+    var factors: list[float];
+    var positions: list[list[int]];
+    var t: list[float];
+
+    pub func constructor(t: Track) {
+        self.codes = mp3Codes();
+        self.starts = mp3CodeStart();
+        self.window = [v as float for v in mp3Window()];
+        self.powers = [pow(i as float, 4.0 / 3.0) for i in 0..8207];
+        self.quarters = [pow(2.0, -(i as float) / 4.0) for i in 0..4];
+        self.longBands = mp3Long();
+        self.shortBands = mp3Short();
+        self.mixedBands = mp3Mixed();
+        # sin, then cos, of (2i + 19) / 72 pi.
+        self.twist = [if (i < 9) { sin(((2 * i + 19) as float) * PI / 72.0) } else { cos(((2 * i + 1) as float) * PI / 72.0) } for i in 0..18];
+        let long = [if (i < 9) { cos(((2 * i + 1) as float) * PI / 72.0) } else { sin(((2 * i - 17) as float) * PI / 72.0) } for i in 0..18];
+        var stop: list[float] = [];
+        for (i in 0..9) {
+            stop.push(if (i < 6) { 1.0 } else { cos(((2 * i - 11) as float) * PI / 24.0) });
+        }
+        for (i in 0..9) {
+            stop.push(if (i < 6) { 0.0 } else { sin(((2 * i - 11) as float) * PI / 24.0) });
+        }
+        self.shapes = [long, stop];
+        var secants: list[float] = [];
+        for (i in 0..8) {
+            secants.push(0.5 / sin(((2 * i + 1) as float) * PI / 64.0));
+            secants.push(0.5 / cos(((2 * i + 1) as float) * PI / 64.0));
+            secants.push(0.5 / cos(((2 * i + 1) as float) * PI / 32.0));
+        }
+        self.secants = secants;
+        var alias: list[float] = [];
+        for (c in [0.6, 0.535, 0.33, 0.185, 0.095, 0.041, 0.0142, 0.0037]) {
+            alias.push(1.0 / pow(1.0 + c * c, 0.5));
+        }
+        for (c in [0.6, 0.535, 0.33, 0.185, 0.095, 0.041, 0.0142, 0.0037]) {
+            alias.push(c / pow(1.0 + c * c, 0.5));
+        }
+        self.alias = alias;
+        self.x = [0.0 for i in 0..1152];
+        self.overlap = [0.0 for i in 0..576];
+        self.line = [0.0 for i in 0..64 * 34];
+        self.factors = [0.0 for i in 0..40];
+        self.positions = [[0 for i in 0..40], [0 for i in 0..40]];
+        self.t = [0.0 for i in 0..32];
+    }
+
+    pub safe modifier override func reset(): void {
+        self.reservoir = [];
+        for (i in 0..576) {
+            self.overlap[i] = 0.0;
+        }
+        for (i in 0..64 * 34) {
+            self.line[i] = 0.0;
+        }
+    }
+
+    safe modifier override func run(p: Packet): AudioBlock {
+        let d = p.data;
+        if (d.len() < 4) { throw MediaError("no MP3 frame"); }
+        let h = mp3Header(((d[0] as int) << 24) | ((d[1] as int) << 16) | ((d[2] as int) << 8) | (d[3] as int));
+        if (h.size == 0) { throw MediaError("no MP3 frame"); }
+        let r = BitReader(d, if (h.crc) { 6 } else { 4 }, d.len());
+        let nch = h.channels;
+        var granules: list[Granule] = [];
+        let begin = readSide(edits: r, h, edits: granules, self.longBands, self.shortBands, self.mixedBands);
+        if (r.over()) { throw MediaError("damaged MP3 frame"); }
+        # The main data starts `begin` bytes before this frame's own.
+        let have = self.reservoir.len();
+        let some = have >= begin;
+        var main = if (some) { self.reservoir[have - begin:] } else { self.reservoir[:] };
+        let own = r.at / 8;
+        let limit = if (h.size < d.len()) { h.size } else { d.len() };
+        for (i in own..limit) {
+            main.push(d[i] as int);
+        }
+        self.out = [0.0 for i in 0..h.samples * nch];
+        if (some) {
+            let m = BitReader(bytesFromInts(main), 0, main.len());
+            for (g in 0..h.samples / 576) {
+                self.granule(edits: m, h, granules, g * nch, nch);
+                self.synthesis(nch, g * 576 * nch);
+            }
+        }
+        self.reservoir = if (main.len() > 511) { main[main.len() - 511:] } else { main };
+        return AudioBlock(p.time, h.rate, nch, self.out);
+    }
+
+    safe modifier func granule(edits m: BitReader, h: Mp3Header, granules: list[Granule], first: int, nch: int): void {
+        for (i in 0..1152) {
+            self.x[i] = 0.0;
+        }
+        for (c in 0..nch) {
+            let g = granules[first + c];
+            let limit = m.at + g.length;
+            self.scaleFactors(edits: m, h, g, c);
+            self.huffman(edits: m, g, limit, 576 * c);
+            m.at = limit;
+        }
+        if ((h.joint & 1) != 0) {
+            self.intensity(h, granules[first], granules[first + 1].compress & 1);
+        } else if ((h.joint & 2) != 0) {
+            self.midSide(0, 576);
+        }
+        for (c in 0..nch) {
+            let g = granules[first + c];
+            let at = 576 * c;
+            # At 8 kHz the mixed part is twice as wide.
+            let longs = if (g.mixed) { if (h.rate == 8000) { 4 } else { 2 } } else { 0 };
+            var edges = 31;
+            if (g.shorts > 0) {
+                edges = longs - 1;
+                self.reorder(at + 18 * longs, g);
+            }
+            for (b in 0..edges) {
+                let q = at + 18 * b + 18;
+                for (i in 0..8) {
+                    let u = self.x[q + i];
+                    let v = self.x[q - 1 - i];
+                    self.x[q + i] = u * self.alias[i] - v * self.alias[8 + i];
+                    self.x[q - 1 - i] = u * self.alias[8 + i] + v * self.alias[i];
+                }
+            }
+            for (b in 0..32) {
+                let q = at + 18 * b;
+                let o = 288 * c + 9 * b;
+                if (g.blocks == 2 and b >= longs) {
+                    self.shortWindows(q, o);
+                } else {
+                    self.longWindow(q, o, if (g.blocks == 3 and b >= longs) { 1 } else { 0 });
+                }
+                if ((b & 1) == 1) {
+                    var i = 1;
+                    while (i < 18) {
+                        self.x[q + i] = -self.x[q + i];
+                        i = i + 2;
+                    }
+                }
+            }
+        }
+    }
+
+    safe modifier func scaleFactors(edits m: BitReader, h: Mp3Header, g: Granule, c: int): void {
+        # How many scale factors each of up to four parts has.
+        let counts = [
+            6, 5, 5, 5, 6, 5, 5, 5, 6, 5, 7, 3, 11, 10, 0, 0, 7, 7, 7, 0, 6, 6, 6, 3, 8, 8, 5, 0,
+            8, 9, 6, 12, 6, 9, 9, 9, 6, 9, 12, 6, 15, 18, 0, 0, 6, 15, 12, 0, 6, 12, 9, 6, 6, 18, 9, 0,
+            9, 9, 6, 12, 9, 9, 9, 9, 9, 9, 12, 6, 18, 18, 0, 0, 12, 12, 12, 0, 12, 9, 9, 6, 15, 12, 9, 0];
+        var part = 28 * ((if (g.shorts > 0) { 1 } else { 0 }) + (if (g.longs == 0) { 1 } else { 0 }));
+        var sizes = [0, 0, 0, 0];
+        var reuse = g.reuse;
+        if (h.first) {
+            let v = [0, 1, 2, 3, 12, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18, 19][g.compress];
+            sizes = [v >> 2, v >> 2, v & 3, v & 3];
+        } else {
+            let mods = [5, 5, 4, 4, 5, 5, 4, 1, 4, 3, 1, 1, 5, 6, 6, 1, 4, 4, 4, 1, 4, 3, 1, 1];
+            let second = (h.joint & 1) != 0 and c == 1;
+            var v = if (second) { g.compress >> 1 } else { g.compress };
+            var k = if (second) { 12 } else { 0 };
+            while (true) {
+                var product = 1;
+                for (j in 0..4) {
+                    let i = 3 - j;
+                    sizes[i] = v / product % mods[k + i];
+                    product = product * mods[k + i];
+                }
+                v = v - product;
+                k = k + 4;
+                if (v < 0) { break; }
+            }
+            part = part + k;
+            reuse = 0;
+        }
+        var scale: list[int] = [0 for i in 0..40];
+        var at = 0;
+        for (i in 0..4) {
+            let n = counts[part + i];
+            if (n == 0) { break; }
+            let again = ((reuse >> (3 - i)) & 1) == 1;
+            for (k in 0..n) {
+                if (!again) {
+                    let v = if (sizes[i] > 0) { m.bits(sizes[i]) } else { 0 };
+                    # The highest value means "not intensity" in MPEG 2.
+                    self.positions[c][at] = if (!h.first and sizes[i] > 0 and v == (1 << sizes[i]) - 1) { 255 } else { v };
+                    scale[at] = v;
+                } else {
+                    scale[at] = self.positions[c][at];
+                }
+                at = at + 1;
+            }
+        }
+        for (i in at..at + 3) {
+            if (i < 40) { scale[i] = 0; }
+        }
+        if (g.shorts > 0) {
+            let shift = 3 - g.scaleShift;
+            for (i in 0..g.shorts) {
+                scale[g.longs + i] = scale[g.longs + i] + (g.subGains[i % 3] << shift);
+            }
+        } else if (g.preflag) {
+            let extra = [1, 1, 1, 1, 2, 2, 3, 3, 3, 2];
+            for (i in 0..10) {
+                scale[11 + i] = scale[11 + i] + extra[i];
+            }
+        }
+        # In quarters of an octave below 1; 32768 is full scale.
+        let gain = 214 - g.gain + (if (h.joint >= 2) { 2 } else { 0 });
+        for (i in 0..g.longs + g.shorts) {
+            let e = gain + (scale[i] << g.scaleShift);
+            self.factors[i] = self.quarter(e);
+        }
+    }
+
+    # 2 to the power of -e / 4.
+    func quarter(e: int): float {
+        let whole = e >> 2;
+        let part = self.quarters[e & 3];
+        if (whole <= 0) { return part * ((1 << -whole) as float); }
+        if (whole > 62) { return 0.0; }
+        return part / ((1 << whole) as float);
+    }
+
+    safe modifier func huffman(edits m: BitReader, g: Granule, limit: int, at: int): void {
+        var p = at;
+        let end = at + 576;
+        var left = g.bigValues;
+        var region = 0;
+        var band = 0;
+        while (left > 0) {
+            let table = g.tables[region];
+            let more = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11, 13][table];
+            let start = self.starts[table];
+            var count = g.regions[region];
+            region = region + 1;
+            while (left > 0 and count >= 0) {
+                count = count - 1;
+                let width = g.bands[band] / 2;
+                if (width == 0) { return; }
+                let unit = self.factors[band];
+                band = band + 1;
+                let n = if (left < width) { left } else { width };
+                for (k in 0..n) {
+                    var w = 5;
+                    var leaf = self.codes[start + m.bits(w)];
+                    while (leaf < 0) {
+                        w = leaf & 7;
+                        leaf = self.codes[start + m.bits(w) - (leaf >> 3)];
+                    }
+                    # Bits that were read too far go back.
+                    m.at = m.at - w + (leaf >> 8);
+                    for (j in 0..2) {
+                        var v = (leaf >> (4 * j)) & 15;
+                        if (v > 0) {
+                            if (v == 15 and more > 0) { v = 15 + m.bits(more); }
+                            let f = self.powers[v] * unit;
+                            self.x[p] = if (m.bit() == 1) { -f } else { f };
+                        }
+                        p = p + 1;
+                    }
+                }
+                left = left - width;
+            }
+            if (m.at > limit + 64) { return; }
+        }
+        # Then fours of -1, 0 and 1. `left` tells how far the last band is filled.
+        var pairs = 1 - left;
+        var unit = if (band > 0) { self.factors[band - 1] } else { 0.0 };
+        while (p + 4 <= end) {
+            let from1 = m.at;
+            var v = 0;
+            if (g.countTable == 1) {
+                v = 15 - m.bits(4);
+            } else {
+                # Table A: 1 is nothing; the longer ones have 4, 5 or 6 bits.
+                let b = m.bits(6);
+                if (b >= 32) {
+                    v = 0;
+                    m.at = from1 + 1;
+                } else {
+                    let leaf = [
+                        0x6B, 0x6F, 0x6D, 0x6E, 0x67, 0x65, 0x59, 0x59, 0x56, 0x56, 0x53, 0x53, 0x5A, 0x5A, 0x5C, 0x5C,
+                        0x42, 0x42, 0x42, 0x42, 0x41, 0x41, 0x41, 0x41, 0x44, 0x44, 0x44, 0x44, 0x48, 0x48, 0x48, 0x48][b];
+                    v = leaf & 15;
+                    m.at = from1 + (leaf >> 4);
+                }
+            }
+            if (m.at > limit) { return; }
+            for (j in 0..4) {
+                if ((j & 1) == 0) {
+                    pairs = pairs - 1;
+                    if (pairs == 0) {
+                        pairs = g.bands[band] / 2;
+                        if (pairs == 0) { return; }
+                        unit = self.factors[band];
+                        band = band + 1;
+                    }
+                }
+                if ((v & (8 >> j)) != 0) { self.x[p + j] = if (m.bit() == 1) { -unit } else { unit }; }
+            }
+            p = p + 4;
+        }
+    }
+
+    safe modifier func midSide(at: int, n: int): void {
+        for (i in at..at + n) {
+            let a = self.x[i];
+            let b = self.x[576 + i];
+            self.x[i] = a + b;
+            self.x[576 + i] = a - b;
+        }
+    }
+
+    safe modifier func intensity(h: Mp3Header, g: Granule, shift: int): void {
+        let n = g.longs + g.shorts;
+        # The last band of each window in which the right channel is not empty.
+        var last = [-1, -1, -1];
+        var at = 576;
+        for (i in 0..n) {
+            for (k in at..at + g.bands[i]) {
+                if (self.x[k] != 0.0) {
+                    last[i % 3] = i;
+                    break;
+                }
+            }
+            at = at + g.bands[i];
+        }
+        if (g.longs > 0) {
+            var most = last[0];
+            if (last[1] > most) { most = last[1]; }
+            if (last[2] > most) { most = last[2]; }
+            last = [most, most, most];
+        }
+        let blocks = if (g.shorts > 0) { 3 } else { 1 };
+        for (i in 0..blocks) {
+            let top = n - blocks + i;
+            let before = top - blocks;
+            self.positions[1][top] = if (last[i] >= before) { if (h.first) { 3 } else { 0 } } else { self.positions[1][before] };
+        }
+        let ms = (h.joint & 2) != 0;
+        at = 0;
+        for (i in 0..n) {
+            let width = g.bands[i];
+            let position = self.positions[1][i];
+            if (i > last[i % 3] and position < (if (h.first) { 7 } else { 64 })) {
+                var l = 1.0;
+                var r = 1.0;
+                if (h.first) {
+                    let angle = (position as float) * PI / 12.0;
+                    l = sin(angle) / (sin(angle) + cos(angle));
+                    r = 1.0 - l;
+                } else {
+                    r = self.quarter(((position + 1) >> 1) << shift);
+                    if ((position & 1) == 1) {
+                        l = r;
+                        r = 1.0;
+                    }
+                }
+                if (ms) {
+                    l = l * 1.4142135623730951;
+                    r = r * 1.4142135623730951;
+                }
+                for (k in at..at + width) {
+                    self.x[576 + k] = self.x[k] * r;
+                    self.x[k] = self.x[k] * l;
+                }
+            } else if (ms) {
+                self.midSide(at, width);
+            }
+            at = at + width;
+        }
+    }
+
+    # From window after window to frequency after frequency.
+    safe modifier func reorder(at: int, g: Granule): void {
+        var sorted: list[float] = [];
+        var src = at;
+        var band = g.longs;
+        while (g.bands[band] > 0) {
+            let n = g.bands[band];
+            for (i in 0..n) {
+                sorted.push(self.x[src + i]);
+                sorted.push(self.x[src + n + i]);
+                sorted.push(self.x[src + 2 * n + i]);
+            }
+            src = src + 3 * n;
+            band = band + 3;
+        }
+        for (i in 0..sorted.len()) {
+            self.x[at + i] = sorted[i];
+        }
+    }
+
+    # The inverse MDCT of 18 lines at q, with the overlap at o.
+    safe modifier func longWindow(q: int, o: int, shape: int): void {
+        # Two DCTs of 9 points, in t[0 .. 9) and t[9 .. 18).
+        self.t[0] = -self.x[q];
+        self.t[9] = self.x[q + 17];
+        for (i in 0..4) {
+            let a = self.x[q + 4 * i + 1];
+            let b = self.x[q + 4 * i + 2];
+            let c = self.x[q + 4 * i + 3];
+            let d = self.x[q + 4 * i + 4];
+            self.t[17 - 2 * i] = a - b;
+            self.t[1 + 2 * i] = a + b;
+            self.t[16 - 2 * i] = d - c;
+            self.t[2 + 2 * i] = -(c + d);
+        }
+        self.dct9(0);
+        self.dct9(9);
+        self.t[10] = -self.t[10];
+        self.t[12] = -self.t[12];
+        self.t[14] = -self.t[14];
+        self.t[16] = -self.t[16];
+        let w = self.shapes[shape];
+        for (i in 0..9) {
+            let past = self.overlap[o + i];
+            let c = self.t[i];
+            let s = self.t[9 + i];
+            let sum = c * self.twist[9 + i] + s * self.twist[i];
+            self.overlap[o + i] = c * self.twist[i] - s * self.twist[9 + i];
+            self.x[q + i] = past * w[i] - sum * w[9 + i];
+            self.x[q + 17 - i] = past * w[9 + i] + sum * w[i];
+        }
+    }
+
+    safe modifier func dct9(a: int): void {
+        let y1 = self.t[a + 1];
+        let y2 = self.t[a + 2];
+        let y4 = self.t[a + 4];
+        let y5 = self.t[a + 5];
+        let y7 = self.t[a + 7];
+        let y8 = self.t[a + 8];
+        var t0 = self.t[a] + self.t[a + 6] * 0.5;
+        var s0 = self.t[a] - self.t[a + 6];
+        var t4 = (y4 + y2) * 0.9396926207859084;
+        var t2 = (y8 + y2) * 0.766044443118978;
+        var s6 = (y4 - y8) * 0.17364817766693033;
+        var s4 = y4 + y8 - y2;
+        let s2 = s0 - s4 * 0.5;
+        self.t[a + 4] = s4 + s0;
+        let s8 = t0 - t2 + s6;
+        s0 = t0 - t4 + t2;
+        s4 = t0 + t4 - s6;
+        var s3 = self.t[a + 3] * 0.8660254037844386;
+        t0 = (y5 + y1) * 0.984807753012208;
+        t4 = (y5 - y7) * 0.3420201433256687;
+        t2 = (y1 + y7) * 0.6427876096865394;
+        let s1 = (y1 - y5 - y7) * 0.8660254037844386;
+        let s5 = t0 - s3 - t2;
+        let s7 = t4 - s3 - t0;
+        s3 = t4 + s3 - t2;
+        self.t[a] = s4 - s7;
+        self.t[a + 1] = s2 + s1;
+        self.t[a + 2] = s0 - s3;
+        self.t[a + 3] = s8 + s5;
+        self.t[a + 5] = s8 - s5;
+        self.t[a + 6] = s0 + s3;
+        self.t[a + 7] = s2 - s1;
+        self.t[a + 8] = s4 + s7;
+    }
+
+    # Three short windows.
+    safe modifier func shortWindows(q: int, o: int): void {
+        let old = self.x[q:q + 18];
+        for (i in 0..6) {
+            self.x[q + i] = self.overlap[o + i];
+        }
+        self.window12(old, 0, o + 6, q + 6, true);
+        self.window12(old, 1, o + 6, q + 12, true);
+        self.window12(old, 2, o + 6, o, false);
+    }
+
+    # One of them; the first half goes to `to` in x or in the overlap.
+    safe modifier func window12(v: list[float], k: int, o: int, to: int, ahead: bool): void {
+        let a = -v[k];
+        let b = v[k + 6] + v[k + 3];
+        let c = v[k + 12] + v[k + 9];
+        let d = v[k + 15];
+        let e = v[k + 12] - v[k + 9];
+        let f = v[k + 6] - v[k + 3];
+        let m = b * 0.8660254037844386;
+        let n = a - c * 0.5;
+        let p = e * 0.8660254037844386;
+        let r = d - f * 0.5;
+        let co = [n + m, a + c, n - m];
+        let si = [r + p, -(d + f), r - p];
+        for (i in 0..3) {
+            let cs = self.shapes[1][6 + (2 - i)];
+            let sn = self.shapes[1][15 + (2 - i)];
+            let past = self.overlap[o + i];
+            # sin and cos of (2i + 7) / 24 pi.
+            let sum = co[i] * sn + si[i] * cs;
+            self.overlap[o + i] = co[i] * cs - si[i] * sn;
+            let wc = self.shapes[1][6 + i];
+            let ws = self.shapes[1][15 + i];
+            let first = past * wc - sum * ws;
+            let second = past * ws + sum * wc;
+            if (ahead) {
+                self.x[to + i] = first;
+                self.x[to + 5 - i] = second;
+            } else {
+                self.overlap[to + i] = first;
+                self.overlap[to + 5 - i] = second;
+            }
+        }
+    }
+
+    # ---- The polyphase filter ----
+
+    safe modifier func synthesis(nch: int, at: int): void {
+        for (c in 0..nch) {
+            for (k in 0..18) {
+                self.dct32(576 * c + k);
+            }
+        }
+        var i = 0;
+        while (i < 18) {
+            self.pair(i, nch, at + 32 * nch * i, 64 * i + 15 * 64);
+            i = i + 2;
+        }
+        for (k in 0..15 * 64) {
+            self.line[k] = self.line[18 * 64 + k];
+        }
+    }
+
+    # A DCT of 32 points over the subbands, 18 apart.
+    safe modifier func dct32(at: int): void {
+        for (i in 0..8) {
+            let x0 = self.x[at + 18 * i];
+            let x1 = self.x[at + 18 * (15 - i)];
+            let x2 = self.x[at + 18 * (16 + i)];
+            let x3 = self.x[at + 18 * (31 - i)];
+            let t0 = x0 + x3;
+            let t1 = x1 + x2;
+            let t2 = (x1 - x2) * self.secants[3 * i];
+            let t3 = (x0 - x3) * self.secants[3 * i + 1];
+            self.t[i] = t0 + t1;
+            self.t[8 + i] = (t0 - t1) * self.secants[3 * i + 2];
+            self.t[16 + i] = t3 + t2;
+            self.t[24 + i] = (t3 - t2) * self.secants[3 * i + 2];
+        }
+        var a = 0;
+        while (a < 32) {
+            var x0 = self.t[a];
+            var x1 = self.t[a + 1];
+            var x2 = self.t[a + 2];
+            var x3 = self.t[a + 3];
+            var x4 = self.t[a + 4];
+            var x5 = self.t[a + 5];
+            var x6 = self.t[a + 6];
+            var x7 = self.t[a + 7];
+            var xt = x0 - x7;
+            x0 = x0 + x7;
+            x7 = x1 - x6;
+            x1 = x1 + x6;
+            x6 = x2 - x5;
+            x2 = x2 + x5;
+            x5 = x3 - x4;
+            x3 = x3 + x4;
+            x4 = x0 - x3;
+            x0 = x0 + x3;
+            x3 = x1 - x2;
+            x1 = x1 + x2;
+            self.t[a] = x0 + x1;
+            self.t[a + 4] = (x0 - x1) * 0.7071067811865476;
+            x5 = x5 + x6;
+            x6 = (x6 + x7) * 0.7071067811865476;
+            x7 = x7 + xt;
+            x3 = (x3 + x4) * 0.7071067811865476;
+            x5 = x5 - x7 * 0.198912367379658;
+            x7 = x7 + x5 * 0.3826834323650898;
+            x5 = x5 - x7 * 0.198912367379658;
+            x0 = xt - x6;
+            xt = xt + x6;
+            self.t[a + 1] = (xt + x7) * 0.5097955791041592;
+            self.t[a + 2] = (x4 + x3) * 0.541196100146197;
+            self.t[a + 3] = (x0 - x5) * 0.6013448869350453;
+            self.t[a + 5] = (x0 + x5) * 0.8999762231364156;
+            self.t[a + 6] = (x4 - x3) * 1.3065629648763766;
+            self.t[a + 7] = (xt - x7) * 2.5629154477415055;
+            a = a + 8;
+        }
+        for (i in 0..7) {
+            let y = at + 72 * i;
+            let s = self.t[24 + i] + self.t[25 + i];
+            self.x[y] = self.t[i];
+            self.x[y + 18] = self.t[16 + i] + s;
+            self.x[y + 36] = self.t[8 + i] + self.t[9 + i];
+            self.x[y + 54] = self.t[17 + i] + s;
+        }
+        self.x[at + 504] = self.t[7];
+        self.x[at + 522] = self.t[23] + self.t[31];
+        self.x[at + 540] = self.t[15];
+        self.x[at + 558] = self.t[31];
+    }
+
+    # Samples of two time slots, 64 per channel; z is the place of the newest row.
+    safe modifier func pair(k: int, nch: int, at: int, z: int): void {
+        let r = k + 576 * (nch - 1);
+        self.line[z + 60] = self.x[k + 288];
+        self.line[z + 61] = self.x[r + 288];
+        self.line[z + 62] = self.x[k];
+        self.line[z + 63] = self.x[r];
+        self.line[z + 124] = self.x[k + 289];
+        self.line[z + 125] = self.x[r + 289];
+        self.line[z + 126] = self.x[k + 1];
+        self.line[z + 127] = self.x[r + 1];
+        let low = z - 15 * 64;
+        for (c in 0..nch) {
+            self.middle(at + c, 16 * nch, low + 60 + c);
+            self.middle(at + 32 * nch + c, 16 * nch, low + 64 + 60 + c);
+        }
+        for (j in 0..15) {
+            let i = 14 - j;
+            let p = z + 4 * i;
+            self.line[p] = self.x[k + 18 * (31 - i)];
+            self.line[p + 1] = self.x[r + 18 * (31 - i)];
+            self.line[p + 2] = self.x[k + 1 + 18 * (31 - i)];
+            self.line[p + 3] = self.x[r + 1 + 18 * (31 - i)];
+            self.line[p + 64] = self.x[k + 1 + 18 * (1 + i)];
+            self.line[p + 65] = self.x[r + 1 + 18 * (1 + i)];
+            self.line[p - 62] = self.x[k + 18 * (1 + i)];
+            self.line[p - 61] = self.x[r + 18 * (1 + i)];
+            let w = 16 * j;
+            for (lane in 0..4) {
+                if ((lane & 1) >= nch) { continue; }
+                var a = 0.0;
+                var b = 0.0;
+                var n = 0;
+                while (n < 8) {
+                    let w0 = self.window[w + 2 * n];
+                    let w1 = self.window[w + 2 * n + 1];
+                    let vz = self.line[p + lane - 64 * n];
+                    let vy = self.line[p + lane - 64 * (15 - n)];
+                    b = b + vz * w1 + vy * w0;
+                    if ((n & 1) == 0) {
+                        a = a + vz * w0 - vy * w1;
+                    } else {
+                        a = a + vy * w1 - vz * w0;
+                    }
+                    n = n + 1;
+                }
+                let to = at + (lane & 1) + (if (lane >= 2) { 32 * nch } else { 0 });
+                self.out[to + (15 - i) * nch] = a / 32768.0;
+                self.out[to + (17 + i) * nch] = b / 32768.0;
+            }
+        }
+    }
+
+    # The samples 0 and 16 of a time slot, whose windows are symmetrical.
+    safe modifier func middle(at: int, step: int, z: int): void {
+        let l = 64;
+        let a = (self.line[z + 14 * l] - self.line[z]) * 29.0
+            + (self.line[z + l] + self.line[z + 13 * l]) * 213.0
+            + (self.line[z + 12 * l] - self.line[z + 2 * l]) * 459.0
+            + (self.line[z + 3 * l] + self.line[z + 11 * l]) * 2037.0
+            + (self.line[z + 10 * l] - self.line[z + 4 * l]) * 5153.0
+            + (self.line[z + 5 * l] + self.line[z + 9 * l]) * 6574.0
+            + (self.line[z + 8 * l] - self.line[z + 6 * l]) * 37489.0
+            + self.line[z + 7 * l] * 75038.0;
+        self.out[at] = a / 32768.0;
+        let y = z + 2;
+        let b = self.line[y + 14 * l] * 104.0 + self.line[y + 12 * l] * 1567.0 + self.line[y + 10 * l] * 9727.0
+            + self.line[y + 8 * l] * 64019.0 - self.line[y + 6 * l] * 9975.0 - self.line[y + 4 * l] * 45.0
+            + self.line[y + 2 * l] * 146.0 - self.line[y] * 5.0;
+        self.out[at + step] = b / 32768.0;
+    }
+}
+
+# Reads the side information; answers how many bytes before the frame its main data starts.
+safe func readSide(edits r: BitReader, h: Mp3Header, edits out: list[Granule], long: list[int], short: list[int], mixed: list[int]): int {
+    let nch = h.channels;
+    let count = nch * (if (h.first) { 2 } else { 1 });
+    var begin = 0;
+    var reuse = 0;
+    if (h.first) {
+        begin = r.bits(9);
+        reuse = r.bits(7 + count);
+    } else {
+        begin = r.bits(8 + nch) >> nch;
+    }
+    for (i in 0..count) {
+        if (nch == 1) { reuse = reuse << 4; }
+        let g = Granule();
+        g.length = r.bits(12);
+        g.bigValues = r.bits(9);
+        if (g.bigValues > 288) { throw MediaError("damaged MP3 frame"); }
+        g.gain = r.bits(8);
+        g.compress = r.bits(if (h.first) { 4 } else { 9 });
+        g.bands = long[23 * h.row:23 * h.row + 23];
+        if (r.bit() == 1) {
+            g.blocks = r.bits(2);
+            if (g.blocks == 0) { throw MediaError("damaged MP3 frame"); }
+            g.mixed = r.bit() == 1;
+            g.regions = [7, 255, 255];
+            if (g.blocks == 2) {
+                reuse = reuse & 0x0F0F;
+                if (g.mixed) {
+                    g.bands = mixed[40 * h.row:40 * h.row + 40];
+                    g.longs = if (h.first) { 8 } else { 6 };
+                    g.shorts = 30;
+                } else {
+                    g.regions[0] = 8;
+                    g.bands = short[40 * h.row:40 * h.row + 40];
+                    g.longs = 0;
+                    g.shorts = 39;
+                }
+            }
+            g.tables = [r.bits(5), r.bits(5), 0];
+            g.subGains = [r.bits(3), r.bits(3), r.bits(3)];
+        } else {
+            g.tables = [r.bits(5), r.bits(5), r.bits(5)];
+            g.regions = [r.bits(4), r.bits(3), 255];
+        }
+        g.preflag = if (h.first) { r.bit() == 1 } else { g.compress >= 500 };
+        g.scaleShift = r.bit() + 1;
+        g.countTable = r.bit();
+        g.reuse = (reuse >> 12) & 15;
+        reuse = reuse << 4;
+        out.push(g);
+    }
+    return begin;
+}

@@ -1,0 +1,828 @@
+@mode(host.native)
+
+# Vorbis I (https://xiph.org/vorbis/doc/Vorbis_I_spec.html): the decoder of packets. Floor 0, which no encoder in use writes, is not read.
+
+from core.math import (pow, sin, PI);
+from fezzik.media.dct import (Dct4);
+from fezzik.media.decoder import (AudioBlock, AudioDecoder, waveOrder);
+from fezzik.media.file import (MediaError, Packet, Track, le32);
+
+# All values of all codebooks together may be this many.
+const VALUES_MAX: int = 0x400000;
+const FAST_BITS: int = 9;
+
+# Bits, the lowest first. Past the end they are 0.
+final class Bits {
+    let d: bytes;
+    pub var at: int;
+    pub let end: int;
+
+    pub func constructor(d: bytes, start: int) {
+        self.d = d;
+        self.at = start * 8;
+        self.end = d.len() * 8;
+    }
+
+    pub func over(): bool { return self.at > self.end; }
+
+    ## The next n bits, up to 32, without taking them.
+    pub func peek(n: int): int {
+        var p = self.at;
+        var v = 0;
+        var have = 0;
+        while (have < n and p < self.end) {
+            v = v | (((self.d[p >> 3] as int) >> (p & 7)) << have);
+            have = have + 8 - (p & 7);
+            p = ((p >> 3) + 1) << 3;
+        }
+        return v & ((1 << n) - 1);
+    }
+
+    pub safe modifier func bits(n: int): int {
+        let v = self.peek(n);
+        self.at = self.at + n;
+        return v;
+    }
+}
+
+final class Codebook {
+    pub var dims: int = 0;
+    pub var entries: int = 0;
+    # For each start of FAST_BITS bits: 64 * symbol + length, or -node to go on from. Then the tree: two children for each node, a
+    # child being a node, -1 - symbol, or 0 when there is none.
+    var fast: list[int] = [];
+    var tree: list[int] = [0, 0];
+    # entries * dims numbers, none for a book that only gives symbols.
+    pub var values: list[float] = [];
+
+    pub safe modifier func read(edits r: Bits): void {
+        if (r.bits(24) != 0x564342) { throw MediaError("damaged Vorbis codebook"); }
+        self.dims = r.bits(16);
+        self.entries = r.bits(24);
+        let n = self.entries;
+        if (n > r.end) { throw MediaError("damaged Vorbis codebook"); }
+        var lengths: list[int] = [];
+        if (r.bits(1) == 1) {
+            var length = r.bits(5) + 1;
+            while (lengths.len() < n) {
+                let count = r.bits(ilog(n - lengths.len()));
+                if (lengths.len() + count > n or length > 32) { throw MediaError("damaged Vorbis codebook"); }
+                for (i in 0..count) {
+                    lengths.push(length);
+                }
+                length = length + 1;
+            }
+        } else {
+            let sparse = r.bits(1) == 1;
+            for (i in 0..n) {
+                lengths.push(if (!sparse or r.bits(1) == 1) { r.bits(5) + 1 } else { 0 });
+            }
+        }
+        self.build(lengths);
+        self.readValues(edits: r);
+        if (r.over()) { throw MediaError("damaged Vorbis codebook"); }
+    }
+
+    # Section 3.2.1: each entry takes the lowest place that is free at its depth.
+    safe modifier func build(lengths: list[int]): void {
+        # The free place of each depth, 0 when there is none; as numbers of 32 bits from the top.
+        var free: list[int] = [0 for i in 0..33];
+        var first = true;
+        for (i in 0..lengths.len()) {
+            let length = lengths[i];
+            if (length == 0) { continue; }
+            var code = 0;
+            if (first) {
+                first = false;
+                for (k in 1..length + 1) {
+                    free[k] = 1 << (32 - k);
+                }
+            } else {
+                var z = length;
+                while (z > 0 and free[z] == 0) {
+                    z = z - 1;
+                }
+                if (z == 0) { throw MediaError("damaged Vorbis codebook"); }
+                code = free[z];
+                free[z] = 0;
+                while (z < length) {
+                    z = z + 1;
+                    free[z] = code + (1 << (32 - z));
+                }
+            }
+            self.insert(code, length, i);
+        }
+        for (start in 0..1 << FAST_BITS) {
+            var node = 0;
+            var entry = 0;
+            for (k in 0..FAST_BITS) {
+                let next = self.tree[2 * node + ((start >> k) & 1)];
+                if (next < 0) {
+                    entry = 64 * (-1 - next) + k + 1;
+                    break;
+                }
+                node = next;
+                if (next == 0) { break; }
+            }
+            self.fast.push(if (entry > 0) { entry } else { -node });
+        }
+    }
+
+    safe modifier func insert(code: int, length: int, symbol: int): void {
+        var node = 0;
+        for (k in 1..length) {
+            let at = 2 * node + ((code >> (32 - k)) & 1);
+            if (self.tree[at] == 0) {
+                self.tree[at] = self.tree.len() / 2;
+                self.tree.push(0);
+                self.tree.push(0);
+            }
+            node = self.tree[at];
+            if (node < 0) { throw MediaError("damaged Vorbis codebook"); }
+        }
+        self.tree[2 * node + ((code >> (32 - length)) & 1)] = -1 - symbol;
+    }
+
+    safe modifier func readValues(edits r: Bits): void {
+        let how = r.bits(4);
+        if (how == 0) { return; }
+        if (how > 2 or self.dims == 0) { throw MediaError("damaged Vorbis codebook"); }
+        let low = unpack(r.bits(32));
+        let step = unpack(r.bits(32));
+        let width = r.bits(4) + 1;
+        let running = r.bits(1) == 1;
+        let n = self.entries;
+        let dims = self.dims;
+        if (n * dims > VALUES_MAX) { throw MediaError("the Vorbis codebooks are too large"); }
+        var count = n * dims;
+        if (how == 1) {
+            # The largest number whose power of `dims` is not above n.
+            count = 1;
+            while (powerIn(count + 1, dims, n)) {
+                count = count + 1;
+            }
+            if (n == 0) { count = 0; }
+        }
+        if (count * width > r.end) { throw MediaError("damaged Vorbis codebook"); }
+        var marks: list[float] = [];
+        for (i in 0..count) {
+            marks.push(low + step * (r.bits(width) as float));
+        }
+        var values: list[float] = [];
+        for (e in 0..n) {
+            var last = 0.0;
+            var divisor = 1;
+            for (d in 0..dims) {
+                let v = last + marks[if (how == 1) { e / divisor % count } else { e * dims + d }];
+                if (running) { last = v; }
+                values.push(v);
+                if (how == 1 and divisor <= n) { divisor = divisor * count; }
+            }
+        }
+        self.values = values;
+    }
+
+    ## The next symbol, -1 when there is none.
+    pub func symbol(edits r: Bits): int {
+        let v = self.fast[r.peek(FAST_BITS)];
+        if (v > 0) {
+            safe { r.at = r.at + (v & 63); }
+            return if (r.at > r.end) { -1 } else { v >> 6 };
+        }
+        if (v == 0) { return -1; }
+        var node = -v;
+        safe { r.at = r.at + FAST_BITS; }
+        while (r.at < r.end) {
+            node = self.tree[2 * node + safeBit(edits: r)];
+            if (node < 0) { return -1 - node; }
+            if (node == 0) { return -1; }
+        }
+        return -1;
+    }
+}
+
+safe func safeBit(edits r: Bits): int { return r.bits(1); }
+
+func powerIn(base: int, e: int, most: int): bool {
+    var v = 1;
+    for (i in 0..e) {
+        v = v * base;
+        if (v > most) { return false; }
+        if (base == 1) { return true; }
+    }
+    return true;
+}
+
+func ilog(v: int): int {
+    var n = 0;
+    while ((v >> n) > 0) {
+        n = n + 1;
+    }
+    return n;
+}
+
+# Section 9.2.2.
+func unpack(v: int): float {
+    let mantissa = (v & 0x1FFFFF) as float;
+    let e = (v >> 21) & 0x3FF;
+    return (if (v >= 0x80000000) { -mantissa } else { mantissa }) * pow(2.0, (e - 788) as float);
+}
+
+final class Floor {
+    pub var classOf: list[int] = [];
+    pub var dims: list[int] = [];
+    pub var subBits: list[int] = [];
+    pub var master: list[int] = [];
+    pub var books: list[list[int]] = [];
+    pub var multiplier: int = 1;
+    # The places of the points; for each its neighbours among the points before it; the points in order of their place.
+    pub var xs: list[int] = [];
+    pub var lower: list[int] = [];
+    pub var upper: list[int] = [];
+    pub var order: list[int] = [];
+
+    pub safe modifier func read(edits r: Bits, bookCount: int): void {
+        var classes = 0;
+        for (i in 0..r.bits(5)) {
+            let c = r.bits(4);
+            self.classOf.push(c);
+            if (c >= classes) { classes = c + 1; }
+        }
+        for (c in 0..classes) {
+            self.dims.push(r.bits(3) + 1);
+            let sub = r.bits(2);
+            self.subBits.push(sub);
+            self.master.push(if (sub > 0) { r.bits(8) } else { 0 });
+            if (self.master[c] >= bookCount) { throw MediaError("damaged Vorbis floor"); }
+            var list1: list[int] = [];
+            for (k in 0..1 << sub) {
+                list1.push(r.bits(8) - 1);
+                if (list1[k] >= bookCount) { throw MediaError("damaged Vorbis floor"); }
+            }
+            self.books.push(list1);
+        }
+        self.multiplier = r.bits(2) + 1;
+        let width = r.bits(4);
+        self.xs = [0, 1 << width];
+        for (c in self.classOf) {
+            for (k in 0..self.dims[c]) {
+                self.xs.push(r.bits(width));
+            }
+        }
+        let n = self.xs.len();
+        if (n > 65 or r.over()) { throw MediaError("damaged Vorbis floor"); }
+        self.order = [i for i in 0..n];
+        for (i in 1..n) {
+            var k = i;
+            while (k > 0 and self.xs[self.order[k - 1]] > self.xs[i]) {
+                self.order[k] = self.order[k - 1];
+                k = k - 1;
+            }
+            self.order[k] = i;
+        }
+        for (i in 1..n) {
+            if (self.xs[self.order[i]] == self.xs[self.order[i - 1]]) { throw MediaError("damaged Vorbis floor"); }
+        }
+        self.lower = [0, 0];
+        self.upper = [1, 1];
+        for (i in 2..n) {
+            var lo = 0;
+            var hi = 1;
+            for (k in 0..i) {
+                let x = self.xs[k];
+                if (x < self.xs[i] and x > self.xs[lo]) { lo = k; }
+                if (x > self.xs[i] and x < self.xs[hi]) { hi = k; }
+            }
+            self.lower.push(lo);
+            self.upper.push(hi);
+        }
+    }
+}
+
+final class Residue {
+    pub var kind: int = 0;
+    pub var begin: int = 0;
+    pub var end: int = 0;
+    pub var partition: int = 0;
+    pub var classes: int = 0;
+    pub var classBook: int = 0;
+    # 8 for each class, -1 for none.
+    pub var books: list[int] = [];
+
+    pub safe modifier func read(edits r: Bits, books: list[Codebook]): void {
+        self.kind = r.bits(16);
+        self.begin = r.bits(24);
+        self.end = r.bits(24);
+        self.partition = r.bits(24) + 1;
+        self.classes = r.bits(6) + 1;
+        self.classBook = r.bits(8);
+        if (self.kind > 2 or self.classBook >= books.len() or books[self.classBook].dims == 0) { throw MediaError("damaged Vorbis residue"); }
+        var cascade: list[int] = [];
+        for (i in 0..self.classes) {
+            let low = r.bits(3);
+            cascade.push(low | (if (r.bits(1) == 1) { r.bits(5) << 3 } else { 0 }));
+        }
+        for (c in cascade) {
+            for (k in 0..8) {
+                var book = -1;
+                if (((c >> k) & 1) == 1) {
+                    book = r.bits(8);
+                    if (book >= books.len() or books[book].values.len() == 0) { throw MediaError("damaged Vorbis residue"); }
+                }
+                self.books.push(book);
+            }
+        }
+    }
+}
+
+final class Mapping {
+    pub var magnitudes: list[int] = [];
+    pub var angles: list[int] = [];
+    # The submap of each channel; the floor and the residue of each submap.
+    pub var mux: list[int] = [];
+    pub var floors: list[int] = [];
+    pub var residues: list[int] = [];
+
+    pub safe modifier func read(edits r: Bits, channels: int, floors: int, residues: int): void {
+        if (r.bits(16) != 0) { throw MediaError("damaged Vorbis mapping"); }
+        let submaps = if (r.bits(1) == 1) { r.bits(4) + 1 } else { 1 };
+        if (r.bits(1) == 1) {
+            let width = ilog(channels - 1);
+            for (i in 0..r.bits(8) + 1) {
+                let m = r.bits(width);
+                let a = r.bits(width);
+                if (m == a or m >= channels or a >= channels) { throw MediaError("damaged Vorbis mapping"); }
+                self.magnitudes.push(m);
+                self.angles.push(a);
+            }
+        }
+        if (r.bits(2) != 0) { throw MediaError("damaged Vorbis mapping"); }
+        for (c in 0..channels) {
+            self.mux.push(if (submaps > 1) { r.bits(4) } else { 0 });
+            if (self.mux[c] >= submaps) { throw MediaError("damaged Vorbis mapping"); }
+        }
+        for (i in 0..submaps) {
+            r.bits(8);
+            self.floors.push(r.bits(8));
+            self.residues.push(r.bits(8));
+            if (self.floors[i] >= floors or self.residues[i] >= residues) { throw MediaError("damaged Vorbis mapping"); }
+        }
+    }
+}
+
+## What the headers say.
+pub final class VorbisSetup {
+    pub var channels: int = 0;
+    pub var rate: int = 0;
+    ## The two sizes of blocks.
+    pub var sizes: list[int] = [0, 0];
+    pub var books: list[Codebook] = [];
+    pub var floors: list[Floor] = [];
+    pub var residues: list[Residue] = [];
+    pub var mappings: list[Mapping] = [];
+    ## For each mode whether its blocks are long, and its mapping.
+    pub var long: list[int] = [];
+    pub var modeMapping: list[int] = [];
+
+    ## From the three headers in Xiph lacing.
+    pub safe func constructor(setup: bytes) {
+        let headers = splitHeaders(setup);
+        self.readFirst(headers[0]);
+        self.readThird(headers[2]);
+    }
+
+    safe modifier func readFirst(d: bytes): void {
+        if (d.len() < 30 or !isHeader(d, 1) or le32(d, 7) != 0) { throw MediaError("no Vorbis header"); }
+        self.channels = d[11] as int;
+        self.rate = le32(d, 12);
+        let sizes = d[28] as int;
+        self.sizes = [1 << (sizes & 15), 1 << (sizes >> 4)];
+        if (self.channels == 0 or self.channels > 32 or self.rate == 0 or self.rate > 768000 or self.sizes[0] < 64 or self.sizes[0] > self.sizes[1]
+            or self.sizes[1] > 8192) { throw MediaError("damaged Vorbis header"); }
+    }
+
+    safe modifier func readThird(d: bytes): void {
+        if (d.len() < 8 or !isHeader(d, 5)) { throw MediaError("no Vorbis setup header"); }
+        let r = Bits(d, 7);
+        var total = 0;
+        for (i in 0..r.bits(8) + 1) {
+            let b = Codebook();
+            b.read(edits: r);
+            total = total + b.values.len();
+            if (total > VALUES_MAX) { throw MediaError("the Vorbis codebooks are too large"); }
+            self.books.push(b);
+        }
+        for (i in 0..r.bits(6) + 1) {
+            if (r.bits(16) != 0) { throw MediaError("damaged Vorbis header"); }
+        }
+        for (i in 0..r.bits(6) + 1) {
+            if (r.bits(16) != 1) { throw MediaError("this kind of Vorbis (floor 0) is not supported"); }
+            let f = Floor();
+            f.read(edits: r, self.books.len());
+            self.floors.push(f);
+        }
+        for (i in 0..r.bits(6) + 1) {
+            let s = Residue();
+            s.read(edits: r, self.books);
+            self.residues.push(s);
+        }
+        for (i in 0..r.bits(6) + 1) {
+            let m = Mapping();
+            m.read(edits: r, self.channels, self.floors.len(), self.residues.len());
+            self.mappings.push(m);
+        }
+        for (i in 0..r.bits(6) + 1) {
+            self.long.push(r.bits(1));
+            r.bits(32);
+            self.modeMapping.push(r.bits(8));
+            if (self.modeMapping[i] >= self.mappings.len()) { throw MediaError("damaged Vorbis header"); }
+        }
+        if (r.over()) { throw MediaError("damaged Vorbis header"); }
+    }
+
+    ## The block size of a packet, 0 when it holds no sound.
+    pub func blockSize(d: bytes): int {
+        if (d.len() == 0 or (d[0] & 1) == 1) { return 0; }
+        let mode = ((d[0] as int) >> 1) & ((1 << ilog(self.long.len() - 1)) - 1);
+        return if (mode < self.long.len()) { self.sizes[self.long[mode]] } else { 0 };
+    }
+}
+
+func isHeader(d: bytes, kind: int): bool { return (d[0] as int) == kind and d.slice(1, 7) == b"vorbis"; }
+
+func splitHeaders(d: bytes): list[bytes] {
+    if (d.len() < 3 or d[0] != 2) { throw MediaError("no Vorbis headers"); }
+    var p = 1;
+    var sizes: list[int] = [];
+    for (i in 0..2) {
+        var size = 0;
+        var v = 255;
+        while (v == 255) {
+            if (p >= d.len()) { throw MediaError("no Vorbis headers"); }
+            v = d[p] as int;
+            size = size + v;
+            p = p + 1;
+        }
+        sizes.push(size);
+    }
+    if (p + sizes[0] + sizes[1] > d.len()) { throw MediaError("no Vorbis headers"); }
+    let second = p + sizes[0];
+    return [d.slice(p, second), d.slice(second, second + sizes[1]), d.slice(second + sizes[1])];
+}
+
+pub final class VorbisDecoder : AudioDecoder {
+    let s: VorbisSetup;
+    let order: list[int];
+    let transforms: list[Dct4];
+    # The rising half of the window for each size.
+    let slopes: list[list[float]];
+    # The floor's curve: 256 steps.
+    let steps: list[float];
+    var spectra: list[list[float]] = [];
+    var ys: list[int];
+    # The second half of the last block, not yet windowed, and that block's size; 0 at the start.
+    var past: list[list[float]] = [];
+    var pastSize: int = 0;
+
+    pub func constructor(t: Track) {
+        let s = VorbisSetup(t.setup);
+        self.s = s;
+        self.order = waveOrder(s.channels);
+        self.transforms = [Dct4(s.sizes[0] / 2), Dct4(s.sizes[1] / 2)];
+        self.slopes = [slope(s.sizes[0] / 2), slope(s.sizes[1] / 2)];
+        self.steps = [pow(10.0, 0.05 * (-140.0 + (((i + 1) as float) * 140.0 / 256.0))) for i in 0..256];
+        self.ys = [0 for i in 0..65];
+        for (c in 0..s.channels) {
+            self.spectra.push([0.0 for i in 0..s.sizes[1] / 2]);
+            self.past.push([0.0 for i in 0..s.sizes[1] / 2]);
+        }
+    }
+
+    pub safe modifier override func reset(): void { self.pastSize = 0; }
+
+    safe modifier override func run(p: Packet): AudioBlock {
+        let s = self.s;
+        let size = s.blockSize(p.data);
+        if (size == 0) { return AudioBlock(p.time, s.rate, s.channels, []); }
+        let r = Bits(p.data, 0);
+        r.bits(1);
+        let mode = r.bits(ilog(s.long.len() - 1));
+        let long = s.long[mode];
+        if (long == 1) {
+            # What the neighbours' sizes are; the previous one is known, the next one is seen when it comes.
+            r.bits(2);
+        }
+        let m = s.mappings[s.modeMapping[mode]];
+        let n = size / 2;
+        var silent: list[bool] = [];
+        for (c in 0..s.channels) {
+            for (i in 0..n) {
+                self.spectra[c][i] = 0.0;
+            }
+        }
+        # The points of the floors come first, then the residues, then the curves are laid over them.
+        var curves: list[list[int]] = [];
+        for (c in 0..s.channels) {
+            let points = self.readFloor(edits: r, s.floors[m.floors[m.mux[c]]]);
+            silent.push(points.len() == 0);
+            curves.push(points);
+        }
+        var skip = silent[:];
+        for (i in 0..m.magnitudes.len()) {
+            if (!silent[m.magnitudes[i]] or !silent[m.angles[i]]) {
+                skip[m.magnitudes[i]] = false;
+                skip[m.angles[i]] = false;
+            }
+        }
+        for (i in 0..m.floors.len()) {
+            var members: list[int] = [];
+            for (c in 0..s.channels) {
+                if (m.mux[c] == i) { members.push(c); }
+            }
+            self.readResidue(edits: r, s.residues[m.residues[i]], members, skip, n);
+        }
+        var k = m.magnitudes.len() - 1;
+        while (k >= 0) {
+            self.uncouple(m.magnitudes[k], m.angles[k], n);
+            k = k - 1;
+        }
+        let out = self.overlap(size, long, silent, curves, m);
+        let block = AudioBlock(p.time, s.rate, s.channels, out);
+        return block;
+    }
+
+    # Section 7.2.3; no points: the channel is silent.
+    safe modifier func readFloor(edits r: Bits, f: Floor): list[int] {
+        if (r.bits(1) == 0) { return []; }
+        let range = [256, 128, 86, 64][f.multiplier - 1];
+        let width = ilog(range - 1);
+        var y: list[int] = [r.bits(width), r.bits(width)];
+        for (c in f.classOf) {
+            var value = 0;
+            let sub = f.subBits[c];
+            if (sub > 0) { value = self.s.books[f.master[c]].symbol(edits: r); }
+            if (value < 0) { return []; }
+            for (k in 0..f.dims[c]) {
+                let book = f.books[c][value & ((1 << sub) - 1)];
+                value = value >> sub;
+                let v = if (book >= 0) { self.s.books[book].symbol(edits: r) } else { 0 };
+                if (v < 0) { return []; }
+                y.push(v);
+            }
+        }
+        if (r.over()) { return []; }
+        # The points' heights are differences to the line between their neighbours. Unused points become -1 - height.
+        var used: list[bool] = [i < 2 for i in 0..y.len()];
+        for (i in 2..y.len()) {
+            let lo = f.lower[i];
+            let hi = f.upper[i];
+            let guess = between(f.xs[lo], y[lo], f.xs[hi], y[hi], f.xs[i]);
+            let v = y[i];
+            let above = range - guess;
+            let room = 2 * (if (above < guess) { above } else { guess });
+            var h = guess;
+            if (v > 0) {
+                used[lo] = true;
+                used[hi] = true;
+                used[i] = true;
+                if (v >= room) {
+                    h = if (above > guess) { v } else { guess - v + above - 1 };
+                } else {
+                    h = if ((v & 1) == 1) { guess - (v + 1) / 2 } else { guess + v / 2 };
+                }
+            }
+            y[i] = if (h < 0) { 0 } else if (h >= range) { range - 1 } else { h };
+        }
+        for (i in 0..y.len()) {
+            if (!used[i]) { y[i] = -1 - y[i]; }
+        }
+        return y;
+    }
+
+    # Section 8.6.
+    safe modifier func readResidue(edits r: Bits, z: Residue, members: list[int], skip: list[bool], n: int): void {
+        let books = self.s.books;
+        var channels = members;
+        var size = n;
+        if (z.kind == 2) {
+            # All channels as one, sample by sample.
+            size = n * members.len();
+            var all = true;
+            for (c in members) {
+                if (!skip[c]) { all = false; }
+            }
+            if (all) { return; }
+            channels = [-1];
+        }
+        let begin = if (z.begin < size) { z.begin } else { size };
+        let end = if (z.end < size) { z.end } else { size };
+        let parts = (end - begin) / z.partition;
+        if (parts <= 0) { return; }
+        let classBook = books[z.classBook];
+        let per = classBook.dims;
+        var classes: list[int] = [0 for i in 0..(parts + per) * channels.len()];
+        let row = parts + per;
+        for (pass in 0..8) {
+            var part = 0;
+            while (part < parts) {
+                if (pass == 0) {
+                    for (j in 0..channels.len()) {
+                        if (channels[j] >= 0 and skip[channels[j]]) { continue; }
+                        var v = classBook.symbol(edits: r);
+                        if (v < 0) { return; }
+                        var i = per - 1;
+                        while (i >= 0) {
+                            classes[j * row + part + i] = v % z.classes;
+                            v = v / z.classes;
+                            i = i - 1;
+                        }
+                    }
+                }
+                for (i in 0..per) {
+                    if (part >= parts) { break; }
+                    for (j in 0..channels.len()) {
+                        let c = channels[j];
+                        if (c >= 0 and skip[c]) { continue; }
+                        let book = z.books[8 * classes[j * row + part] + pass];
+                        if (book < 0) { continue; }
+                        let from1 = begin + part * z.partition;
+                        let fine = if (c < 0) {
+                            self.addMixed(edits: r, books[book], members, from1, z.partition)
+                        } else {
+                            self.addPart(edits: r, books[book], c, from1, z.partition, z.kind == 0)
+                        };
+                        if (!fine) { return; }
+                    }
+                    part = part + 1;
+                }
+            }
+        }
+    }
+
+    safe modifier func addPart(edits r: Bits, b: Codebook, c: int, from1: int, n: int, spread: bool): bool {
+        let dims = b.dims;
+        let count = n / dims;
+        for (i in 0..count) {
+            let e = b.symbol(edits: r);
+            if (e < 0) { return false; }
+            var at = from1 + (if (spread) { i } else { i * dims });
+            let step = if (spread) { count } else { 1 };
+            for (d in e * dims..e * dims + dims) {
+                self.spectra[c][at] = self.spectra[c][at] + b.values[d];
+                at = at + step;
+            }
+        }
+        return true;
+    }
+
+    safe modifier func addMixed(edits r: Bits, b: Codebook, members: list[int], from1: int, n: int): bool {
+        let dims = b.dims;
+        let count = members.len();
+        var c = from1 % count;
+        var at = from1 / count;
+        for (i in 0..n / dims) {
+            let e = b.symbol(edits: r);
+            if (e < 0) { return false; }
+            for (d in e * dims..e * dims + dims) {
+                let m = members[c];
+                self.spectra[m][at] = self.spectra[m][at] + b.values[d];
+                c = c + 1;
+                if (c == count) {
+                    c = 0;
+                    at = at + 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    # Section 4.3.5.
+    safe modifier func uncouple(mc: int, ac: int, n: int): void {
+        for (i in 0..n) {
+            let m = self.spectra[mc][i];
+            let a = self.spectra[ac][i];
+            if (m > 0.0) {
+                if (a > 0.0) {
+                    self.spectra[ac][i] = m - a;
+                } else {
+                    self.spectra[ac][i] = m;
+                    self.spectra[mc][i] = m + a;
+                }
+            } else if (a > 0.0) {
+                self.spectra[ac][i] = m + a;
+            } else {
+                self.spectra[ac][i] = m;
+                self.spectra[mc][i] = m - a;
+            }
+        }
+    }
+
+    # The floor's curve times the residue, section 7.2.4.
+    safe modifier func applyFloor(c: int, f: Floor, y: list[int], n: int): void {
+        var x0 = 0;
+        var y0 = y[0] * f.multiplier;
+        for (k in 1..f.order.len()) {
+            let i = f.order[k];
+            if (y[i] < 0) { continue; }
+            let x1 = f.xs[i];
+            let y1 = y[i] * f.multiplier;
+            self.line(c, x0, y0, x1, y1, n);
+            x0 = x1;
+            y0 = y1;
+        }
+        for (i in x0..n) {
+            self.spectra[c][i] = self.spectra[c][i] * self.steps[y0];
+        }
+    }
+
+    safe modifier func line(c: int, x0: int, y0: int, x1: int, y1: int, n: int): void {
+        let dx = x1 - x0;
+        let base = (y1 - y0) / dx;
+        let sign = if (y1 < y0) { base - 1 } else { base + 1 };
+        let rest = gap(y1, y0) - (if (base < 0) { -base } else { base }) * dx;
+        let end = if (x1 < n) { x1 } else { n };
+        var y = y0;
+        var err = 0;
+        var x = x0;
+        while (x < end) {
+            self.spectra[c][x] = self.spectra[c][x] * self.steps[y];
+            err = err + rest;
+            if (err >= dx) {
+                err = err - dx;
+                y = y + sign;
+            } else {
+                y = y + base;
+            }
+            x = x + 1;
+        }
+    }
+
+    # Section 4.3.7 and 4.3.8: the inverse MDCT, windows, overlap with the last block.
+    safe modifier func overlap(size: int, long: int, silent: list[bool], curves: list[list[int]], m: Mapping): list[float] {
+        let s = self.s;
+        let n = size / 2;
+        let q = n / 2;
+        let before = self.pastSize / 2;
+        let count = if (before == 0) { 0 } else { (before + n) / 2 };
+        let channels = s.channels;
+        var out: list[float] = [0.0 for i in 0..count * channels];
+        # The slope is that of the smaller block, in the middle between both.
+        let small = if (before < n) { before } else { n };
+        let w = self.slopes[if (2 * small == s.sizes[0]) { 0 } else { 1 }];
+        for (k in 0..channels) {
+            let c = self.order[k];
+            if (silent[c]) {
+                for (i in 0..n) {
+                    self.spectra[c][i] = 0.0;
+                }
+            } else {
+                self.applyFloor(c, s.floors[m.floors[m.mux[c]]], curves[c], n);
+            }
+            let t = self.transforms[long];
+            t.run(self.spectra[c], 0, 1);
+            if (count > 0) {
+                # The old block's part alone, the slope, the new block's part alone.
+                let first = (before - small) / 2;
+                var at = k;
+                for (i in 0..first) {
+                    out[at] = self.past[c][i];
+                    at = at + channels;
+                }
+                let skipped = (n - small) / 2;
+                for (i in 0..small) {
+                    let j = skipped + i;
+                    let v = if (j < q) { t.out[q + j] } else { -t.out[n + q - 1 - j] };
+                    out[at] = self.past[c][first + i] * w[small - 1 - i] + v * w[i];
+                    at = at + channels;
+                }
+                for (j in skipped + small..n) {
+                    out[at] = if (j < q) { t.out[q + j] } else { -t.out[n + q - 1 - j] };
+                    at = at + channels;
+                }
+            }
+            for (j in 0..q) {
+                self.past[c][j] = -t.out[q - 1 - j];
+                self.past[c][q + j] = -t.out[j];
+            }
+        }
+        self.pastSize = size;
+        return out;
+    }
+}
+
+func slope(n: int): list[float] {
+    var out: list[float] = [];
+    for (i in 0..n) {
+        let v = sin(((i as float) + 0.5) * PI / ((2 * n) as float));
+        out.push(sin(PI / 2.0 * v * v));
+    }
+    return out;
+}
+
+func gap(a: int, b: int): int { return if (a > b) { a - b } else { b - a }; }
+
+# The height at x on the line between two points, section 9.2.6.
+func between(x0: int, y0: int, x1: int, y1: int, x: int): int {
+    let off = gap(y1, y0) * (x - x0) / (x1 - x0);
+    return if (y1 < y0) { y0 - off } else { y0 + off };
+}

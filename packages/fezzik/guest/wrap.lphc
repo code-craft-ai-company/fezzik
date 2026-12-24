@@ -1,0 +1,386 @@
+@mode(host.native)
+
+# A page script as the text that the compiler gets. Loup can compile a text that is in no file only as a library module
+# (compiler.pipeline.whole_program, compile_source_program), which keeps declarations and bindings and drops the other statements
+# of the top level. So each of those becomes a function with a binding that calls it: the bindings run in their order, and the
+# script does what it did. Nothing is put on a line of its own and the helpers come after the script, so a line stays that
+# line; `original` takes a place in the new text back to the script.
+
+from compiler.parser.ast import (Stmt, Decl, ImportPath);
+from compiler.parser.lexer import (Lexer);
+from compiler.parser.token import (SourceSpan, TokenKind);
+
+## Names of this package inside a script. A script that holds the prefix itself is refused.
+pub const RESERVED: string = "__fz_";
+pub const FN_PRINT: string = "__fz_print";
+pub const FN_PRINT_ERROR: string = "__fz_print_error";
+pub const FN_DENIED: string = "__fz_denied";
+pub const FN_EXIT: string = "__fz_exit";
+pub const FN_STATEMENT: string = "__fz_statement";
+
+## Names of web.js calls that WebPage answers itself.
+pub const CALL_PRINT: string = "__fz_out";
+pub const CALL_PRINT_ERROR: string = "__fz_err";
+
+pub const EXIT_MARK: string = "__fz_exit:";
+
+const HELPERS: string = "\nfrom web.js import (callJs as __fz_call);\nfunc __fz_yes(): bool {\n    return true;\n}\n"
+    + "func __fz_print(s: string): void {\n    let r = __fz_call(\"__fz_out\", s);\n}\n"
+    + "func __fz_print_error(s: string): void {\n    let r = __fz_call(\"__fz_err\", s);\n}\n"
+    + "func __fz_denied(what: string): void {\n    throw CapabilityError(\"a page has no right to \" + what);\n}\n"
+    + "func __fz_exit(code: int): void {\n    panic(\"__fz_exit:\" + code.to_string());\n}\n";
+
+## A script made ready for the compiler.
+pub class WrappedScript {
+    pub var text: string;
+    pub let source: string;
+    # Parallel, in order: the byte in `text` where something was put in, and its length.
+    let at: list[int];
+    let size: list[int];
+    # The byte offset of each line's start in `source`.
+    let lines: list[int];
+
+    pub func constructor(source: string) {
+        self.text = "";
+        self.source = source;
+        self.at = [];
+        self.size = [];
+        self.lines = lineStarts(source);
+    }
+
+    modifier func inserted(at: int, size: int): void {
+        self.at.push(at);
+        self.size.push(size);
+    }
+
+    ## The byte offset in `source` of byte `offset` of `text`.
+    pub func original(offset: int): int {
+        var out = offset;
+        var i = 0;
+        while (i < self.at.len()) {
+            if (self.at[i] >= offset) {
+                break;
+            }
+            let into = offset - self.at[i];
+            out = out - (if (into < self.size[i]) { into } else { self.size[i] });
+            i = i + 1;
+        }
+        let end = self.source.byteLength();
+        return if (out > end) { end } else { out };
+    }
+
+    ## (line, column), from 1, of byte `offset` of `text`; the column counts code points.
+    pub func position(offset: int): (int, int) {
+        let want = self.original(offset);
+        var lo = 0;
+        var hi = self.lines.len() - 1;
+        while (lo < hi) {
+            let mid = (lo + hi + 1) // 2;
+            if (self.lines[mid] <= want) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return (lo + 1, 1 + charsBetween(self.source, self.lines[lo], want));
+    }
+}
+
+pub func lineStarts(source: string): list[int] {
+    var out: list[int] = [0];
+    let n = source.byteLength();
+    var i = 0;
+    while (i < n) {
+        if (source.byteAt(i) == 10) {
+            out.push(i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+## An import that a script asks for.
+pub class ScriptImport {
+    pub let relativeDepth: int;
+    pub let segments: list[string];
+    pub let start: int;
+
+    pub func constructor(path: ImportPath, start: int) {
+        self.relativeDepth = path.relative_depth;
+        self.segments = path.segments;
+        self.start = start;
+    }
+}
+
+pub func importsOf(stmts: list[Stmt]): list[ScriptImport] {
+    var out: list[ScriptImport] = [];
+    for (s in stmts) {
+        match s {
+            Stmt.Decl(_, d) => {
+                match d {
+                    Decl.Import(span, path, _, _, _, _, _) => {
+                        out.push(ScriptImport(path, span.start));
+                    }
+                    Decl.ImportGroup(span, path, subs) => {
+                        for (sub in subs) {
+                            var whole: list[string] = [];
+                            for (seg in path.segments) {
+                                whole.push(seg);
+                            }
+                            for (seg in sub.path.segments) {
+                                whole.push(seg);
+                            }
+                            out.push(ScriptImport(ImportPath(path.relative_depth, whole, sub.span), span.start));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return out;
+}
+
+# The span of a statement that a library module would drop, None for a declaration or a binding.
+func droppedSpan(s: Stmt): Option[SourceSpan] {
+    match s {
+        Stmt.Expr(span, _) => {
+            return Some(span);
+        }
+        Stmt.If(span, _, _, _, _, _) => {
+            return Some(span);
+        }
+        Stmt.While(span, _, _) => {
+            return Some(span);
+        }
+        Stmt.For(span, _, _, _, _) => {
+            return Some(span);
+        }
+        Stmt.ForIn(span, _, _, _, _, _) => {
+            return Some(span);
+        }
+        Stmt.ForInTuple(span, _, _, _, _) => {
+            return Some(span);
+        }
+        Stmt.DoWhile(span, _, _) => {
+            return Some(span);
+        }
+        Stmt.Try(span, _, _, _) => {
+            return Some(span);
+        }
+        Stmt.With(span, _, _, _, _) => {
+            return Some(span);
+        }
+        Stmt.Del(span, _) => {
+            return Some(span);
+        }
+        Stmt.SafeBlock(span, _) => {
+            return Some(span);
+        }
+        Stmt.AtomicBlock(span, _) => {
+            return Some(span);
+        }
+        Stmt.AwaitGroup(span, _) => {
+            return Some(span);
+        }
+        Stmt.SyncUnsafeBlock(span, _, _) => {
+            return Some(span);
+        }
+        Stmt.DynamicView(span, _, _, _, _) => {
+            return Some(span);
+        }
+        Stmt.Labeled(span, _, _) => {
+            return Some(span);
+        }
+        Stmt.Throw(span, _, _) => {
+            return Some(span);
+        }
+        _ => {
+            return None;
+        }
+    }
+}
+
+const SEMICOLON: int = 59;
+const NEWLINE: int = 10;
+const HASH: int = 35;
+
+# Where statement `span` ends in the text: after its ";" when that stands behind the span on the same line.
+func endOf(source: string, span: SourceSpan): int {
+    let n = source.byteLength();
+    var end = if (span.end > n) { n } else { span.end };
+    while (end > span.start and isBlank(source.byteAt(end - 1))) {
+        end = end - 1;
+    }
+    var i = end;
+    while (i < n and (source.byteAt(i) == 32 or source.byteAt(i) == 9)) {
+        i = i + 1;
+    }
+    if (i < n and source.byteAt(i) == SEMICOLON) {
+        return i + 1;
+    }
+    return end;
+}
+
+func isBlank(b: int): bool { return b == 32 or b == 9 or b == NEWLINE or b == 13; }
+
+func charsBetween(source: string, start: int, end: int): int {
+    var n = 0;
+    var i = start;
+    while (i < end) {
+        let b = source.byteAt(i);
+        if (b < 128 or b >= 192) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+## The script with its statements made into functions. `stmts` is its parse, without errors.
+pub safe func wrapScript(source: string, stmts: list[Stmt]): WrappedScript {
+    let out = WrappedScript(source);
+    var parts: list[string] = [];
+    # Up to where the script is taken over, in bytes (as spans count) and in code points (as a string is cut).
+    var done = 0;
+    var doneChars = 0;
+    var written = 0;
+    var serial = 0;
+    for (s in stmts) {
+        let found = droppedSpan(s);
+        if (found == None) {
+            continue;
+        }
+        let span = found.unwrap();
+        let end = endOf(source, span);
+        if (span.start < done or end <= span.start) {
+            continue;
+        }
+        let id = serial.to_string();
+        serial = serial + 1;
+        let first = doneChars + charsBetween(source, done, span.start);
+        let last = first + charsBetween(source, span.start, end);
+        parts.push(source[doneChars:first]);
+        written = written + (span.start - done);
+        # Under a condition that the compiler does not see through: a statement may never complete (panic, throw).
+        let head = "func " + FN_STATEMENT + id + "(): int { if (__fz_yes()) { ";
+        parts.push(head);
+        out.inserted(written, head.byteLength());
+        written = written + head.byteLength();
+        parts.push(source[first:last]);
+        written = written + (end - span.start);
+        let tail = (if (source.byteAt(end - 1) == SEMICOLON) { "" } else { ";" }) + " } return 0; } let __fz_value" + id + " = "
+            + FN_STATEMENT + id + "();";
+        parts.push(tail);
+        out.inserted(written, tail.byteLength());
+        written = written + tail.byteLength();
+        done = end;
+        doneChars = last;
+    }
+    parts.push(source[doneChars:source.len()]);
+    parts.push(HELPERS);
+    out.text = parts.join("");
+    return out;
+}
+
+# What one bracket weighs beside one token of an expression, by the stack that Loup's parser and checker take for it.
+const BRACKET: int = 8;
+
+## Where a script is nested deeper than `limit`, in bytes, or -1. The parser and the checker call themselves for each bracket and
+## each operator that stand in one another and know no limit, so a page could overflow the native stack. Counted is what may stand in
+## one another at a place: 8 for each open bracket, 1 for each token since the last "," or the start of the statement.
+pub func nestedTooDeep(source: string, limit: int): int {
+    let tokens = Lexer.tokenize(source).tokens;
+    # The tokens so far in each bracket that is open, and their sum with the brackets.
+    var chains: list[int] = [0];
+    var total = 0;
+    var i = 0;
+    while (i < tokens.len()) {
+        let kind = tokens[i].kind;
+        let span = tokens[i].span;
+        let top = chains.len() - 1;
+        if (kind == TokenKind.LParen or kind == TokenKind.LBrace or kind == TokenKind.LBracket or kind == TokenKind.TagOpen) {
+            chains.push(0);
+            total = total + BRACKET;
+        } else if (kind == TokenKind.RParen or kind == TokenKind.RBrace or kind == TokenKind.RBracket
+                   or kind == TokenKind.TagSlashOpen or kind == TokenKind.TagSelfClose) {
+            if (top > 0) {
+                total = total - BRACKET - chains.pop();
+            }
+            if (kind == TokenKind.RBrace and i + 1 < tokens.len() and startsStatement(tokens[i + 1].kind)) {
+                let last = chains.len() - 1;
+                total = total - chains[last];
+                chains[last] = 0;
+            }
+        } else if (kind == TokenKind.Semicolon or kind == TokenKind.Comma or kind == TokenKind.TagClose
+                   or kind == TokenKind.TemplateRawText or kind == TokenKind.TemplateExprOpen or kind == TokenKind.TemplateExprClose
+                   or kind == TokenKind.DirectiveOpen or kind == TokenKind.DirectiveClose) {
+            total = total - chains[top];
+            chains[top] = 0;
+        } else {
+            chains[top] = chains[top] + 1;
+            total = total + 1;
+        }
+        if (total > limit) {
+            return span.start;
+        }
+        if (kind == TokenKind.StringLiteral and source.byteAt(span.start) == LETTER_I) {
+            # Its holes are text here, that the parser parses in turn.
+            if (holesTooDeep(source, span, limit - total)) {
+                return span.start;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+const LETTER_I: int = 105;
+
+# The tokens that no expression goes on with: after "}" one of them begins something new.
+func startsStatement(kind: TokenKind): bool {
+    return kind == TokenKind.Identifier or kind == TokenKind.Let or kind == TokenKind.Var or kind == TokenKind.Const
+        or kind == TokenKind.Func or kind == TokenKind.If or kind == TokenKind.For or kind == TokenKind.While
+        or kind == TokenKind.Return or kind == TokenKind.Pub or kind == TokenKind.Class or kind == TokenKind.Enum
+        or kind == TokenKind.Interface or kind == TokenKind.Match or kind == TokenKind.Try or kind == TokenKind.Throw
+        or kind == TokenKind.From or kind == TokenKind.Import or kind == TokenKind.At or kind == TokenKind.Async
+        or kind == TokenKind.RBrace or kind == TokenKind.IntLiteral or kind == TokenKind.StringLiteral
+        or kind == TokenKind.CharLiteral or kind == TokenKind.True or kind == TokenKind.False or kind == TokenKind.KwNone
+        or kind == TokenKind.KwSome or kind == TokenKind.Eof;
+}
+
+# The same for the holes `{$ ... $}` of an interpolated string, by bytes: every bracket, and every sign in a hole.
+func holesTooDeep(source: string, span: SourceSpan, limit: int): bool {
+    var brackets = 0;
+    var holes = 0;
+    var signs = 0;
+    var i = span.start;
+    while (i < span.end) {
+        let b = source.byteAt(i);
+        let next = if (i + 1 < span.end) { source.byteAt(i + 1) } else { 0 };
+        if (b == 123 and next == 36) {
+            holes = holes + 1;
+        } else if (b == 36 and next == 125) {
+            holes = holes - 1;
+            if (holes <= 0) {
+                holes = 0;
+                brackets = 0;
+                signs = 0;
+            }
+        } else if (holes > 0) {
+            if (b == 40 or b == 91 or b == 123) {
+                brackets = brackets + 1;
+            } else if ((b == 41 or b == 93 or b == 125) and brackets > 0) {
+                brackets = brackets - 1;
+            } else if (b > 32 and b < 48 or b > 57 and b < 65 or b == 94 or b == 124 or b == 126) {
+                signs = signs + 1;
+            }
+        }
+        if ((holes + brackets) * BRACKET + signs > limit) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}

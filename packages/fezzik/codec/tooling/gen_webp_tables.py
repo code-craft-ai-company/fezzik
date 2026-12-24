@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gen_webp_tables.py <src of the crate image-webp>: writes ../webp_tables.loup, the tables of RFC 6386 and RFC 9649."""
+"""gen_webp_tables.py <src of the crate image-webp>: writes ../webp_tables.lphc, the tables of RFC 6386 and RFC 9649."""
 import os
 import re
 import sys
@@ -23,7 +23,7 @@ def numbers(xs):
     lines.append(line.rstrip(" ,"))
     return "\n        ".join(lines)
 
-parts = ["@mode(host.dual)\n\n# Made by tooling/gen_webp_tables.py: the tables of RFC 6386 (VP8) and RFC 9649 (lossless WebP), read from the crate\n"
+parts = ["@mode(host.native)\n\n# Made by tooling/gen_webp_tables.py: the tables of RFC 6386 (VP8) and RFC 9649 (lossless WebP), read from the crate\n"
          "# image-webp 0.2.4 (MIT or Apache-2.0)."]
 def add(name, doc, xs):
     parts.append("## %s\npub func %s(): list[int] {\n    return [\n        %s];\n}" % (doc, name, numbers(xs)))
@@ -37,5 +37,5 @@ add("vp8AcSteps", "Quantizer steps by index.", table("AC_QUANT", "vp8.rs", 128))
 near = table("DISTANCE_MAP", "lossless.rs", 240)
 add("webpNear", "The 120 short distances: rows up * 32 + 8 + columns to the left.",
     [near[i + 1] * 32 + 8 + near[i] for i in range(0, 240, 2)])
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "webp_tables.loup"), "w") as f:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "webp_tables.lphc"), "w") as f:
     f.write("\n\n".join(parts) + "\n")

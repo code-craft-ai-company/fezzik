@@ -1,0 +1,602 @@
+@mode(host.native)
+
+# The rules of many style sheets, ordered as the cascade wants them and laid into buckets by what the last compound of
+# their selectors asks for, so that an element is held against few of them.
+
+from fezzik.css.media import (COND_DECLARATION, COND_FUNCTION, Condition, ContainerCheck, FOR_SUPPORTS, LeafCheck,
+    MediaCheck, MediaEnvironment, MediaList, NO, UNKNOWN, YES, conditionOf, evaluateCondition);
+from fezzik.css.selector import (C_CHILD, C_DESCENDANT, Compound, MatchContext, Matcher, Namespaces, S_ATTRIBUTE,
+    S_CLASS, S_ID, S_PSEUDO_CLASS, S_TAG, SELECTORS_PLAIN, Selector, elementKeys, parseSelectors, resolveNesting);
+from fezzik.css.sheet import (CssRule, Declaration, RULE_CONTAINER, RULE_COUNTER_STYLE, RULE_FONT_FACE, RULE_IMPORT,
+    RULE_KEYFRAMES, RULE_LAYER_BLOCK, RULE_LAYER_STATEMENT, RULE_MEDIA, RULE_NESTED, RULE_PROPERTY, RULE_SCOPE,
+    RULE_STYLE, RULE_SUPPORTS, StyleSheet);
+from fezzik.css.tokens import (T_IDENT, T_STRING, Token, lowerAscii);
+from loup.html.tree import (HtmlTree);
+
+## Who knows the properties: says whether a declaration would be understood.
+pub interface SupportsCheck {
+    func supportsDeclaration(name: string, value: list[Token]): bool;
+}
+
+## Answers the leaves of @supports.
+pub class SupportsLeaves implements LeafCheck {
+    let known: SupportsCheck;
+    pub func constructor(known: SupportsCheck) { self.known = known; }
+
+    pub safe func check(c: Condition): int {
+        if (c.kind == COND_DECLARATION) {
+            if (c.name.startsWith("--")) { return YES; }
+            return if (self.known.supportsDeclaration(c.name, c.value)) { YES } else { NO };
+        }
+        if (c.kind != COND_FUNCTION) { return UNKNOWN; }
+        if (c.name == "selector") {
+            return if (parseSelectors(c.value, Namespaces(), SELECTORS_PLAIN) == None) { NO } else { YES };
+        }
+        if (c.value.length() != 1) { return NO; }
+        let word = lowerAscii(c.value[0].text);
+        if (c.value[0].kind != T_IDENT and c.value[0].kind != T_STRING) { return NO; }
+        if (c.name == "font-format") {
+            return if (["woff2", "woff", "truetype", "opentype", "collection"].contains(word)) { YES } else { NO };
+        }
+        return if (["features-opentype", "variations"].contains(word)) { YES } else { NO };
+    }
+}
+
+## What `@supports` and CSS.supports(text) say of a condition; false for a wrong one.
+pub safe func supportsCondition(tokens: list[Token], known: SupportsCheck): bool {
+    match (conditionOf(tokens, FOR_SUPPORTS)) {
+        Some(c) => { return evaluateCondition(c, SupportsLeaves(known)) == YES; }
+        None => { return false; }
+    }
+}
+
+## Whether an element's container answers an @container rule with yes.
+pub func containerMatches(rule: CssRule, check: ContainerCheck): bool {
+    match (rule.condition) {
+        Some(c) => { return evaluateCondition(c, check) == YES; }
+        None => { return true; }
+    }
+}
+
+## The layer of rules that stand in none: above all others.
+pub const LAYER_NONE: int = 1000000000;
+## The proximity of rules that stand in no @scope: farther than any.
+pub const PROXIMITY_NONE: int = 1000000000;
+
+pub class MatchedRule {
+    ## A RULE_STYLE or a RULE_NESTED.
+    pub let rule: CssRule;
+    pub let sheet: StyleSheet;
+    pub let origin: int;
+    ## Higher is stronger, for normal declarations; LAYER_NONE without a layer.
+    pub let layer: int;
+    pub let specificity: int;
+    ## How many elements up the root of the rule's @scope is.
+    pub let proximity: int;
+    ## The place among all rules.
+    pub let order: int;
+    ## The @container rules that it stands in, from the outside in.
+    pub let containers: list[CssRule];
+
+    pub func constructor(rule: CssRule, sheet: StyleSheet, origin: int, layer: int, specificity: int, proximity: int,
+            order: int, containers: list[CssRule]) {
+        self.rule = rule;
+        self.sheet = sheet;
+        self.origin = origin;
+        self.layer = layer;
+        self.specificity = specificity;
+        self.proximity = proximity;
+        self.order = order;
+        self.containers = containers;
+    }
+
+    pub func declarations(): list[Declaration] { return self.rule.declarations; }
+}
+
+## A rule that is found by name, and the sheet for its addresses.
+pub class NamedRule {
+    pub let rule: CssRule;
+    pub let sheet: StyleSheet;
+    pub func constructor(rule: CssRule, sheet: StyleSheet) {
+        self.rule = rule;
+        self.sheet = sheet;
+    }
+}
+
+class Scope {
+    pub let roots: list[Selector];
+    pub let limits: list[Selector];
+    pub let outer: Scope?;
+    pub func constructor(roots: list[Selector], limits: list[Selector], outer: Scope?) {
+        self.roots = roots;
+        self.limits = limits;
+        self.outer = outer;
+    }
+}
+
+# Where a rule stands.
+class RulePlace {
+    pub let sheet: StyleSheet;
+    pub let layer: int;
+    pub let parents: list[Selector];
+    # The style rule's specificity for declarations of its own in nested rules is that of these selectors.
+    pub let containers: list[CssRule];
+    pub let scope: Scope?;
+    pub let depth: int;
+    pub func constructor(sheet: StyleSheet, layer: int, parents: list[Selector], containers: list[CssRule], scope: Scope?,
+            depth: int) {
+        self.sheet = sheet;
+        self.layer = layer;
+        self.parents = parents;
+        self.containers = containers;
+        self.scope = scope;
+        self.depth = depth;
+    }
+    pub func inside(layer: int, parents: list[Selector], containers: list[CssRule], scope: Scope?): RulePlace {
+        return RulePlace(self.sheet, layer, parents, containers, scope, self.depth);
+    }
+}
+
+# One selector of one rule.
+class RuleEntry {
+    pub let selector: Selector;
+    pub let rule: CssRule;
+    pub let ruleNumber: int;
+    pub let place: RulePlace;
+    pub var layer: int;
+    ## Keys that elements above must have, for a quick "no".
+    pub let above: list[string];
+    pub func constructor(selector: Selector, rule: CssRule, ruleNumber: int, place: RulePlace) {
+        self.above = keysAbove(selector);
+        self.selector = selector;
+        self.rule = rule;
+        self.ruleNumber = ruleNumber;
+        self.place = place;
+        self.layer = LAYER_NONE;
+    }
+    pub safe modifier func setLayer(layer: int): void { self.layer = layer; }
+}
+
+func sign(a: int, b: int): int { return if (a < b) { -1 } else if (a > b) { 1 } else { 0 }; }
+
+func compareEntries(a: RuleEntry, b: RuleEntry): int {
+    let origin = sign(a.place.sheet.origin, b.place.sheet.origin);
+    if (origin != 0) { return origin; }
+    let layer = sign(a.layer, b.layer);
+    if (layer != 0) { return layer; }
+    let weight = sign(a.selector.specificity, b.selector.specificity);
+    if (weight != 0) { return weight; }
+    return sign(a.ruleNumber, b.ruleNumber);
+}
+
+func compareMatched(a: MatchedRule, b: MatchedRule): int {
+    let origin = sign(a.origin, b.origin);
+    if (origin != 0) { return origin; }
+    let layer = sign(a.layer, b.layer);
+    if (layer != 0) { return layer; }
+    let weight = sign(a.specificity, b.specificity);
+    if (weight != 0) { return weight; }
+    let near = sign(b.proximity, a.proximity);
+    if (near != 0) { return near; }
+    return sign(a.order, b.order);
+}
+
+# The entries by what an element must have: "#id", ".class", "tag", "[attribute", and "*" for the rest. All in lower case.
+class Buckets {
+    pub var by: dict[string, list[int]];
+    pub func constructor() { self.by = {}; }
+    pub safe modifier func add(key: string, entry: int): void {
+        if (self.by.containsKey(key)) { self.by[key].push(entry); } else { self.by[key] = [entry]; }
+    }
+}
+
+# How deep sheets and rules may stand in each other.
+const DEPTH_LIMIT: int = 64;
+# How many selectors all sheets may have together.
+const ENTRY_LIMIT: int = 1000000;
+
+pub class RuleIndex {
+    let media: MediaCheck;
+    let supports: SupportsLeaves;
+    var entries: list[RuleEntry];
+    var ruleCount: int;
+    var plain: Buckets;
+    var pseudos: dict[string, Buckets];
+    # The layers form a tree; the first three are what stands in no layer, by origin.
+    var layerKids: list[list[int]];
+    var layerByName: dict[string, int];
+    # The media lists asked, and what they said.
+    var asked: list[MediaList];
+    var answers: list[bool];
+    # The states that selectors ask for, and the ids, classes and attributes that they name.
+    var states: dict[int, bool];
+    var words: dict[string, bool];
+    var frames: dict[string, NamedRule];
+    pub var fontFaces: list[NamedRule];
+    pub var properties: list[NamedRule];
+    pub var counterStyles: list[NamedRule];
+
+    pub func constructor(env: MediaEnvironment, supports: SupportsCheck) {
+        self.media = MediaCheck(env);
+        self.supports = SupportsLeaves(supports);
+        self.entries = [];
+        self.ruleCount = 0;
+        self.plain = Buckets();
+        self.pseudos = {};
+        self.layerKids = [[], [], []];
+        self.layerByName = {};
+        self.asked = [];
+        self.answers = [];
+        self.states = {};
+        self.words = {};
+        self.frames = {};
+        self.fontFaces = [];
+        self.properties = [];
+        self.counterStyles = [];
+    }
+
+    ## Adds a sheet after the others. A change in it later needs a new index.
+    pub safe modifier func addSheet(sheet: StyleSheet): void { self.sheetIn(sheet, sheet.origin, 0); }
+
+    safe modifier func sheetIn(sheet: StyleSheet, layer: int, depth: int): void {
+        if (sheet.disabled or depth > DEPTH_LIMIT) { return; }
+        if (!self.says(sheet.media)) { return; }
+        self.visitAll(sheet.rules, RulePlace(sheet, layer, [], [], None, depth));
+    }
+
+    safe modifier func says(media: MediaList): bool {
+        if (media.queries.length() == 0) { return true; }
+        let r = media.matches(self.media);
+        self.asked.push(media);
+        self.answers.push(r);
+        return r;
+    }
+
+    ## Whether another environment would answer a media query of these sheets otherwise, so that a new index is needed.
+    pub func mediaChanged(env: MediaEnvironment): bool {
+        let check = MediaCheck(env);
+        for ((i, m) in self.asked.enumerate()) {
+            if (m.matches(check) != self.answers[i]) { return true; }
+        }
+        return false;
+    }
+
+    func supported(c: Condition?): bool {
+        match (c) {
+            Some(x) => { return evaluateCondition(x, self.supports) == YES; }
+            None => { return true; }
+        }
+    }
+
+    # The layer `name`, with its dots, in another; made where it is not there. "" makes one without a name.
+    safe modifier func layerIn(outer: int, name: string): int {
+        var at = outer;
+        for (word in name.split(".")) {
+            let key = at.to_string() + "." + word;
+            let known = if (word == "") { -1 } else { self.layerByName.get(key) ?? -1 };
+            if (known >= 0) {
+                at = known;
+            } else {
+                let made = self.layerKids.length();
+                self.layerKids.push([]);
+                self.layerKids[at].push(made);
+                if (word != "") { self.layerByName[key] = made; }
+                at = made;
+            }
+        }
+        return at;
+    }
+
+    safe modifier func visitAll(rules: list[CssRule], at: RulePlace): void {
+        for (r in rules) { self.visit(r, at); }
+    }
+
+    safe modifier func visit(rule: CssRule, at: RulePlace): void {
+        match (rule.kind) {
+            RULE_STYLE => {
+                let list_ = resolveNesting(rule.selectors, at.parents);
+                self.add(rule, list_, at);
+                if (rule.rules.length() > 0) {
+                    self.visitAll(rule.rules, at.inside(at.layer, list_, at.containers, at.scope));
+                }
+            }
+            RULE_NESTED => { self.add(rule, at.parents, at); }
+            RULE_MEDIA => {
+                if (self.says(rule.media)) { self.visitAll(rule.rules, at); }
+            }
+            RULE_SUPPORTS => {
+                if (self.supported(rule.condition)) { self.visitAll(rule.rules, at); }
+            }
+            RULE_IMPORT => {
+                # The layer is there even when the sheet is not.
+                let layer = if (rule.layered) { self.layerIn(at.layer, rule.name) } else { at.layer };
+                if (!self.supported(rule.condition)) { return; }
+                match (rule.sheet) {
+                    Some(sheet) => {
+                        if (self.says(rule.media)) { self.sheetIn(sheet, layer, at.depth + 1); }
+                    }
+                    None => {}
+                }
+            }
+            RULE_LAYER_STATEMENT => {
+                for (n in rule.names) { self.layerIn(at.layer, n); }
+            }
+            RULE_LAYER_BLOCK => {
+                let layer = self.layerIn(at.layer, rule.name);
+                self.visitAll(rule.rules, at.inside(layer, at.parents, at.containers, at.scope));
+            }
+            RULE_CONTAINER => {
+                var all = at.containers;
+                all.push(rule);
+                self.visitAll(rule.rules, at.inside(at.layer, at.parents, all, at.scope));
+            }
+            RULE_SCOPE => {
+                let roots = resolveNesting(rule.selectors, at.parents);
+                let limits = resolveNesting(rule.limits, []);
+                self.visitAll(rule.rules, at.inside(at.layer, [], at.containers, Some(Scope(roots, limits, at.scope))));
+            }
+            RULE_KEYFRAMES => {
+                let before = self.frames.get(rule.name);
+                var stronger = true;
+                match (before) {
+                    Some(b) => { stronger = b.sheet.origin <= at.sheet.origin; }
+                    None => {}
+                }
+                if (stronger) { self.frames[rule.name] = NamedRule(rule, at.sheet); }
+            }
+            RULE_FONT_FACE => { self.fontFaces.push(NamedRule(rule, at.sheet)); }
+            RULE_PROPERTY => { self.properties.push(NamedRule(rule, at.sheet)); }
+            RULE_COUNTER_STYLE => { self.counterStyles.push(NamedRule(rule, at.sheet)); }
+            _ => {}
+        }
+    }
+
+    safe modifier func add(rule: CssRule, selectors: list[Selector], at: RulePlace): void {
+        for (s in selectors) { self.notes(s, 0); }
+        if (rule.declarations.length() == 0) { return; }
+        self.ruleCount = self.ruleCount + 1;
+        for (s in selectors) {
+            if (s.possible() and self.entries.length() < ENTRY_LIMIT) {
+                self.entries.push(RuleEntry(s, rule, self.ruleCount, at));
+            }
+        }
+    }
+
+    # Writes down what a selector asks about.
+    safe modifier func notes(s: Selector, depth: int): void {
+        # The arguments of what nesting put in were noted with the outer rule.
+        for (c in s.compounds) {
+            for (p in c.parts) {
+                if (p.kind == S_ID) { self.words["#" + p.lower] = true; }
+                if (p.kind == S_CLASS) { self.words["." + p.lower] = true; }
+                if (p.kind == S_ATTRIBUTE) { self.words["[" + p.lower] = true; }
+                if (p.kind == S_PSEUDO_CLASS) {
+                    self.states[p.pseudo] = true;
+                    if (depth < 3) {
+                        for (a in p.args) { self.notes(a, depth + 1); }
+                    }
+                }
+            }
+        }
+    }
+
+    ## Orders what was added; to call after the last sheet.
+    pub safe modifier func finish(): void {
+        # A layer is stronger than the ones in it, and than those that came before it.
+        var ranks: list[int] = [];
+        for (k in self.layerKids) { ranks.push(0); }
+        var rank = 0;
+        for (root in [0, 1, 2]) {
+            # Outer layers come before inner ones here, and later ones before earlier: the ranks go down.
+            var todo = [root];
+            while (todo.length() > 0) {
+                let l = todo.pop();
+                ranks[l] = rank;
+                rank = rank - 1;
+                for (k in self.layerKids[l]) { todo.push(k); }
+            }
+            ranks[root] = LAYER_NONE;
+        }
+        let count = self.layerKids.length();
+        for (e in self.entries) {
+            let r = ranks[e.place.layer];
+            e.setLayer(if (r == LAYER_NONE) { r } else { r + count });
+        }
+        self.entries.sort(func(a: RuleEntry, b: RuleEntry): int { return compareEntries(a, b); });
+        self.plain = Buckets();
+        self.pseudos = {};
+        for ((i, e) in self.entries.enumerate()) {
+            let pseudo = e.selector.pseudo;
+            var into = self.plain;
+            if (pseudo != "") {
+                if (!self.pseudos.containsKey(pseudo)) { self.pseudos[pseudo] = Buckets(); }
+                into = self.pseudos[pseudo];
+            }
+            let keys = keysOf(e.selector.subject(), 0);
+            if (keys.length() == 0) { into.add("*", i); }
+            for (k in keys) { into.add(k, i); }
+        }
+    }
+
+    ## Whether any rule is for this pseudo-element.
+    pub func hasPseudo(name: string): bool { return self.pseudos.containsKey(name); }
+
+    ## Whether a selector asks for a state (STATE_*): if none does, its change leaves all styles as they are.
+    pub func usesState(state: int): bool { return self.states.containsKey(state); }
+
+    ## Whether a selector names an id ("#x"), a class (".x") or an attribute ("[x"), all in lower case.
+    pub func mentions(key: string): bool { return self.words.containsKey(key); }
+
+    ## The @keyframes rule that counts for a name.
+    pub func keyframes(name: string): NamedRule? { return self.frames.get(name); }
+
+    ## The rules for an element, or for one of its pseudo-elements ("before"), the weakest first.
+    pub safe func matching(tree: HtmlTree, node: int, pseudo: string, m: MatchContext): list[MatchedRule] {
+        let matcher = Matcher(tree, m);
+        return self.matchingWith(edits: matcher, node, pseudo);
+    }
+
+    ## The same for one of many nodes: `matcher` is for as long as the tree does not change.
+    pub safe func matchingWith(edits matcher: Matcher, node: int, pseudo: string): list[MatchedRule] {
+        var from_ = self.plain;
+        if (pseudo != "") {
+            match (self.pseudos.get(pseudo)) {
+                Some(b) => { from_ = b; }
+                None => { return []; }
+            }
+        }
+        let found = candidates(from_, matcher.tree, node);
+        var out: list[MatchedRule] = [];
+        var taken: dict[int, bool] = {};
+        var scoped = false;
+        # From the strongest on: of a rule's selectors only the strongest that matches counts.
+        for (var i = found.length() - 1; i >= 0; i = i - 1) {
+            if (i + 1 < found.length()) {
+                if (found[i] == found[i + 1]) { continue; }
+            }
+            let e = self.entries[found[i]];
+            if (taken.containsKey(e.ruleNumber)) { continue; }
+            if (!matcher.hasAbove(node, e.above)) { continue; }
+            var proximity = PROXIMITY_NONE;
+            match (e.place.scope) {
+                Some(scope) => {
+                    proximity = scopedMatch(edits: matcher, e.selector, scope, node);
+                    if (proximity < 0) { continue; }
+                    scoped = true;
+                }
+                None => {
+                    if (!matcher.matches(e.selector, node)) { continue; }
+                }
+            }
+            taken[e.ruleNumber] = true;
+            out.push(MatchedRule(e.rule, e.place.sheet, e.place.sheet.origin, e.layer, e.selector.specificity, proximity,
+                e.ruleNumber, e.place.containers));
+        }
+        # list.reverse() on a list of objects does not build natively.
+        var low = 0;
+        var high = out.length() - 1;
+        while (low < high) {
+            let held = out[low];
+            out[low] = out[high];
+            out[high] = held;
+            low = low + 1;
+            high = high - 1;
+        }
+        if (scoped) { out.sort(func(a: MatchedRule, b: MatchedRule): int { return compareMatched(a, b); }); }
+        return out;
+    }
+}
+
+# The numbers of the entries that can match, in order; one can be there twice.
+func candidates(b: Buckets, tree: HtmlTree, node: int): list[int] {
+    var out: list[int] = b.by.get("*") ?? [];
+    var lists = if (out.length() > 0) { 1 } else { 0 };
+    let keys = elementKeys(tree, node, true);
+    for (k in keys) {
+        match (b.by.get(k)) {
+            Some(more) => {
+                lists = lists + 1;
+                for (n in more) { out.push(n); }
+            }
+            None => {}
+        }
+    }
+    if (lists > 1) { out.sort(func(x: int, y: int): int { return x - y; }); }
+    return out;
+}
+
+# What an element must have one of to match a compound; none when that is not known.
+func keysOf(c: Compound, depth: int): list[string] {
+    var tag = "";
+    var attribute = "";
+    var name = "";
+    for (p in c.parts) {
+        if (p.kind == S_ID) { return ["#" + p.lower]; }
+        if (p.kind == S_CLASS) { name = "." + p.lower; }
+        if (p.kind == S_TAG) { tag = p.lower; }
+        if (p.kind == S_ATTRIBUTE) { attribute = "[" + p.lower; }
+    }
+    if (name != "") { return [name]; }
+    if (depth < 8) {
+        for (p in c.parts) {
+            if (p.kind == S_PSEUDO_CLASS and p.args.length() > 0 and p.args.length() <= 64 and
+                    (p.name == "is" or p.name == "where")) {
+                var all: list[string] = [];
+                var known = true;
+                for (s in p.args) {
+                    let keys = keysOf(s.subject(), depth + 1);
+                    if (keys.length() == 0 or all.length() > 64) {
+                        known = false;
+                        break;
+                    }
+                    for (k in keys) {
+                        if (!all.contains(k)) { all.push(k); }
+                    }
+                }
+                if (known) { return all; }
+            }
+        }
+    }
+    if (attribute != "") { return [attribute]; }
+    if (tag != "") { return [tag]; }
+    return [];
+}
+
+# What must stand above an element that a selector matches: at most three keys.
+func keysAbove(s: Selector): list[string] {
+    var out: list[string] = [];
+    for (var i = s.compounds.length() - 1; i > 0 and out.length() < 3; i = i - 1) {
+        let c = s.compounds[i].combinator;
+        if (c == C_DESCENDANT or c == C_CHILD) {
+            let keys = keysOf(s.compounds[i - 1], 0);
+            if (keys.length() == 1) {
+                if (!keys[0].startsWith("[")) { out.push(keys[0]); }
+            }
+        }
+    }
+    return out;
+}
+
+# How many elements up the nearest root is from which a selector in @scope matches; -1 when it does from none.
+safe func scopedMatch(edits matcher: Matcher, s: Selector, scope: Scope, node: int): int {
+    let tree = matcher.tree;
+    var at = node;
+    var up = 0;
+    while (at > 0) {
+        if (tree.parent[at] < 0) { break; }
+        if (isScopeRoot(edits: matcher, scope, at) and !isLimited(edits: matcher, scope, at, node)) {
+            if (matcher.matchesIn(s, node, at)) { return up; }
+        }
+        at = tree.parent[at];
+        up = up + 1;
+    }
+    return -1;
+}
+
+safe func isScopeRoot(edits matcher: Matcher, scope: Scope, at: int): bool {
+    let tree = matcher.tree;
+    if (scope.roots.length() == 0) { return tree.parent[at] == 0; }
+    match (scope.outer) {
+        Some(outer) => {
+            for (r in scope.roots) {
+                if (scopedMatch(edits: matcher, r, outer, at) >= 0) { return true; }
+            }
+            return false;
+        }
+        None => { return matcher.matchesAny(scope.roots, at); }
+    }
+}
+
+# Whether a limit stands between a root and the element, or is it.
+safe func isLimited(edits matcher: Matcher, scope: Scope, root: int, node: int): bool {
+    if (scope.limits.length() == 0) { return false; }
+    var at = node;
+    while (at >= 0) {
+        for (l in scope.limits) {
+            if (matcher.matchesIn(l, at, root)) { return true; }
+        }
+        if (at == root) { return false; }
+        at = matcher.tree.parent[at];
+    }
+    return false;
+}

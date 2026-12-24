@@ -1,0 +1,156 @@
+@mode(host.native)
+
+# The checks of the Fetch standard between origins (https://fetch.spec.whatwg.org/#http-cors-protocol).
+
+from fezzik.net.types import (Header, Request, Response, headerOf, headerValues, isToken, splitList, wholeNumber);
+from fezzik.tls.wire import (utf8Bytes);
+
+## May the page of the request's origin read this answer? "" or why not.
+pub func corsCheck(request: Request, response: Response, credentials: bool): string {
+    let allowed = headerValues(response.headers, "access-control-allow-origin");
+    if (allowed.length() == 0) {
+        return "The server does not allow " + request.origin + " to read its answer.";
+    }
+    if (allowed.length() == 1 and allowed[0] == "*" and not credentials) {
+        return "";
+    }
+    if (allowed.length() != 1 or allowed[0] != request.origin) {
+        return "The server allows another origin than " + request.origin + " to read its answer.";
+    }
+    if (credentials and (headerOf(response.headers, "access-control-allow-credentials") ?? "") != "true") {
+        return "The server does not allow requests with cookies from " + request.origin + ".";
+    }
+    return "";
+}
+
+pub func isSafelistedMethod(method: string): bool {
+    return method == "GET" or method == "HEAD" or method == "POST";
+}
+
+func essence(value: string): string {
+    let t = value.split(";")[0].trim();
+    return t.toLowerCase();
+}
+
+pub func isSafelistedHeader(h: Header): bool {
+    let name = h.name.toLowerCase();
+    let b = utf8Bytes(h.value);
+    if (b.length() > 128) {
+        return false;
+    }
+    var strange = false;
+    for (c in b) {
+        # The bytes that no such value needs: controls, and "():<>?@[\]{} and DEL.
+        strange = strange or (c < 32 and c != 9) or [34, 40, 41, 58, 60, 62, 63, 64, 91, 92, 93, 123, 125, 127].contains(c);
+    }
+    if (name == "accept") {
+        return not strange;
+    }
+    if (name == "accept-language" or name == "content-language") {
+        for (c in b) {
+            let letter = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+            if (not letter and not [32, 42, 44, 45, 46, 59, 61].contains(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (name == "content-type") {
+        return not strange and ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"].contains(essence(h.value));
+    }
+    if (name == "range") {
+        if (not h.value.startsWith("bytes=")) {
+            return false;
+        }
+        let ends = h.value.slice(6).split("-");
+        return ends.length() == 2 and wholeNumber(ends[0]) >= 0 and (ends[1] == "" or wholeNumber(ends[1]) >= wholeNumber(ends[0]));
+    }
+    return false;
+}
+
+## The request's own headers that need a preflight, in lower case and sorted.
+pub func unsafeHeaders(request: Request): list[string] {
+    var names: list[string] = [];
+    for (h in request.headers) {
+        let name = h.name.toLowerCase();
+        if (not isSafelistedHeader(h) and not names.contains(name)) {
+            names.push(name);
+        }
+    }
+    names.sort(func(a: string, b: string): int {
+        return if (a < b) { -1 } else if (a > b) { 1 } else { 0 };
+    });
+    return names;
+}
+
+pub func needsPreflight(request: Request): bool {
+    return not isSafelistedMethod(request.method) or unsafeHeaders(request).length() > 0;
+}
+
+pub func preflightRequest(request: Request): Request {
+    var headers: list[Header] = [Header(name = "Accept", value = "*/*"), Header(name = "Access-Control-Request-Method", value = request.method)];
+    let names = unsafeHeaders(request);
+    if (names.length() > 0) {
+        headers.push(Header(name = "Access-Control-Request-Headers", value = names.join(",")));
+    }
+    return request with (method = "OPTIONS", headers = headers, body = b"", credentials = "omit", cache = "no-store", redirect = "manual");
+}
+
+## Does the answer to the preflight allow the request? "" or why not.
+pub func preflightAllows(request: Request, answer: Response, credentials: bool): string {
+    let check = corsCheck(request, answer, credentials);
+    if (check != "") {
+        return check;
+    }
+    if (answer.status < 200 or answer.status > 299) {
+        return "The server refused to say whether " + request.origin + " may send this request.";
+    }
+    let methods = splitList(headerOf(answer.headers, "access-control-allow-methods") ?? "");
+    if (not isSafelistedMethod(request.method) and not methods.contains(request.method) and not (methods.contains("*") and not credentials)) {
+        return "The server does not allow " + request.origin + " to use the method " + request.method + ".";
+    }
+    var allowed: list[string] = [];
+    for (name in splitList(headerOf(answer.headers, "access-control-allow-headers") ?? "")) {
+        if (not isToken(name)) {
+            return "The server's answer about allowed headers cannot be read.";
+        }
+        allowed.push(name.toLowerCase());
+    }
+    for (name in unsafeHeaders(request)) {
+        # The star never covers Authorization.
+        if (not allowed.contains(name) and (credentials or name == "authorization" or not allowed.contains("*"))) {
+            return "The server does not allow " + request.origin + " to send the header " + name + ".";
+        }
+    }
+    return "";
+}
+
+## For how many seconds the preflight's answer may be remembered.
+pub func preflightSeconds(answer: Response): int {
+    let n = wholeNumber(headerOf(answer.headers, "access-control-max-age") ?? "5");
+    return if (n < 0) { 5 } else if (n > 7200) { 7200 } else { n };
+}
+
+## What scripts may see of an answer.
+pub func scriptView(response: Response, credentials: bool): Response {
+    if (response.kind == "opaque" or response.kind == "opaqueredirect" or response.kind == "error") {
+        return Response(kind = response.kind);
+    }
+    var headers: list[Header] = [];
+    let exposed = splitList((headerOf(response.headers, "access-control-expose-headers") ?? "").toLowerCase());
+    let safe_ = ["cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma"];
+    for (h in response.headers) {
+        let name = h.name.toLowerCase();
+        if (name == "set-cookie" or name == "set-cookie2") {
+            continue;
+        }
+        if (response.kind != "cors" or safe_.contains(name) or exposed.contains(name) or (exposed.contains("*") and not credentials)) {
+            headers.push(h);
+        }
+    }
+    let seen = response.copied();
+    safe {
+        seen.headers = headers;
+    }
+    return seen;
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes messages.loup and tests/samples.loup from messages.txt.
+"""Writes messages.lphc and tests/samples.lphc from messages.txt.
 
   tools/gen_messages.py           write them
   tools/gen_messages.py --check   end with 1 when they are not what messages.txt gives
@@ -264,7 +264,7 @@ def wrap(head, parts, tail, pad):
 
 
 def generate(s):
-    out = ["@mode(host.dual)", "", "# Written by tools/gen_messages.py from messages.txt. Do not change it by hand.", "",
+    out = ["@mode(host.native)", "", "# Written by tools/gen_messages.py from messages.txt. Do not change it by hand.", "",
            "from .endpoint import (Direction, Endpoint);", "from .shared import (SharedBytes, SharedPicture);",
            "from .transport import (Packet, Transport);", "from .wire import (Reader, Writer);", ""]
     for name, values in s.enums:
@@ -412,7 +412,7 @@ def samples(s):
     """A filled-in message of each kind, in lists by direction."""
     kinds = [n for n, *_ in s.structs]
     messages = [m for d in s.directions.values() for m, _, _ in d]
-    out = ["@mode(host.dual)", "", "# Written by tools/gen_messages.py from messages.txt: one filled-in message of each kind, for the tests.", ""]
+    out = ["@mode(host.native)", "", "# Written by tools/gen_messages.py from messages.txt: one filled-in message of each kind, for the tests.", ""]
     out += wrap("from fezzik.ipc.messages import (", sorted(kinds + messages + list(s.directions)), ");", "")
     out += ["from fezzik.ipc.local import (localPair);", "from fezzik.ipc.shared import (SharedBytes, SharedPicture, newPicture, shareBytes);",
             "from fezzik.ipc.transport import (MemorySource, Transport);", "",
@@ -430,7 +430,7 @@ def samples(s):
 def main():
     s = Schema((HERE / "messages.txt").read_text())
     stale = False
-    for path, text in ((HERE / "messages.loup", generate(s)), (HERE / "tests" / "samples.loup", samples(s))):
+    for path, text in ((HERE / "messages.lphc", generate(s)), (HERE / "tests" / "samples.lphc", samples(s))):
         if sys.argv[1:] == ["--check"]:
             if not path.is_file() or path.read_text() != text:
                 print(f"{path} is stale: run tools/gen_messages.py")

@@ -6,7 +6,7 @@ JavaScript: the language and its built-ins, without a DOM. It is run by an inter
 
 | Module | Public API |
 |---|---|
-| `fezzik.js.ast` | `Ast`: the tree, nodes as numbers in parallel lists. Every kind's fields are in the comments of `ast.loup` |
+| `fezzik.js.ast` | `Ast`: the tree, nodes as numbers in parallel lists. Every kind's fields are in the comments of `ast.lphc` |
 | `fezzik.js.lexer` | `Lexer`: tokens, driven by the parser |
 | `fezzik.js.parser` | `parseScript(source: string, strict: bool): Result[Ast, ParseProblem]` |
 | | `parseModule(source: string): Result[Ast, ParseProblem]` |
@@ -19,7 +19,7 @@ JavaScript: the language and its built-ins, without a DOM. It is run by an inter
 | | `compileRegExpUnits(pattern: list[int], flags: string)`: the same for a pattern in UTF-16 code units, which can have lone surrogates; `unitsOf(s: string): list[int]` |
 | `fezzik.js.regexp_run` | `runRegExp(p: RegExpProgram, units: list[int], start: int, stepLimit: int): RegExpResult`; `RegExpResult {status, groups}`: status is REGEXP_NO_MATCH, REGEXP_MATCH or REGEXP_LIMIT, groups has start and end of each group, -1 for one that took no part. It searches on from `start`, or with the flag `y` matches only there |
 
-How a compiler uses `Scopes` stands at the top of `scope.loup`.
+How a compiler uses `Scopes` stands at the top of `scope.lphc`.
 
 Trees and patterns that nest too deep are errors (500 levels for source, 200 groups for a pattern). The step limit of `runRegExp` counts single operations: 10^8 of them
 take a few seconds in a native build.
@@ -27,7 +27,7 @@ take a few seconds in a native build.
 Not yet in the front end: `using` declarations; decorators; `import defer` and `import source`; the seven properties of strings of the flag `v`
 (`\p{RGI_Emoji}` and the like: a syntax error); lone surrogates in the source text itself (a Loup string cannot hold them; escapes work).
 
-Sources of the front end: ECMAScript 2025 with Annex B. `regexp_unicode_data.loup` is made by `tooling/gen_unicode.py` from the Unicode Character Database 17.0
+Sources of the front end: ECMAScript 2025 with Annex B. `regexp_unicode_data.lphc` is made by `tooling/gen_unicode.py` from the Unicode Character Database 17.0
 (Unicode License V3).
 
 ## Embedding
@@ -47,7 +47,7 @@ A value is an `int`. `fezzik.js.value` has the tests (`isObj`, `isStr`, `isNum`,
 | `callFunction(f, this, args): JsResult`, `constructObject(f, args)` | |
 | `attempt_(realm, f: fn(): int): JsResult` | runs Loup code that uses the throwing functions below |
 | `addCallJob(f, argument)` | a microtask, as `queueMicrotask` makes |
-| `newArrayBuffer(bytes)`, `newTypedArray(type, bytes)`, `bytesOf(v): Option[bytes]`, `writeBytes(v, bytes): int`, `detachBuffer(v)` | the types are the E_ constants of `exotics.loup` |
+| `newArrayBuffer(bytes)`, `newTypedArray(type, bytes)`, `bytesOf(v): Option[bytes]`, `writeBytes(v, bytes): int`, `detachBuffer(v)` | the types are the E_ constants of `exotics.lphc` |
 | `parseJsonText(text): int`, `jsonOf(v): Option[string]`, `inspectValue(v): string` | the last as `console.log` shows it |
 | `setZoneName(name)` | the IANA name of the zone that `JsHost.zoneOffset` tells of; "UTC" at first |
 | `runJobs()` | promise jobs, unhandled rejections, and, outside of all scripts, garbage collection |
@@ -92,5 +92,5 @@ Limits: `JsLimits`, 2000 levels of JSON, 1500 of an expression, 500 MB of source
   the Unicode Collation Algorithm.
 - One realm's Loup closures are kept as long as the engine lives.
 
-Sources of the runtime: written from ECMAScript 2025 and ECMA-402, not ported from LibJS. `normalize_data.loup` is made by `tooling/gen_normalize.py` from the Unicode
+Sources of the runtime: written from ECMAScript 2025 and ECMA-402, not ported from LibJS. `normalize_data.lphc` is made by `tooling/gen_normalize.py` from the Unicode
 Character Database (Unicode License V3).

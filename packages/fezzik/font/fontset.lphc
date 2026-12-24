@@ -1,0 +1,923 @@
+@mode(host.native)
+
+# The fonts of a document or of an application: chosen by family, style and character (CSS Fonts 4, section 5), shaped at
+# a size, with caches.
+
+from core.math import (sqrt);
+from fezzik.base.glyphs import (FontMetrics, FontSource, GlyphPicture, GlyphRun, SLANT_NORMAL, SLANT_ITALIC, SLANT_OBLIQUE);
+from fezzik.base.path import (Path, PATH_MOVE, PATH_LINE, PATH_QUAD, PATH_CUBIC);
+from fezzik.codec.image import (decodeImage);
+from fezzik.font.languages import (languageTag);
+from fezzik.font.face import (FontFace, GlyphBitmap, parseFont);
+from fezzik.font.shape import (TextShaper);
+from fezzik.font.unicode import (graphemeBreaks, isDefaultIgnorable, isEmojiPresentation);
+from fezzik.font.woff import (unwrapWebFont);
+
+# The font numbers of a set over another one begin this much higher.
+const OVER: int = 1048576;
+const MAX_RUNS: int = 20000;
+const MAX_KEPT_TEXT: int = 1024;
+## The characters of all kept runs together.
+const MAX_KEPT_CHARACTERS: int = 500000;
+const MAX_OUTLINES: int = 6000;
+## Decoded pictures of glyphs that are kept, and the px of the largest.
+const MAX_PICTURES: int = 256;
+const MAX_PICTURE: int = 1048576;
+const MAX_CHOICES: int = 40000;
+# Longer texts are shaped in pieces, so that the time stays in proportion.
+const PIECE: int = 2048;
+# The slope of a made-up oblique: the tangent of 14 degrees.
+const SLOPE: float = 0.25;
+
+## Fetches a face when it is first needed; None when that fails.
+pub interface FaceLoader {
+    func load(): FontFace?;
+}
+
+# What a loader gave; apart, so that an entry that is only read can fetch its face.
+class HeldFace {
+    pub var face: FontFace?;
+    pub var asked: bool;
+
+    pub func constructor(face: FontFace?) {
+        self.face = face;
+        self.asked = face != None;
+    }
+
+    pub safe modifier func fill(loader: FaceLoader?): void {
+        if (self.asked) { return; }
+        self.asked = true;
+        match (loader) {
+            Some(l) => { self.face = l.load(); },
+            None => {},
+        }
+    }
+}
+
+## A face as it stands in a family. Weight and stretch (percent) are ranges, for variable fonts.
+pub class FaceEntry {
+    ## In lower case.
+    pub let family: string;
+    pub let weightLow: int;
+    pub let weightHigh: int;
+    pub let slant: int;
+    pub let stretchLow: int;
+    pub let stretchHigh: int;
+    ## The characters to use it for; [] for all that it has.
+    pub let ranges: list[(int, int)];
+    let loader: FaceLoader?;
+    let held: HeldFace;
+
+    pub func constructor(family: string, weightLow: int, weightHigh: int, slant: int, stretchLow: int, stretchHigh: int,
+            ranges: list[(int, int)], loader: FaceLoader?, face: FontFace?) {
+        self.family = family.to_lowercase();
+        self.weightLow = weightLow;
+        self.weightHigh = weightHigh;
+        self.slant = slant;
+        self.stretchLow = stretchLow;
+        self.stretchHigh = stretchHigh;
+        self.ranges = ranges;
+        self.loader = loader;
+        self.held = HeldFace(face);
+    }
+
+    ## The face, fetched if need be.
+    pub func get(): FontFace? {
+        let h = self.held;
+        safe { h.fill(self.loader); }
+        return h.face;
+    }
+
+    func covers(codePoint: int): bool {
+        if (self.ranges.length() == 0) { return true; }
+        for ((a, b) in self.ranges) {
+            if (codePoint >= a and codePoint <= b) { return true; }
+        }
+        return false;
+    }
+
+    ## Whether the face is for a character and has it.
+    pub func has(codePoint: int): bool {
+        if (not self.covers(codePoint)) { return false; }
+        match (self.get()) {
+            Some(f) => { return f.glyphOf(codePoint) != 0; },
+            None => { return false; },
+        }
+    }
+}
+
+## Knows fonts that are not in a set yet, such as those of the system.
+pub interface FontProvider {
+    ## The faces of a family by its name in lower case, [] when there is none. The same entries each time.
+    func family(name: string): list[FaceEntry];
+    ## The faces of a family that has a character, for text whose own families do not have it.
+    func covering(codePoint: int): list[FaceEntry];
+}
+
+# A face at the values that a style asks for: one font number.
+class Instance {
+    pub let face: FontFace?;
+    pub let shaper: TextShaper?;
+    ## Made-up styles, for families without the real ones.
+    pub let slanted: bool;
+    pub let bolder: bool;
+
+    pub func constructor(face: FontFace?, slanted: bool, bolder: bool) {
+        self.face = face;
+        match (face) {
+            Some(f) => { self.shaper = Some(TextShaper(f)); },
+            None => { self.shaper = None; },
+        }
+        self.slanted = slanted;
+        self.bolder = bolder;
+    }
+}
+
+# A list of families with a style, and what it chose for characters.
+class Style {
+    pub let families: list[string];
+    pub let weight: int;
+    pub let slant: int;
+    pub let stretch: int;
+    ## Font numbers + 1 by character.
+    pub var fonts: dict[int, int];
+
+    pub func constructor(families: list[string], weight: int, slant: int, stretch: int) {
+        self.families = families;
+        self.weight = weight;
+        self.slant = slant;
+        self.stretch = stretch;
+        self.fonts = {};
+    }
+
+    pub func same(families: list[string], weight: int, slant: int, stretch: int): bool {
+        if (weight != self.weight or slant != self.slant or stretch != self.stretch) { return false; }
+        if (families.length() != self.families.length()) { return false; }
+        for (i in 0..families.length()) {
+            if (families[i] != self.families[i]) { return false; }
+        }
+        return true;
+    }
+}
+
+# The families that stand for a generic one or for one that is often asked for and has a twin of the same widths.
+func standsFor(name: string): list[string] {
+    let sans = ["dejavu sans", "liberation sans", "noto sans", "helvetica neue", "helvetica", "segoe ui", "arial"];
+    let serif = ["dejavu serif", "liberation serif", "noto serif", "times new roman", "times"];
+    let mono = ["dejavu sans mono", "liberation mono", "noto sans mono", "menlo", "consolas", "courier new"];
+    match (name) {
+        "sans-serif" => { return sans; },
+        "system-ui" => { return ["segoe ui", ".sf ns", "helvetica neue", "cantarell", "ubuntu", "noto sans", "dejavu sans"]; },
+        "-apple-system" => { return [".sf ns", "helvetica neue"]; },
+        "blinkmacsystemfont" => { return [".sf ns", "helvetica neue"]; },
+        "ui-sans-serif" => { return sans; },
+        "ui-rounded" => { return sans; },
+        "serif" => { return serif; },
+        "ui-serif" => { return serif; },
+        "math" => { return ["stix two math", "cambria math", "latin modern math", "dejavu serif"]; },
+        "monospace" => { return mono; },
+        "ui-monospace" => { return mono; },
+        "cursive" => { return ["comic sans ms", "comic neue", "apple chancery", "dejavu serif", "liberation serif"]; },
+        "fantasy" => { return ["impact", "papyrus", "dejavu sans", "liberation sans"]; },
+        "emoji" => { return ["noto color emoji", "apple color emoji", "segoe ui emoji"]; },
+        "arial" => { return ["liberation sans", "arimo", "helvetica"]; },
+        "helvetica" => { return ["liberation sans", "arimo", "arial"]; },
+        "times new roman" => { return ["liberation serif", "tinos", "times"]; },
+        "times" => { return ["liberation serif", "tinos", "times new roman"]; },
+        "courier new" => { return ["liberation mono", "cousine", "courier"]; },
+        "courier" => { return ["liberation mono", "cousine", "courier new"]; },
+        "calibri" => { return ["carlito"]; },
+        "cambria" => { return ["caladea"]; },
+        "georgia" => { return ["gelasio"]; },
+        _ => { return []; },
+    }
+}
+
+func distance(value: int, low: int, high: int): int {
+    if (value < low) { return low - value; }
+    if (value > high) { return value - high; }
+    return 0;
+}
+
+# How far a face is from a style, smaller is better: stretch first, then slant, then weight.
+func mismatch(e: FaceEntry, weight: int, slant: int, stretch: int): int {
+    var s = distance(stretch, e.stretchLow, e.stretchHigh);
+    # Normal or condensed text would rather be narrower, expanded text wider.
+    if (s != 0 and (stretch <= 100) == (e.stretchLow > stretch)) { s += 1000; }
+    var t = 0;
+    if (slant != e.slant) {
+        t = 2;
+        if (slant == SLANT_NORMAL and e.slant == SLANT_OBLIQUE) { t = 1; }
+        if (slant != SLANT_NORMAL and e.slant != SLANT_NORMAL) { t = 1; }
+    }
+    var w = distance(weight, e.weightLow, e.weightHigh);
+    if (w != 0) {
+        let heavier = e.weightLow > weight;
+        if (weight >= 400 and weight <= 500) {
+            # First the weights up to 500, then the lighter ones, then the others.
+            if (not heavier) { w += 1000; } else if (e.weightLow > 500) { w += 2000; }
+        } else if (heavier == (weight < 400)) {
+            w += 1000;
+        }
+    }
+    return (s * 4 + t) * 4096 + w;
+}
+
+# A run that was shaped, with what it was shaped from.
+class KeptRun {
+    let text: list[int];
+    let rightToLeft: bool;
+    let features: list[string];
+    let language: string;
+    pub let run: GlyphRun;
+
+    pub func constructor(text: list[int], rightToLeft: bool, features: list[string], language: string, run: GlyphRun) {
+        self.text = text;
+        self.rightToLeft = rightToLeft;
+        self.features = features;
+        self.language = language;
+        self.run = run;
+    }
+
+    pub func isFor(font: int, size: int, text: list[int], rightToLeft: bool, features: list[string], language: string): bool {
+        if (self.run.font != font or self.run.size != size or self.rightToLeft != rightToLeft or self.language != language) { return false; }
+        return self.text == text and self.features == features;
+    }
+}
+
+pub class FontSet implements FontSource {
+    let base: FontSource?;
+    let start: int;
+    let families: dict[string, list[FaceEntry]];
+    let generics: dict[string, list[string]];
+    var provider: FontProvider?;
+    let instances: list[Instance];
+    let instanceKeys: dict[string, int];
+    let entries: list[FaceEntry];
+    var styles: list[Style];
+    var last: int;
+    # Shaped runs by a hash of what was asked; `kept` counts their characters.
+    var runs: dict[int, KeptRun];
+    var kept: int;
+    var outlines: dict[int, Path];
+    var pictures: dict[int, GlyphPicture?];
+    ## Counts up when a face comes: what was laid out before is stale.
+    pub var version: int;
+
+    ## `base` has what is not here: the fonts of the system, for the set of a page.
+    pub func constructor(base: FontSource?) {
+        self.base = base;
+        var start = 0;
+        match (base) {
+            Some(b) => {
+                start = OVER;
+                match (b as? FontSet) {
+                    Some(s) => { start = s.start + OVER; },
+                    None => {},
+                }
+            },
+            None => {},
+        }
+        self.start = start;
+        self.pictures = {};
+        self.families = {};
+        self.generics = {};
+        self.provider = None;
+        # Font 0 of a set is the box that stands for fonts when there are none.
+        self.instances = [Instance(None, false, false)];
+        self.instanceKeys = {};
+        self.entries = [];
+        self.styles = [];
+        self.last = -1;
+        self.runs = {};
+        self.kept = 0;
+        self.outlines = {};
+        self.version = 0;
+    }
+
+    ## The number of faces that were added; those of a provider do not count.
+    pub func count(): int { return self.entries.length(); }
+
+    pub safe modifier func setProvider(p: FontProvider): void {
+        self.provider = Some(p);
+        self.changed();
+    }
+
+    ## Sets the families that a generic family such as "serif" stands for, the first that is there wins.
+    pub safe modifier func setGeneric(name: string, families: list[string]): void {
+        self.generics[name] = families;
+        self.changed();
+    }
+
+    safe modifier func changed(): void {
+        self.styles = [];
+        self.last = -1;
+        self.version = self.version + 1;
+    }
+
+    ## Adds a face to a family; stretch is in percent. Later faces with the same style go before earlier ones.
+    pub safe modifier func addFace(family: string, weight: int, slant: int, stretch: int, face: FontFace): void {
+        self.addEntry(FaceEntry(family, weight, weight, slant, stretch, stretch, [], None, Some(face)));
+    }
+
+    pub safe modifier func addEntry(e: FaceEntry): void {
+        var known = self.families.get(e.family) ?? [];
+        known.push(e);
+        self.families[e.family] = known;
+        self.entries.push(e);
+        self.changed();
+    }
+
+    ## Adds a font file: OpenType, WOFF or WOFF2. "" and -1 take the family, weight and slant that the file states.
+    ## `ranges` are the characters to use it for, [] for all.
+    pub safe modifier func add(file: bytes, family: string, weight: int, slant: int, ranges: list[(int, int)]): Result[bool, string] {
+        var data = file;
+        match (unwrapWebFont(file)) {
+            Ok(d) => { data = d; },
+            Err(why) => { return Err(why); },
+        }
+        match (parseFont(data, 0)) {
+            Ok(face) => {
+                let names = face.familyNames();
+                var name = family;
+                if (name == "" and names.length() > 0) { name = names[0]; }
+                var low = face.weight;
+                var high = face.weight;
+                for (a in face.axes) {
+                    if (a.tag == "wght") {
+                        low = a.min as int;
+                        high = a.max as int;
+                    }
+                }
+                if (weight >= 0) {
+                    low = weight;
+                    high = weight;
+                }
+                var s = SLANT_NORMAL;
+                if (face.italic) { s = SLANT_ITALIC; }
+                if (slant >= 0) { s = slant; }
+                self.addEntry(FaceEntry(name, low, high, s, face.stretch, face.stretch, ranges, None, Some(face)));
+                return Ok(true);
+            },
+            Err(why) => { return Err(why); },
+        }
+    }
+
+    ## Whether text can ask for a family by this name (lower case), here or in the set below.
+    pub safe modifier func hasFamily(name: string): bool {
+        if (self.facesOf(name).length() > 0) { return true; }
+        match (self.base) {
+            Some(b) => { match (b as? FontSet) {
+                Some(s) => { return s.hasFamily(name); },
+                None => { return false; },
+            } },
+            None => { return false; },
+        }
+    }
+
+    safe modifier func facesOf(name: string): list[FaceEntry] {
+        match (self.families.get(name)) {
+            Some(l) => { return l; },
+            None => {},
+        }
+        match (self.provider) {
+            Some(p) => { return p.family(name); },
+            None => { return []; },
+        }
+    }
+
+    # ---- Choosing ----
+
+    # The font number of a face for a style; variable faces take its weight and width.
+    safe modifier func instanceOf(e: FaceEntry, s: Style): int {
+        let face = match (e.get()) {
+            Some(f) => f,
+            None => { return 0; },
+        };
+        var values: dict[string, float] = {};
+        var slanted = s.slant != SLANT_NORMAL and e.slant == SLANT_NORMAL;
+        var bolder = s.weight >= 600 and e.weightHigh < 600;
+        var id = -1;
+        for (i in 0..self.entries.length()) {
+            if (self.entries[i] == e) { id = i; }
+        }
+        if (id < 0) {
+            id = self.entries.length();
+            self.entries.push(e);
+        }
+        var key = id.to_string();
+        for (a in face.axes) {
+            var v = a.default;
+            if (a.tag == "wght") {
+                v = clamp(s.weight, e.weightLow, e.weightHigh);
+            } else if (a.tag == "wdth") {
+                v = clamp(s.stretch, e.stretchLow, e.stretchHigh);
+            } else if (a.tag == "slnt" and slanted and a.min < 0.0) {
+                v = -14.0;
+                slanted = false;
+            } else if (a.tag == "ital" and slanted and a.max >= 1.0) {
+                v = 1.0;
+                slanted = false;
+            }
+            values[a.tag] = v;
+            key = key + "," + v.to_string();
+        }
+        key = key + (if (slanted) { "/" } else { "|" }) + (if (bolder) { "b" } else { "" });
+        let known = self.instanceKeys.get(key) ?? -1;
+        if (known >= 0) { return known; }
+        let one = if (values.length() > 0) { face.withAxes(values) } else { face };
+        let n = self.instances.length();
+        self.instances.push(Instance(Some(one), slanted, bolder));
+        self.instanceKeys[key] = n;
+        return n;
+    }
+
+    # Of the faces, the best for a style that has the character: only those of the best style take part, the later ones
+    # first, as CSS has it for unicode-range. None when they do not have it.
+    safe modifier func pick(faces: list[FaceEntry], s: Style, codePoint: int): FaceEntry? {
+        var best = -1;
+        for (e in faces) {
+            let m = mismatch(e, s.weight, s.slant, s.stretch);
+            if (best < 0 or m < best) { best = m; }
+        }
+        for (k in 0..faces.length()) {
+            let e = faces[faces.length() - 1 - k];
+            if (mismatch(e, s.weight, s.slant, s.stretch) != best) { continue; }
+            if (codePoint < 0) {
+                if (e.get() != None) { return Some(e); }
+            } else if (e.has(codePoint)) {
+                return Some(e);
+            }
+        }
+        return None;
+    }
+
+    # The font of one family by its name, here or in the set below, or -1.
+    safe modifier func named(name: string, s: Style, codePoint: int): int {
+        match (self.pick(self.facesOf(name), s, codePoint)) {
+            Some(e) => { return self.start + self.instanceOf(e, s); },
+            None => {},
+        }
+        match (self.base) {
+            Some(b) => { match (b as? FontSet) {
+                Some(below) => { return below.named(name, s, codePoint); },
+                None => { return -1; },
+            } },
+            None => { return -1; },
+        }
+    }
+
+    safe modifier func genericOf(name: string): list[string] {
+        match (self.generics.get(name)) {
+            Some(l) => { return l; },
+            None => {},
+        }
+        match (self.base) {
+            Some(b) => { match (b as? FontSet) {
+                Some(below) => { return below.genericOf(name); },
+                None => { return standsFor(name); },
+            } },
+            None => { return standsFor(name); },
+        }
+    }
+
+    # The font for a character among the families of a style, as its number, or -1. A negative character asks for the first
+    # font that there is.
+    safe modifier func inFamilies(s: Style, codePoint: int): int {
+        for (name in s.families) {
+            let f = self.named(name, s, codePoint);
+            if (f >= 0) { return f; }
+            if (self.hasFamily(name)) { continue; }
+            for (other in self.genericOf(name)) {
+                if (not self.hasFamily(other)) { continue; }
+                let g = self.named(other, s, codePoint);
+                if (g >= 0) { return g; }
+                break;
+            }
+        }
+        return -1;
+    }
+
+    safe modifier func choose(s: Style, codePoint: int): int {
+        # What is not seen goes with the text around it.
+        let invisible = codePoint < 32 or isDefaultIgnorable(codePoint);
+        let wanted = if (invisible) { -1 } else { codePoint };
+        let f = self.inFamilies(s, wanted);
+        if (f >= 0) { return f; }
+        match (self.base) {
+            Some(b) => { return b.fontFor(s.families, s.weight, s.slant, s.stretch, codePoint); },
+            None => {},
+        }
+        let plain = Style(["sans-serif"], s.weight, s.slant, s.stretch);
+        if (isEmojiPresentation(codePoint)) {
+            let e = self.inFamilies(Style(["emoji"], s.weight, s.slant, s.stretch), wanted);
+            if (e >= 0) { return e; }
+        }
+        let g = self.inFamilies(plain, wanted);
+        if (g >= 0) { return g; }
+        if (not invisible) {
+            match (self.provider) {
+                Some(p) => {
+                    let faces = p.covering(codePoint);
+                    match (self.pick(faces, s, codePoint)) {
+                        Some(e) => { return self.instanceOf(e, s); },
+                        None => {},
+                    }
+                    for (e in faces) {
+                        if (e.has(codePoint)) { return self.instanceOf(e, s); }
+                    }
+                },
+                None => {},
+            }
+        }
+        for (i in 0..self.entries.length()) {
+            if ((invisible and self.entries[i].get() != None) or self.entries[i].has(codePoint)) {
+                return self.instanceOf(self.entries[i], s);
+            }
+        }
+        # No font has it: the first one shows its box for missing glyphs.
+        if (invisible) { return 0; }
+        return self.choose(s, 0);
+    }
+
+    pub safe modifier func fontFor(families: list[string], weight: int, slant: int, stretch: int, codePoint: int): int {
+        if (self.last < 0 or not self.styles[self.last].same(families, weight, slant, stretch)) {
+            self.last = -1;
+            for (i in 0..self.styles.length()) {
+                if (self.styles[i].same(families, weight, slant, stretch)) {
+                    self.last = i;
+                    break;
+                }
+            }
+            if (self.last < 0) {
+                if (self.styles.length() >= 256) { self.styles = []; }
+                self.last = self.styles.length();
+                self.styles.push(Style(families, weight, slant, stretch));
+            }
+        }
+        let s = self.styles[self.last];
+        let known = s.fonts.get(codePoint) ?? 0;
+        if (known > 0) { return known - 1; }
+        let f = self.choose(s, codePoint);
+        if (s.fonts.length() > MAX_CHOICES) { s.fonts = {}; }
+        s.fonts[codePoint] = f + 1;
+        return f;
+    }
+
+    # ---- Shaping and drawing ----
+
+    func instance(font: int): Instance {
+        let n = font - self.start;
+        if (n < 0 or n >= self.instances.length()) { return self.instances[0]; }
+        return self.instances[n];
+    }
+
+    ## The face behind a font number; None for the box.
+    pub func faceOf(font: int): FontFace? {
+        if (font < self.start) {
+            match (self.base) {
+                Some(b) => { match (b as? FontSet) {
+                    Some(s) => { return s.faceOf(font); },
+                    None => { return None; },
+                } },
+                None => { return None; },
+            }
+        }
+        return self.instance(font).face;
+    }
+
+    pub safe modifier func shape(font: int, size: int, text: list[int], rightToLeft: bool, features: list[string]): GlyphRun {
+        return self.shapeIn(font, size, text, rightToLeft, features, "");
+    }
+
+    pub override safe modifier func shapeIn(font: int, size: int, text: list[int], rightToLeft: bool, features: list[string],
+            language: string): GlyphRun {
+        if (font < self.start) {
+            match (self.base) {
+                Some(b) => { return b.shapeIn(font, size, text, rightToLeft, features, language); },
+                None => {},
+            }
+        }
+        var key = -1;
+        if (text.length() <= MAX_KEPT_TEXT) {
+            key = font * 1048576 + size * 2 + (if (rightToLeft) { 1 } else { 0 });
+            for (c in text) { key = ((key & 1099511627775) * 1000003) ^ c; }
+            key = key & 1152921504606846975;
+            match (self.runs.get(key)) {
+                Some(k) => { if (k.isFor(font, size, text, rightToLeft, features, language)) { return k.run; } },
+                None => {},
+            }
+        }
+        var glyphs: list[int] = [];
+        var advances: list[int] = [];
+        var xs: list[int] = [];
+        var ys: list[int] = [];
+        var clusters: list[int] = [];
+        var width = 0;
+        match (self.instance(font).shaper) {
+            Some(shaper) => {
+                let em = shaper.face.unitsPerEm;
+                let tag = languageTag(language);
+                var cuts = [0, text.length()];
+                if (text.length() > PIECE) { cuts = piecesOf(text); }
+                for (k in 0..cuts.length() - 1) {
+                    var at = k;
+                    if (rightToLeft) { at = cuts.length() - 2 - k; }
+                    var piece = text;
+                    if (cuts.length() > 2) { piece = text.slice(cuts[at], cuts[at + 1]); }
+                    let r = shaper.shape(piece, rightToLeft, features, tag);
+                    for (i in 0..r.glyphs.length()) {
+                        let a = scaled(r.advances[i], size, em);
+                        glyphs.push(r.glyphs[i]);
+                        advances.push(a);
+                        xs.push(scaled(r.xOffsets[i], size, em));
+                        ys.push(scaled(r.yOffsets[i], size, em));
+                        clusters.push(r.clusters[i] + cuts[at]);
+                        width += a;
+                    }
+                }
+            },
+            None => {
+                for (k in 0..text.length()) {
+                    var at = k;
+                    if (rightToLeft) { at = text.length() - 1 - k; }
+                    let hidden = isDefaultIgnorable(text[at]);
+                    let a = if (hidden) { 0 } else { size * 6 // 10 };
+                    glyphs.push(if (text[at] <= 32 or text[at] == 160 or hidden) { 1 } else { 0 });
+                    advances.push(a);
+                    xs.push(0);
+                    ys.push(0);
+                    clusters.push(at);
+                    width += a;
+                }
+            },
+        }
+        let out = GlyphRun(font, size, glyphs, advances, xs, ys, clusters, width);
+        if (key >= 0) {
+            if (self.runs.length() >= MAX_RUNS or self.kept >= MAX_KEPT_CHARACTERS) {
+                self.runs = {};
+                self.kept = 0;
+            }
+            self.kept = self.kept + text.length();
+            self.runs[key] = KeptRun(text, rightToLeft, features, language, out);
+        }
+        return out;
+    }
+
+    pub func metrics(font: int, size: int): FontMetrics {
+        if (font < self.start) {
+            match (self.base) {
+                Some(b) => { return b.metrics(font, size); },
+                None => {},
+            }
+        }
+        match (self.instance(font).face) {
+            Some(f) => {
+                let em = f.unitsPerEm;
+                return FontMetrics(ascent = scaled(f.ascent, size, em), descent = scaled(f.descent, size, em),
+                    lineGap = scaled(f.lineGap, size, em), xHeight = scaled(f.xHeight, size, em),
+                    capHeight = scaled(f.capHeight, size, em), underlinePosition = scaled(f.underlinePosition, size, em),
+                    underlineThickness = scaled(f.underlineThickness, size, em));
+            },
+            None => {
+                return FontMetrics(ascent = size * 4 // 5, descent = size // 5, lineGap = 0, xHeight = size // 2,
+                    capHeight = size * 7 // 10, underlinePosition = -(size // 10), underlineThickness = size // 20);
+            },
+        }
+    }
+
+    pub func unitsPerEm(font: int): int {
+        if (font < self.start) {
+            match (self.base) {
+                Some(b) => { return b.unitsPerEm(font); },
+                None => {},
+            }
+        }
+        match (self.instance(font).face) {
+            Some(f) => { return f.unitsPerEm; },
+            None => { return 1000; },
+        }
+    }
+
+    pub safe modifier func outline(font: int, glyph: int): Path {
+        if (font < self.start) {
+            match (self.base) {
+                Some(b) => { return b.outline(font, glyph); },
+                None => {},
+            }
+        }
+        let key = font * 65536 + (glyph & 65535);
+        match (self.outlines.get(key)) {
+            Some(p) => { return p; },
+            None => {},
+        }
+        let i = self.instance(font);
+        var p = Path();
+        match (i.face) {
+            Some(f) => {
+                p = f.outline(glyph);
+                if (i.bolder) { p = emboldened(p, (f.unitsPerEm as float) / 32.0); }
+                if (i.slanted) { p = sloped(p); }
+            },
+            None => {
+                if (glyph == 0) { p = boxGlyph(); }
+            },
+        }
+        if (self.outlines.length() >= MAX_OUTLINES) { self.outlines = {}; }
+        self.outlines[key] = p;
+        return p;
+    }
+
+    ## The layers of a colour glyph as glyph and colour (0xAARRGGBB, or -1 for the colour of the text) in turn; [] when the
+    ## glyph has none.
+    pub override func colorLayers(font: int, glyph: int, palette: int): list[int] {
+        var out: list[int] = [];
+        match (self.faceOf(font)) {
+            Some(f) => {
+                let layers = f.colorLayers(glyph);
+                for (k in 0..layers.length() // 2) {
+                    out.push(layers[k * 2]);
+                    out.push(if (layers[k * 2 + 1] == 65535) { -1 } else { f.paletteColor(palette, layers[k * 2 + 1]) });
+                }
+            },
+            None => {},
+        }
+        return out;
+    }
+
+    pub override func isColored(font: int): bool {
+        if (font < self.start) {
+            match (self.base) {
+                Some(b) => { return b.isColored(font); },
+                None => {},
+            }
+        }
+        match (self.instance(font).face) {
+            Some(f) => { return f.hasBitmaps() or f.hasColorLayers(); },
+            None => { return false; },
+        }
+    }
+
+    ## The picture decoded; None too when it is broken.
+    pub override safe modifier func picture(font: int, glyph: int, ppem: int): GlyphPicture? {
+        if (font < self.start) {
+            match (self.base) {
+                Some(b) => { return b.picture(font, glyph, ppem); },
+                None => {},
+            }
+        }
+        match (self.bitmap(font, glyph, ppem)) {
+            Some(g) => {
+                # Sizes that share a picture share its place.
+                let key = (font * 65536 + (glyph & 65535)) * 65536 + (g.ppem & 65535);
+                match (self.pictures.get(key)) {
+                    Some(kept) => { return kept; },
+                    None => {},
+                }
+                var out: GlyphPicture? = None;
+                match (decodeImage(g.data, MAX_PICTURE)) {
+                    Ok(image) => {
+                        if (image.frames.length() > 0 and g.ppem > 0) {
+                            out = Some(GlyphPicture(image.frames[0], g.ppem, g.x, g.y));
+                        }
+                    },
+                    Err(_) => {},
+                }
+                if (self.pictures.length() >= MAX_PICTURES) { self.pictures = {}; }
+                self.pictures[key] = out;
+                return out;
+            },
+            None => { return None; },
+        }
+    }
+
+    ## The picture of a glyph nearest to a size in px, for fonts that hold pictures.
+    pub func bitmap(font: int, glyph: int, ppem: int): GlyphBitmap? {
+        match (self.faceOf(font)) {
+            Some(f) => { return f.bitmap(glyph, ppem); },
+            None => { return None; },
+        }
+    }
+}
+
+func clamp(v: int, low: int, high: int): float {
+    if (v < low) { return low as float; }
+    if (v > high) { return high as float; }
+    return v as float;
+}
+
+# v font units at a size, rounded to the nearest.
+func scaled(v: int, size: int, em: int): int { return (v * size * 2 + em) // (em * 2); }
+
+# Where a long text is cut: behind spaces if there are some, always between grapheme clusters.
+func piecesOf(text: list[int]): list[int] {
+    let breaks = graphemeBreaks(text);
+    var out = [0];
+    var start = 0;
+    var space = 0;
+    var any = 0;
+    for (i in 0..text.length()) {
+        if (breaks[i] == 1) {
+            any = i + 1;
+            if (text[i] == 32) { space = i + 1; }
+        }
+        if (i - start >= PIECE and any > start) {
+            start = if (space > start) { space } else { any };
+            out.push(start);
+        }
+    }
+    if (start < text.length()) { out.push(text.length()); }
+    return out;
+}
+
+# ---- Outlines ----
+
+func boxGlyph(): Path {
+    let p = Path();
+    safe {
+        p.moveTo(60.0, 0.0);
+        p.lineTo(60.0, 700.0);
+        p.lineTo(540.0, 700.0);
+        p.lineTo(540.0, 0.0);
+        p.close();
+        p.moveTo(110.0, 50.0);
+        p.lineTo(490.0, 50.0);
+        p.lineTo(490.0, 650.0);
+        p.lineTo(110.0, 650.0);
+        p.close();
+    }
+    return p;
+}
+
+safe func sloped(p: Path): Path {
+    let out = Path();
+    out.verbs = p.verbs;
+    var points: list[float] = [];
+    for (i in 0..p.points.length() // 2) {
+        points.push(p.points[i * 2] + p.points[i * 2 + 1] * SLOPE);
+        points.push(p.points[i * 2 + 1]);
+    }
+    out.points = points;
+    return out;
+}
+
+# Moves every point of an outline outwards, by half of `strength`.
+safe func emboldened(p: Path, strength: float): Path {
+    let out = Path();
+    out.verbs = p.verbs;
+    var points = p.points;
+    var starts: list[int] = [];
+    var at = 0;
+    for (v in p.verbs) {
+        if (v == PATH_MOVE) { starts.push(at); }
+        if (v == PATH_MOVE or v == PATH_LINE) { at += 1; }
+        if (v == PATH_QUAD) { at += 2; }
+        if (v == PATH_CUBIC) { at += 3; }
+    }
+    starts.push(at);
+    # Which way the outer contours turn is seen from the area of all.
+    var area = 0.0;
+    for (c in 0..starts.length() - 1) {
+        let n = starts[c + 1] - starts[c];
+        for (k in 0..n) {
+            let a = starts[c] + k;
+            let b = starts[c] + (k + 1) % n;
+            area += p.points[a * 2] * p.points[b * 2 + 1] - p.points[b * 2] * p.points[a * 2 + 1];
+        }
+    }
+    var half = strength / 2.0;
+    if (area < 0.0) { half = -half; }
+    for (c in 0..starts.length() - 1) {
+        let first = starts[c];
+        let n = starts[c + 1] - first;
+        for (k in 0..n) {
+            let x = p.points[(first + k) * 2];
+            let y = p.points[(first + k) * 2 + 1];
+            let (ax, ay) = direction(p.points, first, n, k, n - 1);
+            let (bx, by) = direction(p.points, first, n, k, 1);
+            if ((ax == 0.0 and ay == 0.0) or (bx == 0.0 and by == 0.0)) { continue; }
+            # In along -a, out along b; the normal to the right of the path is (dy, -dx).
+            let nx = -ay + by;
+            let ny = ax - bx;
+            var d = 1.0 - (ax * bx + ay * by);
+            if (d < 0.4) { d = 0.4; }
+            points[(first + k) * 2] = x + nx / d * half;
+            points[(first + k) * 2 + 1] = y + ny / d * half;
+        }
+    }
+    out.points = points;
+    return out;
+}
+
+# The unit vector from a point of a contour to the next different one, stepping by `step`; zero when there is none.
+func direction(points: list[float], first: int, n: int, k: int, step: int): (float, float) {
+    var j = k;
+    for (tries in 0..8) {
+        j = (j + step) % n;
+        let dx = points[(first + j) * 2] - points[(first + k) * 2];
+        let dy = points[(first + j) * 2 + 1] - points[(first + k) * 2 + 1];
+        let length = sqrt(dx * dx + dy * dy);
+        if (length > 0.01) { return (dx / length, dy / length); }
+    }
+    return (0.0, 0.0);
+}

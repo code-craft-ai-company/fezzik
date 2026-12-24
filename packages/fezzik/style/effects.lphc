@@ -1,0 +1,340 @@
+@mode(host.native)
+
+# What changes a whole layer: the filters, the shapes of `clip-path`, and the numbers of `border-image`.
+
+from fezzik.base.display import (FilterFunction);
+from fezzik.base.style import (BOX_BORDER, BOX_CONTENT, BOX_PADDING, ClipShape, LEN_CLOSEST_SIDE, LEN_FARTHEST_SIDE,
+    LEN_TIMES, Len, lenAuto, lenOf, lenUnits);
+from fezzik.css.tokens import (T_COMMA, T_NUMBER, T_PERCENTAGE, T_STRING);
+from fezzik.style.cursor import (USES_COLOR, amount, fromEnd, sumOf);
+from fezzik.style.image import (ImageReader);
+from fezzik.svg.path_data import (parsePathData);
+
+const MAX_FILTERS: int = 64;
+const MAX_POINTS: int = 20000;
+
+## The place of the side `i` (top, right, bottom, left) among `n` given ones.
+pub func sideAt(i: int, n: int): int {
+    if (i < n) { return i; }
+    return if (n == 1) { 0 } else { i - 2 };
+}
+
+func boxOf(w: string): int {
+    match (w) {
+        "border-box" => { return BOX_BORDER; }
+        "margin-box" => { return BOX_BORDER; }
+        "stroke-box" => { return BOX_BORDER; }
+        "view-box" => { return BOX_BORDER; }
+        "padding-box" => { return BOX_PADDING; }
+        "content-box" => { return BOX_CONTENT; }
+        "fill-box" => { return BOX_CONTENT; }
+        _ => { return -1; }
+    }
+}
+
+pub class EffectReader : ImageReader {
+    pub var filters: list[FilterFunction] = [];
+    pub var clip: ClipShape = ClipShape.NoClip;
+    ## Eight lengths, as ComputedStyle.radii.
+    pub var radii: list[Len] = [];
+
+    # ---- Filters
+
+    ## `none` or a list of functions, into `filters`.
+    pub safe modifier func readFilters(): bool {
+        self.filters = [];
+        if (self.takeWord("none")) { return true; }
+        while (!self.done()) {
+            if (self.filters.len() >= MAX_FILTERS) { return false; }
+            if (self.isImage()) {
+                if (!self.readUrl()) { return false; }
+                self.filters.push(FilterFunction.Reference(url = self.address));
+                continue;
+            }
+            let name = self.called();
+            if (name == "") { return false; }
+            let outer = self.enter();
+            let fine = self.filterFunction(name);
+            if (!self.leave(outer) or !fine) { return false; }
+        }
+        return self.filters.len() > 0;
+    }
+
+    safe modifier func filterFunction(name: string): bool {
+        if (name == "blur") {
+            self.len = lenUnits(0);
+            if (!self.done() and !self.readLen(false, false)) { return false; }
+            self.filters.push(FilterFunction.Blur(deviation = self.len.units));
+            return true;
+        }
+        if (name == "drop-shadow") { return self.dropShadow(); }
+        if (name == "hue-rotate") {
+            var angle = 0.0;
+            if (!self.done()) {
+                if (!self.readAngle()) { return false; }
+                angle = self.amount.v;
+            }
+            self.filters.push(FilterFunction.HueRotate(angle = angle));
+            return true;
+        }
+        var v = 1.0;
+        if (!self.done()) {
+            if (!self.readShare() or self.amount.v < 0.0) { return false; }
+            v = self.amount.v;
+        }
+        let part = if (v > 1.0) { 1.0 } else { v };
+        match (name) {
+            "brightness" => { self.filters.push(FilterFunction.Brightness(amount = v)); }
+            "contrast" => { self.filters.push(FilterFunction.Contrast(amount = v)); }
+            "saturate" => { self.filters.push(FilterFunction.Saturate(amount = v)); }
+            "grayscale" => { self.filters.push(FilterFunction.Grayscale(amount = part)); }
+            "invert" => { self.filters.push(FilterFunction.Invert(amount = part)); }
+            "opacity" => { self.filters.push(FilterFunction.Opacity(amount = part)); }
+            "sepia" => { self.filters.push(FilterFunction.Sepia(amount = part)); }
+            _ => { return false; }
+        }
+        return true;
+    }
+
+    safe modifier func dropShadow(): bool {
+        var color = -1;
+        if (self.isColor()) {
+            if (!self.readColor()) { return false; }
+            color = self.argb;
+        }
+        var lens: list[int] = [];
+        while (lens.len() < 3 and self.isAmount()) {
+            if (!self.readLen(false, lens.len() != 2)) { return false; }
+            lens.push(self.len.units);
+        }
+        if (lens.len() < 2) { return false; }
+        if (lens.len() == 2) { lens.push(0); }
+        if (color < 0 and self.isColor()) {
+            if (!self.readColor()) { return false; }
+            color = self.argb;
+        }
+        if (color < 0) {
+            color = self.color;
+            self.used = self.used | USES_COLOR;
+        }
+        self.filters.push(FilterFunction.DropShadow(dx = lens[0], dy = lens[1], blur = lens[2], color = color));
+        return true;
+    }
+
+    # ---- Corners
+
+    ## The value of `border-radius`, into `radii`.
+    pub safe modifier func readRadii(): bool {
+        let across = self.lengths(4);
+        if (across.len() == 0) { return false; }
+        var down = across;
+        if (self.takeDelim("/")) {
+            down = self.lengths(4);
+            if (down.len() == 0) { return false; }
+        }
+        var out: list[Len] = [];
+        for (i in 0..4) {
+            out.push(across[sideAt(i, across.len())]);
+            out.push(down[sideAt(i, down.len())]);
+        }
+        self.radii = out;
+        return true;
+    }
+
+    # One to `most` lengths or percentages that are not below zero; none when one is wrong.
+    safe modifier func lengths(most: int): list[Len] {
+        var out: list[Len] = [];
+        while (out.len() < most and self.isAmount()) {
+            if (!self.readLen(true, false)) { return []; }
+            let len_ = self.len;
+            out.push(len_);
+        }
+        return out;
+    }
+
+    # ---- clip-path
+
+    ## The value of `clip-path`, into `clip`.
+    pub safe modifier func readClip(): bool {
+        if (self.takeWord("none")) {
+            self.clip = ClipShape.NoClip;
+            return true;
+        }
+        if (self.isImage()) {
+            if (!self.readUrl()) { return false; }
+            self.clip = ClipShape.ClipUrl(url = self.address);
+            return true;
+        }
+        var area = boxOf(self.word());
+        if (area >= 0) { self.skip(); }
+        if (self.done()) {
+            self.clip = ClipShape.WholeBox(box = area);
+            return area >= 0;
+        }
+        # The box may stand after the shape too, which has to know it: looked for first.
+        if (area < 0) {
+            let shapeAt = self.at;
+            let close = self.closes[self.at];
+            if (close > self.at and close + 1 < self.end) {
+                self.at = close + 1;
+                area = boxOf(self.word());
+                self.at = shapeAt;
+                if (area < 0) { return false; }
+            }
+        }
+        let name = self.called();
+        if (name == "") { return false; }
+        let outer = self.enter();
+        let fine = self.shape(name, if (area < 0) { BOX_BORDER } else { area });
+        if (!self.leave(outer) or !fine) { return false; }
+        if (!self.done()) { self.skip(); }
+        return true;
+    }
+
+    safe modifier func shape(name: string, area: int): bool {
+        match (name) {
+            "inset" => {
+                var at: list[Len] = [];
+                while (at.len() < 4 and self.isAmount()) {
+                    if (!self.readLen(true, true)) { return false; }
+                    let len_ = self.len;
+                    at.push(len_);
+                }
+                let n = at.len();
+                return n > 0 and self.inset(at[0], at[sideAt(1, n)], at[sideAt(2, n)], at[sideAt(3, n)], area);
+            }
+            "rect" => {
+                var at: list[Len] = [];
+                while (at.len() < 4) {
+                    if (self.takeWord("auto")) {
+                        at.push(if (at.len() == 1 or at.len() == 2) { fromEnd(lenUnits(0)) } else { lenUnits(0) });
+                        continue;
+                    }
+                    if (!self.readLen(true, true)) { return false; }
+                    let len_ = self.len;
+                    at.push(len_);
+                }
+                return self.inset(at[0], fromEnd(at[1]), fromEnd(at[2]), at[3], area);
+            }
+            "xywh" => {
+                var at: list[Len] = [];
+                while (at.len() < 4) {
+                    if (!self.readLen(true, at.len() < 2)) { return false; }
+                    let len_ = self.len;
+                    at.push(len_);
+                }
+                return self.inset(at[1], fromEnd(sumOf(at[0], at[2])), fromEnd(sumOf(at[1], at[3])), at[0], area);
+            }
+            "circle" => { return self.ellipse(true, area); }
+            "ellipse" => { return self.ellipse(false, area); }
+            "polygon" => { return self.polygon(area); }
+            "path" => {
+                let evenOdd = self.fillRule();
+                if (self.kind() != T_STRING) { return false; }
+                let path = parsePathData(self.toks[self.at].text);
+                self.skip();
+                self.clip = ClipShape.Outline(evenOdd = evenOdd, path = path, box = area);
+                return path.verbs.len() > 0;
+            }
+            _ => { return false; }
+        }
+    }
+
+    safe modifier func inset(top: Len, right: Len, bottom: Len, left: Len, area: int): bool {
+        self.radii = [];
+        if (self.takeWord("round") and !self.readRadii()) { return false; }
+        self.clip = ClipShape.Inset(top = top, right = right, bottom = bottom, left = left, radii = self.radii, box = area);
+        return true;
+    }
+
+    safe modifier func ellipse(circle: bool, area: int): bool {
+        var sizes: list[Len] = [];
+        while (!self.done() and self.word() != "at") {
+            if (sizes.len() == 2) { return false; }
+            if (self.takeWord("closest-side")) {
+                sizes.push(lenOf(LEN_CLOSEST_SIDE));
+            } else if (self.takeWord("farthest-side")) {
+                sizes.push(lenOf(LEN_FARTHEST_SIDE));
+            } else {
+                if (!self.readLen(true, false)) { return false; }
+                let len_ = self.len;
+                sizes.push(len_);
+            }
+        }
+        self.posX = lenOf(0);
+        if (self.takeWord("at")) {
+            if (!self.readPosition()) { return false; }
+        } else {
+            self.setMiddle();
+        }
+        if (sizes.len() == 0) { sizes = [lenOf(LEN_CLOSEST_SIDE), lenOf(LEN_CLOSEST_SIDE)]; }
+        if (sizes.len() == 1 and !circle or (sizes.len() == 2 and circle and sizes[0] != sizes[1])) { return false; }
+        self.clip = ClipShape.Ellipse(circle = circle, rx = sizes[0], ry = sizes[sizes.len() - 1], x = self.posX, y = self.posY, box = area);
+        return true;
+    }
+
+    safe modifier func fillRule(): bool {
+        let evenOdd = self.word() == "evenodd";
+        if ((self.takeWord("evenodd") or self.takeWord("nonzero")) and self.kind() == T_COMMA) { self.skip(); }
+        return evenOdd;
+    }
+
+    safe modifier func polygon(area: int): bool {
+        let evenOdd = self.fillRule();
+        var points: list[Len] = [];
+        while (points.len() < MAX_POINTS) {
+            for (i in 0..2) {
+                if (!self.readLen(true, true)) { return false; }
+                let len_ = self.len;
+                points.push(len_);
+            }
+            if (!self.takeComma()) { break; }
+        }
+        self.clip = ClipShape.Polygon(evenOdd = evenOdd, points = points, box = area);
+        return true;
+    }
+
+    # ---- border-image
+
+    ## border-image-slice as nine numbers: four values, 1.0 for each that is a percentage, 1.0 for `fill`; none when it is wrong.
+    pub safe modifier func readSlice(): list[float] {
+        var fill = self.takeWord("fill");
+        var v: list[float] = [];
+        var percent: list[float] = [];
+        while (v.len() < 4 and (self.kind() == T_NUMBER or self.kind() == T_PERCENTAGE)) {
+            let p = self.kind() == T_PERCENTAGE;
+            if (!self.readAmount()) { return []; }
+            v.push(if (p) { self.amount.pct } else { self.amount.v });
+            percent.push(if (p) { 1.0 } else { 0.0 });
+            if (v[v.len() - 1] < 0.0) { return []; }
+        }
+        if (v.len() == 0) { return []; }
+        if (!fill) { fill = self.takeWord("fill"); }
+        var out: list[float] = [];
+        for (i in 0..4) { out.push(v[sideAt(i, v.len())]); }
+        for (i in 0..4) { out.push(percent[sideAt(i, v.len())]); }
+        out.push(if (fill) { 1.0 } else { 0.0 });
+        return out;
+    }
+
+    ## border-image-width, or -outset: four lengths, where a number is LEN_TIMES; none when it is wrong.
+    pub safe modifier func readBorderSizes(outset: bool): list[Len] {
+        var v: list[Len] = [];
+        while (v.len() < 4 and (self.isAmount() or (!outset and self.word() == "auto"))) {
+            if (self.takeWord("auto")) {
+                v.push(lenAuto());
+            } else if (self.kind() == T_NUMBER) {
+                if (!self.readNumber() or self.amount.v < 0.0) { return []; }
+                v.push(Len(kind = LEN_TIMES, units = 0, percent = self.amount.v));
+            } else {
+                if (!self.readLen(!outset, false)) { return []; }
+                let len_ = self.len;
+                v.push(len_);
+            }
+        }
+        if (v.len() == 0) { return []; }
+        var out: list[Len] = [];
+        for (i in 0..4) { out.push(v[sideAt(i, v.len())]); }
+        return out;
+    }
+}

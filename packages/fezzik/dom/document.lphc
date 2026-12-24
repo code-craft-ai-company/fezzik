@@ -1,0 +1,1964 @@
+@mode(host.native)
+
+# The document as scripts see it: the DOM standard's nodes, their changes, attributes, text, shadow trees and live
+# ranges, over `loup.html`'s HtmlTree. A node is its number. No script language is known here.
+#
+# Every change goes through this class: it keeps the index of ids, counts versions, writes the change log that style and
+# layout read, and tells its hooks (observers, custom elements, form controls, the embedder).
+
+from loup.html.names import (elementFlags);
+from loup.html.save import (htmlText);
+from loup.html.tree import (HtmlTree, ATTR_NS_NONE, ATTR_NS_XLINK, ATTR_NS_XML, ATTR_NS_XMLNS, HTML_COMMENT,
+    HTML_DOCTYPE, HTML_DOCUMENT, HTML_ELEMENT, HTML_FRAGMENT, HTML_INSTRUCTION, HTML_TEXT, NS_HTML, NS_MATHML, NS_SVG);
+from fezzik.dom.syntax import (asciiLower, asciiUpper, isValidAttributeName, isValidName, splitSpaces, unitLength,
+    unitSlice);
+from fezzik.dom.parser defer import (parseInto);
+
+## Why the standard refuses something: the DOMException's name and a message.
+pub struct DomProblem {
+    pub let name: string;
+    pub let message: string;
+}
+
+pub func problem(name: string, message: string): DomProblem { return DomProblem(name = name, message = message); }
+
+# ---------------------------------------------------------------- the state of a node, bits of `Document.state`
+
+## In the document, shadow trees included.
+pub const S_CONNECTED: int = 1;
+## In a shadow tree.
+pub const S_SHADOW: int = 2;
+pub const S_HOVER: int = 4;
+pub const S_ACTIVE: int = 8;
+pub const S_FOCUS: int = 16;
+pub const S_FOCUS_VISIBLE: int = 32;
+pub const S_FOCUS_WITHIN: int = 64;
+## The fragment of the URL names it.
+pub const S_TARGET: int = 128;
+## A checkbox's or radio button's checkedness, an option's selectedness.
+pub const S_CHECKED: int = 256;
+pub const S_INDETERMINATE: int = 512;
+## The checkedness, selectedness or value is no longer that of the attribute.
+pub const S_DIRTY: int = 1024;
+## The user has changed the control: for :user-valid and :user-invalid.
+pub const S_USER: int = 2048;
+pub const S_FULLSCREEN: int = 4096;
+pub const S_POPOVER: int = 8192;
+pub const S_MODAL: int = 16384;
+## A custom element that has no definition yet; without the bit an element is :defined.
+pub const S_UNDEFINED: int = 32768;
+## A script that has run, or that never will.
+pub const S_SCRIPT_DONE: int = 65536;
+pub const S_VISITED: int = 131072;
+pub const S_AUTOFILL: int = 262144;
+## A script or style that the parser has made and not closed yet.
+pub const S_PARSING: int = 524288;
+
+# ---------------------------------------------------------------- the change log
+
+## Everything may have changed: read the document anew.
+pub const CHANGE_ALL: int = 0;
+## `node` and what is in it came into `other`.
+pub const CHANGE_INSERTED: int = 1;
+## `node` and what is in it left `other`.
+pub const CHANGE_REMOVED: int = 2;
+## The attribute `name` of `node`.
+pub const CHANGE_ATTRIBUTE: int = 3;
+## The characters of the text `node`.
+pub const CHANGE_TEXT: int = 4;
+## `node`'s state: `other` has the S_* bits that changed.
+pub const CHANGE_STATE: int = 5;
+## `node` got a shadow root, or its slots are assigned anew.
+pub const CHANGE_SHADOW: int = 6;
+## What a form control shows: its value.
+pub const CHANGE_VALUE: int = 7;
+## The number `node` is free and may stand for another node later.
+pub const CHANGE_FREED: int = 8;
+
+pub struct Change {
+    pub let kind: int;
+    pub let node: int;
+    pub let other: int;
+    pub let name: string;
+}
+
+const MOST_CHANGES: int = 100000;
+
+## Told of changes as they happen. A hook must not change the document: it notes what it will do later.
+pub interface DomHook {
+    ## An element exists with all its attributes: from the parser, a script or a copy.
+    func created(doc: Document, n: int): void {}
+    ## `to` was made as a copy of `original`.
+    func cloned(doc: Document, original: int, to: int): void {}
+    ## A node came into the document (`on`) or left it; once for every node, in tree order.
+    func connection(doc: Document, n: int, on: bool): void {}
+    ## The children of `parent` changed between `prev` and `next`.
+    func childList(doc: Document, parent: int, added: list[int], removed: list[int], prev: int, next: int): void {}
+    ## `old` is None when the attribute is new; it is gone when the element no longer has it.
+    func attribute(doc: Document, n: int, name: string, ns: int, old: string?): void {}
+    func text(doc: Document, n: int, old: string): void {}
+}
+
+# Each hook in an object of its own: the bootstrap compiler cannot describe a list of an interface (docs/loup-findings.md).
+final class HeldHook {
+    pub let hook: DomHook;
+
+    pub func constructor(hook: DomHook) { self.hook = hook; }
+}
+
+pub struct ShadowInfo {
+    pub let open: bool = true;
+    pub let delegatesFocus: bool = false;
+    pub let manualSlots: bool = false;
+    pub let clonable: bool = false;
+    pub let serializable: bool = false;
+    ## Made by the parser from a template: a script may take it over once.
+    pub let declarative: bool = false;
+}
+
+# Bits of compareDocumentPosition.
+pub const POSITION_DISCONNECTED: int = 1;
+pub const POSITION_PRECEDING: int = 2;
+pub const POSITION_FOLLOWING: int = 4;
+pub const POSITION_CONTAINS: int = 8;
+pub const POSITION_CONTAINED_BY: int = 16;
+
+pub const HTML_URI: string = "http://www.w3.org/1999/xhtml";
+pub const MATHML_URI: string = "http://www.w3.org/1998/Math/MathML";
+pub const SVG_URI: string = "http://www.w3.org/2000/svg";
+pub const XLINK_URI: string = "http://www.w3.org/1999/xlink";
+pub const XML_URI: string = "http://www.w3.org/XML/1998/namespace";
+pub const XMLNS_URI: string = "http://www.w3.org/2000/xmlns/";
+
+## The part of a qualified name after its colon.
+pub func localPart(name: string): string {
+    let at = name.indexOf(":");
+    return if (at < 0) { name } else { name.substring(at + 1, name.length()) };
+}
+
+# The names besides custom elements that can have a shadow root.
+func canHost(name: string): bool {
+    match (name) {
+        "article" => { return true; }
+        "aside" => { return true; }
+        "blockquote" => { return true; }
+        "body" => { return true; }
+        "div" => { return true; }
+        "footer" => { return true; }
+        "h1" => { return true; }
+        "h2" => { return true; }
+        "h3" => { return true; }
+        "h4" => { return true; }
+        "h5" => { return true; }
+        "h6" => { return true; }
+        "header" => { return true; }
+        "main" => { return true; }
+        "nav" => { return true; }
+        "p" => { return true; }
+        "section" => { return true; }
+        "span" => { return true; }
+        _ => { return name.contains("-"); }
+    }
+}
+
+pub class Document {
+    pub let tree: HtmlTree;
+    pub var url: string;
+    ## "loading", "interactive" or "complete".
+    pub var readyState: string;
+    ## Whether scripts run: `noscript` is then text.
+    pub var scripting: bool;
+    ## S_* bits of each node.
+    pub var state: list[int];
+    ## Grows with every change of any kind.
+    pub var version: int;
+    ## Grows with every change that a live collection could see.
+    pub var structure: int;
+    ## The focused element, or -1. Set it through `setFocused`.
+    pub var focused: int;
+    ## The parser stops when there are more nodes than this.
+    pub var maxNodes: int;
+    ## The form that the parser gave to a control that does not stand in it.
+    pub var formOwner: dict[int, int];
+
+    var hooks: list[HeldHook];
+    var changes: list[Change];
+    # The round of `takeChanges` in which a node came into the document: its own changes need no entry.
+    var freshIn: list[int];
+    var round: int;
+
+    # Namespaces beyond those that HtmlTree numbers. Of elements the first is 3, of attributes 4.
+    var namespaces: list[string];
+    var prefixes: dict[int, string];
+    var doctypeIds: dict[int, (string, string)];
+
+    # How many elements of the document have an id, and one that is known to be the first of them, or -1.
+    var idCount: dict[string, int];
+    var idFirst: dict[string, int];
+
+    var shadowOf: dict[int, int];
+    pub var hostOf: dict[int, int];
+    var shadowInfo: dict[int, ShadowInfo];
+    var manual: dict[int, list[int]];
+    # By shadow root: the `structure` its slots were assigned at, and the nodes that have an entry in `slotFor`.
+    var slotsAt: dict[int, int];
+    var slotMembers: dict[int, list[int]];
+    var slotNodes: dict[int, list[int]];
+    var slotFor: dict[int, int];
+
+    var freeNodes: list[int];
+    var freeAttrs: list[int];
+
+    # Live ranges by number: the container and offset of both ends; -1 as container for a free number.
+    pub var rangeStart: list[int];
+    pub var rangeStartAt: list[int];
+    pub var rangeEnd: list[int];
+    pub var rangeEndAt: list[int];
+    var freeRanges: list[int];
+    var liveRanges: int;
+    # Node iterators by number: root, reference, and whether the pointer is before it.
+    pub var iteratorRoot: list[int];
+    pub var iteratorNode: list[int];
+    pub var iteratorBefore: list[bool];
+    var liveIterators: int;
+
+    # Where `childAt` was last: parent, index, node, at the version.
+    var lastParent: int;
+    var lastIndex: int;
+    var lastFound: int;
+    var lastVersion: int;
+
+    pub func constructor(url: string) {
+        self.tree = HtmlTree();
+        self.url = url;
+        self.readyState = "loading";
+        self.scripting = true;
+        self.state = [S_CONNECTED];
+        self.version = 0;
+        self.structure = 0;
+        self.focused = -1;
+        self.maxNodes = 5000000;
+        self.formOwner = {};
+        self.hooks = [];
+        self.changes = [];
+        self.freshIn = [0];
+        self.round = 1;
+        self.namespaces = [];
+        self.prefixes = {};
+        self.doctypeIds = {};
+        self.idCount = {};
+        self.idFirst = {};
+        self.shadowOf = {};
+        self.hostOf = {};
+        self.shadowInfo = {};
+        self.manual = {};
+        self.slotsAt = {};
+        self.slotMembers = {};
+        self.slotNodes = {};
+        self.slotFor = {};
+        self.freeNodes = [];
+        self.freeAttrs = [];
+        self.rangeStart = [];
+        self.rangeStartAt = [];
+        self.rangeEnd = [];
+        self.rangeEndAt = [];
+        self.freeRanges = [];
+        self.liveRanges = 0;
+        self.iteratorRoot = [];
+        self.iteratorNode = [];
+        self.iteratorBefore = [];
+        self.liveIterators = 0;
+        self.lastParent = -1;
+        self.lastIndex = 0;
+        self.lastFound = -1;
+        self.lastVersion = -1;
+    }
+
+    # ---------------------------------------------------------------- hooks and changes
+
+    pub safe modifier func addHook(h: DomHook): void { self.hooks.push(HeldHook(h)); }
+
+    ## Lets go of the hooks, which may hold the document: call it when the document is done with.
+    pub safe modifier func close(): void { self.hooks = []; }
+
+    ## What changed in the document since the last call, in order. A node that came in stands for all that is in it.
+    pub safe modifier func takeChanges(): list[Change] {
+        let out = self.changes;
+        self.changes = [];
+        self.round = self.round + 1;
+        return out;
+    }
+
+    pub func hasChanges(): bool { return self.changes.length() > 0; }
+
+    safe modifier func log(kind: int, node: int, other: int, name: string): void {
+        if (self.changes.length() >= MOST_CHANGES) {
+            if (kind == CHANGE_FREED) {
+                self.changes.push(Change(kind = kind, node = node, other = other, name = name));
+                return;
+            }
+            var kept: list[Change] = [Change(kind = CHANGE_ALL, node = 0, other = -1, name = "")];
+            for (c in self.changes) { if (c.kind == CHANGE_FREED) { kept.push(c); } }
+            if (kept.length() >= MOST_CHANGES) { return; }
+            self.changes = kept;
+        }
+        if (self.changes.length() > 0 and kind != CHANGE_FREED) {
+            if (self.changes[0].kind == CHANGE_ALL) { return; }
+        }
+        self.changes.push(Change(kind = kind, node = node, other = other, name = name));
+    }
+
+    # Whether a change of the node itself needs an entry: it is in the document, and was at the last round.
+    func isShown(n: int): bool { return (self.state[n] & S_CONNECTED) != 0 and self.freshIn[n] != self.round; }
+
+    ## Notes that a control shows something else.
+    pub safe modifier func valueChanged(n: int): void {
+        self.version = self.version + 1;
+        if (self.isShown(n)) { self.log(CHANGE_VALUE, n, -1, ""); }
+    }
+
+    pub func hasState(n: int, bits: int): bool { return (self.state[n] & bits) != 0; }
+
+    pub safe modifier func setState(n: int, bits: int, on: bool): void {
+        let old = self.state[n];
+        let now = if (on) { old | bits } else { old & (bnot bits) };
+        if (now == old) { return; }
+        self.state[n] = now;
+        self.version = self.version + 1;
+        if (self.isShown(n)) { self.log(CHANGE_STATE, n, now ^ old, ""); }
+    }
+
+    # ---------------------------------------------------------------- making nodes
+
+    # A node that stands nowhere.
+    pub safe modifier func newNode(kind: int, name: string, ns: int, content: string): int {
+        if (self.freeNodes.length() == 0) {
+            let n = self.tree.newNode(kind, name, ns, content);
+            self.state.push(0);
+            self.freshIn.push(0);
+            return n;
+        }
+        let n = self.freeNodes.pop();
+        self.tree.kind[n] = kind;
+        self.tree.name[n] = name;
+        self.tree.ns[n] = ns;
+        self.tree.content[n] = content;
+        return n;
+    }
+
+    ## An element without attributes, that no hook has heard of: `ready` follows when it has its attributes.
+    pub safe modifier func newElement(name: string, ns: int): int {
+        let n = self.newNode(HTML_ELEMENT, name, ns, "");
+        self.tree.flags[n] = if (ns <= NS_SVG) { elementFlags(name, ns) } else { 0 };
+        if (ns == NS_HTML and name == "template") { self.tree.contents[n] = self.newNode(HTML_FRAGMENT, "", NS_HTML, ""); }
+        return n;
+    }
+
+    pub safe modifier func ready(n: int): void { for (h in self.hooks) { h.hook.created(self, n); } }
+
+    ## document.createElement of an HTML document.
+    pub safe modifier func createElement(name: string): Result[int, DomProblem] {
+        if (!isValidName(name)) { return Err(problem("InvalidCharacterError", "not a name: " + name)); }
+        let n = self.newElement(asciiLower(name), NS_HTML);
+        self.ready(n);
+        return Ok(n);
+    }
+
+    pub safe modifier func createElementNS(uri: string, qualifiedName: string): Result[int, DomProblem] {
+        let wrong = checkQualifiedName(uri, qualifiedName);
+        match (wrong) {
+            Some(p) => { return Err(p); }
+            None => {}
+        }
+        let local = localPart(qualifiedName);
+        let n = self.newElement(local, self.namespaceNumber(uri));
+        if (local != qualifiedName) {
+            self.prefixes[n] = qualifiedName.substring(0, qualifiedName.indexOf(":"));
+        }
+        self.ready(n);
+        return Ok(n);
+    }
+
+    pub safe modifier func createText(s: string): int { return self.newNode(HTML_TEXT, "", NS_HTML, s); }
+    pub safe modifier func createComment(s: string): int { return self.newNode(HTML_COMMENT, "", NS_HTML, s); }
+    pub safe modifier func createFragment(): int { return self.newNode(HTML_FRAGMENT, "", NS_HTML, ""); }
+
+    pub safe modifier func createInstruction(target: string, data: string): Result[int, DomProblem] {
+        if (!isValidName(target) or data.contains("?>")) {
+            return Err(problem("InvalidCharacterError", "not a processing instruction"));
+        }
+        return Ok(self.newNode(HTML_INSTRUCTION, target, NS_HTML, data));
+    }
+
+    pub safe modifier func createDoctype(name: string, publicId: string, systemId: string): int {
+        let n = self.newNode(HTML_DOCTYPE, name, NS_HTML, "");
+        self.doctypeIds[n] = (publicId, systemId);
+        return n;
+    }
+
+    ## The doctype's name is in `tree.name`; these are its public and system identifiers.
+    pub func doctypeIdentifiers(n: int): (string, string) {
+        return self.doctypeIds.get(n) ?? (self.tree.publicId ?? "", self.tree.systemId ?? "");
+    }
+
+    ## A further document of the same tree, that is not shown: for DOMParser and createHTMLDocument.
+    pub safe modifier func createDocument(): int { return self.newNode(HTML_DOCUMENT, "", NS_HTML, ""); }
+
+    # ---------------------------------------------------------------- names
+
+    pub safe modifier func namespaceNumber(uri: string): int {
+        if (uri == HTML_URI) { return NS_HTML; }
+        if (uri == SVG_URI) { return NS_SVG; }
+        if (uri == MATHML_URI) { return NS_MATHML; }
+        return 3 + self.otherNamespace(uri);
+    }
+
+    safe modifier func otherNamespace(uri: string): int {
+        let at = self.namespaces.indexOf(uri);
+        if (at >= 0) { return at; }
+        self.namespaces.push(uri);
+        return self.namespaces.length() - 1;
+    }
+
+    ## An element's namespace; "" for none.
+    pub func namespaceUri(n: int): string {
+        let ns = self.tree.ns[n];
+        if (ns == NS_HTML) { return HTML_URI; }
+        if (ns == NS_SVG) { return SVG_URI; }
+        if (ns == NS_MATHML) { return MATHML_URI; }
+        return self.namespaces[ns - 3];
+    }
+
+    pub func attributeNamespaceUri(ns: int): string {
+        if (ns == ATTR_NS_NONE) { return ""; }
+        if (ns == ATTR_NS_XLINK) { return XLINK_URI; }
+        if (ns == ATTR_NS_XML) { return XML_URI; }
+        if (ns == ATTR_NS_XMLNS) { return XMLNS_URI; }
+        return self.namespaces[ns - 4];
+    }
+
+    pub func prefixOf(n: int): string { return self.prefixes.get(n) ?? ""; }
+
+    pub func qualifiedName(n: int): string {
+        let p = self.prefixOf(n);
+        return if (p == "") { self.tree.name[n] } else { p + ":" + self.tree.name[n] };
+    }
+
+    ## Element.tagName: in upper case for HTML.
+    pub func tagName(n: int): string {
+        return if (self.tree.ns[n] == NS_HTML) { asciiUpper(self.qualifiedName(n)) } else { self.qualifiedName(n) };
+    }
+
+    ## Node.nodeName.
+    pub func nodeName(n: int): string {
+        let k = self.tree.kind[n];
+        if (k == HTML_ELEMENT) { return self.tagName(n); }
+        if (k == HTML_TEXT) { return "#text"; }
+        if (k == HTML_COMMENT) { return "#comment"; }
+        if (k == HTML_DOCUMENT) { return "#document"; }
+        if (k == HTML_FRAGMENT) { return "#document-fragment"; }
+        return self.tree.name[n];
+    }
+
+    ## Node.nodeType.
+    pub func nodeType(n: int): int {
+        let k = self.tree.kind[n];
+        if (k == HTML_ELEMENT) { return 1; }
+        if (k == HTML_TEXT) { return 3; }
+        if (k == HTML_COMMENT) { return 8; }
+        if (k == HTML_DOCUMENT) { return 9; }
+        if (k == HTML_DOCTYPE) { return 10; }
+        if (k == HTML_FRAGMENT) { return 11; }
+        return 7;
+    }
+
+    pub func isElement(n: int): bool { return self.tree.kind[n] == HTML_ELEMENT; }
+    pub func isText(n: int): bool { return self.tree.kind[n] == HTML_TEXT; }
+    ## Whether a node holds characters: a text, a comment, an instruction.
+    pub func isCharacterData(n: int): bool {
+        let k = self.tree.kind[n];
+        return k == HTML_TEXT or k == HTML_COMMENT or k == HTML_INSTRUCTION;
+    }
+    pub func isHtml(n: int, name: string): bool {
+        return self.tree.kind[n] == HTML_ELEMENT and self.tree.isHtml(n, name);
+    }
+
+    # ---------------------------------------------------------------- walking
+
+    pub func parent(n: int): int { return self.tree.parent[n]; }
+    pub func firstChild(n: int): int { return self.tree.first[n]; }
+    pub func lastChild(n: int): int { return self.tree.last[n]; }
+    pub func nextSibling(n: int): int { return self.tree.next[n]; }
+    pub func previousSibling(n: int): int { return self.tree.prev[n]; }
+
+    pub func parentElement(n: int): int {
+        let p = self.tree.parent[n];
+        if (p < 0) { return -1; }
+        return if (self.isElement(p)) { p } else { -1 };
+    }
+
+    pub func firstElementChild(n: int): int { return self.elementFrom(self.tree.first[n], true); }
+    pub func lastElementChild(n: int): int { return self.elementFrom(self.tree.last[n], false); }
+    pub func nextElement(n: int): int { return self.elementFrom(self.tree.next[n], true); }
+    pub func previousElement(n: int): int { return self.elementFrom(self.tree.prev[n], false); }
+
+    func elementFrom(start: int, forward: bool): int {
+        var c = start;
+        while (c >= 0) {
+            if (self.tree.kind[c] == HTML_ELEMENT) { return c; }
+            c = if (forward) { self.tree.next[c] } else { self.tree.prev[c] };
+        }
+        return -1;
+    }
+
+    pub func children(n: int): list[int] {
+        var out: list[int] = [];
+        var c = self.tree.first[n];
+        while (c >= 0) {
+            out.push(c);
+            c = self.tree.next[c];
+        }
+        return out;
+    }
+
+    pub func childCount(n: int): int {
+        var count = 0;
+        var c = self.tree.first[n];
+        while (c >= 0) {
+            count = count + 1;
+            c = self.tree.next[c];
+        }
+        return count;
+    }
+
+    ## The child at an index, or -1. Asking for one after the other is fast.
+    pub safe modifier func childAt(n: int, index: int): int {
+        if (index < 0) { return -1; }
+        var at = 0;
+        var c = self.tree.first[n];
+        if (self.lastVersion == self.version and self.lastParent == n and self.lastIndex <= index) {
+            at = self.lastIndex;
+            c = self.lastFound;
+        }
+        while (c >= 0 and at < index) {
+            c = self.tree.next[c];
+            at = at + 1;
+        }
+        if (c >= 0) {
+            self.lastVersion = self.version;
+            self.lastParent = n;
+            self.lastIndex = at;
+            self.lastFound = c;
+        }
+        return c;
+    }
+
+    ## How many siblings stand before a node.
+    pub func indexOf(n: int): int {
+        var i = 0;
+        var c = self.tree.prev[n];
+        while (c >= 0) {
+            i = i + 1;
+            c = self.tree.prev[c];
+        }
+        return i;
+    }
+
+    ## The length of a node in the sense of ranges: characters in code units, or children.
+    pub func lengthOf(n: int): int {
+        if (self.tree.kind[n] == HTML_DOCTYPE) { return 0; }
+        if (self.isCharacterData(n)) { return unitLength(self.tree.content[n]); }
+        return self.childCount(n);
+    }
+
+    pub func rootOf(n: int): int {
+        var at = n;
+        while (self.tree.parent[at] >= 0) { at = self.tree.parent[at]; }
+        return at;
+    }
+
+    ## The root when shadow trees count as parts of their hosts.
+    pub func composedRootOf(n: int): int {
+        var at = self.rootOf(n);
+        while (self.hostOf.containsKey(at)) { at = self.rootOf(self.hostOf[at]); }
+        return at;
+    }
+
+    ## The document that a node belongs to: 0, or one of `createDocument`.
+    pub func ownerDocument(n: int): int {
+        let r = self.composedRootOf(n);
+        return if (self.tree.kind[r] == HTML_DOCUMENT) { r } else { 0 };
+    }
+
+    pub func isConnected(n: int): bool { return (self.state[n] & S_CONNECTED) != 0; }
+
+    ## Whether `n` is `top` or in it.
+    pub func contains(top: int, n: int): bool {
+        var at = n;
+        while (at >= 0) {
+            if (at == top) { return true; }
+            at = self.tree.parent[at];
+        }
+        return false;
+    }
+
+    ## The same through shadow roots and from a template's contents to the template.
+    pub func containsComposed(top: int, n: int): bool {
+        var at = n;
+        while (at >= 0) {
+            if (at == top) { return true; }
+            let p = self.tree.parent[at];
+            at = if (p < 0) { self.hostOf.get(at) ?? -1 } else { p };
+        }
+        return false;
+    }
+
+    ## The next node in tree order inside `top`; -1 at the end.
+    pub func following(n: int, top: int): int { return self.tree.following(n, top); }
+
+    ## The next node inside `top` that is not in `n`.
+    pub func followingAfter(n: int, top: int): int {
+        var at = n;
+        while (at != top and at >= 0) {
+            if (self.tree.next[at] >= 0) { return self.tree.next[at]; }
+            at = self.tree.parent[at];
+        }
+        return -1;
+    }
+
+    ## The node before `n` in tree order inside `top`; -1 when `n` is `top`.
+    pub func preceding(n: int, top: int): int {
+        if (n == top) { return -1; }
+        var at = self.tree.prev[n];
+        if (at < 0) { return self.tree.parent[n]; }
+        while (self.tree.last[at] >= 0) { at = self.tree.last[at]; }
+        return at;
+    }
+
+    # The next node of a tree with its shadow trees: a host, its shadow tree, its children.
+    pub func followingComposed(n: int, top: int): int {
+        if (self.shadowOf.length() == 0) { return self.tree.following(n, top); }
+        if (self.shadowOf.containsKey(n)) { return self.shadowOf[n]; }
+        if (self.tree.first[n] >= 0) { return self.tree.first[n]; }
+        var at = n;
+        while (at != top) {
+            if (self.tree.next[at] >= 0) { return self.tree.next[at]; }
+            let p = self.tree.parent[at];
+            if (p >= 0) {
+                at = p;
+                continue;
+            }
+            at = self.hostOf.get(at) ?? -1;
+            if (at < 0) { return -1; }
+            if (self.tree.first[at] >= 0) { return self.tree.first[at]; }
+        }
+        return -1;
+    }
+
+    func ancestors(n: int): list[int] {
+        var out: list[int] = [];
+        var at = n;
+        while (at >= 0) {
+            out.push(at);
+            at = self.tree.parent[at];
+        }
+        return out;
+    }
+
+    ## Where `other` stands as seen from `n`: POSITION_* added up.
+    pub func comparePosition(n: int, other: int): int {
+        if (n == other) { return 0; }
+        let a = self.ancestors(n);
+        let b = self.ancestors(other);
+        var i = a.length() - 1;
+        var j = b.length() - 1;
+        if (a[i] != b[j]) {
+            return POSITION_DISCONNECTED + 32 + (if (a[i] < b[j]) { POSITION_FOLLOWING } else { POSITION_PRECEDING });
+        }
+        while (i >= 0 and j >= 0) {
+            if (a[i] != b[j]) { break; }
+            i = i - 1;
+            j = j - 1;
+        }
+        if (i < 0) { return POSITION_CONTAINED_BY + POSITION_FOLLOWING; }
+        if (j < 0) { return POSITION_CONTAINS + POSITION_PRECEDING; }
+        # Two siblings: from both on at once, so that near ones are found fast.
+        var x = a[i];
+        var y = b[j];
+        while (x >= 0 or y >= 0) {
+            if (x == b[j]) { return POSITION_FOLLOWING; }
+            if (y == a[i]) { return POSITION_PRECEDING; }
+            if (x >= 0) { x = self.tree.next[x]; }
+            if (y >= 0) { y = self.tree.next[y]; }
+        }
+        return POSITION_FOLLOWING;
+    }
+
+    ## Whether `a` comes before `b` in tree order.
+    pub func isBefore(a: int, b: int): bool { return (self.comparePosition(a, b) & POSITION_FOLLOWING) != 0; }
+
+    pub func isEqual(a: int, b: int): bool {
+        var x = a;
+        var y = b;
+        while (true) {
+            if (!self.sameNode(x, y)) { return false; }
+            if ((self.tree.first[x] >= 0) != (self.tree.first[y] >= 0)) { return false; }
+            if (self.tree.first[x] >= 0) {
+                x = self.tree.first[x];
+                y = self.tree.first[y];
+                continue;
+            }
+            while (true) {
+                if (x == a) { return true; }
+                if ((self.tree.next[x] >= 0) != (self.tree.next[y] >= 0)) { return false; }
+                if (self.tree.next[x] >= 0) { break; }
+                x = self.tree.parent[x];
+                y = self.tree.parent[y];
+            }
+            x = self.tree.next[x];
+            y = self.tree.next[y];
+        }
+        return true;
+    }
+
+    func sameNode(a: int, b: int): bool {
+        if (self.tree.kind[a] != self.tree.kind[b] or self.tree.name[a] != self.tree.name[b]) { return false; }
+        if (self.tree.kind[a] == HTML_ELEMENT) {
+            return self.prefixOf(a) == self.prefixOf(b) and self.tree.sameElement(a, b);
+        }
+        if (self.tree.kind[a] == HTML_DOCTYPE) { return self.doctypeIdentifiers(a) == self.doctypeIdentifiers(b); }
+        return self.tree.content[a] == self.tree.content[b];
+    }
+
+    # ---------------------------------------------------------------- finding
+
+    ## The first element of the document, or of the shadow tree or fragment `root`, with this id; -1 for none.
+    pub safe modifier func elementById(root: int, id: string): int {
+        if (id == "") { return -1; }
+        if (root == 0) {
+            if ((self.idCount.get(id) ?? 0) == 0) { return -1; }
+            let known = self.idFirst.get(id) ?? -1;
+            if (known >= 0) { return known; }
+        }
+        var n = self.tree.following(root, root);
+        while (n >= 0) {
+            if (self.tree.kind[n] == HTML_ELEMENT) {
+                let a = self.tree.attributeAt(n, "id");
+                if (a >= 0) {
+                    if (self.tree.attrValue[a] == id) {
+                        if (root == 0) { self.idFirst[id] = n; }
+                        return n;
+                    }
+                }
+            }
+            n = self.tree.following(n, root);
+        }
+        return -1;
+    }
+
+    safe modifier func countId(n: int, id: string, on: bool): void {
+        if (id == "") { return; }
+        let count = self.idCount.get(id) ?? 0;
+        if (on) {
+            self.idCount[id] = count + 1;
+            self.idFirst[id] = if (count == 0) { n } else { -1 };
+            return;
+        }
+        if (count <= 1) {
+            if (count == 1) {
+                self.idCount.remove(id);
+                self.idFirst.remove(id);
+            }
+            return;
+        }
+        self.idCount[id] = count - 1;
+        self.idFirst[id] = -1;
+    }
+
+    pub func documentElement(): int { return self.firstElementChild(0); }
+
+    func childOfHtml(name: string): int {
+        let top = self.documentElement();
+        if (top < 0) { return -1; }
+        if (!self.isHtml(top, "html")) { return -1; }
+        var c = self.tree.first[top];
+        while (c >= 0) {
+            if (self.isHtml(c, name)) { return c; }
+            if (name == "body" and self.isHtml(c, "frameset")) { return c; }
+            c = self.tree.next[c];
+        }
+        return -1;
+    }
+
+    pub func head(): int { return self.childOfHtml("head"); }
+    pub func body(): int { return self.childOfHtml("body"); }
+
+    pub func doctype(): int {
+        var c = self.tree.first[0];
+        while (c >= 0) {
+            if (self.tree.kind[c] == HTML_DOCTYPE) { return c; }
+            c = self.tree.next[c];
+        }
+        return -1;
+    }
+
+    func firstNamed(top: int, name: string): int {
+        var n = if (top < 0) { -1 } else { self.tree.following(top, top) };
+        while (n >= 0) {
+            if (self.isHtml(n, name)) { return n; }
+            n = self.tree.following(n, top);
+        }
+        return -1;
+    }
+
+    ## document.title.
+    pub func title(): string {
+        let n = self.firstNamed(0, "title");
+        return if (n < 0) { "" } else { splitSpaces(self.childText(n)).join(" ") };
+    }
+
+    pub safe modifier func setTitle(s: string): void {
+        var n = self.firstNamed(0, "title");
+        if (n < 0) {
+            let h = self.head();
+            if (h < 0) { return; }
+            n = self.newElement("title", NS_HTML);
+            self.ready(n);
+            self.put(h, -1, n);
+        }
+        self.setTextContent(n, s);
+    }
+
+    ## The text of an element's own text children.
+    pub func childText(n: int): string {
+        var out: list[string] = [];
+        var c = self.tree.first[n];
+        while (c >= 0) {
+            if (self.tree.kind[c] == HTML_TEXT) { out.push(self.tree.content[c]); }
+            c = self.tree.next[c];
+        }
+        return out.join("");
+    }
+
+    ## The document's base address as written: the first `base` with a `href`; "" for none.
+    pub func baseHref(): string {
+        let h = self.head();
+        var n = if (h < 0) { -1 } else { self.tree.following(h, h) };
+        while (n >= 0) {
+            if (self.isHtml(n, "base")) { if (self.hasAttribute(n, "href")) { return self.attributeOr(n, "href", ""); } }
+            n = self.tree.following(n, h);
+        }
+        return "";
+    }
+
+    # ---------------------------------------------------------------- attributes
+
+    ## The value of an attribute by its qualified name; an HTML element's names are in lower case.
+    pub func attribute(n: int, name: string): string? {
+        if (self.tree.kind[n] != HTML_ELEMENT) { return None; }
+        var a = self.tree.attributeAt(n, name);
+        if (a < 0 and self.tree.ns[n] == NS_HTML) { a = self.tree.attributeAt(n, asciiLower(name)); }
+        return if (a < 0) { None } else { Some(self.tree.attrValue[a]) };
+    }
+
+    ## The value of an attribute, or `other` when there is none. `name` is as the element has it.
+    pub func attributeOr(n: int, name: string, other: string): string {
+        let a = self.tree.attributeAt(n, name);
+        return if (a < 0) { other } else { self.tree.attrValue[a] };
+    }
+
+    pub func hasAttribute(n: int, name: string): bool { return self.tree.attributeAt(n, name) >= 0; }
+
+    ## The number of an attribute in the tree by namespace ("" for none) and local name, or -1.
+    pub func attributeAtNS(n: int, uri: string, local: string): int {
+        var a = self.tree.attrs[n];
+        while (a >= 0) {
+            if (self.attributeNamespaceUri(self.tree.attrNs[a]) == uri) {
+                let name = self.tree.attrName[a];
+                let own = if (self.tree.attrNs[a] == ATTR_NS_NONE) { name } else { localPart(name) };
+                if (own == local) { return a; }
+            }
+            a = self.tree.attrNext[a];
+        }
+        return -1;
+    }
+
+    pub func attributeNames(n: int): list[string] {
+        var out: list[string] = [];
+        var a = self.tree.attrs[n];
+        while (a >= 0) {
+            out.push(self.tree.attrName[a]);
+            a = self.tree.attrNext[a];
+        }
+        return out;
+    }
+
+    pub safe modifier func setAttribute(n: int, name: string, value: string): Result[int, DomProblem] {
+        if (!isValidAttributeName(name)) { return Err(problem("InvalidCharacterError", "not a name: " + name)); }
+        self.putAttribute(n, if (self.tree.ns[n] == NS_HTML) { asciiLower(name) } else { name }, value);
+        return Ok(n);
+    }
+
+    pub safe modifier func setAttributeNS(n: int, uri: string, name: string, value: string): Result[int, DomProblem] {
+        match (checkQualifiedName(uri, name)) {
+            Some(p) => { return Err(p); }
+            None => {}
+        }
+        let a = self.attributeAtNS(n, uri, if (uri == "") { name } else { localPart(name) });
+        if (a >= 0) { self.replaceAttribute(n, a, value); } else {
+            var ns = ATTR_NS_NONE;
+            if (uri == XLINK_URI) { ns = ATTR_NS_XLINK; }
+            else if (uri == XML_URI) { ns = ATTR_NS_XML; }
+            else if (uri == XMLNS_URI) { ns = ATTR_NS_XMLNS; }
+            else if (uri != "") { ns = 4 + self.otherNamespace(uri); }
+            self.newAttribute(n, name, value, ns);
+            self.attributeDone(n, name, ns, None);
+        }
+        return Ok(n);
+    }
+
+    ## Sets an attribute whose name is known to be good and in the right case.
+    pub safe modifier func putAttribute(n: int, name: string, value: string): void {
+        let a = self.tree.attributeAt(n, name);
+        if (a >= 0) {
+            self.replaceAttribute(n, a, value);
+            return;
+        }
+        self.newAttribute(n, name, value, ATTR_NS_NONE);
+        self.attributeDone(n, name, ATTR_NS_NONE, None);
+    }
+
+    safe modifier func replaceAttribute(n: int, a: int, value: string): void {
+        let old = self.tree.attrValue[a];
+        self.tree.attrValue[a] = value;
+        self.attributeDone(n, self.tree.attrName[a], self.tree.attrNs[a], Some(old));
+    }
+
+    ## An attribute for an element that is being made: nothing is told of it.
+    pub safe modifier func newAttribute(n: int, name: string, value: string, ns: int): void {
+        if (self.freeAttrs.length() == 0) {
+            self.tree.addAttribute(n, name, value, ns);
+            return;
+        }
+        let a = self.freeAttrs.pop();
+        self.tree.attrName[a] = name;
+        self.tree.attrValue[a] = value;
+        self.tree.attrNs[a] = ns;
+        self.tree.attrNext[a] = -1;
+        var at = self.tree.attrs[n];
+        if (at < 0) {
+            self.tree.attrs[n] = a;
+            return;
+        }
+        while (self.tree.attrNext[at] >= 0) { at = self.tree.attrNext[at]; }
+        self.tree.attrNext[at] = a;
+    }
+
+    pub safe modifier func removeAttribute(n: int, name: string): void {
+        if (self.tree.kind[n] != HTML_ELEMENT) { return; }
+        let a = self.tree.attributeAt(n, if (self.tree.ns[n] == NS_HTML) { asciiLower(name) } else { name });
+        if (a >= 0) { self.dropAttribute(n, a); }
+    }
+
+    pub safe modifier func removeAttributeNS(n: int, uri: string, local: string): void {
+        let a = self.attributeAtNS(n, uri, local);
+        if (a >= 0) { self.dropAttribute(n, a); }
+    }
+
+    safe modifier func dropAttribute(n: int, a: int): void {
+        let after = self.tree.attrNext[a];
+        if (self.tree.attrs[n] == a) { self.tree.attrs[n] = after; } else {
+            var at = self.tree.attrs[n];
+            while (self.tree.attrNext[at] != a) { at = self.tree.attrNext[at]; }
+            self.tree.attrNext[at] = after;
+        }
+        let name = self.tree.attrName[a];
+        let old = self.tree.attrValue[a];
+        let ns = self.tree.attrNs[a];
+        self.freeAttribute(a);
+        self.attributeDone(n, name, ns, Some(old));
+    }
+
+    safe modifier func freeAttribute(a: int): void {
+        self.tree.attrName[a] = "";
+        self.tree.attrValue[a] = "";
+        self.tree.attrNext[a] = -1;
+        self.freeAttrs.push(a);
+    }
+
+    ## Sets a boolean attribute or takes it away; gives whether the element has it then.
+    pub safe modifier func toggleAttribute(n: int, name: string, on: bool): bool {
+        if (on) { if (!self.hasAttribute(n, name)) { self.putAttribute(n, name, ""); } } else {
+            self.removeAttribute(n, name);
+        }
+        return on;
+    }
+
+    # An attribute has changed.
+    safe modifier func attributeDone(n: int, name: string, ns: int, old: string?): void {
+        self.version = self.version + 1;
+        if (name != "style") { self.structure = self.structure + 1; }
+        let s = self.state[n];
+        if (name == "id" and (s & (S_CONNECTED + S_SHADOW)) == S_CONNECTED) {
+            self.countId(n, old ?? "", false);
+            self.countId(n, self.attributeOr(n, "id", ""), true);
+        }
+        if (self.isShown(n)) { self.log(CHANGE_ATTRIBUTE, n, -1, name); }
+        for (h in self.hooks) { h.hook.attribute(self, n, name, ns, old); }
+    }
+
+    # ---------------------------------------------------------------- putting nodes in and taking them out
+
+    # The standard's "ensure pre-insert validity"; with `replacing`, that of "replace", where `before` goes.
+    func refusal(p: int, before: int, n: int, replacing: bool): DomProblem? {
+        let pk = self.tree.kind[p];
+        if (pk != HTML_DOCUMENT and pk != HTML_FRAGMENT and pk != HTML_ELEMENT) {
+            return Some(problem("HierarchyRequestError", "the parent cannot have children"));
+        }
+        if (self.containsComposed(n, p)) {
+            return Some(problem("HierarchyRequestError", "a node cannot be put into itself"));
+        }
+        if (before >= 0) {
+            if (self.tree.parent[before] != p) {
+                return Some(problem("NotFoundError", "the reference node is not a child of the parent"));
+            }
+        }
+        let k = self.tree.kind[n];
+        if (k == HTML_DOCUMENT or self.hostOf.containsKey(n)) {
+            return Some(problem("HierarchyRequestError", "the node cannot have a parent"));
+        }
+        if ((k == HTML_TEXT and pk == HTML_DOCUMENT) or (k == HTML_DOCTYPE and pk != HTML_DOCUMENT)) {
+            return Some(problem("HierarchyRequestError", "the node cannot stand here"));
+        }
+        if (pk != HTML_DOCUMENT) { return None; }
+        var elements = 0;
+        if (k == HTML_ELEMENT) { elements = 1; }
+        if (k == HTML_FRAGMENT) {
+            var c = self.tree.first[n];
+            while (c >= 0) {
+                if (self.tree.kind[c] == HTML_ELEMENT) { elements = elements + 1; }
+                if (self.tree.kind[c] == HTML_TEXT) { elements = 2; }
+                c = self.tree.next[c];
+            }
+        }
+        var hasElement = false;
+        var hasDoctype = false;
+        var elementBefore = false;
+        var doctypeAfter = false;
+        var passed = false;
+        var c = self.tree.first[p];
+        while (c >= 0) {
+            if (c == before) { passed = true; }
+            if (!(replacing and c == before)) {
+                if (self.tree.kind[c] == HTML_ELEMENT) {
+                    hasElement = true;
+                    if (!passed) { elementBefore = true; }
+                }
+                if (self.tree.kind[c] == HTML_DOCTYPE) {
+                    hasDoctype = true;
+                    if (passed) { doctypeAfter = true; }
+                }
+            }
+            c = self.tree.next[c];
+        }
+        if (elements > 1 or (elements == 1 and (hasElement or doctypeAfter))) {
+            return Some(problem("HierarchyRequestError", "a document has one element, after the doctype"));
+        }
+        if (k == HTML_DOCTYPE and (hasDoctype or elementBefore or (before < 0 and hasElement))) {
+            return Some(problem("HierarchyRequestError", "a document has one doctype, before the element"));
+        }
+        return None;
+    }
+
+    ## Node.insertBefore: puts `n`, or what a fragment holds, into `p` before its child `before` (-1: at the end).
+    pub safe modifier func insert(p: int, before: int, n: int): Result[int, DomProblem] {
+        match (self.refusal(p, before, n, false)) {
+            Some(r) => { return Err(r); }
+            None => {}
+        }
+        self.put(p, if (before == n) { self.tree.next[n] } else { before }, n);
+        return Ok(n);
+    }
+
+    pub safe modifier func append(p: int, n: int): Result[int, DomProblem] { return self.insert(p, -1, n); }
+
+    ## Insertion without the checks: for a caller that knows the place to be good. `n` may stand elsewhere.
+    pub safe modifier func put(p: int, before: int, n: int): void {
+        var nodes: list[int] = [n];
+        if (self.tree.kind[n] == HTML_FRAGMENT) {
+            nodes = self.children(n);
+            if (nodes.length() == 0) { return; }
+            for (c in nodes) { self.unlink(c); }
+            for (h in self.hooks) { h.hook.childList(self, n, [], nodes, -1, -1); }
+        } else if (self.tree.parent[n] >= 0) { self.remove(n); }
+        let prev = if (before < 0) { self.tree.last[p] } else { self.tree.prev[before] };
+        for (c in nodes) { self.link(p, before, c); }
+        for (h in self.hooks) { h.hook.childList(self, p, nodes, [], prev, before); }
+    }
+
+    ## Puts one node, that stands nowhere and is no fragment, at a place that is known to be good.
+    pub safe modifier func place(p: int, before: int, n: int): void {
+        let prev = if (before < 0) { self.tree.last[p] } else { self.tree.prev[before] };
+        self.link(p, before, n);
+        if (self.hooks.length() > 0) { for (h in self.hooks) { h.hook.childList(self, p, [n], [], prev, before); } }
+    }
+
+    # One node that stands nowhere, at its place; the hooks hear of its being connected only.
+    safe modifier func link(p: int, before: int, n: int): void {
+        if (self.liveRanges > 0 and before >= 0) { self.rangesInserted(p, self.indexOf(before), 1); }
+        self.tree.insert(p, before, n);
+        self.version = self.version + 1;
+        self.structure = self.structure + 1;
+        if (((self.state[p] | self.state[n]) & (S_CONNECTED + S_SHADOW)) != 0) { self.enter(n, p); }
+    }
+
+    # Gives what came into a tree the bits of its place.
+    safe modifier func enter(top: int, p: int): void {
+        let on = (self.state[p] & S_CONNECTED) != 0;
+        if (on and self.freshIn[p] != self.round) { self.log(CHANGE_INSERTED, top, p, ""); }
+        var n = top;
+        while (n >= 0) {
+            var bits = 0;
+            if (on) { bits = S_CONNECTED; }
+            let up = self.tree.parent[n];
+            if (up < 0) { bits = bits + S_SHADOW; } else { bits = bits | (self.state[up] & S_SHADOW); }
+            let had = self.state[n];
+            self.state[n] = (had & (bnot (S_CONNECTED + S_SHADOW))) | bits;
+            if (on) {
+                self.freshIn[n] = self.round;
+                if (bits == S_CONNECTED and self.tree.kind[n] == HTML_ELEMENT) {
+                    self.countId(n, self.attributeOr(n, "id", ""), true);
+                }
+                if ((had & S_CONNECTED) == 0) { for (h in self.hooks) { h.hook.connection(self, n, true); } }
+            }
+            n = self.followingComposed(n, top);
+        }
+    }
+
+    ## Takes a node out of its parent, if it has one.
+    pub safe modifier func remove(n: int): void {
+        let p = self.tree.parent[n];
+        if (p < 0) { return; }
+        let prev = self.tree.prev[n];
+        let next = self.tree.next[n];
+        self.unlink(n);
+        for (h in self.hooks) { h.hook.childList(self, p, [], [n], prev, next); }
+    }
+
+    ## Node.removeChild.
+    pub safe modifier func removeChild(p: int, n: int): Result[int, DomProblem] {
+        if (self.tree.parent[n] != p) { return Err(problem("NotFoundError", "the node is not a child of the parent")); }
+        self.remove(n);
+        return Ok(n);
+    }
+
+    safe modifier func unlink(n: int): void {
+        let p = self.tree.parent[n];
+        if (self.liveRanges > 0) { self.rangesRemoved(p, self.indexOf(n), n); }
+        if (self.liveIterators > 0) { self.iteratorsRemoved(n); }
+        let s = self.state[n];
+        if (self.focused >= 0 and (s & S_CONNECTED) != 0) {
+            if (self.containsComposed(n, self.focused)) { self.setFocused(-1, false); }
+        }
+        self.tree.detach(n);
+        self.version = self.version + 1;
+        self.structure = self.structure + 1;
+        if (self.formOwner.length() > 0) { self.leaveForms(n); }
+        if ((s & (S_CONNECTED + S_SHADOW)) == 0) { return; }
+        let on = (s & S_CONNECTED) != 0;
+        if (on and self.freshIn[p] != self.round) { self.log(CHANGE_REMOVED, n, p, ""); }
+        var at = n;
+        while (at >= 0) {
+            let had = self.state[at];
+            let up = self.tree.parent[at];
+            var shadow = 0;
+            if (up >= 0) { shadow = self.state[up] & S_SHADOW; } else if (at != n) { shadow = S_SHADOW; }
+            self.state[at] = (had & (bnot (S_CONNECTED + S_SHADOW + S_HOVER + S_ACTIVE + S_TARGET))) | shadow;
+            if (on) {
+                if ((had & S_SHADOW) == 0 and self.tree.kind[at] == HTML_ELEMENT) {
+                    self.countId(at, self.attributeOr(at, "id", ""), false);
+                }
+                for (h in self.hooks) { h.hook.connection(self, at, false); }
+            }
+            at = self.followingComposed(at, n);
+        }
+    }
+
+    # Controls that leave the tree of the form that the parser gave them lose it.
+    safe modifier func leaveForms(top: int): void {
+        var gone: list[int] = [];
+        for ((control, form) in self.formOwner.entries()) {
+            if (self.contains(top, control) != self.contains(top, form)) { gone.push(control); }
+        }
+        for (c in gone) { self.formOwner.remove(c); }
+    }
+
+    ## Node.replaceChild: `n` in place of the child `old`.
+    pub safe modifier func replace(p: int, old: int, n: int): Result[int, DomProblem] {
+        match (self.refusal(p, old, n, true)) {
+            Some(r) => { return Err(r); }
+            None => {}
+        }
+        if (n == old) { return Ok(old); }
+        var next = self.tree.next[old];
+        if (next == n) { next = self.tree.next[n]; }
+        let prev = self.tree.prev[old];
+        var nodes: list[int] = [n];
+        if (self.tree.kind[n] == HTML_FRAGMENT) {
+            nodes = self.children(n);
+            for (c in nodes) { self.unlink(c); }
+            if (nodes.length() > 0) { for (h in self.hooks) { h.hook.childList(self, n, [], nodes, -1, -1); } }
+        } else if (self.tree.parent[n] >= 0) { self.remove(n); }
+        self.unlink(old);
+        for (c in nodes) { self.link(p, next, c); }
+        for (h in self.hooks) { h.hook.childList(self, p, nodes, [old], prev, next); }
+        return Ok(old);
+    }
+
+    ## Element.replaceChildren without the checks: everything in `p` goes, and `n` (-1 for nothing) comes.
+    pub safe modifier func replaceAll(p: int, n: int): void {
+        let gone = self.children(p);
+        var nodes: list[int] = [];
+        if (n >= 0) {
+            nodes = [n];
+            if (self.tree.kind[n] == HTML_FRAGMENT) {
+                nodes = self.children(n);
+                for (c in nodes) { self.unlink(c); }
+            } else if (self.tree.parent[n] >= 0) { self.remove(n); }
+        }
+        for (c in gone) { if (self.tree.parent[c] == p) { self.unlink(c); } }
+        for (c in nodes) { self.link(p, -1, c); }
+        if (gone.length() + nodes.length() == 0) { return; }
+        for (h in self.hooks) { h.hook.childList(self, p, nodes, gone, -1, -1); }
+    }
+
+    # ---------------------------------------------------------------- characters
+
+    ## The characters of a text, a comment or an instruction.
+    pub func data(n: int): string { return self.tree.content[n]; }
+
+    pub safe modifier func setData(n: int, s: string): void {
+        if (self.liveRanges > 0) { self.rangesReplaced(n, 0, unitLength(self.tree.content[n]), unitLength(s)); }
+        self.newData(n, s);
+    }
+
+    safe modifier func newData(n: int, s: string): void {
+        let old = self.tree.content[n];
+        self.tree.content[n] = s;
+        self.version = self.version + 1;
+        if (self.isShown(n) and self.tree.kind[n] == HTML_TEXT) { self.log(CHANGE_TEXT, n, -1, ""); }
+        for (h in self.hooks) { h.hook.text(self, n, old); }
+    }
+
+    ## CharacterData.replaceData; offsets are UTF-16 code units.
+    pub safe modifier func replaceData(n: int, offset: int, count: int, s: string): Result[int, DomProblem] {
+        let old = self.tree.content[n];
+        let size = unitLength(old);
+        if (offset < 0 or offset > size) { return Err(problem("IndexSizeError", "the offset is outside the text")); }
+        let end = if (count < 0 or count > size - offset) { size } else { offset + count };
+        if (self.liveRanges > 0) { self.rangesReplaced(n, offset, end - offset, unitLength(s)); }
+        if (offset == size) { self.newData(n, old + s); } else {
+            self.newData(n, unitSlice(old, 0, offset) + s + unitSlice(old, end, size));
+        }
+        return Ok(n);
+    }
+
+    pub func substringData(n: int, offset: int, count: int): Result[string, DomProblem] {
+        let size = unitLength(self.tree.content[n]);
+        if (offset < 0 or offset > size) { return Err(problem("IndexSizeError", "the offset is outside the text")); }
+        let end = if (count < 0 or count > size - offset) { size } else { offset + count };
+        return Ok(unitSlice(self.tree.content[n], offset, end));
+    }
+
+    ## Text.splitText: gives the new text, which has what follows the offset.
+    pub safe modifier func splitText(n: int, offset: int): Result[int, DomProblem] {
+        let old = self.tree.content[n];
+        let size = unitLength(old);
+        if (offset < 0 or offset > size) { return Err(problem("IndexSizeError", "the offset is outside the text")); }
+        let made = self.createText(unitSlice(old, offset, size));
+        let p = self.tree.parent[n];
+        if (p >= 0) {
+            self.put(p, self.tree.next[n], made);
+            if (self.liveRanges > 0) { self.rangesSplit(n, offset, made, p, self.indexOf(n)); }
+        }
+        if (self.liveRanges > 0) { self.rangesReplaced(n, offset, size - offset, 0); }
+        self.newData(n, unitSlice(old, 0, offset));
+        return Ok(made);
+    }
+
+    ## Node.normalize: joins texts that stand side by side and takes out empty ones.
+    pub safe modifier func normalize(top: int): void {
+        var n = self.tree.following(top, top);
+        while (n >= 0) {
+            if (self.tree.kind[n] != HTML_TEXT) {
+                n = self.tree.following(n, top);
+                continue;
+            }
+            if (self.tree.content[n] == "") {
+                let after = self.followingAfter(n, top);
+                self.remove(n);
+                n = after;
+                continue;
+            }
+            var parts: list[string] = [self.tree.content[n]];
+            var size = if (self.liveRanges > 0) { unitLength(parts[0]) } else { 0 };
+            var next = self.tree.next[n];
+            var joined: list[int] = [];
+            while (next >= 0) {
+                if (self.tree.kind[next] != HTML_TEXT) { break; }
+                parts.push(self.tree.content[next]);
+                if (self.liveRanges > 0) {
+                    self.rangesJoined(next, n, size, self.tree.parent[n], self.indexOf(next));
+                    size = size + unitLength(self.tree.content[next]);
+                }
+                joined.push(next);
+                next = self.tree.next[next];
+            }
+            if (joined.length() > 0) {
+                self.newData(n, parts.join(""));
+                for (j in joined) { self.remove(j); }
+            }
+            n = self.tree.following(n, top);
+        }
+    }
+
+    ## Node.textContent; "" where the standard has null (a document, a doctype).
+    pub func textContent(n: int): string {
+        let k = self.tree.kind[n];
+        if (k == HTML_DOCUMENT or k == HTML_DOCTYPE) { return ""; }
+        return self.tree.textOf(n);
+    }
+
+    pub safe modifier func setTextContent(n: int, s: string): void {
+        if (self.isCharacterData(n)) {
+            self.setData(n, s);
+            return;
+        }
+        let k = self.tree.kind[n];
+        if (k != HTML_ELEMENT and k != HTML_FRAGMENT) { return; }
+        self.replaceAll(n, if (s == "") { -1 } else { self.createText(s) });
+    }
+
+    # ---------------------------------------------------------------- copies
+
+    ## Node.cloneNode. The copy stands nowhere.
+    pub safe modifier func clone(n: int, deep: bool): int {
+        let top = self.cloneOne(n);
+        if (!deep) { return top; }
+        # Pairs still to do: a parent whose children are copied, and where to.
+        var sources: list[int] = [n];
+        var targets: list[int] = [top];
+        while (sources.length() > 0) {
+            let s = sources.pop();
+            let t = targets.pop();
+            if (self.tree.contents[s] >= 0) {
+                sources.push(self.tree.contents[s]);
+                targets.push(self.tree.contents[t]);
+            }
+            var c = self.tree.first[s];
+            while (c >= 0) {
+                let made = self.cloneOne(c);
+                self.tree.insert(t, -1, made);
+                if (self.tree.first[c] >= 0 or self.tree.contents[c] >= 0 or self.shadowOf.containsKey(c)) {
+                    sources.push(c);
+                    targets.push(made);
+                }
+                c = self.tree.next[c];
+            }
+            if (self.shadowOf.containsKey(s)) {
+                let root = self.shadowOf[s];
+                let info = self.shadowInfo[root];
+                if (info.clonable) {
+                    sources.push(root);
+                    targets.push(self.newShadow(t, info));
+                }
+            }
+        }
+        return top;
+    }
+
+    safe modifier func cloneOne(n: int): int {
+        let k = self.tree.kind[n];
+        if (k != HTML_ELEMENT) {
+            let made = self.newNode(k, self.tree.name[n], self.tree.ns[n], self.tree.content[n]);
+            if (k == HTML_DOCTYPE) { self.doctypeIds[made] = self.doctypeIdentifiers(n); }
+            return made;
+        }
+        let made = self.copyElement(n);
+        self.ready(made);
+        for (h in self.hooks) { h.hook.cloned(self, n, made); }
+        return made;
+    }
+
+    ## A copy of an element with its attributes and nothing in it, of which the hooks are not told.
+    pub safe modifier func copyElement(n: int): int {
+        let made = self.newElement(self.tree.name[n], self.tree.ns[n]);
+        if (self.prefixes.containsKey(n)) { self.prefixes[made] = self.prefixes[n]; }
+        var a = self.tree.attrs[n];
+        while (a >= 0) {
+            self.newAttribute(made, self.tree.attrName[a], self.tree.attrValue[a], self.tree.attrNs[a]);
+            a = self.tree.attrNext[a];
+        }
+        return made;
+    }
+
+    ## Copies a node of another document into this one: document.importNode, and for adoptNode the first half of the
+    ## way (the caller then removes `n` there). Pairs of old and new numbers, the top first; templates' contents are in.
+    pub safe modifier func importFrom(other: Document, n: int, deep: bool): list[(int, int)] {
+        var out: list[(int, int)] = [(n, self.importOne(other, n))];
+        if (!deep) { return out; }
+        var i = 0;
+        while (i < out.length()) {
+            let (s, t) = out[i];
+            i = i + 1;
+            if (other.tree.contents[s] >= 0) { out.push((other.tree.contents[s], self.tree.contents[t])); }
+            var c = other.tree.first[s];
+            while (c >= 0) {
+                let made = self.importOne(other, c);
+                self.tree.insert(t, -1, made);
+                out.push((c, made));
+                c = other.tree.next[c];
+            }
+        }
+        return out;
+    }
+
+    safe modifier func importOne(other: Document, n: int): int {
+        let k = other.tree.kind[n];
+        if (k != HTML_ELEMENT) { return self.newNode(k, other.tree.name[n], NS_HTML, other.tree.content[n]); }
+        let made = self.newElement(other.tree.name[n], self.namespaceNumber(other.namespaceUri(n)));
+        let prefix = other.prefixOf(n);
+        if (prefix != "") { self.prefixes[made] = prefix; }
+        var a = other.tree.attrs[n];
+        while (a >= 0) {
+            var ns = other.tree.attrNs[a];
+            if (ns >= 4) { ns = 4 + self.otherNamespace(other.attributeNamespaceUri(ns)); }
+            self.newAttribute(made, other.tree.attrName[a], other.tree.attrValue[a], ns);
+            a = other.tree.attrNext[a];
+        }
+        self.ready(made);
+        return made;
+    }
+
+    # ---------------------------------------------------------------- HTML text
+
+    ## Element.innerHTML; of a document or a fragment too.
+    pub func innerHtml(n: int): string { return htmlText(self.tree, n, false, self.scripting); }
+
+    pub func outerHtml(n: int): string { return htmlText(self.tree, n, true, self.scripting); }
+
+    # Parses `text` as what stands in the element `context` and gives a fragment. Scripts in it do not run.
+    pub safe modifier func parseFragment(context: int, text: string): int {
+        var name = "body";
+        var ns = NS_HTML;
+        if (context >= 0) {
+            if (self.tree.kind[context] == HTML_ELEMENT) {
+                name = self.tree.name[context];
+                ns = self.tree.ns[context];
+            }
+        }
+        var insideForm = false;
+        var at = context;
+        while (at >= 0 and !insideForm) {
+            insideForm = self.isHtml(at, "form");
+            at = self.tree.parent[at];
+        }
+        return parseInto(edits: self, text, name, ns, insideForm);
+    }
+
+    pub safe modifier func setInnerHtml(n: int, text: string): void {
+        let context = if (self.hostOf.containsKey(n)) { self.hostOf[n] } else { n };
+        let made = self.parseFragment(context, text);
+        let target = if (self.tree.contents[n] >= 0) { self.tree.contents[n] } else { n };
+        self.replaceAll(target, made);
+    }
+
+    pub safe modifier func setOuterHtml(n: int, text: string): Result[int, DomProblem] {
+        let p = self.tree.parent[n];
+        if (p < 0) { return Ok(n); }
+        if (self.tree.kind[p] == HTML_DOCUMENT) {
+            return Err(problem("NoModificationAllowedError", "the document's element cannot be replaced"));
+        }
+        let made = self.parseFragment(p, text);
+        if (self.tree.first[made] < 0) {
+            self.remove(n);
+            return Ok(n);
+        }
+        return self.replace(p, n, made);
+    }
+
+    ## Element.insertAdjacentHTML; `where` is beforebegin, afterbegin, beforeend or afterend.
+    pub safe modifier func insertAdjacentHtml(n: int, position: string, text: string): Result[int, DomProblem] {
+        let place = asciiLower(position);
+        let inside = place == "afterbegin" or place == "beforeend";
+        if (!inside and place != "beforebegin" and place != "afterend") {
+            return Err(problem("SyntaxError", "not a position: " + position));
+        }
+        let p = self.tree.parent[n];
+        if (!inside) {
+            if (p < 0) { return Err(problem("NoModificationAllowedError", "the element has no parent")); }
+            if (self.tree.kind[p] == HTML_DOCUMENT) {
+                return Err(problem("NoModificationAllowedError", "the element's parent is the document"));
+            }
+        }
+        var context = if (inside) { n } else { p };
+        if (self.isHtml(context, "html")) { context = -1; }
+        return self.insertAdjacent(n, place, self.parseFragment(context, text));
+    }
+
+    ## Element.insertAdjacentElement and insertAdjacentText; without a parent nothing happens beside the element.
+    pub safe modifier func insertAdjacent(n: int, position: string, made: int): Result[int, DomProblem] {
+        match (asciiLower(position)) {
+            "afterbegin" => { return self.insert(n, self.tree.first[n], made); }
+            "beforeend" => { return self.insert(n, -1, made); }
+            "beforebegin" => {
+                if (self.tree.parent[n] < 0) { return Ok(-1); }
+                return self.insert(self.tree.parent[n], n, made);
+            }
+            "afterend" => {
+                if (self.tree.parent[n] < 0) { return Ok(-1); }
+                return self.insert(self.tree.parent[n], self.tree.next[n], made);
+            }
+            _ => { return Err(problem("SyntaxError", "not a position: " + position)); }
+        }
+    }
+
+    # ---------------------------------------------------------------- shadow trees and slots
+
+    ## Element.attachShadow: gives the shadow root, a node of the kind HTML_FRAGMENT.
+    pub safe modifier func attachShadow(host: int, info: ShadowInfo): Result[int, DomProblem] {
+        if (self.tree.ns[host] != NS_HTML or !canHost(self.tree.name[host])) {
+            return Err(problem("NotSupportedError", "the element cannot have a shadow root"));
+        }
+        if (self.shadowOf.containsKey(host)) {
+            let root = self.shadowOf[host];
+            let had = self.shadowInfo[root];
+            if (!had.declarative or had.open != info.open or info.declarative) {
+                return Err(problem("NotSupportedError", "the element has a shadow root"));
+            }
+            self.replaceAll(root, -1);
+            self.shadowInfo[root] = ShadowInfo(open = had.open, delegatesFocus = had.delegatesFocus,
+                manualSlots = had.manualSlots, clonable = had.clonable, serializable = had.serializable);
+            return Ok(root);
+        }
+        return Ok(self.newShadow(host, info));
+    }
+
+    safe modifier func newShadow(host: int, info: ShadowInfo): int {
+        let root = self.newNode(HTML_FRAGMENT, "", NS_HTML, "");
+        self.shadowOf[host] = root;
+        self.hostOf[root] = host;
+        self.shadowInfo[root] = info;
+        self.state[root] = S_SHADOW | (self.state[host] & S_CONNECTED);
+        self.version = self.version + 1;
+        self.structure = self.structure + 1;
+        if (self.isShown(host)) { self.log(CHANGE_SHADOW, host, root, ""); }
+        self.freshIn[root] = self.freshIn[host];
+        return root;
+    }
+
+    ## The shadow root of an element, open or closed, or -1.
+    pub func shadowRoot(n: int): int { return self.shadowOf.get(n) ?? -1; }
+
+    ## The host of a shadow root; -1 for any other node.
+    pub func hostElement(root: int): int { return self.hostOf.get(root) ?? -1; }
+
+    pub func shadowRootInfo(root: int): ShadowInfo { return self.shadowInfo.get(root) ?? ShadowInfo(); }
+
+    pub func isSlot(n: int): bool {
+        return self.isHtml(n, "slot") and (self.state[n] & S_SHADOW) != 0;
+    }
+
+    ## HTMLSlotElement.assign.
+    pub safe modifier func assignSlot(slot: int, nodes: list[int]): void {
+        self.manual[slot] = nodes;
+        self.version = self.version + 1;
+        self.structure = self.structure + 1;
+        let host = self.hostOf.get(self.rootOf(slot)) ?? -1;
+        if (host >= 0) { if (self.isShown(host)) { self.log(CHANGE_SHADOW, host, -1, ""); } }
+    }
+
+    # Assigns the slottables of a shadow root's host, if anything changed since the last time.
+    safe modifier func assignSlots(root: int): void {
+        if ((self.slotsAt.get(root) ?? -1) == self.structure) { return; }
+        self.slotsAt[root] = self.structure;
+        for (m in self.slotMembers.get(root) ?? []) { if (self.slotFor.containsKey(m)) { self.slotFor.remove(m); } }
+        var members: list[int] = [];
+        var byName: dict[string, int] = {};
+        var slots: list[int] = [];
+        var n = self.tree.following(root, root);
+        while (n >= 0) {
+            if (self.isHtml(n, "slot")) {
+                let name = self.attributeOr(n, "name", "");
+                if (!byName.containsKey(name)) { byName[name] = n; }
+                self.slotNodes[n] = [];
+                slots.push(n);
+            }
+            n = self.tree.following(n, root);
+        }
+        let host = self.hostOf[root];
+        if (self.shadowInfo[root].manualSlots) {
+            for (s in slots) {
+                for (m in self.manual.get(s) ?? []) {
+                    if (self.tree.parent[m] == host and !self.slotFor.containsKey(m)) {
+                        self.slotNodes[s].push(m);
+                        self.slotFor[m] = s;
+                        members.push(m);
+                    }
+                }
+            }
+        } else if (slots.length() > 0) {
+            var c = self.tree.first[host];
+            while (c >= 0) {
+                let k = self.tree.kind[c];
+                if (k == HTML_ELEMENT or k == HTML_TEXT) {
+                    let name = if (k == HTML_ELEMENT) { self.attributeOr(c, "slot", "") } else { "" };
+                    if (byName.containsKey(name)) {
+                        let s = byName[name];
+                        self.slotNodes[s].push(c);
+                        self.slotFor[c] = s;
+                        members.push(c);
+                    }
+                }
+                c = self.tree.next[c];
+            }
+        }
+        self.slotMembers[root] = members;
+    }
+
+    ## The slot that a child of a host is in, or -1.
+    pub safe modifier func assignedSlot(n: int): int {
+        let p = self.tree.parent[n];
+        if (p < 0 or self.shadowOf.length() == 0) { return -1; }
+        if (!self.shadowOf.containsKey(p)) { return -1; }
+        self.assignSlots(self.shadowOf[p]);
+        return self.slotFor.get(n) ?? -1;
+    }
+
+    ## HTMLSlotElement.assignedNodes; flat: a slot in a slot gives its nodes, and an empty one its own children.
+    pub safe modifier func assignedNodes(slot: int, flat: bool): list[int] {
+        if (!self.isSlot(slot)) { return []; }
+        let root = self.rootOf(slot);
+        if (!self.hostOf.containsKey(root)) { return []; }
+        self.assignSlots(root);
+        let own = self.slotNodes.get(slot) ?? [];
+        if (!flat) { return own; }
+        var out: list[int] = [];
+        # A stack, the next node last. The depth of slots in slots ends with the trees' own depth.
+        var work: list[int] = if (own.length() > 0) { own } else { self.children(slot) };
+        work = reversed(work);
+        while (work.length() > 0) {
+            let n = work.pop();
+            if (!self.isSlot(n)) {
+                let k = self.tree.kind[n];
+                if (k == HTML_ELEMENT or k == HTML_TEXT) { out.push(n); }
+                continue;
+            }
+            let at = self.rootOf(n);
+            self.assignSlots(at);
+            let inner = self.slotNodes.get(n) ?? [];
+            let next = if (inner.length() > 0) { inner } else { self.children(n) };
+            for (x in reversed(next)) { work.push(x); }
+        }
+        return out;
+    }
+
+    ## The children as they are shown: a host's are those of its shadow tree, a slot's what is assigned to it.
+    pub safe modifier func flatChildren(n: int): list[int] {
+        if (self.shadowOf.length() == 0) { return self.children(n); }
+        if (self.shadowOf.containsKey(n)) { return self.children(self.shadowOf[n]); }
+        if (self.isSlot(n)) {
+            let own = self.assignedNodes(n, false);
+            if (own.length() > 0) { return own; }
+        }
+        return self.children(n);
+    }
+
+    ## The parent as shown; -1 for the document, and for what is not shown at all.
+    pub safe modifier func flatParent(n: int): int {
+        let p = self.tree.parent[n];
+        if (p < 0) { return -1; }
+        if (self.shadowOf.length() == 0) { return p; }
+        if (self.shadowOf.containsKey(p)) { return self.assignedSlot(n); }
+        if (self.hostOf.containsKey(p)) { return self.hostOf[p]; }
+        if (self.isSlot(p)) { if (self.assignedNodes(p, false).length() > 0) { return -1; } }
+        return p;
+    }
+
+    # ---------------------------------------------------------------- focus
+
+    ## Moves the focus's marks: S_FOCUS, S_FOCUS_WITHIN of all around it, and S_FOCUS_VISIBLE when `visible`.
+    pub safe modifier func setFocused(n: int, visible: bool): void {
+        if (self.focused >= 0) {
+            self.setState(self.focused, S_FOCUS + S_FOCUS_VISIBLE, false);
+            self.markWithin(self.focused, false);
+        }
+        self.focused = n;
+        if (n >= 0) {
+            self.setState(n, if (visible) { S_FOCUS + S_FOCUS_VISIBLE } else { S_FOCUS }, true);
+            self.markWithin(n, true);
+        }
+    }
+
+    safe modifier func markWithin(n: int, on: bool): void {
+        var at = n;
+        while (at >= 0) {
+            if (self.tree.kind[at] == HTML_ELEMENT) { self.setState(at, S_FOCUS_WITHIN, on); }
+            let p = self.tree.parent[at];
+            at = if (p < 0) { self.hostOf.get(at) ?? -1 } else { p };
+        }
+    }
+
+    # ---------------------------------------------------------------- live ranges
+
+    ## A live range, collapsed at a place. Free it with `freeRange`.
+    pub safe modifier func newRange(node: int, offset: int): int {
+        self.liveRanges = self.liveRanges + 1;
+        if (self.freeRanges.length() > 0) {
+            let r = self.freeRanges.pop();
+            self.setRange(r, node, offset, node, offset);
+            return r;
+        }
+        self.rangeStart.push(node);
+        self.rangeStartAt.push(offset);
+        self.rangeEnd.push(node);
+        self.rangeEndAt.push(offset);
+        return self.rangeStart.length() - 1;
+    }
+
+    pub safe modifier func setRange(r: int, start: int, startAt: int, end: int, endAt: int): void {
+        self.rangeStart[r] = start;
+        self.rangeStartAt[r] = startAt;
+        self.rangeEnd[r] = end;
+        self.rangeEndAt[r] = endAt;
+    }
+
+    pub safe modifier func freeRange(r: int): void {
+        if (self.rangeStart[r] < 0) { return; }
+        self.rangeStart[r] = -1;
+        self.rangeEnd[r] = -1;
+        self.freeRanges.push(r);
+        self.liveRanges = self.liveRanges - 1;
+    }
+
+    safe modifier func rangesInserted(p: int, index: int, count: int): void {
+        for (var r = 0; r < self.rangeStart.length(); r = r + 1) {
+            if (self.rangeStart[r] == p and self.rangeStartAt[r] > index) {
+                self.rangeStartAt[r] = self.rangeStartAt[r] + count;
+            }
+            if (self.rangeEnd[r] == p and self.rangeEndAt[r] > index) {
+                self.rangeEndAt[r] = self.rangeEndAt[r] + count;
+            }
+        }
+    }
+
+    safe modifier func rangesRemoved(p: int, index: int, n: int): void {
+        for (var r = 0; r < self.rangeStart.length(); r = r + 1) {
+            if (self.rangeStart[r] < 0) { continue; }
+            if (self.contains(n, self.rangeStart[r])) {
+                self.rangeStart[r] = p;
+                self.rangeStartAt[r] = index;
+            } else if (self.rangeStart[r] == p and self.rangeStartAt[r] > index) {
+                self.rangeStartAt[r] = self.rangeStartAt[r] - 1;
+            }
+            if (self.contains(n, self.rangeEnd[r])) {
+                self.rangeEnd[r] = p;
+                self.rangeEndAt[r] = index;
+            } else if (self.rangeEnd[r] == p and self.rangeEndAt[r] > index) {
+                self.rangeEndAt[r] = self.rangeEndAt[r] - 1;
+            }
+        }
+    }
+
+    safe modifier func rangesReplaced(n: int, offset: int, count: int, size: int): void {
+        for (var r = 0; r < self.rangeStart.length(); r = r + 1) {
+            if (self.rangeStart[r] == n and self.rangeStartAt[r] > offset) {
+                let at = self.rangeStartAt[r];
+                self.rangeStartAt[r] = if (at <= offset + count) { offset } else { at + size - count };
+            }
+            if (self.rangeEnd[r] == n and self.rangeEndAt[r] > offset) {
+                let at = self.rangeEndAt[r];
+                self.rangeEndAt[r] = if (at <= offset + count) { offset } else { at + size - count };
+            }
+        }
+    }
+
+    safe modifier func rangesSplit(n: int, offset: int, made: int, p: int, index: int): void {
+        for (var r = 0; r < self.rangeStart.length(); r = r + 1) {
+            if (self.rangeStart[r] == n and self.rangeStartAt[r] > offset) {
+                self.rangeStart[r] = made;
+                self.rangeStartAt[r] = self.rangeStartAt[r] - offset;
+            } else if (self.rangeStart[r] == p and self.rangeStartAt[r] == index + 1) {
+                self.rangeStartAt[r] = index + 2;
+            }
+            if (self.rangeEnd[r] == n and self.rangeEndAt[r] > offset) {
+                self.rangeEnd[r] = made;
+                self.rangeEndAt[r] = self.rangeEndAt[r] - offset;
+            } else if (self.rangeEnd[r] == p and self.rangeEndAt[r] == index + 1) {
+                self.rangeEndAt[r] = index + 2;
+            }
+        }
+    }
+
+    # `gone` is about to be joined to `n`, whose length so far is `size`.
+    safe modifier func rangesJoined(gone: int, n: int, size: int, p: int, index: int): void {
+        for (var r = 0; r < self.rangeStart.length(); r = r + 1) {
+            if (self.rangeStart[r] == gone) {
+                self.rangeStart[r] = n;
+                self.rangeStartAt[r] = self.rangeStartAt[r] + size;
+            } else if (self.rangeStart[r] == p and self.rangeStartAt[r] == index) {
+                self.rangeStart[r] = n;
+                self.rangeStartAt[r] = size;
+            }
+            if (self.rangeEnd[r] == gone) {
+                self.rangeEnd[r] = n;
+                self.rangeEndAt[r] = self.rangeEndAt[r] + size;
+            } else if (self.rangeEnd[r] == p and self.rangeEndAt[r] == index) {
+                self.rangeEnd[r] = n;
+                self.rangeEndAt[r] = size;
+            }
+        }
+    }
+
+    # ---------------------------------------------------------------- node iterators
+
+    ## The place of a NodeIterator, which removals move. `fezzik.dom.traverse` steps it.
+    pub safe modifier func newIterator(root: int): int {
+        self.liveIterators = self.liveIterators + 1;
+        self.iteratorRoot.push(root);
+        self.iteratorNode.push(root);
+        self.iteratorBefore.push(true);
+        return self.iteratorRoot.length() - 1;
+    }
+
+    pub safe modifier func setIterator(i: int, node: int, before: bool): void {
+        self.iteratorNode[i] = node;
+        self.iteratorBefore[i] = before;
+    }
+
+    pub safe modifier func freeIterator(i: int): void {
+        if (self.iteratorRoot[i] < 0) { return; }
+        self.iteratorRoot[i] = -1;
+        self.iteratorNode[i] = -1;
+        self.liveIterators = self.liveIterators - 1;
+        if (self.liveIterators == 0) {
+            self.iteratorRoot = [];
+            self.iteratorNode = [];
+            self.iteratorBefore = [];
+        }
+    }
+
+    # The standard's pre-remove steps.
+    safe modifier func iteratorsRemoved(n: int): void {
+        for (var i = 0; i < self.iteratorRoot.length(); i = i + 1) {
+            let root = self.iteratorRoot[i];
+            if (root < 0 or root == n) { continue; }
+            if (!self.contains(n, self.iteratorNode[i])) { continue; }
+            if (self.iteratorBefore[i]) {
+                let next = self.followingAfter(n, root);
+                if (next >= 0) {
+                    self.iteratorNode[i] = next;
+                    continue;
+                }
+                self.iteratorBefore[i] = false;
+            }
+            self.iteratorNode[i] = self.preceding(n, self.rootOf(n));
+        }
+    }
+
+    # ---------------------------------------------------------------- nodes that nobody needs
+
+    ## Frees every node that is neither in the document nor reached from `held`, the nodes that something outside still
+    ## names: scripts' objects, a parser's `held()`, an editor's. A held node keeps its whole tree. Gives the numbers
+    ## that are free now, and that later nodes may get: forget what you know of them.
+    pub safe modifier func sweep(held: list[int]): list[int] {
+        let count = self.tree.kind.length();
+        var marks: list[bool] = [];
+        for (var i = 0; i < count; i = i + 1) { marks.push(false); }
+        var work: list[int] = [0];
+        for (n in held) { if (n >= 0 and n < count) { work.push(self.composedRootOf(n)); } }
+        for (n in self.rangeStart) { if (n >= 0) { work.push(self.composedRootOf(n)); } }
+        for (n in self.rangeEnd) { if (n >= 0) { work.push(self.composedRootOf(n)); } }
+        for (n in self.iteratorRoot) { if (n >= 0) { work.push(self.composedRootOf(n)); } }
+        while (work.length() > 0) {
+            let top = work.pop();
+            if (marks[top]) { continue; }
+            var n = top;
+            while (n >= 0) {
+                marks[n] = true;
+                if (self.tree.contents[n] >= 0) { work.push(self.tree.contents[n]); }
+                if (self.manual.containsKey(n)) { for (m in self.manual[n]) { work.push(self.composedRootOf(m)); } }
+                n = self.followingComposed(n, top);
+            }
+        }
+        for (n in self.freeNodes) { marks[n] = true; }
+        var out: list[int] = [];
+        for (var n = 0; n < count; n = n + 1) {
+            if (!marks[n]) {
+                self.release(n);
+                out.push(n);
+            }
+        }
+        return out;
+    }
+
+    safe modifier func release(n: int): void {
+        var a = self.tree.attrs[n];
+        while (a >= 0) {
+            let next = self.tree.attrNext[a];
+            self.freeAttribute(a);
+            a = next;
+        }
+        self.tree.kind[n] = HTML_COMMENT;
+        self.tree.parent[n] = -1;
+        self.tree.first[n] = -1;
+        self.tree.last[n] = -1;
+        self.tree.next[n] = -1;
+        self.tree.prev[n] = -1;
+        self.tree.name[n] = "";
+        self.tree.ns[n] = NS_HTML;
+        self.tree.content[n] = "";
+        self.tree.attrs[n] = -1;
+        self.tree.contents[n] = -1;
+        self.tree.flags[n] = 0;
+        self.state[n] = 0;
+        if (self.prefixes.containsKey(n)) { self.prefixes.remove(n); }
+        if (self.doctypeIds.containsKey(n)) { self.doctypeIds.remove(n); }
+        if (self.formOwner.containsKey(n)) { self.formOwner.remove(n); }
+        if (self.shadowOf.containsKey(n)) { self.shadowOf.remove(n); }
+        if (self.slotFor.containsKey(n)) { self.slotFor.remove(n); }
+        if (self.slotNodes.containsKey(n)) { self.slotNodes.remove(n); }
+        if (self.manual.containsKey(n)) { self.manual.remove(n); }
+        if (self.hostOf.containsKey(n)) {
+            self.hostOf.remove(n);
+            self.shadowInfo.remove(n);
+            if (self.slotsAt.containsKey(n)) { self.slotsAt.remove(n); }
+            if (self.slotMembers.containsKey(n)) { self.slotMembers.remove(n); }
+        }
+        self.freeNodes.push(n);
+        self.log(CHANGE_FREED, n, -1, "");
+    }
+}
+
+func reversed(xs: list[int]): list[int] {
+    var out: list[int] = [];
+    var i = xs.length() - 1;
+    while (i >= 0) {
+        out.push(xs[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+# The standard's "validate and extract" a namespace and qualified name.
+func checkQualifiedName(uri: string, name: string): DomProblem? {
+    let colon = name.indexOf(":");
+    let local = localPart(name);
+    if (!isValidName(local) or colon == 0) { return Some(problem("InvalidCharacterError", "not a name: " + name)); }
+    let prefix = if (colon < 0) { "" } else { name.substring(0, colon) };
+    if (prefix != "" and uri == "") { return Some(problem("NamespaceError", "a prefix needs a namespace")); }
+    if (prefix == "xml" and uri != XML_URI) { return Some(problem("NamespaceError", "xml is reserved")); }
+    let xmlns = name == "xmlns" or prefix == "xmlns";
+    if (xmlns != (uri == XMLNS_URI)) { return Some(problem("NamespaceError", "xmlns is reserved")); }
+    return None;
+}

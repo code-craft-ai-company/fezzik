@@ -3,7 +3,7 @@
 Messages between Fezzik's processes, and pictures and bytes in memory that two of them see. The same code runs with both ends in one process. Needs
 `fezzik.base` and, between processes, `fezzik.sandbox`.
 
-`messages.txt` declares every message, with the bounds of every field. `tools/gen_messages.py` makes `messages.loup` (and `tests/samples.loup`) from it;
+`messages.txt` declares every message, with the bounds of every field. `tools/gen_messages.py` makes `messages.lphc` (and `tests/samples.lphc`) from it;
 `--check` tells whether they are stale. To add a message: write it there, run the script.
 
 | Connection | Host | Guest | Messages |

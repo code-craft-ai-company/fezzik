@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes ../js_tables.loup and ../js_bindings.loup from js_interfaces.txt: what every WebIDL interface needs and no one wants to write by hand.
+"""Writes ../js_tables.lphc and ../js_bindings.lphc from js_interfaces.txt: what every WebIDL interface needs and no one wants to write by hand.
 
   gen_js_bindings.py            write the files
   gen_js_bindings.py --check    fail when they are not what this would write
@@ -26,7 +26,7 @@ js_interfaces.txt, one declaration a line:
 
 A parameter is `[opt] TYPE name [= default]`, or `TYPE... name`. Types: bool int uint big num anynum str str? nstr any obj (a dictionary) fn
 and the interfaces, with `?` for null. In an expression `t` is the number of the node or of the object's data, `o` the object, `v` the value assigned,
-SLOT_name a slot. Without an expression, js_*.loup implements INTERFACE_name(t, …), INTERFACE_set_name(t, v), INTERFACE_new(…); objects that are
+SLOT_name a slot. Without an expression, js_*.lphc implements INTERFACE_name(t, …), INTERFACE_set_name(t, v), INTERFACE_new(…); objects that are
 no nodes get `o` after `t`."""
 
 import re
@@ -48,7 +48,7 @@ REFLECT = {"str": 0, "str?": 1, "nstr": 2, "bool": 3, "int": 4, "uint": 5, "nonn
 MODULES = ["js.value", "engine.js_tables", "engine.js_base", "engine.js_data_types", "engine.scripting", "dom.collections", "dom.document", "dom.events", "dom.ranges", "dom.selection", "dom.traverse", "dom.syntax", "dom.text", "dom.view", "base.path", "css.sheet", "paint.canvas",
            "url.form", "url.setters", "url.url"]
 
-HEAD = """@mode(host.dual)
+HEAD = """@mode(host.native)
 
 # Made by tools/gen_js_bindings.py from tools/js_interfaces.txt: do not edit.
 # Made from the IDL files of Ladybird (Libraries/LibWeb), Copyright (c) 2018-present, the Ladybird developers.
@@ -468,7 +468,7 @@ class Generator:
             w("            _ => { return UNDEF; }\n        }\n    }")
         w("}")
         table_text, binding_text = "\n".join(tables) + "\n", "\n".join(bindings) + "\n"
-        return {"js_tables.loup": HEAD + table_text, "js_bindings.loup": HEAD + self.imports(binding_text) + binding_text}
+        return {"js_tables.lphc": HEAD + table_text, "js_bindings.lphc": HEAD + self.imports(binding_text) + binding_text}
 
     def imports(self, body):
         """The lines that import what the expressions use, from the modules of the list."""
@@ -478,7 +478,7 @@ class Generator:
             if name == "engine.js_tables":
                 own = {f"IF_{i.name}" for i in self.order}
             else:
-                text = (PACKAGES / (name.replace(".", "/") + ".loup")).read_text()
+                text = (PACKAGES / (name.replace(".", "/") + ".lphc")).read_text()
                 own = set(re.findall(r"^pub (?:safe |abstract )*(?:func|class|struct|enum|interface|const) (\w+)", text, re.M))
             names = sorted((used & own) - {n for _, ns in out for n in ns})
             if names:

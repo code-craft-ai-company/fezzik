@@ -1,0 +1,230 @@
+@mode(host.native)
+
+# Files for a program made of web pages: a store in a folder, downloads, and the places for both. `linux`, `macos` and `windows` have the `Files`
+# of their system.
+
+from fezzik.profile.downloads import (FileLook);
+from fezzik.storage.backend import (StorageBackend);
+from .fault import (FAULT_NAME, FileFault);
+from .names import (isInside, keyOf, placeOf, placeOfKey);
+from .places import (Places);
+
+pub struct FolderEntry {
+    pub let name: string;
+    pub let isFolder: bool;
+}
+
+## What was read. A class and not a `bytes?`: native builds lose the memory of each `Some` and `Ok` that holds bytes.
+pub class Loaded {
+    ## False when there is no such file.
+    pub let isThere: bool;
+    var values: list[int];
+
+    pub func constructor(isThere: bool) {
+        self.isThere = isThere;
+        self.values = [];
+    }
+
+    pub func size(): int { return self.values.length(); }
+    pub func add(value: int): void { self.values.push(value); }
+    pub func data(): bytes { return bytesFromInts(self.values.slice(0, self.values.length())); }
+}
+
+## A folder of ours, which only this process uses. `place` is a list of names from it down. No link in it is followed.
+pub interface Folder {
+    func load(place: list[string]): Result[Loaded, FileFault];
+    ## Makes the file, and the folders above it, or replaces the whole file at once.
+    func replace(place: list[string], data: bytes): Result[void, FileFault];
+    ## Right also when there is none. Folders that become empty go too.
+    func remove(place: list[string]): Result[void, FileFault];
+    ## Files and folders in it; nothing when it does not exist.
+    func entries(place: list[string]): Result[list[FolderEntry], FileFault];
+    ## Lets other processes use it. The end of the process does the same, however it comes.
+    func close(): void;
+}
+
+## A download on its way: a file with another name until it is whole.
+pub interface PartFile {
+    ## Its path until then: keep it with the record of the download, to remove what a crash leaves.
+    func path(): string;
+    func append(data: bytes): Result[void, FileFault];
+    ## Gives the file its name, that of the path it was begun with. FAULT_EXISTS when there is one by now: ask `freePath` again and call this with
+    ## the new name, which is one in the same folder.
+    func finish(name: string): Result[void, FileFault];
+    ## Removes it, unless it has its name already.
+    func cancel(): void;
+}
+
+## One system's files.
+pub interface Files {
+    ## Opens a folder of ours, by its absolute path, and makes it when needed. FAULT_IN_USE when another process has it open, or this one.
+    func openFolder(path: string): Result[Folder, FileFault];
+    ## Whether there is a file, folder or link; also true when the system does not say.
+    func exists(path: string): bool;
+    ## Begins a download that is to have this absolute path. FAULT_EXISTS when there is one already.
+    func startDownload(path: string): Result[PartFile, FileFault];
+    ## Where the program of this name (letters, digits, spaces and `-_.`) keeps its things.
+    func places(name: string): Result[Places, FileFault];
+}
+
+## A whole download at once: for `Embedder.saveFile`. Never writes over a file.
+pub func saveDownload(files: Files, path: string, data: bytes): Result[void, FileFault] {
+    match files.startDownload(path) {
+        Ok(p) => {
+            let written = p.append(data);
+            if (written.is_err()) {
+                p.cancel();
+                return written;
+            }
+            let done = p.finish("");
+            if (done.is_err()) { p.cancel(); }
+            return done;
+        }
+        Err(e) => { return Err(e); }
+    }
+}
+
+## For `Downloads.freePath`.
+pub class DiskLook implements FileLook {
+    let files: Files;
+    pub func constructor(files: Files) { self.files = files; }
+    pub func exists(path: string): bool { return self.files.exists(path); }
+}
+
+const MOST_FAULTS: int = 100;
+const MOST_KEYS: int = 1000000;
+
+# A folder that is still to be looked into.
+class FolderStep {
+    pub let place: list[string];
+    pub func constructor(place: list[string]) { self.place = place; }
+}
+
+## A StorageBackend in a folder of real files. A write is on the disk when it answers true.
+pub class FileStore implements StorageBackend {
+    let folder: Folder;
+    # What went wrong and was not told yet.
+    var faults: list[FileFault];
+    # Keys that are there and could not be read.
+    var unread: dict[string, bool];
+
+    pub func constructor(folder: Folder) {
+        self.folder = folder;
+        self.faults = [];
+        self.unread = {};
+    }
+
+    func note(f: FileFault): void { if (self.faults.length() < MOST_FAULTS) { self.faults.push(f); } }
+
+    ## What went wrong since the last call: the answers of a StorageBackend do not say it.
+    pub safe func takeFaults(): list[FileFault] {
+        let me = self;
+        let all = self.faults;
+        me.faults = [];
+        return all;
+    }
+
+    pub func read(key: string): bytes? {
+        match placeOfKey(key) {
+            Some(place) => {
+                match self.folder.load(place) {
+                    Ok(found) => {
+                        self.unread.remove(key);
+                        if (!found.isThere) { return None; }
+                        return Some(found.data());
+                    }
+                    Err(e) => {
+                        self.unread[key] = true;
+                        self.note(e);
+                        return None;
+                    }
+                }
+            }
+            None => {
+                self.note(FileFault(kind = FAULT_NAME, doing = "reading a key"));
+                return None;
+            }
+        }
+    }
+
+    ## False also for a key that is there and could not be read: the caller took it for missing, and would write over what it never saw. Read it
+    ## again or delete it.
+    pub func write(key: string, data: bytes): bool {
+        if (self.unread.containsKey(key)) { return false; }
+        match placeOfKey(key) {
+            Some(place) => {
+                match self.folder.replace(place, data) {
+                    Ok(v) => { return true; }
+                    Err(e) => {
+                        self.note(e);
+                        return false;
+                    }
+                }
+            }
+            None => {
+                self.note(FileFault(kind = FAULT_NAME, doing = "writing a key"));
+                return false;
+            }
+        }
+    }
+
+    pub func delete(key: string): void {
+        match placeOfKey(key) {
+            Some(place) => {
+                match self.folder.remove(place) {
+                    Ok(v) => { self.unread.remove(key); }
+                    Err(e) => { self.note(e); }
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub func list_(prefix: string): list[string] {
+        var out: list[string] = [];
+        # Begins in the deepest folder that the prefix names.
+        let parts = prefix.split("/");
+        var start: list[string] = [];
+        if (parts.length() > 1) {
+            match placeOf(parts.slice(0, parts.length() - 1), false) {
+                Some(place) => { start = place; }
+                None => { return out; }
+            }
+        }
+        var steps: list[FolderStep] = [FolderStep(start)];
+        while (steps.length() > 0) {
+            let step = steps.pop();
+            let place: list[string] = step.place;
+            match self.folder.entries(place) {
+                Ok(found) => {
+                    for (e in found) {
+                        var next: list[string] = place.slice(0, place.length());
+                        next.push(e.name);
+                        if (e.isFolder and isInside(next)) {
+                            steps.push(FolderStep(next));
+                            continue;
+                        }
+                        let key = keyOf(next);
+                        if (key == "" or key.endsWith("/") != e.isFolder) { continue; }
+                        if (e.isFolder) {
+                            if (key.startsWith(prefix) or prefix.startsWith(key)) { steps.push(FolderStep(next)); }
+                        } else if (key.startsWith(prefix) and out.length() < MOST_KEYS) { out.push(key); }
+                    }
+                }
+                Err(e) => { self.note(e); }
+            }
+        }
+        return out;
+    }
+
+    ## Lets another process use the folder. Nothing can be read or written after it.
+    pub func close(): void { self.folder.close(); }
+}
+
+## Opens the store of a profile or of a cache, for this process alone. Err with FAULT_IN_USE: another process has it.
+pub func openStore(files: Files, path: string): Result[FileStore, FileFault] {
+    match files.openFolder(path) {
+        Ok(folder) => { return Ok(FileStore(folder)); }
+        Err(e) => { return Err(e); }
+    }
+}

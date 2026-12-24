@@ -27,7 +27,7 @@ belongs. Loup source only, over the systems' own calls (`extern native`): it run
 
 ## How it keeps its promises
 
-- **Names.** Only a-z, 0-9 and `-_.%=`, with a mark in front (`names.loup`). So no key leaves the folder, meets another key on a disk that takes "A" for "a", or is a device
+- **Names.** Only a-z, 0-9 and `-_.%=`, with a mark in front (`names.lphc`). So no key leaves the folder, meets another key on a disk that takes "A" for "a", or is a device
   of Windows. What is not named so is not listed.
 - **Whole writes.** A new file, sync (`F_FULLFSYNC` on macOS), rename, sync of the folder. A write that answers true is on the disk; one that is cut off leaves the older
   value. `delete` is not synced: after a power cut a deleted value may be back.

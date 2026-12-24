@@ -1,0 +1,643 @@
+@mode(host.native)
+
+# `ScriptHost` for a document in a frame: what the bindings of every language stand on.
+
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.style import (DISPLAY_INLINE, DISPLAY_NONE, ComputedStyle, LEN_AUTO, POSITION_FIXED, POSITION_STATIC);
+from fezzik.base.units import (LU, LuRect, luFromFloat, luToFloat);
+from fezzik.css.media import (mediaMatches, parseMediaList);
+from fezzik.css.sheet import (StyleSheet);
+from fezzik.css.tokens import (tokenize);
+from fezzik.dom.custom import (CustomElements);
+from fezzik.dom.document import (Document, DomProblem, problem);
+from fezzik.dom.editing import (Editor);
+from fezzik.dom.events import (Events);
+from fezzik.dom.forms import (Forms);
+from fezzik.dom.input import (PageInput);
+from fezzik.dom.matching import (LiveMatch);
+from fezzik.dom.observers import (IntersectionObservers, MutationObservers, ResizeObservers);
+from fezzik.dom.syntax import (asciiLower, numberText, pointOfUnit);
+from fezzik.dom.view import (Box, Place);
+from fezzik.encoding.decode import (decodeText);
+from fezzik.engine.content import (Content);
+from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_PROMPT, Embedder, PERMISSION_CLIPBOARD_READ);
+from fezzik.engine.frame import (Frame, HISTORY_PUSH, HISTORY_REPLACE, Navigation);
+from fezzik.engine.loading import (originOfUrl, randomOf);
+from fezzik.engine.pictures import (PICTURE_READY, PICTURE_WAITING);
+from fezzik.engine.scripting import (Callback, ErrorReport, HostFunction, PictureState, ReplyCallback, ResponseCallback, ScriptHost, ScriptRequest,
+    ScriptResponse, ScriptSource, ScriptWorld, StorageArea, VIEWPORT);
+from fezzik.net.cookies import (CookieContext);
+from fezzik.net.cors import (scriptView);
+from fezzik.net.policy import (isForbiddenHeader, isReferrerPolicy);
+from fezzik.net.types import (Header, QuietObserver, Response, headerOf, isError);
+from fezzik.style.computed_text import (computedText);
+from fezzik.url.url import (Url, hostOf, parseUrl);
+
+# A page may use the clipboard this long after the user did something, ms.
+const ACT_LASTS: float = 5000.0;
+
+## What a document asks of the page that it is in.
+pub interface PageServices {
+    func number(): int;
+    func embedder(): Embedder;
+    func userAgent(): string;
+    func languageTags(): list[string];
+    func frameByNumber(number: int): Frame?;
+    func hostOfFrame(number: int): ScriptHost?;
+    func post(from_: Frame, to: int, data: string, targetOrigin: string): void;
+    func isTrusted(origin: string): bool;
+    func ask(kind: int, origin: string, text: string, initial: string, reply: ReplyCallback): bool;
+    func askAndWait(kind: int, origin: string, text: string, initial: string): string?;
+    func askPermission(permission: int, origin: string, reply: ReplyCallback): bool;
+    func tell(origin: string, channel: string, data: string): void;
+    func invoke(origin: string, channel: string, data: string): Result[string, string];
+    func openWindow(url: string, target: string, features: string): int;
+    func requestClose(): void;
+    func reload(): void;
+    func go(delta: int): void;
+    func historyLength(): int;
+    func historyState(frame: Frame): string;
+    func setHistory(frame: Frame, state: string, url: Url?, replace: bool): void;
+    ## When the user last pressed a key or button, on the embedder's clock.
+    func lastAct(): float;
+}
+
+
+class FetchTask implements Callback {
+    let host: FrameHost;
+    let number: int;
+    let request: ScriptRequest;
+    let done: ResponseCallback;
+    pub func constructor(host: FrameHost, number: int, request: ScriptRequest, done: ResponseCallback) {
+        self.host = host;
+        self.number = number;
+        self.request = request;
+        self.done = done;
+    }
+    pub safe modifier func call(time: float): void {
+        if (self.host.isCancelled(self.number)) { return; }
+        let answer = self.host.fetchNow(self.request);
+        self.done.call(answer);
+    }
+}
+
+class InvokeTask implements Callback {
+    let host: FrameHost;
+    let channel: string;
+    let data: string;
+    let done: ReplyCallback;
+    pub func constructor(host: FrameHost, channel: string, data: string, done: ReplyCallback) {
+        self.host = host;
+        self.channel = channel;
+        self.data = data;
+        self.done = done;
+    }
+    pub safe modifier func call(time: float): void { self.done.reply(self.host.invokeNow(self.channel, self.data)); }
+}
+
+func nowhere(): Box { return Box(x = 0.0, y = 0.0, width = 0.0, height = 0.0); }
+
+func refusal(why: string): ScriptResponse { return ScriptResponse(0, "", "", "error", false, [], b"", why); }
+
+pub class FrameHost implements ScriptHost {
+    let services: PageServices;
+    let frame_: Frame;
+    let content: Content;
+    var fetches: int;
+    var cancelled: dict[int, bool];
+
+    pub func constructor(services: PageServices, frame: Frame, content: Content) {
+        self.services = services;
+        self.frame_ = frame;
+        self.content = content;
+        self.fetches = 0;
+        self.cancelled = {};
+    }
+
+    pub func contentNumber(): int { return self.content.number; }
+
+    # ----- the document's parts
+    pub func document(): Document { return self.content.doc; }
+    pub func forms(): Forms { return self.content.forms; }
+    pub func events(): Events { return self.content.events; }
+    pub func editor(): Editor { return self.content.editor; }
+    pub func input(): PageInput { return self.content.input; }
+    pub func customElements(): CustomElements { return self.content.custom; }
+    pub func mutations(): MutationObservers { return self.content.mutations; }
+    pub func resizes(): ResizeObservers { return self.content.resizes; }
+    pub func intersections(): IntersectionObservers { return self.content.intersections; }
+    pub func matcher(scope: int): LiveMatch { return LiveMatch(self.content.doc, self.content.forms, scope); }
+
+    # ----- entering scripts
+    pub safe modifier func enter(): void { self.content.enter(); }
+    pub safe modifier func leave(): void { self.content.leave(); }
+    pub safe modifier func runReactions(): void { self.content.runReactions(); }
+    pub safe modifier func defineElement(world: ScriptWorld, name: string, extends_: string, observed: list[string]): Result[int, DomProblem] {
+        # The elements that are there react at once, so the world must be known before.
+        let next = self.content.custom.names.length();
+        self.content.setDefinition(next, world);
+        return self.content.custom.define(name, extends_, observed);
+    }
+    pub safe modifier func reportError(error: ErrorReport): void { self.content.reportError(error); }
+    pub func console(level: int, text: string, url: string, line: int, column: int): void {
+        self.services.embedder().onConsole(self.services.number(), level, text, url, line, column);
+    }
+
+    # ----- who the document is
+    pub func page(): int { return self.services.number(); }
+    pub func frame(): int { return self.frame_.number; }
+    pub func url(): string { return self.content.policy.url.href(); }
+    pub safe modifier func baseUrl(): string { return self.content.baseUrl().href(); }
+    pub func origin(): string { return self.content.policy.origin; }
+    pub func isSecure(): bool { return self.content.policy.secure; }
+    pub func referrer(): string { return self.content.referrer; }
+    pub func lastModified(): string { return self.content.lastModified; }
+    pub func encoding(): string { return self.content.policy.encoding; }
+    pub func contentType(): string { return self.content.mime; }
+    pub func userAgent(): string { return self.services.userAgent(); }
+    pub func languages(): list[string] { return self.services.languageTags(); }
+    pub func zoneOffset(ms: float): int { return self.services.embedder().zoneOffset(ms); }
+    pub func zoneName(): string { return self.services.embedder().zoneName(); }
+    pub safe modifier func world(language: int): ScriptWorld? { return self.content.shownWorld(language); }
+
+    # ----- document.write
+    pub safe modifier func write(text: string): void { self.content.write(text); }
+    pub safe modifier func openDocument(): void { self.content.openDocument(); }
+    pub safe modifier func closeDocument(): void { self.content.closeDocument(); }
+
+    # ----- style and layout
+    pub safe modifier func computedStyle(node: int, pseudo: string, property: string): string {
+        let c = self.content;
+        c.refreshSheets();
+        match (c.rendering.freshStyles()) {
+            Some(fresh) => {
+                var m = fresh;
+                if (!c.doc.isConnected(node)) { return ""; }
+                var name = pseudo;
+                while (name.startsWith(":")) { name = name.slice(1); }
+                if (name != "") {
+                    let style = match name {
+                        "before" => m.before(node),
+                        "after" => m.after(node),
+                        "marker" => m.marker(node),
+                        _ => c.rendering.engine.pseudo(edits: m, c.doc.tree, self.matcher(-1), node, name),
+                    };
+                    match (style) {
+                        Some(s) => { return computedText(s, property); }
+                        None => { return ""; }
+                    }
+                }
+                let s = c.rendering.styleOf(node);
+                match (self.used(node, s, property)) {
+                    Some(v) => { return v; }
+                    None => { return computedText(s, property, m.extra(node)); }
+                }
+            }
+            None => { return ""; }
+        }
+    }
+
+    # Lengths that getComputedStyle takes from layout.
+    safe modifier func used(node: int, s: ComputedStyle, property: string): string? {
+        if (s.display == DISPLAY_NONE or s.display == DISPLAY_INLINE) { return None; }
+        if (property != "width" and property != "height") { return None; }
+        match (self.content.rendering.freshLayout()) {
+            Some(l) => {
+                match (if (s.boxSizingBorder) { l.borderBox(node) } else { l.contentBox(node) }) {
+                    Some(r) => { return Some(numberText(luToFloat(if (property == "width") { r.w } else { r.h })) + "px"); }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    pub safe modifier func styleSheets(): list[StyleSheet] { return self.content.currentSheets(); }
+    pub safe modifier func sheetOf(node: int): StyleSheet? {
+        let all = self.content.currentSheets();
+        return self.content.sheetOfNode(node);
+    }
+    pub safe modifier func sheetsChanged(): void { self.content.rendering.sheetsChanged(); }
+    pub safe modifier func adoptSheets(sheets: list[StyleSheet]): void { self.content.adoptSheets(sheets); }
+    pub func matchMedia(query: string): bool { return mediaMatches(parseMediaList(tokenize(query)), self.content.rendering.environment()); }
+
+    pub safe modifier func boundingBox(node: int): Box {
+        self.content.refreshSheets();
+        return self.content.view.boxOf(node) ?? nowhere();
+    }
+    pub safe modifier func clientRects(node: int): list[Box] {
+        self.content.refreshSheets();
+        match (self.content.rendering.freshLayout()) {
+            Some(l) => { return self.boxes(l.rectsOf(node)); }
+            None => { return []; }
+        }
+    }
+    func boxes(rects: list[LuRect]): list[Box] {
+        var out: list[Box] = [];
+        for (r in rects) { out.push(self.content.view.toClient(r)); }
+        return out;
+    }
+    pub safe modifier func rangeRects(start: Place, end: Place): list[Box] {
+        self.content.refreshSheets();
+        match (self.content.rendering.freshLayout()) {
+            Some(l) => { return self.boxes(l.rangeRects(start.node, self.point(start), end.node, self.point(end))); }
+            None => { return []; }
+        }
+    }
+    func point(p: Place): int {
+        let d = self.content.doc;
+        return if (d.isText(p.node)) { pointOfUnit(d.data(p.node), p.offset) } else { p.offset };
+    }
+    pub safe modifier func contentBox(node: int): Box? {
+        self.content.refreshSheets();
+        match (self.content.rendering.freshLayout()) {
+            Some(l) => { return self.client(l.contentBox(node)); }
+            None => { return None; }
+        }
+    }
+    pub safe modifier func paddingBox(node: int): Box? {
+        self.content.refreshSheets();
+        match (self.content.rendering.freshLayout()) {
+            Some(l) => { return self.client(l.paddingBox(node)); }
+            None => { return None; }
+        }
+    }
+    func client(r: LuRect?): Box? {
+        match (r) {
+            Some(b) => { return Some(self.content.view.toClient(b)); }
+            None => { return None; }
+        }
+    }
+    pub safe modifier func offsetParent(node: int): int {
+        let c = self.content;
+        c.refreshSheets();
+        if (!c.view.isRendered(node) or node == c.doc.body() or node == c.doc.documentElement()) { return -1; }
+        if (c.rendering.styleOf(node).position == POSITION_FIXED) { return -1; }
+        let positioned = c.rendering.styleOf(node).position != POSITION_STATIC;
+        var at = c.doc.flatParent(node);
+        while (at > 0) {
+            if (at == c.doc.body()) { return at; }
+            if (c.doc.isElement(at)) {
+                if (c.rendering.styleOf(at).position != POSITION_STATIC) { return at; }
+                if (!positioned and ["td", "th", "table"].contains(c.doc.tree.name[at])) { return at; }
+            }
+            at = c.doc.flatParent(at);
+        }
+        return -1;
+    }
+    pub safe modifier func scrollSize(node: int): (float, float) {
+        self.content.refreshSheets();
+        match (self.content.rendering.freshLayout()) {
+            Some(l) => {
+                if (node == VIEWPORT) { return (luToFloat(l.width), luToFloat(l.height)); }
+                let (w, h) = l.extentOf(node);
+                return (luToFloat(w), luToFloat(h));
+            }
+            None => { return (0.0, 0.0); }
+        }
+    }
+    pub func scrollOf(node: int): (float, float) {
+        let (x, y) = self.content.rendering.scrollOf(node);
+        return (luToFloat(x), luToFloat(y));
+    }
+    pub safe modifier func scrollTo(node: int, x: float, y: float): void {
+        self.content.refreshSheets();
+        let moved = self.content.rendering.scrollTo(node, luFromFloat(x), luFromFloat(y));
+    }
+    pub safe modifier func scrollIntoView(node: int, block: string, inline_: string): void {
+        self.content.refreshSheets();
+        self.content.rendering.revealNode(node, block, inline_);
+    }
+    pub safe modifier func elementFromPoint(x: float, y: float): int {
+        let r = self.content.rendering;
+        self.content.refreshSheets();
+        if (x < 0.0 or y < 0.0 or x >= (r.width as float) or y >= (r.height as float)) { return -1; }
+        match (r.freshLayout()) {
+            Some(l) => {
+                let p = r.viewport();
+                let n = l.hitTest(luFromFloat(x) + p.x, luFromFloat(y) + p.y).node;
+                return if (n < 0) { self.content.doc.documentElement() } else { n };
+            }
+            None => { return -1; }
+        }
+    }
+    pub safe modifier func caretFromPoint(x: float, y: float): Place? {
+        let r = self.content.rendering;
+        self.content.refreshSheets();
+        match (r.freshLayout()) {
+            Some(l) => {
+                let p = r.viewport();
+                return self.content.view.placeAt(l, luFromFloat(x) + p.x, luFromFloat(y) + p.y);
+            }
+            None => { return None; }
+        }
+    }
+    pub func viewportSize(): (float, float) { return (self.content.rendering.width as float, self.content.rendering.height as float); }
+    pub func pixelRatio(): float { return self.content.rendering.scale; }
+
+    # ----- time
+    pub func now(): float { return self.content.now(); }
+    pub func timeOrigin(): float { return self.content.timeOrigin; }
+    pub safe modifier func setTimer(ms: float, repeats: bool, callback: Callback): int {
+        return self.content.tasks.setTimer(self.content.now(), ms, repeats, callback);
+    }
+    pub safe modifier func clearTimer(timer: int): void { self.content.tasks.clearTimer(timer); }
+    pub safe modifier func requestFrame(callback: Callback): int { return self.content.tasks.requestFrame(callback); }
+    pub safe modifier func cancelFrame(request: int): void { self.content.tasks.cancelFrame(request); }
+    pub safe modifier func queueTask(callback: Callback): void { self.content.tasks.queueTask(callback); }
+
+    # ----- loading
+    pub safe modifier func fetch(request: ScriptRequest, done: ResponseCallback): int {
+        self.fetches = self.fetches + 1;
+        self.content.tasks.queueTask(FetchTask(self, self.fetches, request, done));
+        return self.fetches;
+    }
+    pub safe modifier func cancelFetch(number: int): void { self.cancelled[number] = true; }
+    pub func isCancelled(number: int): bool { return self.cancelled.containsKey(number); }
+
+    pub safe modifier func fetchNow(request: ScriptRequest): ScriptResponse {
+        let c = self.content;
+        match (c.resolve(request.url)) {
+            Some(url) => {
+                if (request.mode == "same-origin" and originOfUrl(url, self.services.embedder()) != c.policy.origin and url.scheme != "data") {
+                    return refusal("Another origin.");
+                }
+                var r = c.policy.request(url, "", None);
+                r.method = request.method;
+                r.body = request.body;
+                r.credentials = request.credentials;
+                r.cache = request.cache;
+                r.redirect = request.redirect;
+                if (url.scheme != "file" and url.scheme != "data") { r.mode = if (request.mode == "no-cors") { "no-cors" } else { "cors" }; }
+                if (isReferrerPolicy(request.referrerPolicy)) { r.referrerPolicy = request.referrerPolicy; }
+                for ((name, value) in request.headers) { if (!isForbiddenHeader(name)) { r.headers.push(Header(name = name, value = value)); } }
+                let whole = self.frame_.partition().load(r, self.services.number(), Some(c.policy), "", false, QuietObserver());
+                let answer = scriptView(whole, request.credentials == "include");
+                var headers: list[(string, string)] = [];
+                for (h in answer.headers) { headers.push((h.name, h.value)); }
+                return ScriptResponse(answer.status, answer.statusText, answer.url, answer.kind, answer.redirected, headers, answer.body, whole.error);
+            }
+            None => { return refusal("The address is not valid."); }
+        }
+    }
+
+    pub safe modifier func loadModule(url: string): Result[ScriptSource, string] {
+        match (self.content.resolve(url)) {
+            Some(u) => {
+                let answer = self.content.load(u, "script", Some("anonymous"), "", false);
+                if (isError(answer)) { return Err(answer.error); }
+                if (answer.status != 0 and (answer.status < 200 or answer.status > 299)) { return Err("The server answered " + answer.status.to_string() + "."); }
+                let kind = asciiLower(headerOf(answer.headers, "content-type") ?? "");
+                if (!(kind.contains("javascript") or kind.contains("ecmascript") or kind.contains("json") or kind.contains("loup"))) {
+                    return Err("The type of the answer is no script: " + kind);
+                }
+                return Ok(ScriptSource(text = decodeText(answer.body, "utf-8"), url = answer.url, baseUrl = answer.url));
+            }
+            None => { return Err("The address is not valid."); }
+        }
+    }
+    pub func allowsEval(): bool { return self.content.runsScripts() and self.content.policy.allowsEval(); }
+    pub func allowsInlineHandler(source: string): bool { return self.content.runsScripts() and self.content.policy.allowsInline("script-src-attr", "", source); }
+
+    # ----- what is kept
+    pub safe modifier func storage(session: bool): StorageArea? {
+        var origin = self.content.policy.origin;
+        # Documents from files share one store, though each has an origin of its own.
+        if (origin == "null" and self.content.policy.url.scheme == "file" and self.frame_.allows("allow-same-origin")) { origin = "file://"; }
+        if (origin == "null") { return None; }
+        let s = self.frame_.partition().storage;
+        var around = "";
+        match (parseUrl(self.content.policy.topUrl, None)) {
+            Some(t) => {
+                let o = originOfUrl(t, self.services.embedder());
+                if (o != origin and origin != "file://") { around = o; }
+            }
+            None => {}
+        }
+        return if (session) { s.sessionArea(self.services.number(), origin, around) } else { s.localArea(origin, around) };
+    }
+    func cookieContext(): CookieContext {
+        let u = self.content.policy.url;
+        return CookieContext(sameSite = hostOf(u) == hostOf(parseUrl(self.content.policy.topUrl, None) ?? u));
+    }
+    pub safe modifier func cookies(): string {
+        if (self.content.policy.origin == "null") { return ""; }
+        return self.frame_.partition().session.cookies.scriptCookies(self.content.policy.url, self.services.embedder().now() as int, self.cookieContext());
+    }
+    pub safe modifier func setCookie(text: string): void {
+        if (self.content.policy.origin == "null") { return; }
+        let jar = self.frame_.partition().session.cookies;
+        let kept = jar.setFromScript(text, self.content.policy.url, self.services.embedder().now() as int, self.cookieContext());
+    }
+
+    # ----- going elsewhere
+    pub safe modifier func navigate(url: string, replace: bool): bool {
+        match (self.content.resolve(url)) {
+            Some(u) => {
+                # A page that is still loading leaves no entry behind.
+                self.frame_.navigate(Navigation(url = u.href(), how = if (replace or !self.content.complete) { HISTORY_REPLACE } else { HISTORY_PUSH },
+                    origin = self.content.policy.origin, referrer = self.content.policy.url.withoutFragment()));
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    pub safe modifier func reload(): void { self.services.reload(); }
+    pub safe modifier func historyGo(delta: int): void { self.services.go(delta); }
+    pub func historyLength(): int { return self.services.historyLength(); }
+    pub func historyState(): string { return self.services.historyState(self.frame_); }
+    pub safe modifier func setHistory(state: string, url: string?, replace: bool): Result[bool, DomProblem] {
+        var to: Url? = None;
+        match (url) {
+            Some(text) => {
+                to = self.content.resolve(text);
+                match (to) {
+                    Some(u) => {
+                        let here = self.content.policy.url;
+                        let same = u.scheme == here.scheme and hostOf(u) == hostOf(here) and u.effectivePort() == here.effectivePort() and
+                            (here.scheme == "http" or here.scheme == "https" or originOfUrl(here, self.services.embedder()) != "null" or
+                            (u.path == here.path and (here.scheme != "file" or u.query == here.query)));
+                        if (!same) { return Err(problem("SecurityError", "The address belongs to another origin")); }
+                    }
+                    None => { return Err(problem("SecurityError", "The address is not valid")); }
+                }
+            }
+            None => {}
+        }
+        self.services.setHistory(self.frame_, state, to, replace);
+        return Ok(true);
+    }
+    pub safe modifier func openWindow(url: string, target: string, features: string): int {
+        var full = "about:blank";
+        if (url != "") {
+            match (self.content.resolve(url)) {
+                Some(u) => { full = u.href(); }
+                None => { return -1; }
+            }
+        }
+        let word = asciiLower(target);
+        if (word == "_self" or word == "_parent" or word == "_top") {
+            self.frame_.target(Navigation(url = full, origin = self.content.policy.origin, referrer = self.content.policy.url.withoutFragment()), word);
+            return if (word == "_self") { self.frame_.number } else { -1 };
+        }
+        if (!self.frame_.allows("allow-popups")) { return -1; }
+        return self.services.openWindow(full, target, features);
+    }
+    pub func closeWindow(): void { self.services.requestClose(); }
+
+    # ----- frames of the page
+    pub func parentFrame(): int {
+        match (self.frame_.parent) {
+            Some(p) => { return p.number; }
+            None => { return self.frame_.number; }
+        }
+    }
+    pub func childFrames(): list[int] {
+        var out: list[int] = [];
+        for (f in self.frame_.children) { out.push(f.number); }
+        return out;
+    }
+    pub func frameOf(node: int): int {
+        match (self.frame_.childAt(node)) {
+            Some(f) => { return f.number; }
+            None => { return -1; }
+        }
+    }
+    pub func frameElement(): int {
+        match (self.frame_.parent) {
+            Some(p) => {
+                match (p.content) {
+                    Some(c) => { return if (c.policy.origin == self.content.policy.origin and c.policy.origin != "null") { self.frame_.node } else { -1 }; }
+                    None => { return -1; }
+                }
+            }
+            None => { return -1; }
+        }
+    }
+    pub func frameHost(frame: int): ScriptHost? {
+        match (self.services.frameByNumber(frame)) {
+            Some(f) => {
+                match (f.content) {
+                    Some(c) => {
+                        if (f.number != self.frame_.number and (c.policy.origin != self.content.policy.origin or c.policy.origin == "null")) { return None; }
+                        return self.services.hostOfFrame(frame);
+                    }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+    pub func postMessage(frame: int, data: string, targetOrigin: string): void {
+        self.services.post(self.frame_, frame, data, if (targetOrigin == "/") { self.content.policy.origin } else { targetOrigin });
+    }
+
+    # ----- the user
+    pub func ask(kind: int, text: string, initial: string, reply: ReplyCallback): bool {
+        if (!self.frame_.allows("allow-modals")) {
+            reply.reply(Err("declined"));
+            return true;
+        }
+        return self.services.ask(kind, self.content.policy.origin, text, initial, reply);
+    }
+    pub func askAndWait(kind: int, text: string, initial: string): string? {
+        if (!self.frame_.allows("allow-modals")) { return None; }
+        return self.services.askAndWait(kind, self.content.policy.origin, text, initial);
+    }
+    pub func alert(text: string): void { let answer = self.askAndWait(ASK_ALERT, text, ""); }
+    pub func confirm(text: string): bool { return self.askAndWait(ASK_CONFIRM, text, "") != None; }
+    pub func prompt(text: string, initial: string): string? { return self.askAndWait(ASK_PROMPT, text, initial); }
+    pub func permission(permission: int): bool? {
+        if (!self.content.policy.secure or self.content.policy.origin == "null") { return Some(false); }
+        return self.services.embedder().onPermission(self.services.number(), self.content.policy.origin, permission);
+    }
+    pub func askPermission(permission: int, reply: ReplyCallback): bool {
+        match (self.permission(permission)) {
+            Some(yes) => {
+                reply.reply(if (yes) { Ok("") } else { Err("declined") });
+                return true;
+            }
+            None => { return self.services.askPermission(permission, self.content.policy.origin, reply); }
+        }
+    }
+    pub func hasPermission(permission: int): bool {
+        return self.permission(permission) ?? false;
+    }
+    func acted(): bool {
+        let e = self.services.embedder();
+        return self.services.lastAct() >= 0.0 and e.monotonic() - self.services.lastAct() < ACT_LASTS;
+    }
+    pub func writeClipboard(text: string): bool {
+        if (!self.acted()) { return false; }
+        self.services.embedder().onCopy(self.services.number(), text, "");
+        return true;
+    }
+    pub func readClipboard(): string? {
+        if (!self.acted() or !self.hasPermission(PERMISSION_CLIPBOARD_READ)) { return None; }
+        return self.services.embedder().readClipboard();
+    }
+
+    # ----- pictures
+    pub safe modifier func imageOf(node: int): PictureState {
+        let url = self.content.pictureOf(node);
+        if (url == "") { return PictureState(complete = true, width = 0, height = 0, currentUrl = ""); }
+        let p = self.content.rendering.controls.pictures.want(url);
+        return PictureState(complete = p.state != PICTURE_WAITING, width = p.width as int, height = p.height as int, currentUrl = url);
+    }
+    pub safe modifier func pixelsOf(node: int): (Bitmap, bool)? {
+        let c = self.content;
+        if (c.doc.isHtml(node, "canvas")) {
+            match (c.rendering.controls.canvas(node)) {
+                Some(b) => { return Some((b, false)); }
+                None => { return None; }
+            }
+        }
+        let url = c.pictureOf(node);
+        if (url == "") { return None; }
+        let p = c.rendering.controls.pictures.want(url);
+        if (p.state != PICTURE_READY) { return None; }
+        match (p.bitmap(c.now() as int, 0.0, 0.0, 1.0, c.fonts)) {
+            Some(b) => { return Some((b, p.foreign)); }
+            None => { return None; }
+        }
+    }
+    pub safe modifier func setCanvas(node: int, picture: Bitmap): void {
+        self.content.rendering.controls.setCanvas(node, picture);
+        self.content.rendering.repaint();
+    }
+
+    # ----- the embedder and the other worlds
+    pub func hasBridge(): bool { return self.services.isTrusted(self.content.policy.origin); }
+    pub func send(channel: string, data: string): void { if (self.hasBridge()) { self.services.tell(self.content.policy.origin, channel, data); } }
+    pub safe modifier func invoke(channel: string, data: string, reply: ReplyCallback): void {
+        self.content.tasks.queueTask(InvokeTask(self, channel, data, reply));
+    }
+    pub func invokeNow(channel: string, data: string): Result[string, string] {
+        if (!self.hasBridge()) { return Err("This page may not call the application."); }
+        return self.services.invoke(self.content.policy.origin, channel, data);
+    }
+    pub safe modifier func expose(from_: ScriptWorld, name: string, f: HostFunction): void {
+        # Both the page's worlds see it, also those that have not begun.
+        self.content.expose(from_, name, f);
+    }
+    pub safe modifier func callOther(from_: ScriptWorld, name: string, argument: string): string {
+        for (w in self.content.allWorlds()) {
+            if (w.language() == from_.language()) { continue; }
+            match (w.callGlobal(name, argument)) {
+                Some(v) => { return v; }
+                None => {}
+            }
+        }
+        return "";
+    }
+
+    pub func entropy(n: int): bytes? {
+        match (randomOf(self.services.embedder(), n)) {
+            Some(l) => {
+                let made = bytesFromInts(l);
+                return Some(made);
+            }
+            None => { return None; }
+        }
+    }
+}

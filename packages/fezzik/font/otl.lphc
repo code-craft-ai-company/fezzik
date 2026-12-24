@@ -1,0 +1,1264 @@
+@mode(host.native)
+
+# The OpenType layout engine: applies the lookups of GSUB and GPOS to a buffer of glyphs. After the OpenType specification, with
+# the choices that it leaves open made as in HarfBuzz ("Old MIT" licence, see README.md).
+
+from fezzik.font.sfnt import (Sfnt);
+from fezzik.font.variations import (storeDelta);
+from fezzik.font.face import (FontFace);
+
+# Glyph classes: the bits of the lookup flags that ignore them.
+pub const CLASS_BASE: int = 2;
+pub const CLASS_LIGATURE: int = 4;
+pub const CLASS_MARK: int = 8;
+
+# Glyph.state
+pub const SUBSTITUTED: int = 1;
+pub const LIGATED: int = 2;
+pub const MULTIPLIED: int = 4;
+
+# Glyph.ignorable: what lookups may step over.
+pub const IGNORE_PLAIN: int = 1;
+pub const IGNORE_ZWNJ: int = 2;
+pub const IGNORE_ZWJ: int = 3;
+## Takes no width but blocks a match.
+pub const IGNORE_HIDDEN: int = 4;
+
+const ATTACH_NONE: int = 0;
+const ATTACH_MARK: int = 1;
+const ATTACH_CURSIVE: int = 2;
+
+# How a match compares a glyph with a value of a rule.
+const BY_ANY: int = 0;
+const BY_GLYPH: int = 1;
+const BY_CLASS: int = 2;
+const BY_COVERAGE: int = 3;
+
+const MAX_NESTING: int = 8;
+const MAX_CONTEXT: int = 64;
+const FULL_DIGEST: int = 4611686018427387903;
+
+## A glyph on its way through shaping; it starts as a character.
+pub class Glyph {
+    pub var cp: int;
+    pub var id: int;
+    pub var cluster: int;
+    ## The features that apply: bits of the plan.
+    pub var mask: int;
+    ## CLASS_*, 0 for none.
+    pub var klass: int;
+    pub var attachClass: int;
+    pub var ignorable: int;
+    pub var state: int;
+    ## The ligature that a glyph is or belongs to, 0 for none.
+    pub var ligature: int;
+    ## For a mark, the component that it stands on (from 1); for one of several glyphs made from one, its place (from 0).
+    pub var component: int;
+    ## For a ligature, how many components it has.
+    pub var components: int;
+    ## The scripts' own: syllable number and kind, category, position.
+    pub var syllable: int;
+    pub var category: int;
+    pub var position: int;
+    pub var advance: int;
+    pub var x: int;
+    pub var y: int;
+    ## The glyph that this one is attached to, relative to its own index.
+    pub var attach: int;
+    pub var attachKind: int;
+
+    pub func constructor(cp: int, id: int, cluster: int) {
+        self.cp = cp;
+        self.id = id;
+        self.cluster = cluster;
+        self.mask = 1;
+        self.klass = 0;
+        self.attachClass = 0;
+        self.ignorable = 0;
+        self.state = 0;
+        self.ligature = 0;
+        self.component = 0;
+        self.components = 0;
+        self.syllable = 0;
+        self.category = 0;
+        self.position = 0;
+        self.advance = 0;
+        self.x = 0;
+        self.y = 0;
+        self.attach = 0;
+        self.attachKind = 0;
+    }
+}
+
+# ---- Common tables ----
+
+## The index of a glyph in a coverage table, or -1.
+pub func coverageIndex(f: Sfnt, at: int, glyph: int): int {
+    let format = f.u16(at);
+    var lo = 0;
+    var hi = f.u16(at + 2) - 1;
+    if (format == 1) {
+        while (lo <= hi) {
+            let mid = (lo + hi) // 2;
+            let g = f.u16(at + 4 + mid * 2);
+            if (g == glyph) { return mid; }
+            if (g < glyph) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+    } else if (format == 2) {
+        while (lo <= hi) {
+            let mid = (lo + hi) // 2;
+            let r = at + 4 + mid * 6;
+            let first = f.u16(r);
+            if (glyph < first) {
+                hi = mid - 1;
+            } else if (glyph > f.u16(r + 2)) {
+                lo = mid + 1;
+            } else {
+                return f.u16(r + 4) + glyph - first;
+            }
+        }
+    }
+    return -1;
+}
+
+## The class that a class definition table gives a glyph, 0 for none.
+pub func classOf(f: Sfnt, at: int, glyph: int): int {
+    let format = f.u16(at);
+    if (format == 1) {
+        let first = f.u16(at + 2);
+        if (glyph < first or glyph >= first + f.u16(at + 4)) { return 0; }
+        return f.u16(at + 6 + (glyph - first) * 2);
+    }
+    if (format != 2) { return 0; }
+    var lo = 0;
+    var hi = f.u16(at + 2) - 1;
+    while (lo <= hi) {
+        let mid = (lo + hi) // 2;
+        let r = at + 4 + mid * 6;
+        if (glyph < f.u16(r)) {
+            hi = mid - 1;
+        } else if (glyph > f.u16(r + 2)) {
+            lo = mid + 1;
+        } else {
+            return f.u16(r + 4);
+        }
+    }
+    return 0;
+}
+
+func digestOf(glyph: int): int { return (1 << ((glyph >> 3) % 31)) | (1 << (31 + glyph % 31)); }
+
+func coverageDigest(f: Sfnt, at: int): int {
+    var d = 0;
+    let format = f.u16(at);
+    let n = f.u16(at + 2);
+    if (format == 1) {
+        if (n > 1500) { return FULL_DIGEST; }
+        for (i in 0..n) { d = d | digestOf(f.u16(at + 4 + i * 2)); }
+    } else if (format == 2) {
+        for (i in 0..n) {
+            let first = f.u16(at + 4 + i * 6);
+            let last = f.u16(at + 6 + i * 6);
+            if (last - first > 250) { return FULL_DIGEST; }
+            for (g in first..last + 1) { d = d | digestOf(g); }
+        }
+    }
+    return d;
+}
+
+## The engine with its buffer. Glyphs stand in logical order until shaping ends.
+pub class OtlEngine {
+    pub let face: FontFace;
+    pub let f: Sfnt;
+    pub var glyphs: list[Glyph];
+    pub let rtl: bool;
+    # GDEF: glyph classes, mark attachment classes, mark sets, variation store; 0 for none.
+    pub let classes: int;
+    let attachClasses: int;
+    let markSets: int;
+    let store: int;
+    let digests: dict[int, int];
+
+    # The table and the lookup at work.
+    var table: int;
+    var positioning: bool;
+    var mask: int;
+    var value: int;
+    var flags: int;
+    var markSet: int;
+    var autoZwnj: bool;
+    var autoZwj: bool;
+    var perSyllable: bool;
+    var nesting: int;
+    pub var at: int;
+    var matched: list[int];
+    var matchEnd: int;
+    var ligatures: int;
+    var steps: int;
+    var maxSteps: int;
+    var maxLength: int;
+
+    pub func constructor(face: FontFace, rtl: bool, glyphs: list[Glyph]) {
+        self.face = face;
+        self.f = face.file;
+        self.glyphs = glyphs;
+        self.rtl = rtl;
+        let f = face.file;
+        let gdef = f.table("GDEF");
+        self.classes = below(f, gdef, 4, 0);
+        self.attachClasses = below(f, gdef, 10, 0);
+        self.markSets = below(f, gdef, 12, 65538);
+        var store = 0;
+        if (gdef != 0 and f.u32(gdef) >= 65539 and f.u32(gdef + 14) != 0) { store = gdef + f.u32(gdef + 14); }
+        self.store = store;
+        self.digests = {};
+        self.table = 0;
+        self.positioning = false;
+        self.mask = 1;
+        self.value = 1;
+        self.flags = 0;
+        self.markSet = 0;
+        self.autoZwnj = true;
+        self.autoZwj = true;
+        self.perSyllable = false;
+        self.nesting = 0;
+        self.at = 0;
+        self.matched = [];
+        self.matchEnd = 0;
+        self.ligatures = 0;
+        self.steps = 0;
+        self.maxSteps = 100000 + glyphs.length() * 2000;
+        self.maxLength = 1024 + glyphs.length() * 32;
+    }
+
+    ## Sets the class of a glyph from GDEF; without GDEF it keeps `other`.
+    pub safe modifier func classify(edits g: Glyph, other: int): void {
+        if (self.classes == 0) {
+            setClass(edits: g, other, 0);
+            return;
+        }
+        let c = classOf(self.f, self.classes, g.id);
+        if (c == 1) {
+            setClass(edits: g, CLASS_BASE, 0);
+        } else if (c == 2) {
+            setClass(edits: g, CLASS_LIGATURE, 0);
+        } else if (c == 3) {
+            var a = 0;
+            if (self.attachClasses != 0) { a = classOf(self.f, self.attachClasses, g.id); }
+            setClass(edits: g, CLASS_MARK, a);
+        } else {
+            setClass(edits: g, 0, 0);
+        }
+    }
+
+    safe modifier func replace(i: int, id: int, state: int, guess: int): void {
+        let g = self.glyphs[i];
+        var now = g.state | state;
+        if ((state & LIGATED) != 0) { now = now & (bnot MULTIPLIED); }
+        setGlyph(edits: g, id, now);
+        var other = g.klass;
+        if (guess != 0) { other = guess; }
+        self.classify(edits: g, other);
+    }
+
+    pub safe modifier func removeAt(i: int): void { let gone = self.glyphs.remove(i); }
+
+    ## Gives the glyphs [start, end) one cluster, with those beside them that have a cluster of theirs already.
+    pub safe modifier func mergeClusters(start: int, end: int): void {
+        if (end - start < 2) { return; }
+        var c = self.glyphs[start].cluster;
+        for (i in start..end) {
+            if (self.glyphs[i].cluster < c) { c = self.glyphs[i].cluster; }
+        }
+        var a = start;
+        var b = end;
+        while (b < self.glyphs.length() and self.glyphs[b].cluster == self.glyphs[b - 1].cluster) { b += 1; }
+        while (a > 0 and self.glyphs[a - 1].cluster == self.glyphs[a].cluster) { a -= 1; }
+        for (i in a..b) { setCluster(edits: self.glyphs[i], c); }
+    }
+
+    ## Moves a glyph to another place.
+    pub safe modifier func move(source: int, target: int): void {
+        let g = self.glyphs[source];
+        var i = source;
+        while (i < target) {
+            self.glyphs[i] = self.glyphs[i + 1];
+            i += 1;
+        }
+        while (i > target) {
+            self.glyphs[i] = self.glyphs[i - 1];
+            i -= 1;
+        }
+        self.glyphs[target] = g;
+    }
+
+    ## Puts a glyph before the index i.
+    pub safe modifier func insertAt(i: int, g: Glyph): void {
+        self.glyphs.push(g);
+        self.move(self.glyphs.length() - 1, i);
+    }
+
+    # ---- Running a lookup ----
+
+    ## Applies one lookup of a table to the whole buffer, where the glyphs have a bit of `mask`.
+    pub safe modifier func applyLookup(table: int, positioning: bool, index: int, mask: int, value: int, autoZwnj: bool,
+            autoZwj: bool, perSyllable: bool): void {
+        self.table = table;
+        self.positioning = positioning;
+        self.mask = mask;
+        self.value = value;
+        self.autoZwnj = autoZwnj;
+        self.autoZwj = autoZwj;
+        self.perSyllable = perSyllable;
+        self.nesting = 0;
+        let lookup = self.lookupAt(index);
+        if (lookup == 0) { return; }
+        self.setFlags(lookup);
+        let kind = self.kindOf(lookup);
+        let digest = self.digestAt(lookup);
+        if (kind == 8 and not positioning) {
+            var i = self.glyphs.length() - 1;
+            while (i >= 0) {
+                let g = self.glyphs[i];
+                if ((g.mask & mask) != 0 and self.passes(g)) {
+                    self.at = i;
+                    let done = self.applyAt(lookup);
+                }
+                i -= 1;
+            }
+            return;
+        }
+        self.at = 0;
+        while (self.at < self.glyphs.length()) {
+            let here = self.at;
+            let g = self.glyphs[here];
+            let d = digestOf(g.id);
+            var applied = false;
+            if ((digest & d) == d and (g.mask & mask) != 0 and self.passes(g)) { applied = self.applyAt(lookup); }
+            if (not applied) {
+                self.at = here + 1;
+            } else if (self.at <= here and self.steps > self.maxSteps) {
+                return;
+            }
+        }
+    }
+
+    func lookupAt(index: int): int {
+        let list = self.table + self.f.u16(self.table + 8);
+        if (self.table == 0 or index >= self.f.u16(list)) { return 0; }
+        return list + self.f.u16(list + 2 + index * 2);
+    }
+
+    # The type of a lookup, seen through extension subtables.
+    func kindOf(lookup: int): int {
+        let kind = self.f.u16(lookup);
+        if (kind == self.extension()) { return self.f.u16(lookup + self.f.u16(lookup + 6) + 2); }
+        return kind;
+    }
+
+    func extension(): int {
+        if (self.positioning) { return 9; }
+        return 7;
+    }
+
+    safe modifier func setFlags(lookup: int): void {
+        self.flags = self.f.u16(lookup + 2);
+        self.markSet = 0;
+        if ((self.flags & 16) != 0) { self.markSet = self.f.u16(lookup + 6 + self.f.u16(lookup + 4) * 2); }
+    }
+
+    # Which glyphs a lookup can start on, roughly.
+    safe modifier func digestAt(lookup: int): int {
+        let known = self.digests.get(lookup) ?? -1;
+        if (known >= 0) { return known; }
+        let f = self.f;
+        var d = 0;
+        for (i in 0..f.u16(lookup + 4)) {
+            var sub = lookup + f.u16(lookup + 6 + i * 2);
+            var kind = f.u16(lookup);
+            if (kind == self.extension()) {
+                kind = f.u16(sub + 2);
+                sub += f.u32(sub + 4);
+            }
+            var cover = sub + f.u16(sub + 2);
+            let context = 5 + (self.extension() - 7);
+            if (f.u16(sub) == 3 and kind == context) {
+                cover = sub + f.u16(sub + 6);
+            } else if (f.u16(sub) == 3 and kind == context + 1) {
+                cover = sub + f.u16(sub + 6 + f.u16(sub + 2) * 2);
+            }
+            d = d | coverageDigest(f, cover);
+        }
+        self.digests[lookup] = d;
+        return d;
+    }
+
+    # Whether the lookup's flags let it see a glyph.
+    func passes(g: Glyph): bool {
+        if ((g.klass & self.flags & 14) != 0) { return false; }
+        if (g.klass == CLASS_MARK) {
+            if ((self.flags & 16) != 0) {
+                let sets = self.markSets;
+                if (sets == 0 or self.markSet >= self.f.u16(sets + 2)) { return false; }
+                return coverageIndex(self.f, sets + self.f.u32(sets + 4 + self.markSet * 4), g.id) >= 0;
+            }
+            if ((self.flags & 65280) != 0) { return (self.flags >> 8) == g.attachClass; }
+        }
+        return true;
+    }
+
+    # Applies a lookup's first fitting subtable at `at`, which it moves behind what it did.
+    safe modifier func applyAt(lookup: int): bool {
+        self.steps += 1;
+        if (self.steps > self.maxSteps) { return false; }
+        let f = self.f;
+        let outer = f.u16(lookup);
+        for (i in 0..f.u16(lookup + 4)) {
+            var sub = lookup + f.u16(lookup + 6 + i * 2);
+            var kind = outer;
+            if (kind == self.extension()) {
+                kind = f.u16(sub + 2);
+                sub += f.u32(sub + 4);
+            }
+            var done = false;
+            if (self.positioning) { done = self.position(kind, sub); } else { done = self.substitute(kind, sub); }
+            if (done) { return true; }
+        }
+        return false;
+    }
+
+    # Applies the lookups of a rule at the places of its match.
+    safe modifier func applyRecords(records: int, count: int): void {
+        var places = self.matched;
+        var end = self.matchEnd;
+        if (self.nesting < MAX_NESTING) {
+            let flags = self.flags;
+            let markSet = self.markSet;
+            self.nesting += 1;
+            for (r in 0..count) {
+                let k = self.f.u16(records + r * 4);
+                if (k >= places.length() or places[k] >= self.glyphs.length()) { continue; }
+                let lookup = self.lookupAt(self.f.u16(records + r * 4 + 2));
+                if (lookup == 0 or self.steps > self.maxSteps) { continue; }
+                let before = self.glyphs.length();
+                self.at = places[k];
+                self.setFlags(lookup);
+                let done = self.applyAt(lookup);
+                self.flags = flags;
+                self.markSet = markSet;
+                let delta = self.glyphs.length() - before;
+                if (not done or delta == 0) { continue; }
+                end += delta;
+                if (end < places[k]) { end = places[k]; }
+                # Places behind this one move; new glyphs become places, removed ones are none.
+                var moved: list[int] = [];
+                for (j in 0..k + 1) { moved.push(places[j]); }
+                for (j in 1..delta + 1) { moved.push(places[k] + j); }
+                var first = k + 1;
+                if (delta < 0) { first = k + 1 - delta; }
+                for (j in first..places.length()) { moved.push(places[j] + delta); }
+                places = moved;
+            }
+            self.nesting -= 1;
+        }
+        self.at = end;
+    }
+
+    # ---- Matching ----
+
+    func fits(g: Glyph, how: int, base: int, value: int): bool {
+        if (how == BY_GLYPH) { return g.id == value; }
+        if (how == BY_CLASS) { return classOf(self.f, base, g.id) == value; }
+        return coverageIndex(self.f, base + value, g.id) >= 0;
+    }
+
+    # The next glyph after (step 1) or before (step -1) i that the lookup sees, when it fits; else -1.
+    safe modifier func next(i: int, step: int, how: int, base: int, value: int, context: bool): int {
+        var j = i + step;
+        while (j >= 0 and j < self.glyphs.length()) {
+            self.steps += 1;
+            let g = self.glyphs[j];
+            if (self.passes(g)) {
+                var optional = false;
+                if (g.ignorable != 0) {
+                    if (g.ignorable == IGNORE_PLAIN) {
+                        optional = true;
+                    } else if (g.ignorable == IGNORE_HIDDEN) {
+                        optional = self.positioning;
+                    } else if (g.ignorable == IGNORE_ZWNJ) {
+                        optional = self.positioning or (context and self.autoZwnj);
+                    } else if (g.ignorable == IGNORE_ZWJ) {
+                        optional = context or self.autoZwj;
+                    }
+                }
+                if (how == BY_ANY) {
+                    if (not optional) { return j; }
+                } else {
+                    var good = true;
+                    if (not context and (g.mask & self.mask) == 0) { good = false; }
+                    if (self.perSyllable and g.syllable != self.glyphs[i].syllable) { good = false; }
+                    if (good and self.fits(g, how, base, value)) { return j; }
+                    if (not optional) { return -1; }
+                }
+            }
+            j += step;
+        }
+        return -1;
+    }
+
+    # Matches the glyph at `at` and count - 1 after it with the values at `values`, into `matched`.
+    safe modifier func matchInput(count: int, how: int, base: int, values: int): bool {
+        if (count == 0 or count > MAX_CONTEXT) { return false; }
+        var places = [self.at];
+        let first = self.glyphs[self.at];
+        for (k in 1..count) {
+            let j = self.next(places[k - 1], 1, how, base, self.f.u16(values + (k - 1) * 2), false);
+            if (j < 0) { return false; }
+            # Marks on different components of a ligature do not go together.
+            let g = self.glyphs[j];
+            if (first.ligature != 0 and first.component != 0 and first.components == 0) {
+                if (g.ligature != first.ligature or g.component != first.component) { return false; }
+            } else if (g.ligature != 0 and g.component != 0 and g.components == 0 and g.ligature != first.ligature) {
+                return false;
+            }
+            places.push(j);
+        }
+        self.matched = places;
+        self.matchEnd = places[count - 1] + 1;
+        return true;
+    }
+
+    # Matches `count` glyphs behind or ahead of i as context.
+    safe modifier func matchContext(i: int, step: int, count: int, how: int, base: int, values: int): bool {
+        var j = i;
+        for (k in 0..count) {
+            j = self.next(j, step, how, base, self.f.u16(values + k * 2), true);
+            if (j < 0) { return false; }
+        }
+        return true;
+    }
+
+    # Lookups 5 and 6 of GSUB, 7 and 8 of GPOS.
+    safe modifier func context(sub: int, chained: bool): bool {
+        let f = self.f;
+        let format = f.u16(sub);
+        let id = self.glyphs[self.at].id;
+        if (format == 3) {
+            if (not chained) {
+                let count = f.u16(sub + 2);
+                if (count == 0 or coverageIndex(f, sub + f.u16(sub + 6), id) < 0) { return false; }
+                if (not self.matchInput(count, BY_COVERAGE, sub, sub + 8)) { return false; }
+                self.applyRecords(sub + 6 + count * 2, f.u16(sub + 4));
+                return true;
+            }
+            let back = f.u16(sub + 2);
+            var p = sub + 4 + back * 2;
+            let count = f.u16(p);
+            if (count == 0 or coverageIndex(f, sub + f.u16(p + 2), id) < 0) { return false; }
+            return self.chain(sub, sub + 4, back, p, 1, BY_COVERAGE, sub, sub, sub);
+        }
+        if (format != 1 and format != 2) { return false; }
+        let index = coverageIndex(f, sub + f.u16(sub + 2), id);
+        if (index < 0) { return false; }
+        var how = BY_GLYPH;
+        var set = index;
+        var sets = sub + 4;
+        var backClasses = 0;
+        var classes = 0;
+        var aheadClasses = 0;
+        if (format == 2) {
+            how = BY_CLASS;
+            if (chained) {
+                backClasses = sub + f.u16(sub + 4);
+                classes = sub + f.u16(sub + 6);
+                aheadClasses = sub + f.u16(sub + 8);
+                sets = sub + 10;
+            } else {
+                classes = sub + f.u16(sub + 4);
+                sets = sub + 6;
+            }
+            set = classOf(f, classes, id);
+        }
+        if (set >= f.u16(sets) or f.u16(sets + 2 + set * 2) == 0) { return false; }
+        let rules = sub + f.u16(sets + 2 + set * 2);
+        for (r in 0..f.u16(rules)) {
+            let rule = rules + f.u16(rules + 2 + r * 2);
+            if (self.steps > self.maxSteps) { return false; }
+            if (chained) {
+                let back = f.u16(rule);
+                if (self.chain(sub, rule + 2, back, rule + 2 + back * 2, 0, how, backClasses, classes, aheadClasses)) {
+                    return true;
+                }
+            } else {
+                let count = f.u16(rule);
+                if (self.matchInput(count, how, classes, rule + 4)) {
+                    self.applyRecords(rule + 4 + (count - 1) * 2, f.u16(rule + 2));
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    # A chained rule: `back` values at `backAt`, then at p the input's count and values, of which the first is written when
+    # `extra` is 1, the lookahead's, and the lookups.
+    safe modifier func chain(sub: int, backAt: int, back: int, p: int, extra: int, how: int, backBase: int, base: int,
+            aheadBase: int): bool {
+        let f = self.f;
+        let count = f.u16(p);
+        if (count == 0 or not self.matchInput(count, how, base, p + 2 + extra * 2)) { return false; }
+        let places = self.matched;
+        let end = self.matchEnd;
+        let aheadAt = p + 2 + (count - 1 + extra) * 2;
+        let ahead = f.u16(aheadAt);
+        if (not self.matchContext(self.at, -1, back, how, backBase, backAt)) { return false; }
+        if (not self.matchContext(end - 1, 1, ahead, how, aheadBase, aheadAt + 2)) { return false; }
+        self.matched = places;
+        self.matchEnd = end;
+        let records = aheadAt + 2 + ahead * 2;
+        self.applyRecords(records + 2, f.u16(records));
+        return true;
+    }
+
+    # ---- GSUB ----
+
+    safe modifier func substitute(kind: int, sub: int): bool {
+        if (kind == 5 or kind == 6) { return self.context(sub, kind == 6); }
+        let f = self.f;
+        let i = self.at;
+        let g = self.glyphs[i];
+        let format = f.u16(sub);
+        let index = coverageIndex(f, sub + f.u16(sub + 2), g.id);
+        if (index < 0) { return false; }
+        if (kind == 1) {
+            if (format == 1) {
+                self.replace(i, (g.id + f.u16(sub + 4)) & 65535, SUBSTITUTED, 0);
+            } else {
+                if (index >= f.u16(sub + 4)) { return false; }
+                self.replace(i, f.u16(sub + 6 + index * 2), SUBSTITUTED, 0);
+            }
+            self.at = i + 1;
+            return true;
+        }
+        if (index >= f.u16(sub + 4) and kind <= 4) { return false; }
+        let set = sub + f.u16(sub + 6 + index * 2);
+        if (kind == 2) { return self.multiply(set); }
+        if (kind == 3) {
+            let n = f.u16(set);
+            if (self.value < 1 or self.value > n) { return false; }
+            self.replace(i, f.u16(set + self.value * 2), SUBSTITUTED, 0);
+            self.at = i + 1;
+            return true;
+        }
+        if (kind == 4) {
+            for (k in 0..f.u16(set)) {
+                let rule = set + f.u16(set + 2 + k * 2);
+                let count = f.u16(rule + 2);
+                if (count == 1) {
+                    self.replace(i, f.u16(rule), SUBSTITUTED, 0);
+                    self.at = i + 1;
+                    return true;
+                }
+                if (self.matchInput(count, BY_GLYPH, 0, rule + 4)) {
+                    self.ligate(f.u16(rule));
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (kind == 8) {
+            if (self.nesting > 0) { return false; }
+            let back = f.u16(sub + 4);
+            let aheadAt = sub + 6 + back * 2;
+            let ahead = f.u16(aheadAt);
+            let results = aheadAt + 2 + ahead * 2;
+            if (index >= f.u16(results)) { return false; }
+            if (not self.matchContext(i, -1, back, BY_COVERAGE, sub, sub + 6)) { return false; }
+            if (not self.matchContext(i, 1, ahead, BY_COVERAGE, sub, aheadAt + 2)) { return false; }
+            self.replace(i, f.u16(results + 2 + index * 2), SUBSTITUTED, 0);
+            return true;
+        }
+        return false;
+    }
+
+    safe modifier func multiply(sequence: int): bool {
+        let f = self.f;
+        let i = self.at;
+        let n = f.u16(sequence);
+        if (n == 0) {
+            if (i > 0 and self.glyphs[i - 1].cluster != self.glyphs[i].cluster) {
+                if (i + 1 >= self.glyphs.length() or self.glyphs[i + 1].cluster != self.glyphs[i].cluster) {
+                    self.mergeClusters(i - 1, i + 1);
+                }
+            }
+            self.removeAt(i);
+            self.at = i;
+            return true;
+        }
+        if (self.glyphs.length() + n > self.maxLength) { return false; }
+        if (n == 1) {
+            self.replace(i, f.u16(sequence + 2), SUBSTITUTED, 0);
+            self.at = i + 1;
+            return true;
+        }
+        let source = self.glyphs[i];
+        var guess = 0;
+        if (source.klass == CLASS_LIGATURE) { guess = CLASS_BASE; }
+        # The glyphs behind make room.
+        let old = self.glyphs.length();
+        for (k in 1..n) { self.glyphs.push(copyGlyph(source)); }
+        var j = old - 1;
+        while (j > i) {
+            let moving = self.glyphs[j];
+            self.glyphs[j] = self.glyphs[j + n - 1];
+            self.glyphs[j + n - 1] = moving;
+            j -= 1;
+        }
+        let onLigature = source.ligature != 0 and source.components == 0;
+        for (k in 0..n) {
+            if (not onLigature) { setLigature(edits: self.glyphs[i + k], 0, k, 0); }
+            self.replace(i + k, f.u16(sequence + 2 + k * 2), SUBSTITUTED | MULTIPLIED, guess);
+        }
+        self.at = i + n;
+        return true;
+    }
+
+    # Puts a ligature for the glyphs at `matched`; marks between them learn their component.
+    safe modifier func ligate(id: int): void {
+        let places = self.matched;
+        let first = self.glyphs[places[0]];
+        let count = places.length();
+        self.mergeClusters(places[0], self.matchEnd);
+        var marksFollow = true;
+        var total = 0;
+        for (k in 0..count) {
+            let g = self.glyphs[places[k]];
+            total += componentsOf(g);
+            if (k > 0 and g.klass != CLASS_MARK) { marksFollow = false; }
+        }
+        let markLigature = marksFollow and first.klass == CLASS_MARK;
+        let real = not (marksFollow and (first.klass == CLASS_BASE or first.klass == CLASS_MARK));
+        var lastLigature = first.ligature;
+        var lastCount = componentsOf(first);
+        var before = lastCount;
+        var own = 0;
+        var guess = 0;
+        if (real) {
+            self.ligatures += 1;
+            own = self.ligatures;
+            guess = CLASS_LIGATURE;
+            setLigature(edits: first, own, 0, total);
+        }
+        self.replace(places[0], id, SUBSTITUTED | LIGATED, guess);
+        var removed = 0;
+        for (k in 1..count) {
+            let place = places[k] - removed;
+            if (real) {
+                for (j in places[k - 1] - removed + 1..place) { self.standOn(j, own, before, lastCount); }
+            }
+            let g = self.glyphs[place];
+            lastLigature = g.ligature;
+            lastCount = componentsOf(g);
+            before += lastCount;
+            self.removeAt(place);
+            removed += 1;
+        }
+        var j = self.matchEnd - removed;
+        self.at = j;
+        if (not markLigature and lastLigature != 0) {
+            while (j < self.glyphs.length()) {
+                let g = self.glyphs[j];
+                if (g.ligature != lastLigature or g.component == 0 or g.components != 0) { break; }
+                self.standOn(j, own, before, lastCount);
+                j += 1;
+            }
+        }
+    }
+
+    safe modifier func standOn(i: int, ligature: int, before: int, lastCount: int): void {
+        let g = self.glyphs[i];
+        var c = 0;
+        if (g.components == 0) { c = g.component; }
+        if (c == 0 or c > lastCount) { c = lastCount; }
+        setLigature(edits: g, ligature, before - lastCount + c, 0);
+    }
+
+    ## Whether a lookup of GSUB would replace exactly these glyphs, with no context asked for when `plain`.
+    pub safe modifier func wouldSubstitute(table: int, index: int, ids: list[int], plain: bool): bool {
+        self.table = table;
+        self.positioning = false;
+        let lookup = self.lookupAt(index);
+        if (lookup == 0) { return false; }
+        let f = self.f;
+        let n = ids.length();
+        for (i in 0..f.u16(lookup + 4)) {
+            var sub = lookup + f.u16(lookup + 6 + i * 2);
+            var kind = f.u16(lookup);
+            if (kind == 7) {
+                kind = f.u16(sub + 2);
+                sub += f.u32(sub + 4);
+            }
+            let format = f.u16(sub);
+            if (kind == 5 or kind == 6) {
+                if (self.wouldMatch(sub, kind == 6, format, ids, plain)) { return true; }
+                continue;
+            }
+            let c = coverageIndex(f, sub + f.u16(sub + 2), ids[0]);
+            if (c < 0) { continue; }
+            if (kind != 4) {
+                if (n == 1) { return true; }
+                continue;
+            }
+            let set = sub + f.u16(sub + 6 + c * 2);
+            for (k in 0..f.u16(set)) {
+                let rule = set + f.u16(set + 2 + k * 2);
+                if (f.u16(rule + 2) == n and self.sameValues(ids, BY_GLYPH, 0, rule + 4)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    # Whether the glyphs after the first have the values at `values`.
+    func sameValues(ids: list[int], how: int, base: int, values: int): bool {
+        for (k in 1..ids.length()) {
+            let v = self.f.u16(values + (k - 1) * 2);
+            var good = false;
+            if (how == BY_GLYPH) {
+                good = ids[k] == v;
+            } else if (how == BY_CLASS) {
+                good = classOf(self.f, base, ids[k]) == v;
+            } else {
+                good = coverageIndex(self.f, base + v, ids[k]) >= 0;
+            }
+            if (not good) { return false; }
+        }
+        return true;
+    }
+
+    func wouldMatch(sub: int, chained: bool, format: int, ids: list[int], plain: bool): bool {
+        let f = self.f;
+        let n = ids.length();
+        if (format == 3) {
+            if (not chained) {
+                return f.u16(sub + 2) == n and coverageIndex(f, sub + f.u16(sub + 6), ids[0]) >= 0
+                    and self.sameValues(ids, BY_COVERAGE, sub, sub + 8);
+            }
+            let back = f.u16(sub + 2);
+            let p = sub + 4 + back * 2;
+            if (f.u16(p) != n or coverageIndex(f, sub + f.u16(p + 2), ids[0]) < 0) { return false; }
+            if (plain and (back != 0 or f.u16(p + 2 + n * 2) != 0)) { return false; }
+            return self.sameValues(ids, BY_COVERAGE, sub, p + 4);
+        }
+        if (format != 1 and format != 2) { return false; }
+        var set = coverageIndex(f, sub + f.u16(sub + 2), ids[0]);
+        if (set < 0) { return false; }
+        var how = BY_GLYPH;
+        var sets = sub + 4;
+        var classes = 0;
+        if (format == 2) {
+            how = BY_CLASS;
+            classes = sub + f.u16(sub + 4);
+            sets = sub + 6;
+            if (chained) {
+                classes = sub + f.u16(sub + 6);
+                sets = sub + 10;
+            }
+            set = classOf(f, classes, ids[0]);
+        }
+        if (set >= f.u16(sets) or f.u16(sets + 2 + set * 2) == 0) { return false; }
+        let rules = sub + f.u16(sets + 2 + set * 2);
+        for (r in 0..f.u16(rules)) {
+            let rule = rules + f.u16(rules + 2 + r * 2);
+            var values = rule + 4;
+            var count = f.u16(rule);
+            if (chained) {
+                let back = count;
+                let p = rule + 2 + back * 2;
+                count = f.u16(p);
+                values = p + 2;
+                if (plain and (back != 0 or f.u16(p + count * 2) != 0)) { continue; }
+            }
+            if (count == n and self.sameValues(ids, how, classes, values)) { return true; }
+        }
+        return false;
+    }
+
+    # ---- GPOS ----
+
+    safe modifier func position(kind: int, sub: int): bool {
+        if (kind == 7 or kind == 8) { return self.context(sub, kind == 8); }
+        let f = self.f;
+        let i = self.at;
+        let g = self.glyphs[i];
+        let format = f.u16(sub);
+        let index = coverageIndex(f, sub + f.u16(sub + 2), g.id);
+        if (index < 0) { return false; }
+        if (kind == 1) {
+            let values = f.u16(sub + 4);
+            if (format == 1) {
+                self.adjust(edits: g, sub, values, sub + 6);
+            } else {
+                if (index >= f.u16(sub + 6)) { return false; }
+                self.adjust(edits: g, sub, values, sub + 8 + index * bitCount(values) * 2);
+            }
+            self.at = i + 1;
+            return true;
+        }
+        if (kind == 2) { return self.pair(sub, format, index); }
+        if (kind == 3) { return self.cursive(sub, index); }
+        if (kind == 4 or kind == 5 or kind == 6) { return self.attachMark(kind, sub, index); }
+        return false;
+    }
+
+    safe modifier func adjust(edits g: Glyph, base: int, format: int, record: int): void {
+        let f = self.f;
+        var at = record;
+        var values = [0, 0, 0, 0];
+        for (b in 0..8) {
+            if ((format & (1 << b)) == 0) { continue; }
+            if (b < 4) {
+                values[b] = f.i16(at);
+            } else if (f.u16(at) != 0) {
+                values[b - 4] = values[b - 4] + self.device(base + f.u16(at));
+            }
+            at += 2;
+        }
+        shift(edits: g, values[0], values[1], values[2]);
+    }
+
+    # The change that a variation index table gives; other device tables are for hinting and give 0.
+    func device(at: int): int {
+        if (self.store == 0 or self.f.u16(at + 4) != 32768) { return 0; }
+        let v = storeDelta(self.f, self.store, self.f.u16(at), self.f.u16(at + 2), self.face.coords);
+        if (v >= 0.0) { return (v + 0.5) as int; }
+        return -((0.5 - v) as int);
+    }
+
+    safe modifier func pair(sub: int, format: int, index: int): bool {
+        let f = self.f;
+        let i = self.at;
+        let j = self.next(i, 1, BY_ANY, 0, 0, false);
+        if (j < 0) { return false; }
+        let g = self.glyphs[i];
+        let h = self.glyphs[j];
+        let one = f.u16(sub + 4);
+        let two = f.u16(sub + 6);
+        let size1 = bitCount(one) * 2;
+        let size2 = bitCount(two) * 2;
+        var base = sub;
+        var record = 0;
+        if (format == 1) {
+            if (index >= f.u16(sub + 8)) { return false; }
+            let set = sub + f.u16(sub + 10 + index * 2);
+            let size = 2 + size1 + size2;
+            var lo = 0;
+            var hi = f.u16(set) - 1;
+            while (lo <= hi and record == 0) {
+                let mid = (lo + hi) // 2;
+                let v = f.u16(set + 2 + mid * size);
+                if (v == h.id) {
+                    record = set + 4 + mid * size;
+                } else if (v < h.id) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if (record == 0) { return false; }
+            base = set;
+        } else if (format == 2) {
+            let c1 = classOf(f, sub + f.u16(sub + 8), g.id);
+            let c2 = classOf(f, sub + f.u16(sub + 10), h.id);
+            let count2 = f.u16(sub + 14);
+            if (c1 >= f.u16(sub + 12) or c2 >= count2) { return false; }
+            record = sub + 16 + (c1 * count2 + c2) * (size1 + size2);
+        } else {
+            return false;
+        }
+        if (one != 0) { self.adjust(edits: g, base, one, record); }
+        if (two != 0) { self.adjust(edits: h, base, two, record + size1); }
+        self.at = j;
+        if (two != 0) { self.at = j + 1; }
+        return true;
+    }
+
+    func anchor(at: int): (int, int) {
+        let f = self.f;
+        var x = f.i16(at + 2);
+        var y = f.i16(at + 4);
+        if (f.u16(at) == 3) {
+            if (f.u16(at + 6) != 0) { x += self.device(at + f.u16(at + 6)); }
+            if (f.u16(at + 8) != 0) { y += self.device(at + f.u16(at + 8)); }
+        }
+        return (x, y);
+    }
+
+    # Joins the exit of the glyph before with the entry of this one.
+    safe modifier func cursive(sub: int, index: int): bool {
+        let f = self.f;
+        let j = self.at;
+        let entry = f.u16(sub + 6 + index * 4);
+        if (entry == 0 or index >= f.u16(sub + 4)) { return false; }
+        let i = self.next(j, -1, BY_ANY, 0, 0, false);
+        if (i < 0) { return false; }
+        let g = self.glyphs[i];
+        let h = self.glyphs[j];
+        let other = coverageIndex(f, sub + f.u16(sub + 2), g.id);
+        if (other < 0 or other >= f.u16(sub + 4)) { return false; }
+        let exit = f.u16(sub + 8 + other * 4);
+        if (exit == 0) { return false; }
+        let (nx, ny) = self.anchor(sub + entry);
+        let (xx, xy) = self.anchor(sub + exit);
+        if (self.rtl) {
+            let d = xx + g.x;
+            setHorizontal(edits: g, g.advance - d, g.x - d);
+            setHorizontal(edits: h, nx + h.x, h.x);
+        } else {
+            let d = nx + h.x;
+            setHorizontal(edits: g, xx + g.x, g.x);
+            setHorizontal(edits: h, h.advance - d, h.x - d);
+        }
+        # The child hangs on the parent: the first on the second when the flag says right-to-left.
+        if ((self.flags & 1) != 0) {
+            self.loosen(i, j);
+            setAttach(edits: g, j - i, ATTACH_CURSIVE);
+            setVertical(edits: g, ny - xy);
+            if (h.attach == i - j) { setAttach(edits: h, 0, ATTACH_NONE); }
+        } else {
+            self.loosen(j, i);
+            setAttach(edits: h, i - j, ATTACH_CURSIVE);
+            setVertical(edits: h, xy - ny);
+            if (g.attach == j - i) { setAttach(edits: g, 0, ATTACH_NONE); }
+        }
+        self.at = j + 1;
+        return true;
+    }
+
+    # When `child`, to be hung on a new parent, already has one, turns the chain of its parents around.
+    safe modifier func loosen(child: int, parent: int): void {
+        var i = child;
+        var link = self.glyphs[i].attach;
+        var y = self.glyphs[i].y;
+        if (link == 0 or self.glyphs[i].attachKind != ATTACH_CURSIVE) { return; }
+        var budget = self.glyphs.length();
+        while (link != 0 and budget > 0) {
+            budget -= 1;
+            let j = i + link;
+            if (j == parent) { return; }
+            let g = self.glyphs[j];
+            let nextLink = if (g.attachKind == ATTACH_CURSIVE) { g.attach } else { 0 };
+            let nextY = g.y;
+            setVertical(edits: g, -y);
+            setAttach(edits: g, i - j, ATTACH_CURSIVE);
+            i = j;
+            link = nextLink;
+            y = nextY;
+        }
+    }
+
+    safe modifier func attachMark(kind: int, sub: int, index: int): bool {
+        let f = self.f;
+        let i = self.at;
+        let mark = self.glyphs[i];
+        # The glyph that carries it: one that is no mark, or for kind 6 the mark before.
+        var j = -1;
+        if (kind == 6) {
+            let flags = self.flags;
+            self.flags = flags & (bnot 14);
+            j = self.next(i, -1, BY_ANY, 0, 0, false);
+            self.flags = flags;
+            if (j < 0 or self.glyphs[j].klass != CLASS_MARK) { return false; }
+            let other = self.glyphs[j];
+            var together = false;
+            let a = markComponent(mark);
+            let b = markComponent(other);
+            if (mark.ligature == other.ligature) {
+                together = mark.ligature == 0 or a == b;
+            } else {
+                together = (mark.ligature > 0 and a == 0) or (other.ligature > 0 and b == 0);
+            }
+            if (not together) { return false; }
+        } else {
+            let flags = self.flags;
+            self.flags = 8;
+            j = self.next(i, -1, BY_ANY, 0, 0, false);
+            # Of several glyphs made from one, the first carries the mark, unless this one can.
+            while (kind == 4 and j > 0 and coverageIndex(f, sub + f.u16(sub + 4), self.glyphs[j].id) < 0
+                    and (self.glyphs[j].state & MULTIPLIED) != 0 and self.glyphs[j].component > 0
+                    and self.glyphs[j - 1].klass != CLASS_MARK and (self.glyphs[j - 1].state & MULTIPLIED) != 0
+                    and self.glyphs[j - 1].component == self.glyphs[j].component - 1) {
+                j -= 1;
+            }
+            self.flags = flags;
+            if (j < 0) { return false; }
+        }
+        let base = self.glyphs[j];
+        let baseIndex = coverageIndex(f, sub + f.u16(sub + 4), base.id);
+        if (baseIndex < 0) { return false; }
+        let classCount = f.u16(sub + 6);
+        let marks = sub + f.u16(sub + 8);
+        let bases = sub + f.u16(sub + 10);
+        if (index >= f.u16(marks) or baseIndex >= f.u16(bases)) { return false; }
+        let klass = f.u16(marks + 2 + index * 4);
+        if (klass >= classCount) { return false; }
+        var origin = bases;
+        var row = baseIndex;
+        if (kind == 5) {
+            origin = bases + f.u16(bases + 2 + baseIndex * 2);
+            let count = f.u16(origin);
+            if (count == 0) { return false; }
+            row = count - 1;
+            let c = markComponent(mark);
+            if (mark.ligature != 0 and mark.ligature == base.ligature and c > 0 and c <= count) { row = c - 1; }
+        }
+        let anchorAt = f.u16(origin + 2 + (row * classCount + klass) * 2);
+        if (anchorAt == 0) { return false; }
+        let (bx, by) = self.anchor(origin + anchorAt);
+        let (mx, my) = self.anchor(marks + f.u16(marks + 4 + index * 4));
+        setPlace(edits: mark, bx - mx, by - my);
+        setAttach(edits: mark, j - i, ATTACH_MARK);
+        self.at = i + 1;
+        return true;
+    }
+
+    ## Kerns with the table "kern", for fonts whose GPOS does not. Pairs there are in visual order.
+    pub safe modifier func applyKernTable(mask: int): void {
+        self.positioning = true;
+        self.flags = CLASS_MARK;
+        self.mask = mask;
+        self.autoZwnj = true;
+        self.autoZwj = true;
+        self.perSyllable = false;
+        var i = 0;
+        while (i < self.glyphs.length()) {
+            let j = self.next(i, 1, BY_ANY, 0, 0, false);
+            if (j < 0) { return; }
+            if ((self.glyphs[i].mask & mask) != 0) {
+                var left = self.glyphs[i];
+                var right = self.glyphs[j];
+                if (self.rtl) {
+                    left = self.glyphs[j];
+                    right = self.glyphs[i];
+                }
+                let v = self.face.kernPair(left.id, right.id);
+                if (v != 0) {
+                    let half = v >> 1;
+                    left.advance = left.advance + half;
+                    right.advance = right.advance + v - half;
+                    right.x = right.x + v - half;
+                }
+            }
+            i = j;
+        }
+    }
+
+    ## Adds to each attached glyph the offsets of what it hangs on.
+    pub safe modifier func resolveAttachments(): void {
+        for (i in 0..self.glyphs.length()) { self.resolve(i, 0); }
+    }
+
+    safe modifier func resolve(i: int, depth: int): void {
+        let g = self.glyphs[i];
+        let link = g.attach;
+        let kind = g.attachKind;
+        if (link == 0) { return; }
+        setAttach(edits: g, 0, ATTACH_NONE);
+        let j = i + link;
+        if (j < 0 or j >= self.glyphs.length() or depth > 64) { return; }
+        self.resolve(j, depth + 1);
+        let base = self.glyphs[j];
+        if (kind == ATTACH_CURSIVE) {
+            setVertical(edits: g, g.y + base.y);
+            return;
+        }
+        var x = g.x + base.x;
+        if (self.rtl) {
+            for (k in j + 1..i + 1) { x += self.glyphs[k].advance; }
+        } else {
+            for (k in j..i) { x -= self.glyphs[k].advance; }
+        }
+        setPlace(edits: g, x, g.y + base.y);
+    }
+}
+
+func below(f: Sfnt, table: int, field: int, version: int): int {
+    if (table == 0 or f.u32(table) < version or f.u16(table + field) == 0) { return 0; }
+    return table + f.u16(table + field);
+}
+
+func bitCount(v: int): int {
+    var n = 0;
+    for (b in 0..8) { n += (v >> b) & 1; }
+    return n;
+}
+
+func componentsOf(g: Glyph): int {
+    if (g.klass == CLASS_LIGATURE and g.components > 0) { return g.components; }
+    return 1;
+}
+
+# The component of a ligature that a mark stands on, 0 for none.
+func markComponent(g: Glyph): int {
+    if (g.components != 0) { return 0; }
+    return g.component;
+}
+
+safe func copyGlyph(g: Glyph): Glyph {
+    let c = Glyph(g.cp, g.id, g.cluster);
+    c.mask = g.mask;
+    c.klass = g.klass;
+    c.attachClass = g.attachClass;
+    c.ignorable = g.ignorable;
+    c.state = g.state;
+    c.ligature = g.ligature;
+    c.component = g.component;
+    c.components = g.components;
+    c.syllable = g.syllable;
+    c.category = g.category;
+    c.position = g.position;
+    return c;
+}
+
+# Changes to a glyph of the buffer.
+
+safe func setClass(edits g: Glyph, klass: int, attachClass: int): void {
+    g.klass = klass;
+    g.attachClass = attachClass;
+}
+
+safe func setGlyph(edits g: Glyph, id: int, state: int): void {
+    g.id = id;
+    g.state = state;
+    g.ignorable = 0;
+}
+
+safe func setCluster(edits g: Glyph, cluster: int): void { g.cluster = cluster; }
+
+safe func setLigature(edits g: Glyph, ligature: int, component: int, components: int): void {
+    g.ligature = ligature;
+    g.component = component;
+    g.components = components;
+}
+
+safe func shift(edits g: Glyph, x: int, y: int, advance: int): void {
+    g.x = g.x + x;
+    g.y = g.y + y;
+    g.advance = g.advance + advance;
+}
+
+safe func setHorizontal(edits g: Glyph, advance: int, x: int): void {
+    g.advance = advance;
+    g.x = x;
+}
+
+safe func setVertical(edits g: Glyph, y: int): void { g.y = y; }
+
+safe func setPlace(edits g: Glyph, x: int, y: int): void {
+    g.x = x;
+    g.y = y;
+}
+
+safe func setAttach(edits g: Glyph, link: int, kind: int): void {
+    g.attach = link;
+    g.attachKind = kind;
+}

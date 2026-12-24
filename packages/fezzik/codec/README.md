@@ -19,5 +19,5 @@ largest image). `common` has the canvas on which animations are composed.
 decoding as the data arrives; AVIF, JPEG XL, TIFF.
 
 **Sources:** the PNG and APNG specifications, ITU-T T.81, GIF89a, RFC 6386 and RFC 9649. `bmp` and `ico` are ported from Ladybird
-(BSD-2-Clause). `webp_tables.loup` is made by `tooling/gen_webp_tables.py` from the tables in the crate image-webp 0.2.4 (MIT or Apache-2.0;
+(BSD-2-Clause). `webp_tables.lphc` is made by `tooling/gen_webp_tables.py` from the tables in the crate image-webp 0.2.4 (MIT or Apache-2.0;
 `LICENSE-image-webp.txt`).

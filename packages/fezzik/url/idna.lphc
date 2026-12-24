@@ -1,0 +1,448 @@
+@mode(host.native)
+
+# Domains in other letters than ASCII: UTS 46 (mapping, normalisation, validity) and Punycode (RFC 3492).
+
+from fezzik.encoding.pack import (packed4, scalarsOf, textOfScalars, pushUtf8);
+from fezzik.url.idna_data import (mappingTable, mappingTargets);
+from fezzik.url.unicode_data import (propertyTable, decompositionTable);
+
+# A longer domain in other letters is refused: the work on one grows with its square.
+const MAX_LENGTH: int = 4096;
+
+# What becomes of a range of characters, as tooling/gen_url.py writes it.
+const KIND_VALID: int = 0;
+const KIND_DISALLOWED: int = 1;
+const KIND_IGNORED: int = 2;
+# The character plus a number (less 2^20).
+const KIND_DELTA: int = 3;
+# By turns the next character and itself.
+const KIND_PAIRS: int = 4;
+# A place in the targets, times 32, and how many.
+const KIND_POOL: int = 5;
+
+const NOTHING: int = -1;
+
+const ZWNJ: int = 0x200C;
+const ZWJ: int = 0x200D;
+
+# Tables whose records of `width` bytes, `per` in a row, start with a number in rising order: the row and the byte of
+# the last record that is not above `c`; (-1, 0) without one.
+func findRecord(rows: list[string], width: int, c: int): (int, int) {
+    var low = 0;
+    var high = rows.length() - 1;
+    while (low < high) {
+        let mid = (low + high + 1) // 2;
+        if (packed4(rows[mid], 0) <= c) { low = mid; }
+        else { high = mid - 1; }
+    }
+    let row = rows[low];
+    if (packed4(row, 0) > c) { return (-1, 0); }
+    var first = 0;
+    var last = row.byteLength() // width - 1;
+    while (first < last) {
+        let mid = (first + last + 1) // 2;
+        if (packed4(row, mid * width) <= c) { first = mid; }
+        else { last = mid - 1; }
+    }
+    return (low, first * width);
+}
+
+class Unicode {
+    let mapping: list[string];
+    let targets: list[string];
+    let properties: list[string];
+
+    pub func constructor() {
+        self.mapping = mappingTable();
+        self.targets = mappingTargets();
+        self.properties = propertyTable();
+    }
+
+    # Appends what UTS 46 maps `c` to; false for a character that no domain may have.
+    pub func map(c: int, edits out: list[int]): bool {
+        if (c < 0x80) {
+            out.push(if (c >= 65 and c <= 90) { c + 32 } else { c });
+            return true;
+        }
+        let (r, at) = findRecord(self.mapping, 8, c);
+        let v = packed4(self.mapping[r], at + 4);
+        let kind = v >> 21;
+        let rest = v & 0x1FFFFF;
+        if (kind == KIND_DISALLOWED) { return false; }
+        if (kind == KIND_IGNORED) { return true; }
+        if (kind == KIND_DELTA) {
+            out.push(c + rest - 0x100000);
+        } else if (kind == KIND_PAIRS) {
+            out.push(if ((c - packed4(self.mapping[r], at)) % 2 == 0) { c + 1 } else { c });
+        } else if (kind == KIND_POOL) {
+            let start = rest >> 5;
+            for (var i = start; i < start + (rest & 31); i = i + 1) {
+                out.push(packed4(self.targets[i // 128], i % 128 * 4));
+            }
+        } else {
+            out.push(c);
+        }
+        return true;
+    }
+
+    # Whether `c` stands for itself.
+    pub func isValid(c: int): bool {
+        if (c < 0x80) { return c < 65 or c > 90; }
+        let (r, at) = findRecord(self.mapping, 8, c);
+        let kind = packed4(self.mapping[r], at + 4) >> 21;
+        if (kind == KIND_PAIRS) { return (c - packed4(self.mapping[r], at)) % 2 == 1; }
+        return kind == KIND_VALID;
+    }
+
+    func property(c: int): int {
+        let (r, at) = findRecord(self.properties, 8, c);
+        return packed4(self.properties[r], at + 4);
+    }
+
+    pub func combining(c: int): int { return if (c < 0x300) { 0 } else { self.property(c) & 255 }; }
+    pub func isMark(c: int): bool { return c >= 0x300 and (self.property(c) & 256) != 0; }
+    pub func joining(c: int): int { return (self.property(c) >> 9) & 7; }
+    pub func bidi(c: int): int { return self.property(c) >> 12; }
+}
+
+# ---------------------------------------------------------------- normalisation form C
+
+func needsNormalising(chars: list[int], u: Unicode): bool {
+    for (c in chars) {
+        if (c >= 0x300 and (u.isMark(c) or (c >= 0x1161 and c <= 0x11C2))) { return true; }
+    }
+    return false;
+}
+
+func pushDecomposed(edits out: list[int], c: int, rows: list[string]): void {
+    if (c >= 0xAC00 and c <= 0xD7A3) {
+        let s = c - 0xAC00;
+        out.push(0x1100 + s // 588);
+        out.push(0x1161 + s % 588 // 28);
+        if (s % 28 != 0) { out.push(0x11A7 + s % 28); }
+        return;
+    }
+    if (c >= 0xC0) {
+        let (r, at) = findRecord(rows, 12, c);
+        if (r >= 0 and packed4(rows[r], at) == c) {
+            pushDecomposed(edits: out, packed4(rows[r], at + 4), rows);
+            let second = packed4(rows[r], at + 8) & 0x1FFFFF;
+            if (second != 0) { out.push(second); }
+            return;
+        }
+    }
+    out.push(c);
+}
+
+func normalise(chars: list[int], u: Unicode): list[int] {
+    if (!needsNormalising(chars, u)) { return chars; }
+    let rows = decompositionTable();
+    var d: list[int] = [];
+    for (c in chars) { pushDecomposed(edits: d, c, rows); }
+    var classes: list[int] = [];
+    for (c in d) { classes.push(u.combining(c)); }
+    for (var i = 1; i < d.length(); i = i + 1) {
+        let k = classes[i];
+        let c = d[i];
+        if (k == 0) { continue; }
+        var j = i;
+        while (j > 0 and classes[j - 1] > k) {
+            d[j] = d[j - 1];
+            classes[j] = classes[j - 1];
+            j = j - 1;
+        }
+        d[j] = c;
+        classes[j] = k;
+    }
+    var made: dict[int, int] = {};
+    for (row in rows) {
+        for (var at = 0; at < row.byteLength(); at = at + 12) {
+            let second = packed4(row, at + 8);
+            if (second < 1 << 23) { made[(packed4(row, at + 4) << 24) | second] = packed4(row, at); }
+        }
+    }
+    var out: list[int] = [];
+    var starter = -1;
+    var last = 0;
+    for (var i = 0; i < d.length(); i = i + 1) {
+        let c = d[i];
+        let k = classes[i];
+        if (starter >= 0 and (last < k or (last == 0 and starter == out.length() - 1))) {
+            let joined = compose(out[starter], c, made);
+            if (joined != NOTHING) {
+                out[starter] = joined;
+                continue;
+            }
+        }
+        out.push(c);
+        last = k;
+        if (k == 0) { starter = out.length() - 1; }
+    }
+    return out;
+}
+
+func compose(a: int, b: int, made: dict[int, int]): int {
+    if (a >= 0x1100 and a <= 0x1112 and b >= 0x1161 and b <= 0x1175) {
+        return 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28;
+    }
+    if (a >= 0xAC00 and a <= 0xD7A3 and (a - 0xAC00) % 28 == 0 and b > 0x11A7 and b <= 0x11C2) { return a + b - 0x11A7; }
+    return made.get((a << 24) | b) ?? NOTHING;
+}
+
+# ---------------------------------------------------------------- Punycode
+
+func adapt(given: int, points: int, first: bool): int {
+    var delta = if (first) { given // 700 } else { given // 2 };
+    delta = delta + delta // points;
+    var k = 0;
+    while (delta > 455) {
+        delta = delta // 35;
+        k = k + 36;
+    }
+    return k + 36 * delta // (delta + 38);
+}
+
+func threshold(k: int, bias: int): int {
+    if (k <= bias) { return 1; }
+    return if (k >= bias + 26) { 26 } else { k - bias };
+}
+
+## The Punycode of a label's characters, without `xn--`.
+pub func punycodeEncode(chars: list[int]): string {
+    var out: list[int] = [];
+    for (c in chars) {
+        if (c < 0x80) { out.push(c); }
+    }
+    let basic = out.length();
+    var done = basic;
+    if (basic > 0) { out.push(45); }
+    var n = 0x80;
+    var delta = 0;
+    var bias = 72;
+    while (done < chars.length()) {
+        var next = 0x110000;
+        for (c in chars) {
+            if (c >= n and c < next) { next = c; }
+        }
+        delta = delta + (next - n) * (done + 1);
+        n = next;
+        for (c in chars) {
+            if (c < n) { delta = delta + 1; }
+            if (c != n) { continue; }
+            var q = delta;
+            var k = 36;
+            while (true) {
+                let t = threshold(k, bias);
+                if (q < t) { break; }
+                let digit = t + (q - t) % (36 - t);
+                out.push(if (digit < 26) { 97 + digit } else { 22 + digit });
+                q = (q - t) // (36 - t);
+                k = k + 36;
+            }
+            out.push(if (q < 26) { 97 + q } else { 22 + q });
+            bias = adapt(delta, done + 1, done == basic);
+            delta = 0;
+            done = done + 1;
+        }
+        delta = delta + 1;
+        n = n + 1;
+    }
+    return bytesFromInts(out).toString();
+}
+
+## The characters of a label's Punycode, given without `xn--`; None if it is none.
+pub func punycodeDecode(label: list[int]): list[int]? {
+    let size = label.length();
+    if (size > MAX_LENGTH) { return None; }
+    var out: list[int] = [];
+    var at = 0;
+    for (var i = size - 1; i > 0; i = i - 1) {
+        if (label[i] == 45) {
+            for (var k = 0; k < i; k = k + 1) { out.push(label[k]); }
+            at = i + 1;
+            break;
+        }
+    }
+    for (c in out) {
+        if (c >= 0x80) { return None; }
+    }
+    if (at == 0 and size > 0 and label[0] == 45) { at = 1; }
+    var n = 0x80;
+    var i = 0;
+    var bias = 72;
+    while (at < size) {
+        let old = i;
+        var w = 1;
+        var k = 36;
+        while (true) {
+            if (at >= size) { return None; }
+            let c = label[at];
+            at = at + 1;
+            var digit = -1;
+            if (c >= 97 and c <= 122) { digit = c - 97; }
+            if (c >= 65 and c <= 90) { digit = c - 65; }
+            if (c >= 48 and c <= 57) { digit = c - 22; }
+            if (digit < 0) { return None; }
+            i = i + digit * w;
+            let t = threshold(k, bias);
+            if (digit < t) { break; }
+            w = w * (36 - t);
+            if (i > 1 << 36 or w > 1 << 36) { return None; }
+            k = k + 36;
+        }
+        let count = out.length() + 1;
+        bias = adapt(i - old, count, old == 0);
+        n = n + i // count;
+        i = i % count;
+        if (n > 0x10FFFF or (n >= 0xD800 and n < 0xE000)) { return None; }
+        out.push(n);
+        var j = count - 1;
+        while (j > i) {
+            out[j] = out[j - 1];
+            j = j - 1;
+        }
+        out[i] = n;
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+# ---------------------------------------------------------------- UTS 46
+
+func splitLabels(chars: list[int]): list[list[int]] {
+    var out: list[list[int]] = [];
+    var label: list[int] = [];
+    for (c in chars) {
+        if (c == 46) {
+            out.push(label);
+            label = [];
+        } else {
+            label.push(c);
+        }
+    }
+    out.push(label);
+    return out;
+}
+
+func isAscii(label: list[int]): bool {
+    for (c in label) {
+        if (c >= 0x80) { return false; }
+    }
+    return true;
+}
+
+func isPuny(label: list[int]): bool {
+    return label.length() >= 4 and label[0] == 120 and label[1] == 110 and label[2] == 45 and label[3] == 45;
+}
+
+# The validity criteria, without the one for bidirectional text.
+func validLabel(label: list[int], u: Unicode): bool {
+    if (label.length() == 0) { return true; }
+    if (u.isMark(label[0])) { return false; }
+    for ((i, c) in label.enumerate()) {
+        if (c == 46 or !u.isValid(c)) { return false; }
+        if ((c == ZWNJ or c == ZWJ) and !validJoiner(label, i, u)) { return false; }
+    }
+    return true;
+}
+
+# RFC 5892, appendix A.1 and A.2.
+func validJoiner(label: list[int], i: int, u: Unicode): bool {
+    if (i > 0 and u.combining(label[i - 1]) == 9) { return true; }
+    if (label[i] == ZWJ) { return false; }
+    var a = i - 1;
+    while (a >= 0 and u.joining(label[a]) == 4) { a = a - 1; }
+    if (a < 0) { return false; }
+    let before = u.joining(label[a]);
+    if (before != 1 and before != 3) { return false; }
+    var b = i + 1;
+    while (b < label.length() and u.joining(label[b]) == 4) { b = b + 1; }
+    if (b == label.length()) { return false; }
+    let after = u.joining(label[b]);
+    return after == 2 or after == 3;
+}
+
+# The classes: L 0, R 1, AL 2, EN 3, ES 4, CS 5, ET 6, AN 7, ON 8, BN 9, NSM 10. RFC 5893, section 2.
+func validBidi(label: list[int], u: Unicode): bool {
+    if (label.length() == 0) { return true; }
+    let first = u.bidi(label[0]);
+    if (first > 2) { return false; }
+    let rightward = first == 0;
+    var last = first;
+    var european = false;
+    var arabic = false;
+    for (c in label) {
+        let k = u.bidi(c);
+        if (rightward and (k == 1 or k == 2 or k == 7)) { return false; }
+        if (!rightward and k == 0) { return false; }
+        if (k == 3) { european = true; }
+        if (k == 7) { arabic = true; }
+        if (k != 10) { last = k; }
+    }
+    if (rightward) { return last == 0 or last == 3; }
+    return !(european and arabic) and (last == 1 or last == 2 or last == 3 or last == 7);
+}
+
+# "Processing": the labels in Unicode, and whether they are all right.
+func process(domain: string, u: Unicode): (list[list[int]], bool) {
+    let given = scalarsOf(domain);
+    if (given.length() > MAX_LENGTH) { return ([], false); }
+    var ok = true;
+    var mapped: list[int] = [];
+    for (c in given) {
+        if (!u.map(c, edits: mapped)) {
+            ok = false;
+            mapped.push(c);
+        }
+    }
+    var out: list[list[int]] = [];
+    var hasRight = false;
+    for (label in splitLabels(normalise(mapped, u))) {
+        var shown = label;
+        if (isPuny(label)) {
+            match (punycodeDecode(label.slice(4))) {
+                Some(d) => {
+                    if (d.length() == 0 or isAscii(d) or !isAscii(label) or normalise(d, u) != d) { ok = false; }
+                    shown = d;
+                }
+                None => { ok = false; }
+            }
+        }
+        if (!validLabel(shown, u)) { ok = false; }
+        for (c in shown) {
+            let k = u.bidi(c);
+            if (k == 1 or k == 2 or k == 7) { hasRight = true; }
+        }
+        out.push(shown);
+    }
+    if (hasRight) {
+        for (label in out) {
+            if (!validBidi(label, u)) { ok = false; }
+        }
+    }
+    return (out, ok);
+}
+
+## "Domain to ASCII" of a domain that is not all ASCII; None if it is not allowed.
+pub func domainToAscii(domain: string): string? {
+    let (labels, ok) = process(domain, Unicode());
+    if (!ok) { return None; }
+    var out: list[string] = [];
+    for (label in labels) {
+        out.push(if (isAscii(label)) { textOfScalars(label) } else { "xn--" + punycodeEncode(label) });
+    }
+    return Some(out.join("."));
+}
+
+## A host for people to read: labels of Punycode in their own letters, where the whole domain is valid.
+pub func domainToUnicode(host: string): string {
+    if (!host.contains("xn--")) { return host; }
+    let (labels, ok) = process(host, Unicode());
+    if (!ok) { return host; }
+    var out: list[int] = [];
+    for ((i, label) in labels.enumerate()) {
+        if (i > 0) { out.push(46); }
+        for (c in label) { pushUtf8(edits: out, c); }
+    }
+    return bytesFromInts(out).toString();
+}

@@ -1,0 +1,756 @@
+@mode(host.native)
+
+# The `WebAssembly` object of scripts: https://webassembly.github.io/spec/js-api/ over fezzik.js. Classes and functions of the store appear in
+# scripts as host objects whose payload is the address, or for modules, instances and exceptions a number here.
+#
+# A script sees a memory through an ArrayBuffer in its own heap. Once it has asked for `buffer`, the bytes are copied on each way between
+# script and module; without that nothing is.
+
+from fezzik.js.bigint import (bigOfInt);
+from fezzik.js.builtins_typed import (detach, newBuffer);
+from fezzik.js.engine import (HostClass, JsEngine);
+from fezzik.js.exotics import (B_DETACHED, E_BIGINT64, elementSize);
+from fezzik.js.objects import (A_ALL, A_CONF, A_ENUM, A_HIDDEN, D0, D1, D3, I_BUFFER, O_BUFFER, O_DATAVIEW, O_TYPED);
+from fezzik.js.value import (ADDR, FALSE, JsStop, JsThrow, NULL, TRUE, UNDEF, isNullish, isObj, isStr, ofBool, ofFloat, ofInt);
+from fezzik.wasm.instance import (WasmInstance, instantiate);
+from fezzik.wasm.module import (ExternType, WasmModule);
+from fezzik.wasm.ops import (K_FUNC, K_GLOBAL, K_MEMORY, K_TABLE, K_TAG, MAX_PAGES, PAGE, T_EXNREF, T_EXTERNREF, T_F32, T_F64, T_FUNCREF, T_I32, T_I64, T_V128, typeName);
+from fezzik.wasm.parser import (compileModule);
+from fezzik.wasm.store import (WasmStore);
+from fezzik.wasm.values import (HostFunction, StepControl, TRAP_EXCEPTION, TRAP_LIMIT, TRAP_LINK, TRAP_STACK, TRAP_STOPPED, WasmExtern, WasmLimits, WasmTrap, WasmValue,
+    defaultValue, hostError);
+
+const E_COMPILE: int = 0;
+const E_LINK: int = 1;
+const E_RUNTIME: int = 2;
+
+const KINDS: list[string] = ["function", "table", "memory", "global", "tag"];
+
+# Error classes that can be called without `new`, as the built-in ones.
+const ERRORS: string = "['CompileError', 'LinkError', 'RuntimeError'].map(name => { const make = { [name]: function (message, options) { return Reflect.construct(Error, message === undefined ? [] : [message, options], new.target || make); } }[name]; Object.defineProperty(make, 'length', { value: 1, configurable: true }); Object.setPrototypeOf(make, Error); make.prototype = Object.create(Error.prototype, { constructor: { value: make, writable: true, configurable: true }, name: { value: name, writable: true, configurable: true }, message: { value: '', writable: true, configurable: true } }); Object.defineProperty(make, 'prototype', { writable: false, enumerable: false }); return make; })";
+
+struct Shared {
+    pub let address: int;
+    pub let buffer: int;
+    pub let growths: int;
+}
+
+class Thrown {
+    pub let tag: int;
+    pub let values: list[WasmValue];
+
+    func constructor(tag: int, values: list[WasmValue]) {
+        self.tag = tag;
+        self.values = values;
+    }
+}
+
+# Calls a script's function for a module.
+class ScriptFunction implements HostFunction {
+    let owner: JsWasm;
+    let f: int;
+    let results: list[int];
+
+    func constructor(owner: JsWasm, f: int, results: list[int]) {
+        self.owner = owner;
+        self.f = f;
+        self.results = results;
+    }
+
+    pub func call(args: list[WasmValue]): Result[list[WasmValue], WasmTrap] { return self.owner.callScript(self.f, args, self.results); }
+}
+
+class Ticks implements StepControl {
+    let owner: JsWasm;
+
+    func constructor(owner: JsWasm) { self.owner = owner; }
+
+    pub func more(): int { return self.owner.moreSteps(); }
+}
+
+## One for each JsEngine; `install` in every realm that shall have it.
+pub class JsWasm {
+    let vm: JsEngine;
+    pub let store: WasmStore;
+    let modules: list[WasmModule] = [];
+    # The exports object of each instance.
+    let instances: list[int] = [];
+    let exceptions: list[Thrown] = [];
+    # Values that scripts gave as externref, by number - 1, and their numbers.
+    let refs: list[int] = [];
+    let refIds: dict[int, int] = {};
+    # The object of an address, by kind: a script gets the same one again.
+    let objects: list[dict[int, int]] = [{}, {}, {}, {}, {}];
+    # The addresses of exported functions, by object.
+    let funcIds: dict[int, int] = {};
+    # Functions of scripts that modules import.
+    let held: list[int] = [];
+    # The three constructors of errors, by realm.
+    let errors: dict[int, list[int]] = {};
+    var seen: list[Shared] = [];
+    var stopped: bool = false;
+    # The tag of exceptions that a script throws; its value is an externref.
+    let scriptTag: int;
+    var moduleClass: int = 0;
+    var instanceClass: int = 0;
+    var memoryClass: int = 0;
+    var tableClass: int = 0;
+    var globalClass: int = 0;
+    var tagClass: int = 0;
+    var exceptionClass: int = 0;
+
+    pub func constructor(vm: JsEngine, limits: WasmLimits) {
+        self.vm = vm;
+        self.store = WasmStore(limits);
+        self.scriptTag = self.store.newTag([T_EXTERNREF]).address;
+        self.start();
+    }
+
+    safe func start(): void {
+        let me = self;
+        me.store.setControl(Ticks(me));
+        me.vm.addTracer(func(e: JsEngine): void { me.trace(); });
+        me.moduleClass = me.defineModule();
+        me.instanceClass = me.defineInstance();
+        me.memoryClass = me.defineMemory();
+        me.tableClass = me.defineTable();
+        me.globalClass = me.defineGlobal();
+        me.tagClass = me.defineTag();
+        me.exceptionClass = me.defineException();
+    }
+
+    func trace(): void {
+        let vm = self.vm;
+        for (v in self.refs) { vm.mark(v); }
+        for (v in self.held) { vm.mark(v); }
+        for (v in self.instances) { vm.mark(v); }
+        for (d in self.objects) { for (v in d.values()) { vm.mark(v); } }
+        for (l in self.errors.values()) { for (v in l) { vm.mark(v); } }
+        for (x in self.seen) { vm.mark(x.buffer); }
+    }
+
+    # ---- The namespace ----
+
+    ## Puts `WebAssembly` on the global object of a realm. Call it when no script runs.
+    pub func install(realm: int): void {
+        let vm = self.vm;
+        let made = vm.evalScript(realm, ERRORS, "WebAssembly");
+        if (!made.ok) { return; }
+        self.errors[realm] = [];
+        let me = self;
+        vm.attempt_(realm, func(): int {
+            let space = vm.newObject();
+            for ((i, name) in ["CompileError", "LinkError", "RuntimeError"].enumerate()) {
+                let c = vm.get(made.value, vm.indexKey(i));
+                me.errors[realm].push(c);
+                vm.define(space, vm.key(name), c, A_HIDDEN);
+            }
+            vm.define(space, vm.sToStringTag, vm.str("WebAssembly"), A_CONF);
+            for (c in [me.moduleClass, me.instanceClass, me.memoryClass, me.tableClass, me.globalClass, me.tagClass, me.exceptionClass]) {
+                let f = vm.classConstructor(c);
+                let name = vm.text(vm.get(f, vm.key("name")));
+                vm.define(space, vm.key(name), f, A_HIDDEN);
+                vm.define(vm.classPrototype(c), vm.sToStringTag, vm.str("WebAssembly." + name), A_CONF);
+            }
+            vm.define(space, vm.key("JSTag"), me.wrap(K_TAG, me.scriptTag), A_ALL);
+            vm.defineFunction(space, "validate", 1, func(e: JsEngine, t: int, a: list[int]): int {
+                return ofBool(compileModule(me.source(arg(a, 0), "WebAssembly.validate()")).is_ok());
+            });
+            vm.defineFunction(space, "compile", 1, func(e: JsEngine, t: int, a: list[int]): int {
+                return me.promised(func(): int { return me.moduleFrom(arg(a, 0), "WebAssembly.compile()", UNDEF); });
+            });
+            vm.defineFunction(space, "instantiate", 1, func(e: JsEngine, t: int, a: list[int]): int {
+                return me.promised(func(): int {
+                    if (e.isInstance(arg(a, 0), me.moduleClass)) { return me.instanceOf(arg(a, 0), arg(a, 1), "WebAssembly.instantiate()", UNDEF); }
+                    let m = me.moduleFrom(arg(a, 0), "WebAssembly.instantiate()", UNDEF);
+                    let x = me.instanceOf(m, arg(a, 1), "WebAssembly.instantiate()", UNDEF);
+                    let both = e.newObject();
+                    e.create(both, e.key("module"), m);
+                    e.create(both, e.key("instance"), x);
+                    return both;
+                });
+            });
+            vm.define(vm.globalOf(realm), vm.key("WebAssembly"), space, A_HIDDEN);
+            return UNDEF;
+        });
+    }
+
+    # A promise for what f answers or throws.
+    func promised(f: fn(): int): int {
+        let vm = self.vm;
+        let p = vm.newPromise();
+        try {
+            vm.resolvePromise(p, f());
+        } catch (JsThrow as e) {
+            let v = vm.thrown;
+            safe { vm.thrown = UNDEF; }
+            vm.rejectPromise(p, v);
+        }
+        return p;
+    }
+
+    func throwOf(which: int, message: string): int {
+        let vm = self.vm;
+        match self.errors.get(vm.realm) {
+            Some(l) => { return vm.throwValue(vm.construct(l[which], [vm.str(message)], l[which])); }
+            None => { return vm.throwType(message); }
+        }
+    }
+
+    # ---- Values ----
+
+    func toWasm(v: int, t: int): WasmValue {
+        let vm = self.vm;
+        if (t == T_I32) { return WasmValue.I32(value = vm.toInt32(v)); }
+        if (t == T_I64) { return WasmValue.I64(value = vm.elementBits(vm.toBig(v), E_BIGINT64)); }
+        if (t == T_F32) { return WasmValue.F32(value = (vm.toFloat(v) as float32) as float); }
+        if (t == T_F64) { return WasmValue.F64(value = vm.toFloat(v)); }
+        if (t == T_EXTERNREF) { return WasmValue.ExternRef(ref = self.refOf(v)); }
+        if (t == T_FUNCREF) {
+            if (v == NULL) { return WasmValue.FuncRef(ref = 0); }
+            match self.funcIds.get(v) {
+                Some(address) => { return WasmValue.FuncRef(ref = address + 1); }
+                None => { vm.throwType("the value is not an exported WebAssembly function or null"); }
+            }
+        }
+        vm.throwType("a value of type " + typeName(t) + " cannot come from JavaScript");
+        return WasmValue.I32(value = 0);
+    }
+
+    func fromWasm(v: WasmValue): int {
+        let vm = self.vm;
+        match v {
+            I32(value) => { return ofInt(value); }
+            I64(value) => { return vm.ofBig(bigOfInt(value)); }
+            F32(value) => { return ofFloat(value); }
+            F64(value) => { return ofFloat(value); }
+            FuncRef(ref) => { return if (ref == 0) { NULL } else { self.wrap(K_FUNC, ref - 1) }; }
+            ExternRef(ref) => { return if (ref == 0) { NULL } else { self.refs[ref - 1] }; }
+            _ => { return vm.throwType("a value of this type cannot go to JavaScript"); }
+        }
+    }
+
+    func refOf(v: int): int {
+        if (v == NULL) { return 0; }
+        match self.refIds.get(v) {
+            Some(n) => { return n; }
+            None => {}
+        }
+        self.refs.push(v);
+        self.refIds[v] = self.refs.len();
+        return self.refs.len();
+    }
+
+    # The object for something of the store.
+    func wrap(kind: int, address: int): int {
+        match self.objects[kind].get(address) {
+            Some(v) => { return v; }
+            None => {}
+        }
+        let vm = self.vm;
+        let me = self;
+        var v = UNDEF;
+        if (kind == K_FUNC) {
+            let type_ = self.store.describe(WasmExtern(kind = K_FUNC, address = address));
+            v = vm.hostFunction(address.to_string(), type_.params.len(), func(e: JsEngine, t: int, a: list[int]): int { return me.callWasm(address, type_, a); });
+            self.funcIds[v] = address;
+        } else {
+            v = vm.newHostObject(self.classOf(kind), address);
+        }
+        self.keep(kind, address, v);
+        return v;
+    }
+
+    func keep(kind: int, address: int, v: int): void { self.objects[kind][address] = v; }
+
+    func classOf(kind: int): int { return if (kind == K_TABLE) { self.tableClass } else if (kind == K_MEMORY) { self.memoryClass } else if (kind == K_GLOBAL) { self.globalClass } else { self.tagClass }; }
+
+    # ---- Calls ----
+
+    func callWasm(address: int, type_: ExternType, a: list[int]): int {
+        let vm = self.vm;
+        var args: list[WasmValue] = [];
+        for ((i, t) in type_.params.enumerate()) { args.push(self.toWasm(arg(a, i), t)); }
+        for (t in type_.results) { if (t == T_V128 or t == T_EXNREF) { return vm.throwType("a function with " + typeName(t) + " cannot be called from JavaScript"); } }
+        self.takeIn();
+        let r = self.store.invoke(WasmExtern(kind = K_FUNC, address = address), args);
+        self.giveOut();
+        match r {
+            Ok(vs) => {
+                if (vs.len() == 0) { return UNDEF; }
+                if (vs.len() == 1) { return self.fromWasm(vs[0]); }
+                var out: list[int] = [];
+                for (v in vs) { out.push(self.fromWasm(v)); }
+                return vm.arrayOf(out);
+            }
+            Err(t) => { return self.raise(t); }
+        }
+    }
+
+    # Throws in the script what a trap is there.
+    func raise(t: WasmTrap): int {
+        let vm = self.vm;
+        let me = self;
+        if (self.stopped or t.kind == TRAP_STOPPED) {
+            safe { me.stopped = false; }
+            throw JsStop("stopped");
+        }
+        if (t.kind == TRAP_EXCEPTION) {
+            let tag = self.store.exceptionTag(t.exception).address;
+            let values = self.store.exceptionValues(t.exception);
+            if (tag == self.scriptTag) { return vm.throwValue(self.fromWasm(values[0])); }
+            self.exceptions.push(Thrown(tag, values));
+            return vm.throwValue(vm.newHostObject(self.exceptionClass, self.exceptions.len() - 1));
+        }
+        if (t.kind == TRAP_STACK) { return vm.throwRange("Maximum call stack size exceeded"); }
+        if (t.kind == TRAP_LIMIT) { return vm.throwRange(t.message); }
+        return self.throwOf(if (t.kind == TRAP_LINK) { E_LINK } else { E_RUNTIME }, t.message);
+    }
+
+    pub func callScript(f: int, args: list[WasmValue], results: list[int]): Result[list[WasmValue], WasmTrap] {
+        let vm = self.vm;
+        let me = self;
+        self.giveOut();
+        var out: Result[list[WasmValue], WasmTrap] = Ok([]);
+        try {
+            var values: list[int] = [];
+            for (v in args) { values.push(self.fromWasm(v)); }
+            let r = vm.call(f, UNDEF, values);
+            var answers: list[WasmValue] = [];
+            if (results.len() == 1) {
+                answers.push(self.toWasm(r, results[0]));
+            } else if (results.len() > 1) {
+                let l = vm.listOf(r);
+                if (l.len() != results.len()) { vm.throwType("the function answered " + l.len().to_string() + " values instead of " + results.len().to_string()); }
+                for (i in 0..results.len()) { answers.push(self.toWasm(l[i], results[i])); }
+            }
+            out = Ok(answers);
+        } catch (JsThrow as e) {
+            let v = vm.thrown;
+            safe { vm.thrown = UNDEF; }
+            if (vm.isInstance(v, self.exceptionClass)) {
+                let x = self.exceptions[vm.payload(v, self.exceptionClass)];
+                out = Err(self.store.throwing(WasmExtern(kind = K_TAG, address = x.tag), x.values));
+            } else {
+                out = Err(self.store.throwing(WasmExtern(kind = K_TAG, address = self.scriptTag), [WasmValue.ExternRef(ref = self.refOf(v))]));
+            }
+        } catch (JsStop as e) {
+            safe { me.stopped = true; }
+            out = Err(hostError("stopped", 0));
+        }
+        self.takeIn();
+        return out;
+    }
+
+    pub func moreSteps(): int {
+        let me = self;
+        try {
+            self.vm.tick();
+            return 10000000;
+        } catch (JsStop as e) {
+            safe { me.stopped = true; }
+            return 0;
+        }
+    }
+
+    # ---- The bytes of memories ----
+
+    # From the scripts' buffers into the memories.
+    safe func takeIn(): void {
+        let vm = self.vm;
+        for (x in self.seen) {
+            let mem = self.store.memory(x.address);
+            if (mem.growths != x.growths) { continue; }
+            let at = (vm.word(x.buffer, D0) & ADDR) + 1;
+            let n = mem.size >> 3;
+            var last = n;
+            let ready = mem.ready >> 3;
+            while (last > ready and vm.mem[at + last - 1] == 0) { last = last - 1; }
+            mem.touch(last << 3);
+            for (var i = 0; i < last; i = i + 1) { mem.words[i] = vm.mem[at + i]; }
+        }
+    }
+
+    # And back; the buffer of a memory that has grown is detached.
+    safe func giveOut(): void {
+        let me = self;
+        let vm = self.vm;
+        var kept: list[Shared] = [];
+        for (x in self.seen) {
+            let mem = self.store.memory(x.address);
+            if (mem.growths != x.growths) {
+                detach(vm, x.buffer);
+                continue;
+            }
+            self.fill(x);
+            kept.push(x);
+        }
+        me.seen = kept;
+    }
+
+    func fill(x: Shared): void {
+        let vm = self.vm;
+        let mem = self.store.memory(x.address);
+        let at = (vm.word(x.buffer, D0) & ADDR) + 1;
+        let n = mem.ready >> 3;
+        for (var i = 0; i < n; i = i + 1) { vm.mem[at + i] = mem.words[i]; }
+    }
+
+    func bufferOf(address: int): int {
+        let me = self;
+        for (x in self.seen) { if (x.address == address) { return x.buffer; } }
+        let mem = self.store.memory(address);
+        let x = Shared(address = address, buffer = newBuffer(self.vm, mem.size, self.vm.intrinsic(I_BUFFER)), growths = mem.growths);
+        self.fill(x);
+        safe { me.seen.push(x); }
+        return x.buffer;
+    }
+
+    # ---- Module and Instance ----
+
+    # The bytes of an ArrayBuffer or a view.
+    func source(v: int, who: string): bytes {
+        let vm = self.vm;
+        var buffer = v;
+        var at = 0;
+        var n = 0;
+        if (vm.isKind(v, O_BUFFER)) {
+            n = vm.word(v, D1);
+        } else if (vm.isKind(v, O_TYPED) or vm.isKind(v, O_DATAVIEW)) {
+            buffer = vm.word(v, D0);
+            at = vm.word(v, D1);
+            n = vm.viewLength(v) * (if (vm.isKind(v, O_TYPED)) { elementSize(vm.word(v, D3)) } else { 1 });
+        } else {
+            vm.throwType(who + ": Argument 0 must be a buffer source");
+        }
+        if ((vm.word(buffer, D3) & B_DETACHED) != 0) { vm.throwType(who + ": the buffer is detached"); }
+        let raw = vm.word(buffer, D0);
+        var out: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { out.push(vm.load(raw, at + i, 1)); }
+        return bytesFromInts(out);
+    }
+
+    func moduleFrom(v: int, who: string, target: int): int {
+        match compileModule(self.source(v, who)) {
+            Ok(m) => {
+                self.modules.push(m);
+                return self.vm.newHostObjectFor(self.moduleClass, self.modules.len() - 1, target);
+            }
+            Err(p) => { return self.throwOf(E_COMPILE, i"{$ who $}: {$ p.message $} @+{$ p.offset $}"); }
+        }
+    }
+
+    func moduleOf(v: int): WasmModule { return self.modules[self.vm.payload(v, self.moduleClass)]; }
+
+    func instanceOf(module_: int, imports: int, who: string, target: int): int {
+        let vm = self.vm;
+        let m = self.moduleOf(module_);
+        if (imports != UNDEF and !isObj(imports)) { return vm.throwType(who + ": Argument 1 must be an object"); }
+        if (m.imports.len() > 0 and imports == UNDEF) { return vm.throwType(who + ": Imports argument must be present and must be an object"); }
+        var given: list[WasmExtern] = [];
+        for ((i, want) in m.imports.enumerate()) {
+            let what = i"{$ who $}: Import #{$ i $} \"{$ want.module $}\"";
+            let space = vm.get(imports, vm.key(want.module));
+            if (!isObj(space)) { return vm.throwType(what + ": module is not an object or function"); }
+            let v = vm.get(space, vm.key(want.name));
+            match self.imported(v, want.descriptor) {
+                Some(e) => { given.push(e); }
+                None => { return self.throwOf(E_LINK, i"{$ what $} \"{$ want.name $}\": the value is not a {$ KINDS[want.descriptor.kind] $} of the right type"); }
+            }
+        }
+        self.takeIn();
+        let made = instantiate(self.store, m, given);
+        self.giveOut();
+        match made {
+            Err(t) => { return self.raise(t); }
+            Ok(x) => {
+                let exports = vm.newObjectOf(NULL);
+                for (e in m.exports) {
+                    let there = x.export(e.name)!;
+                    vm.define(exports, vm.key(e.name), self.wrap(there.kind, there.address), A_ENUM);
+                }
+                vm.preventExtensions(exports);
+                self.instances.push(exports);
+                return vm.newHostObjectFor(self.instanceClass, self.instances.len() - 1, target);
+            }
+        }
+    }
+
+    # What a script gives for an import; None when it is of the wrong kind.
+    func imported(v: int, want: ExternType): Option[WasmExtern] {
+        let vm = self.vm;
+        if (want.kind == K_FUNC) {
+            if (!vm.isCallable(v)) { return None; }
+            match self.funcIds.get(v) {
+                Some(address) => { return Some(WasmExtern(kind = K_FUNC, address = address)); }
+                None => {}
+            }
+            self.held.push(v);
+            return Some(self.store.hostFunction(want.params, want.results, ScriptFunction(self, v, want.results)));
+        }
+        if (vm.isInstance(v, self.classOf(want.kind))) { return Some(WasmExtern(kind = want.kind, address = vm.payload(v, self.classOf(want.kind)))); }
+        if (want.kind != K_GLOBAL or want.mutable) { return None; }
+        let t = want.valueType;
+        if (t == T_I64) { if (vm.show(v) == "" or vm.text(vm.typeOf(v)) != "bigint") { return None; } }
+        if ((t == T_I32 or t == T_F32 or t == T_F64) and vm.text(vm.typeOf(v)) != "number") { return None; }
+        if (t == T_V128 or (t == T_FUNCREF and v != NULL and !self.funcIds.contains(v))) { return None; }
+        return Some(self.store.newGlobal(self.toWasm(v, t), false));
+    }
+
+    func defineModule(): int {
+        let me = self;
+        let c = self.classNamed("Module", 1);
+        safe { c.construct = Some(func(e: JsEngine, target: int, a: list[int]): int { return me.moduleFrom(arg(a, 0), "WebAssembly.Module()", target); }); }
+        c.staticMethod("exports", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            var out: list[int] = [];
+            for (x in me.moduleOf(arg(a, 0)).exports) { out.push(me.entry("", x.name, x.kind)); }
+            return e.arrayOf(out);
+        });
+        c.staticMethod("imports", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            var out: list[int] = [];
+            for (x in me.moduleOf(arg(a, 0)).imports) { out.push(me.entry("m" + x.module, x.name, x.descriptor.kind)); }
+            return e.arrayOf(out);
+        });
+        c.staticMethod("customSections", 2, func(e: JsEngine, t: int, a: list[int]): int {
+            let m = me.moduleOf(arg(a, 0));
+            if (arg(a, 1) == UNDEF) { return e.throwType("WebAssembly.Module.customSections(): Argument 1 is required"); }
+            let name = e.toText(arg(a, 1));
+            var out: list[int] = [];
+            for (b in m.customSection(name)) { out.push(me.bufferWith(b)); }
+            return e.arrayOf(out);
+        });
+        return self.vm.defineClass(c);
+    }
+
+    # {module, name, kind}; the module has an `m` before it, and there is none in `exports`.
+    func entry(module_: string, name: string, kind: int): int {
+        let vm = self.vm;
+        let o = vm.newObject();
+        if (module_ != "") { vm.create(o, vm.key("module"), vm.str(module_.slice(1))); }
+        vm.create(o, vm.key("name"), vm.str(name));
+        vm.create(o, vm.key("kind"), vm.str(KINDS[kind]));
+        return o;
+    }
+
+    func bufferWith(data: bytes): int {
+        let vm = self.vm;
+        let b = newBuffer(vm, data.len(), vm.intrinsic(I_BUFFER));
+        for (i in 0..data.len()) { vm.store(vm.word(b, D0), i, 1, data[i] as int); }
+        return b;
+    }
+
+    func classNamed(name: string, length: int): HostClass {
+        let c = HostClass(self.vm, name, -1);
+        safe {
+            c.hidden = true;
+            c.length = length;
+        }
+        return c;
+    }
+
+    func defineInstance(): int {
+        let me = self;
+        let c = self.classNamed("Instance", 1);
+        safe {
+            c.construct = Some(func(e: JsEngine, target: int, a: list[int]): int {
+                if (!e.isInstance(arg(a, 0), me.moduleClass)) { return e.throwType("WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module"); }
+                return me.instanceOf(arg(a, 0), arg(a, 1), "WebAssembly.Instance()", target);
+            });
+        }
+        c.getter("exports", func(e: JsEngine, t: int, a: list[int]): int { return me.instances[e.payload(t, me.instanceClass)]; });
+        return self.vm.defineClass(c);
+    }
+
+    # ---- Memory, Table, Global ----
+
+    # A whole number from 0 to most; `missing` when it is undefined.
+    func size(v: int, what: string, most: int, missing: int): int {
+        let vm = self.vm;
+        if (v == UNDEF and missing >= -1) { return missing; }
+        let f = vm.toFloat(v);
+        if (!(f > -1.0 and f < 4294967296.0)) { vm.throwType(what + " must be a whole number from 0 to 4294967295"); }
+        if (f as int > most) { vm.throwRange(what + " is above the limit"); }
+        return f as int;
+    }
+
+    func descriptor(v: int, who: string): int { return if (isObj(v)) { v } else { self.vm.throwType(who + ": Argument 0 must be a descriptor") }; }
+
+    # initial and maximum of a memory or table.
+    func bounds(o: int, who: string, most: int): (int, int) {
+        let vm = self.vm;
+        let max = self.size(vm.get(o, vm.key("maximum")), who + ": Property 'maximum'", if (most == MAX_PAGES) { most } else { 4294967295 }, -1);
+        let min = self.size(vm.get(o, vm.key("initial")), who + ": Property 'initial'", most, -2);
+        if (max >= 0 and max < min) { vm.throwRange(who + ": Property 'maximum' is below 'initial'"); }
+        return (min, max);
+    }
+
+    # The object for a new thing of the store, with the prototype that `new` asks for.
+    func fresh(r: Result[WasmExtern, WasmTrap], target: int): int {
+        match r {
+            Ok(e) => {
+                let v = self.vm.newHostObjectFor(self.classOf(e.kind), e.address, target);
+                self.keep(e.kind, e.address, v);
+                return v;
+            }
+            Err(t) => { return self.vm.throwRange(t.message); }
+        }
+    }
+
+    func defineMemory(): int {
+        let me = self;
+        let c = self.classNamed("Memory", 1);
+        safe {
+            c.construct = Some(func(e: JsEngine, target: int, a: list[int]): int {
+                let (min, max) = me.bounds(me.descriptor(arg(a, 0), "WebAssembly.Memory()"), "WebAssembly.Memory()", MAX_PAGES);
+                return me.fresh(me.store.newMemory(min, max), target);
+            });
+        }
+        c.getter("buffer", func(e: JsEngine, t: int, a: list[int]): int { return me.bufferOf(e.payload(t, me.memoryClass)); });
+        c.method("grow", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            let address = e.payload(t, me.memoryClass);
+            let delta = me.size(arg(a, 0), "WebAssembly.Memory.grow(): Argument 0", 4294967295, -2);
+            me.takeInNow();
+            let old = me.store.growMemory(address, delta);
+            if (old < 0) { return e.throwRange("WebAssembly.Memory.grow(): Maximum memory size exceeded"); }
+            me.giveOutNow();
+            return ofInt(old);
+        });
+        return self.vm.defineClass(c);
+    }
+
+    func takeInNow(): void { safe { self.takeIn(); } }
+    func giveOutNow(): void { safe { self.giveOut(); } }
+
+    func typeNamed(v: int, who: string): int {
+        let name = self.vm.toText(v);
+        let i = ["i32", "i64", "f32", "f64", "v128", "externref", "anyfunc", "funcref"].indexOf(name);
+        if (i < 0) { self.vm.throwType(who + ": '" + name + "' is not a type of values"); }
+        return [T_I32, T_I64, T_F32, T_F64, T_V128, T_EXTERNREF, T_FUNCREF, T_FUNCREF][i];
+    }
+
+    # The slot of a reference in a table; without a value null, or undefined for externref.
+    func element(a: list[int], i: int, t: int): int {
+        if (i >= a.len()) { return if (t == T_EXTERNREF) { self.refOf(UNDEF) } else { 0 }; }
+        match self.toWasm(a[i], t) {
+            FuncRef(ref) => { return ref; }
+            ExternRef(ref) => { return ref; }
+            _ => { return 0; }
+        }
+    }
+
+    func defineTable(): int {
+        let me = self;
+        let c = self.classNamed("Table", 1);
+        safe {
+            c.construct = Some(func(e: JsEngine, target: int, a: list[int]): int {
+                let who = "WebAssembly.Table()";
+                let o = me.descriptor(arg(a, 0), who);
+                let t = me.typeNamed(e.get(o, e.key("element")), who);
+                if (t != T_FUNCREF and t != T_EXTERNREF) { return e.throwType(who + ": the elements must be references"); }
+                let (min, max) = me.bounds(o, who, 10000000);
+                return me.fresh(me.store.newTable(t, min, max, if (arg(a, 1) == UNDEF) { me.element([], 0, t) } else { me.element(a, 1, t) }), target);
+            });
+        }
+        c.getter("length", func(e: JsEngine, t: int, a: list[int]): int { return ofInt(me.store.table(e.payload(t, me.tableClass)).items.len()); });
+        c.method("get", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            let table = me.store.table(e.payload(t, me.tableClass));
+            let i = me.size(arg(a, 0), "WebAssembly.Table.get(): Argument 0", 4294967295, -2);
+            if (i >= table.items.len()) { return e.throwRange("WebAssembly.Table.get(): the index is out of bounds"); }
+            let ref = table.items[i];
+            return me.fromWasm(if (table.elementType == T_FUNCREF) { WasmValue.FuncRef(ref = ref) } else { WasmValue.ExternRef(ref = ref) });
+        });
+        c.method("set", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            let table = me.store.table(e.payload(t, me.tableClass));
+            let i = me.size(arg(a, 0), "WebAssembly.Table.set(): Argument 0", 4294967295, -2);
+            let ref = me.element(a, 1, table.elementType);
+            if (i >= table.items.len()) { return e.throwRange("WebAssembly.Table.set(): the index is out of bounds"); }
+            table.items[i] = ref;
+            return UNDEF;
+        });
+        c.method("grow", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            let address = e.payload(t, me.tableClass);
+            let delta = me.size(arg(a, 0), "WebAssembly.Table.grow(): Argument 0", 4294967295, -2);
+            let old = me.store.growTable(address, delta, me.element(a, 1, me.store.table(address).elementType));
+            return if (old < 0) { e.throwRange("WebAssembly.Table.grow(): failed to grow the table") } else { ofInt(old) };
+        });
+        return self.vm.defineClass(c);
+    }
+
+    func defineGlobal(): int {
+        let me = self;
+        let c = self.classNamed("Global", 1);
+        safe {
+            c.construct = Some(func(e: JsEngine, target: int, a: list[int]): int {
+                let who = "WebAssembly.Global()";
+                let o = me.descriptor(arg(a, 0), who);
+                let mutable = e.toBool(e.get(o, e.key("mutable")));
+                let t = me.typeNamed(e.get(o, e.key("value")), who);
+                if (t == T_V128 and arg(a, 1) != UNDEF) { return e.throwType(who + ": a v128 cannot come from JavaScript"); }
+                let v = if (arg(a, 1) == UNDEF and (t != T_EXTERNREF or a.len() < 2)) {
+                    if (t == T_EXTERNREF) { me.toWasm(UNDEF, t) } else { defaultValue(t) }
+                } else {
+                    me.toWasm(a[1], t)
+                };
+                return me.fresh(Ok(me.store.newGlobal(v, mutable)), target);
+            });
+        }
+        let read = func(e: JsEngine, t: int, a: list[int]): int { return me.fromWasm(me.store.globalValue(e.payload(t, me.globalClass))); };
+        c.getter("value", read);
+        c.method("valueOf", 0, read);
+        c.setter("value", func(e: JsEngine, t: int, a: list[int]): int {
+            let address = e.payload(t, me.globalClass);
+            let type_ = me.store.describe(WasmExtern(kind = K_GLOBAL, address = address));
+            if (!type_.mutable) { return e.throwType("set WebAssembly.Global.value: Can't set the value of an immutable global."); }
+            me.store.setGlobal(address, me.toWasm(arg(a, 0), type_.valueType));
+            return UNDEF;
+        });
+        return self.vm.defineClass(c);
+    }
+
+    # ---- Tag and Exception ----
+
+    func defineTag(): int {
+        let me = self;
+        let c = self.classNamed("Tag", 1);
+        safe {
+            c.construct = Some(func(e: JsEngine, target: int, a: list[int]): int {
+                let o = me.descriptor(arg(a, 0), "WebAssembly.Tag()");
+                var types: list[int] = [];
+                for (v in e.listOf(e.get(o, e.key("parameters")))) { types.push(me.typeNamed(v, "WebAssembly.Tag()")); }
+                return me.fresh(Ok(me.store.newTag(types)), target);
+            });
+        }
+        return self.vm.defineClass(c);
+    }
+
+    func defineException(): int {
+        let me = self;
+        let c = self.classNamed("Exception", 2);
+        safe {
+            c.construct = Some(func(e: JsEngine, target: int, a: list[int]): int {
+                let tag = e.payload(arg(a, 0), me.tagClass);
+                if (tag == me.scriptTag) { return e.throwType("WebAssembly.Exception(): Argument 0 cannot be WebAssembly.JSTag"); }
+                let types = me.store.describe(WasmExtern(kind = K_TAG, address = tag)).params;
+                let given = if (isObj(arg(a, 1))) { e.listOf(a[1]) } else { [] };
+                if (given.len() != types.len()) { return e.throwType("WebAssembly.Exception(): the number of values is not that of the tag"); }
+                var values: list[WasmValue] = [];
+                for ((i, t) in types.enumerate()) { values.push(me.toWasm(given[i], t)); }
+                me.exceptions.push(Thrown(tag, values));
+                return e.newHostObjectFor(me.exceptionClass, me.exceptions.len() - 1, target);
+            });
+        }
+        c.method("is", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            return ofBool(me.exceptions[e.payload(t, me.exceptionClass)].tag == e.payload(arg(a, 0), me.tagClass));
+        });
+        c.method("getArg", 2, func(e: JsEngine, t: int, a: list[int]): int {
+            let x = me.exceptions[e.payload(t, me.exceptionClass)];
+            if (x.tag != e.payload(arg(a, 0), me.tagClass)) { return e.throwType("WebAssembly.Exception.getArg(): the exception has another tag"); }
+            let i = me.size(arg(a, 1), "WebAssembly.Exception.getArg(): Argument 1", 4294967295, -2);
+            if (i >= x.values.len()) { return e.throwRange("WebAssembly.Exception.getArg(): the index is out of bounds"); }
+            return me.fromWasm(x.values[i]);
+        });
+        return self.vm.defineClass(c);
+    }
+}
+
+func arg(a: list[int], i: int): int { return if (i < a.len()) { a[i] } else { UNDEF }; }

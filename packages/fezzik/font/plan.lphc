@@ -1,0 +1,290 @@
+@mode(host.native)
+
+# Which lookups of a font run for a script, a language and a choice of features, in which order. After HarfBuzz's hb-ot-map
+# ("Old MIT" licence, see README.md).
+
+from fezzik.font.sfnt import (Sfnt);
+from fezzik.font.face import (FontFace);
+
+# What happens after a stage of GSUB lookups; the shapers of scripts have their own numbers.
+pub const HOOK_NONE: int = 0;
+
+const MAX_LOOKUPS: int = 65535;
+const MAX_FEATURES: int = 2000;
+
+# How a feature applies.
+pub const GLOBAL: int = 1;
+pub const MANUAL_ZWNJ: int = 2;
+pub const MANUAL_ZWJ: int = 4;
+pub const PER_SYLLABLE: int = 8;
+## The feature counts as present when the font has no lookups for it.
+pub const FALLBACK: int = 16;
+
+class Wanted {
+    pub let tag: string;
+    pub var flags: int;
+    pub var value: int;
+    pub var stage: int;
+
+    pub func constructor(tag: string, flags: int, value: int, stage: int) {
+        self.tag = tag;
+        self.flags = flags;
+        self.value = value;
+        self.stage = stage;
+    }
+}
+
+pub class PlannedLookup {
+    pub let index: int;
+    pub var mask: int;
+    pub let value: int;
+    pub var autoZwnj: bool;
+    pub var autoZwj: bool;
+    pub let perSyllable: bool;
+
+    pub func constructor(index: int, mask: int, value: int, flags: int) {
+        self.index = index;
+        self.mask = mask;
+        self.value = value;
+        self.autoZwnj = (flags & MANUAL_ZWNJ) == 0;
+        self.autoZwj = (flags & MANUAL_ZWJ) == 0;
+        self.perSyllable = (flags & PER_SYLLABLE) != 0;
+    }
+}
+
+pub class Stage {
+    pub let lookups: list[PlannedLookup];
+    pub let hook: int;
+
+    pub func constructor(lookups: list[PlannedLookup], hook: int) {
+        self.lookups = lookups;
+        self.hook = hook;
+    }
+}
+
+pub class Plan {
+    ## The script tag found in GSUB, "DFLT" when there is none.
+    pub let script: string;
+    pub let substitutions: list[Stage];
+    pub let positionings: list[Stage];
+    let masks: dict[string, int];
+    let positioned: dict[string, bool];
+    let stageOf: dict[string, int];
+
+    pub func constructor(script: string, substitutions: list[Stage], positionings: list[Stage], masks: dict[string, int],
+            positioned: dict[string, bool], stageOf: dict[string, int]) {
+        self.script = script;
+        self.substitutions = substitutions;
+        self.positionings = positionings;
+        self.masks = masks;
+        self.positioned = positioned;
+        self.stageOf = stageOf;
+    }
+
+    ## The mask bit of a feature, 0 when it does not apply.
+    pub func mask(tag: string): int { return self.masks.get(tag) ?? 0; }
+    ## Whether GPOS has the feature for this script.
+    pub func positions(tag: string): bool { return self.positioned.get(tag) ?? false; }
+
+    ## The lookups of the stage that a GSUB feature is in.
+    pub func stageLookups(tag: string): list[PlannedLookup] {
+        let s = self.stageOf.get(tag) ?? -1;
+        if (s < 0) { return []; }
+        return self.substitutions[s].lookups;
+    }
+}
+
+pub class PlanBuilder {
+    let wanted: list[Wanted];
+    let places: dict[string, int];
+    let hooks: list[int];
+
+    pub func constructor() {
+        self.wanted = [];
+        self.places = {};
+        self.hooks = [];
+    }
+
+    ## Asks for a feature in the present stage, or changes one that was asked for before; the value 0 turns it off.
+    pub safe modifier func add(tag: string, flags: int, value: int): void {
+        let at = self.places.get(tag) ?? -1;
+        if (at < 0) {
+            self.places[tag] = self.wanted.length();
+            self.wanted.push(Wanted(tag, flags, value, self.hooks.length()));
+            return;
+        }
+        let w = self.wanted[at];
+        w.flags = (w.flags & (bnot GLOBAL)) | (flags & (GLOBAL | FALLBACK));
+        w.value = value;
+    }
+
+    ## Ends a stage of GSUB lookups.
+    pub safe modifier func pause(hook: int): void { self.hooks.push(hook); }
+
+    ## `scripts` are the tags to look for, the best first.
+    pub safe modifier func build(face: FontFace, scripts: list[string], language: string): Plan {
+        let f = face.file;
+        var masks: dict[string, int] = {};
+        var positioned: dict[string, bool] = {};
+        var stageOf: dict[string, int] = {};
+        var substitutions: list[Stage] = [];
+        var positionings: list[Stage] = [];
+        var chosen = "DFLT";
+        # The bit of each feature; 1 is for those that apply to all glyphs.
+        var nextBit = 1;
+        var bits: list[int] = [];
+        for (w in self.wanted) { bits.push(0); }
+        let tables = [f.table("GSUB"), f.table("GPOS")];
+        var systems: list[int] = [];
+        for (t in tables) {
+            var found = 0;
+            if (t != 0) {
+                let (tag, system) = findLanguage(f, t, scripts, language);
+                found = system;
+                if (systems.length() == 0 and system != 0) { chosen = tag; }
+            }
+            systems.push(found);
+        }
+        for (k in 0..2) {
+            let t = tables[k];
+            let system = systems[k];
+            var byStage: list[list[PlannedLookup]] = [];
+            for (h in self.hooks) { byStage.push([]); }
+            byStage.push([]);
+            if (system != 0) {
+                let swaps = featureSwaps(f, t, face.coords);
+                let required = f.u16(system + 2);
+                if (required != 65535) { collect(f, t, required, swaps, 1, 1, 0, edits: byStage[0]); }
+                var seen: dict[string, bool] = {};
+                var n = f.u16(system + 4);
+                if (n > MAX_FEATURES) { n = MAX_FEATURES; }
+                let features = t + f.u16(t + 6);
+                for (i in 0..n) {
+                    let index = f.u16(system + 6 + i * 2);
+                    if (index >= f.u16(features)) { continue; }
+                    let tag = f.tag(features + 2 + index * 6);
+                    let at = self.places.get(tag) ?? -1;
+                    if (at < 0 or seen.containsKey(tag)) { continue; }
+                    seen[tag] = true;
+                    let w = self.wanted[at];
+                    if (w.value == 0) { continue; }
+                    if (bits[at] == 0) {
+                        if ((w.flags & GLOBAL) != 0) {
+                            bits[at] = 1;
+                        } else if (nextBit < 61) {
+                            bits[at] = 1 << nextBit;
+                            nextBit += 1;
+                        }
+                    }
+                    masks[tag] = bits[at];
+                    var stage = 0;
+                    if (k == 0) {
+                        stage = w.stage;
+                        stageOf[tag] = stage;
+                    } else {
+                        positioned[tag] = true;
+                    }
+                    collect(f, t, index, swaps, bits[at], w.value, w.flags, edits: byStage[stage]);
+                }
+            }
+            for (s in 0..byStage.length()) {
+                var hook = HOOK_NONE;
+                if (s < self.hooks.length()) { hook = self.hooks[s]; }
+                let stage = Stage(ordered(byStage[s]), hook);
+                if (k == 0) {
+                    substitutions.push(stage);
+                } else if (stage.lookups.length() > 0) {
+                    positionings.push(stage);
+                }
+            }
+        }
+        for (w in self.wanted) {
+            if ((w.flags & FALLBACK) != 0 and w.value != 0 and not masks.containsKey(w.tag)) { masks[w.tag] = 1; }
+        }
+        return Plan(chosen, substitutions, positionings, masks, positioned, stageOf);
+    }
+}
+
+# The first of `scripts` that a table has, with its language system; ("", 0) when it has none.
+func findLanguage(f: Sfnt, table: int, scripts: list[string], language: string): (string, int) {
+    let list = table + f.u16(table + 4);
+    let n = f.u16(list);
+    for (wanted in scripts) {
+        for (i in 0..n) {
+            if (f.tag(list + 2 + i * 6) != wanted) { continue; }
+            let script = list + f.u16(list + 6 + i * 6);
+            if (language != "") {
+                for (j in 0..f.u16(script + 2)) {
+                    if (f.tag(script + 4 + j * 6) == language) { return (wanted, script + f.u16(script + 8 + j * 6)); }
+                }
+            }
+            if (f.u16(script) == 0) { return (wanted, 0); }
+            return (wanted, script + f.u16(script));
+        }
+    }
+    return ("", 0);
+}
+
+# Feature variations: for the feature indices that another table replaces at these coordinates, where that table is.
+func featureSwaps(f: Sfnt, table: int, coords: list[float]): dict[int, int] {
+    var out: dict[int, int] = {};
+    if (coords.length() == 0 or f.u16(table) != 1 or f.u16(table + 2) < 1 or f.u32(table + 10) == 0) { return out; }
+    let top = table + f.u32(table + 10);
+    var n = f.u32(top + 4);
+    if (n > 4096) { n = 4096; }
+    for (i in 0..n) {
+        let conditions = f.u32(top + 8 + i * 8);
+        var holds = true;
+        if (conditions != 0) {
+            let set = top + conditions;
+            for (c in 0..f.u16(set)) {
+                let at = set + f.u32(set + 2 + c * 4);
+                let axis = f.u16(at + 2);
+                if (f.u16(at) != 1 or axis >= coords.length()) {
+                    holds = false;
+                } else if (coords[axis] < f.f2dot14(at + 4) or coords[axis] > f.f2dot14(at + 6)) {
+                    holds = false;
+                }
+                if (not holds) { break; }
+            }
+        }
+        if (not holds) { continue; }
+        let swaps = top + f.u32(top + 12 + i * 8);
+        for (s in 0..f.u16(swaps + 4)) { out[f.u16(swaps + 6 + s * 6)] = swaps + f.u32(swaps + 8 + s * 6); }
+        return out;
+    }
+    return out;
+}
+
+safe func collect(f: Sfnt, table: int, index: int, swaps: dict[int, int], mask: int, value: int, flags: int,
+        edits out: list[PlannedLookup]): void {
+    let features = table + f.u16(table + 6);
+    if (index >= f.u16(features)) { return; }
+    let feature = swaps.get(index) ?? (features + f.u16(features + 6 + index * 6));
+    var n = f.u16(feature + 2);
+    if (n > MAX_FEATURES) { n = MAX_FEATURES; }
+    for (i in 0..n) {
+        let lookup = f.u16(feature + 4 + i * 2);
+        if (lookup < MAX_LOOKUPS) { out.push(PlannedLookup(lookup, mask, value, flags)); }
+    }
+}
+
+# The lookups in the order of the font, those asked for by several features once.
+safe func ordered(lookups: list[PlannedLookup]): list[PlannedLookup] {
+    var keys: list[int] = [];
+    for (i in 0..lookups.length()) { keys.push((lookups[i].index << 24) | i); }
+    keys.sort(func(a: int, b: int) => a - b);
+    var out: list[PlannedLookup] = [];
+    for (k in keys) {
+        let l = lookups[k & 16777215];
+        if (out.length() > 0 and out[out.length() - 1].index == l.index) {
+            let last = out[out.length() - 1];
+            last.mask = last.mask | l.mask;
+            last.autoZwnj = last.autoZwnj and l.autoZwnj;
+            last.autoZwj = last.autoZwj and l.autoZwj;
+        } else {
+            out.push(l);
+        }
+    }
+    return out;
+}

@@ -1,0 +1,494 @@
+@mode(host.native)
+
+# The windows and documents of a page's other frames, for JavaScript. Each document's scripts have an engine and a heap of their own, so an
+# object of another document is seen through a stand-in: a Proxy whose traps do the same to the real object in its own engine, and that carry
+# over what goes in and what comes out. Whether the origins are the same is asked at every access, never remembered. The window of another
+# origin shows only what HTML lists.
+#
+# What a document lends lives until each borrower's stand-in is collected or the borrower's document goes. A ring of objects through two
+# documents therefore stays until one of the two goes.
+
+from fezzik.engine.embed import (SCRIPT_JAVASCRIPT);
+from fezzik.engine.js_tables import (INTERFACES);
+from fezzik.engine.js_window import (JsWindow);
+from fezzik.engine.scripting import (ScriptHost);
+from fezzik.js.engine import (JsLimits);
+from fezzik.js.interp import (Interp);
+from fezzik.js.objects import (A_ALL, A_CONF, D0, D1, Desc, F_CTOR, H_GET, H_SET, H_VALUE, O_HOST, O_PROXY);
+from fezzik.js.value import (FALSE, HOLE, NULL, TRUE, UNDEF, isBig, isObj, isStr, isSym, ofBool);
+
+const IF_REMOTE: int = INTERFACES + 1;
+const OPEN_NAMES: list[string] = ["window", "self", "closed", "frames", "top", "opener", "parent", "postMessage"];
+
+## The page's own worlds by the number of their frame; one for all that a `JsLanguage` makes.
+pub class Realms {
+    pub let worlds: dict[int, JsFrames];
+    var last: int = 0;
+    pub func constructor() { self.worlds = {}; }
+    pub safe modifier func next(): int {
+        self.last = self.last + 1;
+        return self.last;
+    }
+}
+
+# What a stand-in stands for: an object that `world` lends, or, without a world, the window of a frame, whatever document that has.
+class Remote {
+    pub let world: JsFrames?;
+    pub let frame: int;
+    pub let id: int;
+    pub func constructor(world: JsFrames?, frame: int, id: int) {
+        self.world = world;
+        self.frame = frame;
+        self.id = id;
+    }
+}
+
+pub abstract class JsFrames : JsWindow {
+    var realms: Realms? = None;
+    var serial: int = 0;
+    # The world of a preload script. It lends nothing and borrows nothing: with any of its functions a page could run code in it.
+    var apart: bool = true;
+
+    # Lent: objects by number, their numbers, and how many stand-ins there are.
+    var lent: dict[int, int] = {};
+    var lentIds: dict[int, int] = {};
+    var lentUses: dict[int, int] = {};
+    # Borrowed: by the number in a stand-in's handler; and the stand-ins.
+    var remotes: dict[int, Remote] = {};
+    var standIns: dict[int, int] = {};
+    var traps: int = 0;
+    var messengers: dict[int, int] = {};
+    # The frames that were once in this document.
+    var children: dict[int, bool] = {};
+    var foreignSymbols: list[(int, int, int)] = [];
+
+    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }
+
+    pub safe modifier func joinRealms(realms: Realms, apart: bool): void {
+        let all = realms;
+        self.realms = Some(all);
+        self.serial = all.next();
+        self.apart = apart;
+        if (!apart) { all.worlds[self.host.frame()] = self; }
+    }
+
+    pub override safe modifier func shut(): void {
+        for ((n, r) in self.remotes.entries()) { giveBack(r); }
+        self.remotes = {};
+        self.standIns = {};
+        self.lent = {};
+        self.lentIds = {};
+        self.lentUses = {};
+        match (self.realms) {
+            Some(all) => {
+                match (all.worlds.get(self.host.frame())) {
+                    Some(w) => { if (w.serial == self.serial) { all.worlds.remove(self.host.frame()); } }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        self.realms = None;
+        super.shut();
+    }
+
+    # ---------------------------------------------------------------- who may see whom
+
+    # The world of a frame's present document, when this one may look into it.
+    safe func worldIn(frame: int): JsFrames? {
+        if (self.apart) { return None; }
+        match (self.host.frameHost(frame)) {
+            Some(h) => {
+                if (h.world(SCRIPT_JAVASCRIPT).is_none()) { return None; }
+                match (self.realms) {
+                    Some(all) => {
+                        match (all.worlds.get(frame)) {
+                            Some(w) => { return if (w.isClosed()) { None } else { Some(w) }; }
+                            None => { return None; }
+                        }
+                    }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    # The same for something borrowed: an object of a document that is gone does not lead to the next one.
+    safe func peerOf(r: Remote): JsFrames? {
+        let now = self.worldIn(r.frame);
+        match (r.world) {
+            Some(w) => {
+                match (now) {
+                    Some(n) => { return if (n.serial == w.serial) { now } else { None }; }
+                    None => { return None; }
+                }
+            }
+            None => { return now; }
+        }
+    }
+
+    safe func refuse(): int { return self.fail("SecurityError", "Blocked a frame with origin \"" + self.host.origin() + "\" from accessing a cross-origin frame."); }
+
+    # ---------------------------------------------------------------- lending
+
+    pub safe func lend(o: int): int {
+        let known = self.lentIds.get(o) ?? 0;
+        if (known != 0) { return known; }
+        let id = self.nextNumber();
+        self.lent[id] = o;
+        self.lentIds[o] = id;
+        self.lentUses[id] = 0;
+        return id;
+    }
+    pub safe func lentObject(id: int): int { return if (id == 0) { self.window } else { self.lent.get(id) ?? UNDEF }; }
+    pub safe func countUse(id: int, by: int): void {
+        let uses = (self.lentUses.get(id) ?? 0) + by;
+        if (uses > 0) {
+            self.lentUses[id] = uses;
+        } else if (self.lent.containsKey(id)) {
+            self.lentIds.remove(self.lent[id]);
+            self.lent.remove(id);
+            self.lentUses.remove(id);
+        }
+    }
+
+    # ---------------------------------------------------------------- borrowing
+
+    ## The stand-in for an object that `world` lends, always the same one; `like` is that object.
+    safe func stand(world: JsFrames, id: int): int {
+        let key = world.serial * 4294967296 + id;
+        let known = self.standIns.get(key) ?? 0;
+        if (known != 0) {
+            self.vm.keepTemp(known);
+            return known;
+        }
+        let o = world.lentObject(id);
+        let vm = self.vm;
+        var target = 0;
+        if (world.vm.isCallable(o)) {
+            target = self.loupFunction("", 0, func(a: int, n: int): int { return UNDEF; });
+            if (world.vm.has_(o, F_CTOR)) { vm.setFlag(target, F_CTOR); }
+        } else if (world.vm.isArray(o)) {
+            target = vm.newArray(0);
+        } else {
+            target = vm.newObject();
+        }
+        world.countUse(id, 1);
+        return self.standIn(Remote(Some(world), world.host.frame(), id), key, target);
+    }
+
+    safe func standIn(r: Remote, key: int, target: int): int {
+        let n = self.nextNumber();
+        self.remotes[n] = r;
+        let p = self.vm.newProxy(target, self.hostObject(IF_REMOTE, n, self.trapObject()));
+        self.standIns[key] = p;
+        return p;
+    }
+
+    # What one of this engine's values stands for; None for its own things.
+    safe func remoteOf(v: int): Remote? {
+        let vm = self.vm;
+        if (!vm.isKind(v, O_PROXY)) { return None; }
+        let h = vm.word(v, D1);
+        if (!vm.isKind(h, O_HOST)) { return None; }
+        return if (vm.word(h, D0) == IF_REMOTE) { self.remotes.get(vm.word(h, D1)) } else { None };
+    }
+
+    ## A value of another engine, in this one.
+    pub safe func taken(v: int, from_: JsFrames): int {
+        if (isStr(v)) { return self.vm.str(from_.vm.text(v)); }
+        if (isBig(v)) { return self.vm.ofBig(from_.vm.bigOf(v)); }
+        if (isSym(v)) { return self.symbolFrom(v, from_); }
+        if (!isObj(v)) { return v; }
+        if (v == from_.window) { return self.frameWindow(from_.host.frame()); }
+        match (from_.remoteOf(v)) {
+            Some(r) => {
+                match (r.world) {
+                    Some(w) => { return if (w.serial == self.serial) { w.lentObject(r.id) } else { self.stand(w, r.id) }; }
+                    None => { return self.frameWindow(r.frame); }
+                }
+            }
+            None => { return self.stand(from_, from_.lend(v)); }
+        }
+    }
+
+    pub safe func knownSymbols(): list[int] {
+        let vm = self.vm;
+        return [vm.sIterator, vm.sAsyncIterator, vm.sHasInstance, vm.sToPrimitive, vm.sToStringTag, vm.sSpecies, vm.sUnscopables, vm.sConcatSpreadable,
+            vm.sMatch, vm.sMatchAll, vm.sReplace, vm.sSearch, vm.sSplit];
+    }
+
+    # The well-known symbols are the same everywhere. Any other gets one here that goes back as itself.
+    safe func symbolFrom(v: int, from_: JsFrames): int {
+        let theirs = from_.knownSymbols();
+        let i = theirs.indexOf(v);
+        if (i >= 0) {
+            let mine = self.knownSymbols();
+            return mine[i];
+        }
+        for ((mine, world, other) in from_.foreignSymbols) { if (mine == v and world == self.serial) { return other; } }
+        for ((mine, world, other) in self.foreignSymbols) { if (other == v and world == from_.serial) { return mine; } }
+        let text = from_.vm.symbolText(v);
+        let made = self.vm.newSymbol(self.vm.str(if (text.startsWith("Symbol(")) { text.substring(7, text.byteLength() - 1) } else { text }));
+        self.foreignSymbols.push((made, from_.serial, v));
+        return made;
+    }
+
+    ## A text or symbol that a trap got, as a key of the other engine.
+    safe func keyIn(world: JsFrames, key: int): int { return world.vm.toKey(world.taken(key, self)); }
+
+    # ---------------------------------------------------------------- the traps
+
+    # Does something to the real object, in its own engine: `f` gets that world and the object, and answers a value of this engine.
+    safe func across(r: Remote, f: fn(JsFrames, int): int): int {
+        match (self.peerOf(r)) {
+            Some(w) => {
+                let m = self;
+                var out = UNDEF;
+                w.host.enter();
+                let done = w.vm.attempt_(0, func(): int {
+                    nonlocal out;
+                    out = f(w, w.lentObject(r.id));
+                    return UNDEF;
+                });
+                if (!done.ok and !done.stopped) { out = m.taken(done.value, w); }
+                self.vm.keepTemp(out);
+                w.turnEnded();
+                w.host.leave();
+                if (done.stopped) { return self.vm.throwType("The script of another frame was stopped."); }
+                if (!done.ok) { return self.vm.throwValue(out); }
+                return out;
+            }
+            None => { return self.refuse(); }
+        }
+    }
+
+    safe func trapObject(): int {
+        if (self.traps != 0) { return self.traps; }
+        let o = self.vm.newObjectOf(NULL);
+        let m = self;
+        safe { m.traps = o; }
+        self.trap(o, "get", 3, func(r: Remote, a: int, n: int): int { return m.trapGet(r, m.vm.st[a + 1]); });
+        self.trap(o, "set", 4, func(r: Remote, a: int, n: int): int {
+            let key = m.vm.st[a + 1];
+            let v = m.vm.st[a + 2];
+            return m.across(r, func(w: JsFrames, o: int): int { return ofBool(w.vm.setFor(o, m.keyIn(w, key), w.taken(v, m), o)); });
+        });
+        self.trap(o, "has", 2, func(r: Remote, a: int, n: int): int {
+            let key = m.vm.st[a + 1];
+            if (m.isShut(r)) {
+                if (m.openValue(r.frame, key) != HOLE) { return TRUE; }
+                return m.refuse();
+            }
+            return m.across(r, func(w: JsFrames, o: int): int { return ofBool(w.vm.hasProperty(o, m.keyIn(w, key))); });
+        });
+        self.trap(o, "deleteProperty", 2, func(r: Remote, a: int, n: int): int {
+            let key = m.vm.st[a + 1];
+            return m.across(r, func(w: JsFrames, o: int): int { return ofBool(w.vm.deleteOwn(o, m.keyIn(w, key))); });
+        });
+        self.trap(o, "ownKeys", 1, func(r: Remote, a: int, n: int): int { return m.trapKeys(r); });
+        self.trap(o, "getOwnPropertyDescriptor", 2, func(r: Remote, a: int, n: int): int { return m.trapOwn(r, m.vm.st[a], m.vm.st[a + 1]); });
+        self.trap(o, "defineProperty", 3, func(r: Remote, a: int, n: int): int {
+            let key = m.vm.st[a + 1];
+            let d = m.vm.toDesc(m.vm.st[a + 2]);
+            return m.across(r, func(w: JsFrames, o: int): int {
+                var e = d;
+                e.value = w.taken(d.value, m);
+                e.getter = w.taken(d.getter, m);
+                e.setter = w.taken(d.setter, m);
+                return ofBool(w.vm.defineOwn(o, m.keyIn(w, key), e));
+            });
+        });
+        self.trap(o, "getPrototypeOf", 1, func(r: Remote, a: int, n: int): int {
+            if (m.isShut(r)) { return NULL; }
+            return m.across(r, func(w: JsFrames, o: int): int { return m.taken(w.vm.protoOf(o), w); });
+        });
+        self.trap(o, "setPrototypeOf", 2, func(r: Remote, a: int, n: int): int {
+            let p = m.vm.st[a + 1];
+            return m.across(r, func(w: JsFrames, o: int): int { return ofBool(w.vm.setProto(o, w.taken(p, m))); });
+        });
+        self.trap(o, "preventExtensions", 1, func(r: Remote, a: int, n: int): int { return FALSE; });
+        self.trap(o, "apply", 3, func(r: Remote, a: int, n: int): int {
+            let t = m.vm.st[a + 1];
+            let args = m.vm.elementsOf(m.vm.st[a + 2]);
+            return m.across(r, func(w: JsFrames, o: int): int { return m.taken(w.vm.call(o, w.taken(t, m), w.allTaken(args, m)), w); });
+        });
+        self.trap(o, "construct", 3, func(r: Remote, a: int, n: int): int {
+            let args = m.vm.elementsOf(m.vm.st[a + 1]);
+            let target = m.vm.st[a + 2];
+            return m.across(r, func(w: JsFrames, o: int): int { return m.taken(w.vm.construct(o, w.allTaken(args, m), w.taken(target, m)), w); });
+        });
+        return o;
+    }
+
+    safe func trap(o: int, name: string, length: int, f: fn(Remote, int, int): int): void {
+        let m = self;
+        let key = self.vm.key(name);
+        self.vm.addMember(o, key, self.vm.native(key, length, func(vm: Interp, t: int, a: int, n: int): int {
+            match (m.remotes.get(vm.word(t, D1))) {
+                Some(r) => { return f(r, a, n); }
+                None => { return m.refuse(); }
+            }
+        }), A_ALL);
+    }
+
+    pub safe func allTaken(all: list[int], from_: JsFrames): list[int] {
+        var out: list[int] = [];
+        for (v in all) { out.push(self.taken(v, from_)); }
+        return out;
+    }
+
+    safe func trapGet(r: Remote, key: int): int {
+        let vm = self.vm;
+        if (r.world.is_none()) {
+            # A message says which window sent it, so the function is one of this world.
+            if (isStr(key)) { if (vm.text(key) == "postMessage") { return self.messenger(r.frame); } }
+            if (self.isShut(r)) {
+                let v = self.openValue(r.frame, key);
+                return if (v == HOLE) { self.refuse() } else { v };
+            }
+        }
+        let m = self;
+        return self.across(r, func(w: JsFrames, o: int): int { return m.taken(w.vm.getFor(o, m.keyIn(w, key), o), w); });
+    }
+
+    safe func trapKeys(r: Remote): int {
+        let vm = self.vm;
+        if (self.isShut(r)) {
+            let out = self.textArray(OPEN_NAMES);
+            vm.push(out, self.vm.str("then"));
+            for (s in [vm.sToStringTag, vm.sHasInstance, vm.sConcatSpreadable]) { vm.push(out, s); }
+            return out;
+        }
+        let m = self;
+        return self.across(r, func(w: JsFrames, o: int): int {
+            let out = m.vm.newArray(0);
+            for (k in w.vm.ownKeys(o)) { m.vm.push(out, m.taken(w.vm.keyValue(k), w)); }
+            return out;
+        });
+    }
+
+    safe func trapOwn(r: Remote, target: int, key: int): int {
+        let vm = self.vm;
+        if (self.isShut(r)) {
+            let v = self.openValue(r.frame, key);
+            return if (v == HOLE) { self.refuse() } else { vm.fromDesc(Desc(has = 15, value = v, attrs = A_CONF)) };
+        }
+        let m = self;
+        # Of what the target itself has, such as the length of an array, a Proxy may not say that it can be deleted.
+        let fixed = vm.isArray(target) and key == vm.kLength;
+        return self.across(r, func(w: JsFrames, o: int): int {
+            let d = w.vm.ownDesc(o, m.keyIn(w, key));
+            if (d.has == 0) { return UNDEF; }
+            var e = d;
+            e.attrs = if (fixed) { d.attrs } else { d.attrs | A_CONF };
+            if ((d.has & H_VALUE) != 0) { e.value = m.taken(d.value, w); }
+            if ((d.has & H_GET) != 0) { e.getter = m.taken(d.getter, w); }
+            if ((d.has & H_SET) != 0) { e.setter = m.taken(d.setter, w); }
+            return m.vm.fromDesc(e);
+        });
+    }
+
+    # ---------------------------------------------------------------- windows of another origin
+
+    safe func isShut(r: Remote): bool { return r.world.is_none() and self.peerOf(r).is_none(); }
+
+    # What the window of another origin shows; HOLE for all else.
+    safe func openValue(frame: int, key: int): int {
+        let vm = self.vm;
+        if (isSym(key)) { return if (key == vm.sToStringTag or key == vm.sHasInstance or key == vm.sConcatSpreadable) { UNDEF } else { HOLE }; }
+        match (vm.text(key)) {
+            "window" => { return self.frameWindow(frame); }
+            "self" => { return self.frameWindow(frame); }
+            "frames" => { return self.frameWindow(frame); }
+            "top" => { return self.frameWindow(0); }
+            "parent" => { return if (frame == 0) { self.frameWindow(0) } else if (self.host.childFrames().contains(frame)) { self.window } else { HOLE }; }
+            "closed" => { return ofBool(self.children.containsKey(frame) and !self.host.childFrames().contains(frame)); }
+            "opener" => { return NULL; }
+            "postMessage" => { return self.messenger(frame); }
+            "then" => { return UNDEF; }
+            _ => { return HOLE; }
+        }
+    }
+
+    safe func messenger(frame: int): int {
+        let known = self.messengers.get(frame) ?? 0;
+        if (known != 0) { return known; }
+        let m = self;
+        let f = self.loupFunction("postMessage", 1, func(a: int, n: int): int {
+            if (n < 1) { return m.tooFew(1, n); }
+            m.sendTo(frame, m.vm.st[a], if (n > 1) { m.vm.st[a + 1] } else { UNDEF });
+            return UNDEF;
+        });
+        self.messengers[frame] = f;
+        return f;
+    }
+
+    # ---------------------------------------------------------------- what scripts ask for
+
+    ## The window of a frame of the page: one object, whatever document the frame has. NULL for no frame.
+    pub override safe func frameWindow(frame: int): int {
+        if (frame < 0) { return NULL; }
+        if (frame == self.host.frame()) { return self.window; }
+        let known = self.standIns.get(-1 - frame) ?? 0;
+        if (known != 0) {
+            self.vm.keepTemp(known);
+            return known;
+        }
+        if (self.host.childFrames().contains(frame)) { self.children[frame] = true; }
+        return self.standIn(Remote(None, frame, 0), -1 - frame, self.vm.newObject());
+    }
+
+    pub override safe func frameDocument(frame: int): int {
+        if (frame < 0) { return NULL; }
+        match (self.worldIn(frame)) {
+            Some(w) => { return self.stand(w, w.lend(w.wrap(0))); }
+            None => { return NULL; }
+        }
+    }
+
+    pub override safe func frameHolder(): int {
+        let n = self.host.frameElement();
+        if (n < 0) { return NULL; }
+        match (self.worldIn(self.host.parentFrame())) {
+            Some(w) => { return self.stand(w, w.lend(w.wrap(n))); }
+            None => { return NULL; }
+        }
+    }
+
+    # ---------------------------------------------------------------- garbage
+
+    pub override safe func traceLayers(): void {
+        super.traceLayers();
+        for ((k, v) in self.lent.entries()) { self.vm.keep(v); }
+        for ((k, v) in self.messengers.entries()) { self.vm.keep(v); }
+        for ((mine, world, other) in self.foreignSymbols) { self.vm.keep(mine); }
+        if (self.traps != 0) { self.vm.keep(self.traps); }
+    }
+
+    pub override safe func released(i: int, t: int): void {
+        if (i != IF_REMOTE) {
+            super.released(i, t);
+            return;
+        }
+        match (self.remotes.get(t)) {
+            Some(r) => {
+                match (r.world) {
+                    Some(w) => { self.standIns.remove(w.serial * 4294967296 + r.id); }
+                    None => { self.standIns.remove(-1 - r.frame); }
+                }
+                self.remotes.remove(t);
+                giveBack(r);
+            }
+            None => {}
+        }
+    }
+}
+
+safe func giveBack(r: Remote): void {
+    match (r.world) {
+        Some(w) => { if (!w.isClosed()) { w.countUse(r.id, -1); } }
+        None => {}
+    }
+}

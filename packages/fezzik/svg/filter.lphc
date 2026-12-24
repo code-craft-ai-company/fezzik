@@ -1,0 +1,634 @@
+@mode(host.native)
+
+# The primitives of Filter Effects as functions on bitmaps, and the program that a filter is. All bitmaps of one filter have the same size;
+# they are premultiplied. https://drafts.fxtf.org/filter-effects/
+
+from core.math import (floor);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.units import (alphaOf, argb, blueOf, greenOf, redOf);
+from fezzik.paint.blend import (OP_OVER, OP_PLUS_LIGHTER, OP_SOURCE_ATOP, OP_SOURCE_IN, OP_SOURCE_OUT, OP_XOR, composite);
+from fezzik.paint.surface import (premultiply, scalePixel, unpremultiply);
+from fezzik.svg.geometry import (SvgBox);
+
+pub const MOST_SIGMA: float = 500.0;
+
+func whole(v: float): int { return floor(if (v > 1.0e9) { 1.0e9 } else if (v > -1.0e9) { v + 0.5 } else { -1.0e9 }) as int; }
+
+func byte(v: float): int {
+    if (v >= 255.0) {
+        return 255;
+    }
+    return if (v > 0.0) { (v + 0.5) as int } else { 0 };
+}
+
+func made(b: Bitmap, takes pixels: list[uint32]): Bitmap { return Bitmap(b.width, b.height, true, pixels); }
+
+# ---- Blur ----
+
+# e to the power of -x, for x >= 0, alike on every platform.
+func falling(x: float): float {
+    if (x > 40.0) {
+        return 0.0;
+    }
+    var n = 0;
+    var r = x;
+    while (r > 0.5) {
+        r = r / 2.0;
+        n = n + 1;
+    }
+    var e = 1.0 / (1.0 + r * (1.0 + r / 2.0 * (1.0 + r / 3.0 * (1.0 + r / 4.0 * (1.0 + r / 5.0 * (1.0 + r / 6.0 * (1.0 + r / 7.0)))))));
+    while (n > 0) {
+        e = e * e;
+        n = n - 1;
+    }
+    return e;
+}
+
+# One direction: `count` lines of `length` pixels, `step` apart, the lines `across` apart. The window of a pixel is [i - before, i + after].
+func boxLines(edits px: list[int], count: int, across: int, length: int, step: int, before: int, after: int): void {
+    let size = before + after + 1;
+    let half = size / 2;
+    var line: list[int] = [];
+    var i = 0;
+    while (i < length) {
+        line.push(0);
+        i = i + 1;
+    }
+    var k = 0;
+    while (k < count) {
+        let start = k * across;
+        var any = 0;
+        i = 0;
+        while (i < length) {
+            let p = px[start + i * step];
+            line[i] = p;
+            any = any | p;
+            i = i + 1;
+        }
+        k = k + 1;
+        if (any == 0) {
+            continue;
+        }
+        var a = 0;
+        var r = 0;
+        var g = 0;
+        var b = 0;
+        i = 0;
+        while (i < after and i < length) {
+            let p = line[i];
+            a = a + (p >> 24);
+            r = r + ((p >> 16) & 255);
+            g = g + ((p >> 8) & 255);
+            b = b + (p & 255);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < length) {
+            if (i + after < length) {
+                let p = line[i + after];
+                a = a + (p >> 24);
+                r = r + ((p >> 16) & 255);
+                g = g + ((p >> 8) & 255);
+                b = b + (p & 255);
+            }
+            if (i - before > 0) {
+                let p = line[i - before - 1];
+                a = a - (p >> 24);
+                r = r - ((p >> 16) & 255);
+                g = g - ((p >> 8) & 255);
+                b = b - (p & 255);
+            }
+            px[start + i * step] = (((a + half) / size) << 24) | (((r + half) / size) << 16) | (((g + half) / size) << 8) | ((b + half) / size);
+            i = i + 1;
+        }
+    }
+}
+
+func gaussLines(edits px: list[int], count: int, across: int, length: int, step: int, sigma: float): void {
+    let reach = floor(sigma * 3.0 + 1.0) as int;
+    var weights: list[int] = [];
+    var sum = 0.0;
+    var i = -reach;
+    while (i <= reach) {
+        sum = sum + falling((i * i) as float / (2.0 * sigma * sigma));
+        i = i + 1;
+    }
+    var total = 0;
+    i = -reach;
+    while (i <= reach) {
+        let w = floor(falling((i * i) as float / (2.0 * sigma * sigma)) / sum * 65536.0 + 0.5) as int;
+        weights.push(w);
+        total = total + w;
+        i = i + 1;
+    }
+    weights[reach] = weights[reach] + 65536 - total;
+    var line: list[int] = [];
+    i = 0;
+    while (i < length + 2 * reach) {
+        line.push(0);
+        i = i + 1;
+    }
+    var k = 0;
+    while (k < count) {
+        let start = k * across;
+        var any = 0;
+        i = 0;
+        while (i < length) {
+            let p = px[start + i * step];
+            line[i + reach] = p;
+            any = any | p;
+            i = i + 1;
+        }
+        k = k + 1;
+        if (any == 0) {
+            continue;
+        }
+        i = 0;
+        while (i < length) {
+            var a = 32768;
+            var r = 32768;
+            var g = 32768;
+            var b = 32768;
+            var j = 0;
+            while (j <= 2 * reach) {
+                let p = line[i + j];
+                if (p != 0) {
+                    let w = weights[j];
+                    a = a + (p >> 24) * w;
+                    r = r + ((p >> 16) & 255) * w;
+                    g = g + ((p >> 8) & 255) * w;
+                    b = b + (p & 255) * w;
+                }
+                j = j + 1;
+            }
+            px[start + i * step] = ((a >> 16) << 24) | ((r >> 16) << 16) | ((g >> 16) << 8) | (b >> 16);
+            i = i + 1;
+        }
+    }
+}
+
+func blurLines(edits px: list[int], count: int, across: int, length: int, step: int, sigma: float): void {
+    if (sigma <= 0.0) {
+        return;
+    }
+    if (sigma < 2.0) {
+        gaussLines(edits: px, count, across, length, step, sigma);
+        return;
+    }
+    # Three box averages; 3 sqrt(2 pi) / 4 wide.
+    let d = floor((if (sigma > MOST_SIGMA) { MOST_SIGMA } else { sigma }) * 1.8799712059732503 + 0.5) as int;
+    let h = d / 2;
+    if (d % 2 == 1) {
+        boxLines(edits: px, count, across, length, step, h, h);
+        boxLines(edits: px, count, across, length, step, h, h);
+        boxLines(edits: px, count, across, length, step, h, h);
+        return;
+    }
+    boxLines(edits: px, count, across, length, step, h, h - 1);
+    boxLines(edits: px, count, across, length, step, h - 1, h);
+    boxLines(edits: px, count, across, length, step, h, h);
+}
+
+## feGaussianBlur; the standard deviations are in px of the bitmap. Outside it is transparent.
+pub func blurBitmap(b: Bitmap, sigmaX: float, sigmaY: float): Bitmap {
+    if (not (sigmaX > 0.0) and not (sigmaY > 0.0)) {
+        return b;
+    }
+    var px: list[int] = [];
+    for (p in b.pixels) {
+        px.push(p as int);
+    }
+    blurLines(edits: px, b.height, b.width, b.width, 1, sigmaX);
+    blurLines(edits: px, b.width, 1, b.height, b.width, sigmaY);
+    var out: list[uint32] = [];
+    for (p in px) {
+        out.push(p as uint32);
+    }
+    return made(b, takes: out);
+}
+
+# ---- The others ----
+
+## feOffset, by whole px.
+pub func offsetBitmap(b: Bitmap, dx: int, dy: int): Bitmap {
+    if (dx == 0 and dy == 0) {
+        return b;
+    }
+    var out: list[uint32] = [];
+    var y = 0;
+    while (y < b.height) {
+        let row = (y - dy) * b.width - dx;
+        let there = y - dy >= 0 and y - dy < b.height;
+        var x = 0;
+        while (x < b.width) {
+            out.push(if (there and x - dx >= 0 and x - dx < b.width) { b.pixels[row + x] } else { 0 as uint32 });
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return made(b, takes: out);
+}
+
+## feFlood. `color` is not premultiplied.
+pub func floodBitmap(width: int, height: int, color: int): Bitmap {
+    let c = premultiply(color) as uint32;
+    var out: list[uint32] = [];
+    var i = 0;
+    while (i < width * height) {
+        out.push(c);
+        i = i + 1;
+    }
+    return Bitmap(width, height, true, out);
+}
+
+## Transparent outside [x0, x1) x [y0, y1).
+pub func cropBitmap(b: Bitmap, x0: int, y0: int, x1: int, y1: int): Bitmap {
+    if (x0 <= 0 and y0 <= 0 and x1 >= b.width and y1 >= b.height) {
+        return b;
+    }
+    var out: list[uint32] = [];
+    var y = 0;
+    var i = 0;
+    while (y < b.height) {
+        let inside = y >= y0 and y < y1;
+        var x = 0;
+        while (x < b.width) {
+            out.push(if (inside and x >= x0 and x < x1) { b.pixels[i] } else { 0 as uint32 });
+            i = i + 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return made(b, takes: out);
+}
+
+## `top` on `below` with an OP_* of fezzik.paint.blend: feBlend, feMerge and all of feComposite but arithmetic.
+pub func combineBitmaps(op: int, top: Bitmap, below: Bitmap): Bitmap {
+    var out: list[uint32] = [];
+    var i = 0;
+    let n = top.pixels.length();
+    while (i < n) {
+        out.push(composite(op, top.pixels[i] as int, below.pixels[i] as int, 255) as uint32);
+        i = i + 1;
+    }
+    return made(top, takes: out);
+}
+
+## The OP_* of feComposite's operator; OP_OVER for others.
+pub func operatorOf(word: string): int {
+    match (word) {
+        "in" => { return OP_SOURCE_IN; }
+        "out" => { return OP_SOURCE_OUT; }
+        "atop" => { return OP_SOURCE_ATOP; }
+        "xor" => { return OP_XOR; }
+        "lighter" => { return OP_PLUS_LIGHTER; }
+        _ => { return OP_OVER; }
+    }
+}
+
+func mixed(a: int, b: int, k1: float, k2: float, k3: float, k4: float): float {
+    let p = a as float;
+    let q = b as float;
+    return k1 * p * q / 255.0 + k2 * p + k3 * q + k4 * 255.0;
+}
+
+## feComposite with operator="arithmetic".
+pub func arithmeticBitmaps(a: Bitmap, b: Bitmap, k1: float, k2: float, k3: float, k4: float): Bitmap {
+    var out: list[uint32] = [];
+    var i = 0;
+    let n = a.pixels.length();
+    while (i < n) {
+        let p = a.pixels[i] as int;
+        let q = b.pixels[i] as int;
+        let alpha = byte(mixed(p >> 24, q >> 24, k1, k2, k3, k4));
+        let red = byte(mixed(redOf(p), redOf(q), k1, k2, k3, k4));
+        let green = byte(mixed(greenOf(p), greenOf(q), k1, k2, k3, k4));
+        let blue = byte(mixed(blueOf(p), blueOf(q), k1, k2, k3, k4));
+        out.push(argb(alpha, if (red > alpha) { alpha } else { red }, if (green > alpha) { alpha } else { green },
+            if (blue > alpha) { alpha } else { blue }) as uint32);
+        i = i + 1;
+    }
+    return made(a, takes: out);
+}
+
+## feColorMatrix: 20 numbers, row by row, for colours that are not premultiplied.
+pub func colorMatrixBitmap(b: Bitmap, m: list[float]): Bitmap {
+    var out: list[uint32] = [];
+    var before = -1;
+    var after: uint32 = 0;
+    for (pixel in b.pixels) {
+        if ((pixel as int) != before) {
+            before = pixel as int;
+            let c = unpremultiply(before);
+            let r = redOf(c) as float;
+            let g = greenOf(c) as float;
+            let u = blueOf(c) as float;
+            let a = alphaOf(c) as float;
+            after = premultiply(argb(byte(m[15] * r + m[16] * g + m[17] * u + m[18] * a + m[19] * 255.0),
+                byte(m[0] * r + m[1] * g + m[2] * u + m[3] * a + m[4] * 255.0),
+                byte(m[5] * r + m[6] * g + m[7] * u + m[8] * a + m[9] * 255.0),
+                byte(m[10] * r + m[11] * g + m[12] * u + m[13] * a + m[14] * 255.0))) as uint32;
+        }
+        out.push(after);
+    }
+    return made(b, takes: out);
+}
+
+## feComponentTransfer: for each channel 256 values, or none to leave it.
+pub func transferBitmap(b: Bitmap, red: list[int], green: list[int], blue: list[int], alpha: list[int]): Bitmap {
+    var out: list[uint32] = [];
+    for (pixel in b.pixels) {
+        let c = unpremultiply(pixel as int);
+        out.push(premultiply(argb(if (alpha.length() == 256) { alpha[alphaOf(c)] } else { alphaOf(c) },
+            if (red.length() == 256) { red[redOf(c)] } else { redOf(c) }, if (green.length() == 256) { green[greenOf(c)] } else { greenOf(c) },
+            if (blue.length() == 256) { blue[blueOf(c)] } else { blueOf(c) })) as uint32);
+    }
+    return made(b, takes: out);
+}
+
+func extreme(line: list[int], from_: int, to: int, grow: bool): int {
+    var a = if (grow) { 0 } else { 255 };
+    var r = a;
+    var g = a;
+    var b = a;
+    var i = from_;
+    while (i <= to) {
+        let p = if (i < 0 or i >= line.length()) { 0 } else { line[i] };
+        let pa = p >> 24;
+        let pr = (p >> 16) & 255;
+        let pg = (p >> 8) & 255;
+        let pb = p & 255;
+        if ((pa > a) == grow and pa != a) {
+            a = pa;
+        }
+        if ((pr > r) == grow and pr != r) {
+            r = pr;
+        }
+        if ((pg > g) == grow and pg != g) {
+            g = pg;
+        }
+        if ((pb > b) == grow and pb != b) {
+            b = pb;
+        }
+        i = i + 1;
+    }
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+## feMorphology; radii in px, at most 64.
+pub func morphBitmap(b: Bitmap, radiusX: int, radiusY: int, grow: bool): Bitmap {
+    let rx = if (radiusX > 64) { 64 } else { radiusX };
+    let ry = if (radiusY > 64) { 64 } else { radiusY };
+    var px: list[int] = [];
+    for (p in b.pixels) {
+        px.push(p as int);
+    }
+    var y = 0;
+    while (y < b.height and rx > 0) {
+        let line = px.slice(y * b.width, (y + 1) * b.width);
+        for (x in 0..b.width) {
+            px[y * b.width + x] = extreme(line, x - rx, x + rx, grow);
+        }
+        y = y + 1;
+    }
+    var x = 0;
+    while (x < b.width and ry > 0) {
+        var line: list[int] = [];
+        for (k in 0..b.height) {
+            line.push(px[k * b.width + x]);
+        }
+        for (k in 0..b.height) {
+            px[k * b.width + x] = extreme(line, k - ry, k + ry, grow);
+        }
+        x = x + 1;
+    }
+    var out: list[uint32] = [];
+    for (p in px) {
+        out.push(p as uint32);
+    }
+    return made(b, takes: out);
+}
+
+## The colour with the picture's opacity: SourceAlpha is `silhouetteBitmap(b, BLACK)`.
+pub func silhouetteBitmap(b: Bitmap, color: int): Bitmap {
+    let c = premultiply(color);
+    var out: list[uint32] = [];
+    for (pixel in b.pixels) {
+        out.push(scalePixel(c, (pixel as int) >> 24) as uint32);
+    }
+    return made(b, takes: out);
+}
+
+## feDropShadow, and CSS drop-shadow(); lengths in px of the bitmap.
+pub func dropShadowBitmap(b: Bitmap, dx: int, dy: int, sigmaX: float, sigmaY: float, color: int): Bitmap {
+    let shadow = offsetBitmap(blurBitmap(silhouetteBitmap(b, color), sigmaX, sigmaY), dx, dy);
+    return combineBitmaps(OP_OVER, b, shadow);
+}
+
+# x to the power of 2.4 as (x^12)^(1/5), by Newton's steps.
+func power24(x: float): float {
+    if (x <= 0.0) {
+        return 0.0;
+    }
+    # x^2.4 = x^2 * x^0.4; r = x^0.2.
+    var r = 1.0;
+    var i = 0;
+    while (i < 40) {
+        let r4 = r * r * r * r;
+        r = (4.0 * r + x / r4) / 5.0;
+        i = i + 1;
+    }
+    return x * x * r * r;
+}
+
+func toLinearTable(): list[int] {
+    var out: list[int] = [];
+    for (i in 0..256) {
+        let v = (i as float) / 255.0;
+        let l = if (v <= 0.04045) { v / 12.92 } else { power24((v + 0.055) / 1.055) };
+        out.push(byte(l * 255.0));
+    }
+    return out;
+}
+
+func fromLinearTable(): list[int] {
+    var out: list[int] = [];
+    var s = 0;
+    # The curve only rises: for each value the nearest one that leads to it.
+    for (i in 0..256) {
+        let want = (i as float) / 255.0;
+        while (s < 255) {
+            let v = ((s as float) + 0.5) / 255.0;
+            let l = if (v <= 0.04045) { v / 12.92 } else { power24((v + 0.055) / 1.055) };
+            if (l >= want) {
+                break;
+            }
+            s = s + 1;
+        }
+        out.push(s);
+    }
+    return out;
+}
+
+# ---- CSS's filter functions as matrices ----
+
+pub func saturateMatrix(s: float): list[float] {
+    return [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0, 0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+}
+
+## `c` and `s`: the cosine and the sine of the angle.
+pub func hueMatrix(c: float, s: float): list[float] {
+    return [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0,
+        0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0,
+        0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+}
+
+pub func luminanceToAlphaMatrix(): list[float] {
+    return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2126, 0.7152, 0.0722, 0.0, 0.0];
+}
+
+## Every colour times k plus `add`; the opacity times `alpha`.
+pub func scaleMatrix(k: float, add: float, alpha: float): list[float] {
+    return [k, 0.0, 0.0, 0.0, add, 0.0, k, 0.0, 0.0, add, 0.0, 0.0, k, 0.0, add, 0.0, 0.0, 0.0, alpha, 0.0];
+}
+
+pub func sepiaMatrix(amount: float): list[float] {
+    let k = 1.0 - amount;
+    return [0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k, 0.0, 0.0, 0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k, 0.0, 0.0,
+        0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+}
+
+# ---- Programs ----
+
+pub const FX_BLUR: int = 0;  # numbers: sigma x, sigma y
+pub const FX_OFFSET: int = 1;  # dx, dy
+pub const FX_FLOOD: int = 2;
+pub const FX_MERGE: int = 3;  # inputs
+pub const FX_COMBINE: int = 4;  # numbers: the OP_*
+pub const FX_ARITHMETIC: int = 5;  # k1 … k4
+pub const FX_MATRIX: int = 6;  # 20 numbers
+pub const FX_TRANSFER: int = 7;  # tables: red, green, blue, alpha
+pub const FX_MORPH: int = 8;  # radius x, radius y, 1.0 to grow
+pub const FX_SHADOW: int = 9;  # dx, dy, sigma x, sigma y
+pub const FX_PASS: int = 10;  # the input as it is
+
+pub const IN_NOTHING: int = -1;
+pub const IN_SOURCE: int = 0;
+pub const IN_ALPHA: int = 1;
+
+## One primitive. Lengths and places are px of the root's space; `runFilter` scales them.
+pub class FilterStep {
+    pub let kind: int;
+    ## IN_*, or 2 + the number of an earlier step.
+    pub var inputs: list[int] = [];
+    pub var numbers: list[float] = [];
+    ## Not premultiplied.
+    pub var color: int = 0;
+    pub var tables: list[list[int]] = [];
+    ## Nothing outside it stays.
+    pub var region: SvgBox = SvgBox(x0 = -1.0e9, y0 = -1.0e9, x1 = 1.0e9, y1 = 1.0e9);
+    pub var linear: bool = false;
+
+    pub func constructor(kind: int) { self.kind = kind; }
+}
+
+class FilterStage {
+    pub let bitmap: Bitmap;
+    pub let linear: bool;
+    pub func constructor(bitmap: Bitmap, linear: bool) {
+        self.bitmap = bitmap;
+        self.linear = linear;
+    }
+}
+
+## Runs the steps on a picture whose corner is at (left, top) device px, `scale` of them to the px. The last result is the answer.
+pub safe func runFilter(steps: list[FilterStep], source: Bitmap, scale: float, left: int, top: int): Bitmap {
+    let w = source.width;
+    let h = source.height;
+    var toLinear: list[int] = [];
+    var fromLinear: list[int] = [];
+    for (s in steps) {
+        if (s.linear and toLinear.length() == 0) {
+            toLinear = toLinearTable();
+            fromLinear = fromLinearTable();
+        }
+    }
+    var stages: list[FilterStage] = [FilterStage(source, false)];
+    var needsAlpha = false;
+    for (s in steps) {
+        needsAlpha = needsAlpha or s.inputs.contains(IN_ALPHA);
+    }
+    stages.push(FilterStage(if (needsAlpha) { silhouetteBitmap(source, 4278190080) } else { source }, false));
+    for (s in steps) {
+        var ins: list[Bitmap] = [];
+        for (i in s.inputs) {
+            if (i < 0 or i >= stages.length()) {
+                ins.push(floodBitmap(w, h, 0));
+                continue;
+            }
+            let from_ = stages[i];
+            if (from_.linear == s.linear) {
+                ins.push(from_.bitmap);
+            } else {
+                let t = if (s.linear) { toLinear } else { fromLinear };
+                ins.push(transferBitmap(from_.bitmap, t, t, t, []));
+            }
+        }
+        let n = s.numbers;
+        var color = s.color;
+        if (s.linear) {
+            color = argb(alphaOf(color), toLinear[redOf(color)], toLinear[greenOf(color)], toLinear[blueOf(color)]);
+        }
+        var out = source;
+        match (s.kind) {
+            FX_BLUR => { out = blurBitmap(ins[0], n[0] * scale, n[1] * scale); }
+            FX_OFFSET => { out = offsetBitmap(ins[0], whole(n[0] * scale), whole(n[1] * scale)); }
+            FX_FLOOD => { out = floodBitmap(w, h, color); }
+            FX_MERGE => {
+                out = floodBitmap(w, h, 0);
+                for (b in ins) {
+                    out = combineBitmaps(OP_OVER, b, out);
+                }
+            }
+            FX_COMBINE => { out = combineBitmaps(n[0] as int, ins[0], ins[1]); }
+            FX_ARITHMETIC => { out = arithmeticBitmaps(ins[0], ins[1], n[0], n[1], n[2], n[3]); }
+            FX_MATRIX => { out = colorMatrixBitmap(ins[0], n); }
+            FX_TRANSFER => { out = transferBitmap(ins[0], s.tables[0], s.tables[1], s.tables[2], s.tables[3]); }
+            FX_MORPH => { out = morphBitmap(ins[0], whole(n[0] * scale), whole(n[1] * scale), n[2] != 0.0); }
+            FX_SHADOW => {
+                out = dropShadowBitmap(ins[0], whole(n[0] * scale), whole(n[1] * scale), n[2] * scale, n[3] * scale, color);
+            }
+            _ => { out = ins[0]; }
+        }
+        out = cropBitmap(out, whole(s.region.x0 * scale) - left, whole(s.region.y0 * scale) - top, whole(s.region.x1 * scale) - left,
+            whole(s.region.y1 * scale) - top);
+        stages.push(FilterStage(out, s.linear));
+    }
+    let last = stages[stages.length() - 1];
+    if (last.linear) {
+        return transferBitmap(last.bitmap, fromLinear, fromLinear, fromLinear, []);
+    }
+    return last.bitmap;
+}
+
+## How far, in px, what is outside a place can change it: so much more has to be drawn around it.
+pub func filterReach(steps: list[FilterStep]): float {
+    var sum = 0.0;
+    for (s in steps) {
+        if (s.kind == FX_BLUR) {
+            sum = sum + 3.0 * larger(s.numbers[0], s.numbers[1]);
+        } else if (s.kind == FX_OFFSET or s.kind == FX_MORPH) {
+            sum = sum + larger(s.numbers[0], s.numbers[1]);
+        } else if (s.kind == FX_SHADOW) {
+            sum = sum + larger(s.numbers[0], s.numbers[1]) + 3.0 * larger(s.numbers[2], s.numbers[3]);
+        }
+    }
+    return if (sum > 3000.0) { 3000.0 } else { sum };
+}
+
+func larger(a: float, b: float): float {
+    let p = if (a < 0.0) { -a } else { a };
+    let q = if (b < 0.0) { -b } else { b };
+    return if (p > q) { p } else { q };
+}

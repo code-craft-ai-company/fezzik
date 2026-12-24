@@ -1,0 +1,2760 @@
+@mode(host.native)
+
+# JavaScript's parser: ECMAScript 2025, with Annex B in sloppy code. It descends recursively, with a loop for operators and one for calls and
+# members. What can turn out to be a pattern or arrow parameters is read as an expression first and then changed in
+# place (`toPattern`).
+#
+# A problem is noted in the lexer, which from then on gives only T_EOF. So every loop here also ends at T_EOF, and what is built after
+# that is thrown away. Names that are declared twice, unknown private names and unknown exports are found by `fezzik.js.scope`.
+
+from fezzik.js.ast import (Ast, DECLARE_CONST, DECLARE_LET, DECLARE_VAR, ELEMENT_FIELD, ELEMENT_GET, ELEMENT_METHOD, ELEMENT_SET,
+    ELEMENT_STATIC_BLOCK, EXPORT_INDIRECT, EXPORT_LOCAL, EXPORT_NAMESPACE, EXPORT_STAR, ExportEntry, FN_ARROW, FN_ASYNC,
+    FN_CONSTRUCTOR, FN_DERIVED, FN_EXPRESSION_BODY, FN_FIELD, FN_GENERATOR, FN_GETTER, FN_METHOD, FN_PARAMETER_EXPRESSIONS,
+    FN_SETTER, FN_SIMPLE_PARAMETERS, FN_STATIC_BLOCK, FN_STRICT, ImportEntry, ModuleRequest, N_ARRAY, N_ARRAY_PATTERN, N_ASSIGN,
+    N_AWAIT, N_BIGINT, N_BINARY, N_BINDING, N_BLOCK, N_BREAK, N_CALL, N_CALLEE, N_CASE, N_CATCH, N_CLASS, N_CLASS_DECLARATION,
+    N_CLASS_ELEMENT, N_COMPOUND_ASSIGN, N_CONDITIONAL, N_CONTINUE, N_DEBUGGER, N_DECLARATOR, N_DEFAULT, N_DO_WHILE, N_EMPTY,
+    N_EXPORT_DECLARATION, N_EXPORT_DEFAULT, N_EXPORT_NAMES, N_EXPRESSION_STATEMENT, N_FALSE, N_FOR, N_FOR_IN, N_FOR_OF,
+    N_FUNCTION, N_FUNCTION_BODY, N_FUNCTION_DECLARATION, N_HOLE, N_HOME_OBJECT, N_IDENTIFIER, N_IF, N_IMPORT, N_IMPORT_CALL,
+    N_IMPORT_META, N_IMPORT_SPECIFIER, N_INDEX, N_LABELLED, N_LOGICAL, N_MEMBER, N_MODULE, N_NEW, N_NEW_TARGET, N_NULL,
+    N_NUMBER, N_OBJECT, N_OBJECT_PATTERN, N_OPTIONAL, N_OPTIONAL_CHAIN, N_PATTERN_PROPERTY, N_PRIVATE_IN, N_PRIVATE_MEMBER,
+    N_PRIVATE_NAME, N_PROPERTY, N_REGEXP, N_REST, N_RETURN, N_SCRIPT, N_SEQUENCE, N_SPREAD, N_STRING, N_SUPER_CALL,
+    N_SUPER_MEMBER, N_SWITCH, N_TAGGED_TEMPLATE, N_TEMPLATE, N_TEMPLATE_PART, N_THIS, N_THROW, N_TRUE, N_TRY, N_UNARY, N_UPDATE,
+    N_VARIABLES, N_WHILE, N_WITH, N_YIELD, OP_ADD, OP_AND, OP_BITNOT, OP_DELETE, OP_EXP, OP_IN, OP_INSTANCEOF, OP_NEG, OP_NOT,
+    OP_NULLISH, OP_OR, OP_PLUS, OP_SUB, OP_TYPEOF, OP_VOID, PROPERTY_GET, PROPERTY_METHOD, PROPERTY_PROTO, PROPERTY_SET,
+    PROPERTY_SHORTHAND, PROPERTY_VALUE);
+from fezzik.js.lexer import (Lexer, T_ARROW, T_ASSIGN, T_ASSIGNMENT, T_BANG, T_BIGINT, T_BINARY, T_COLON, T_COMMA, T_DECREMENT,
+    T_DOT, T_ELLIPSIS, T_EOF, T_INCREMENT, T_LBRACE, T_LBRACKET, T_LPAREN, T_NAME, T_NUMBER, T_OPTIONAL, T_PRIVATE, T_QUESTION,
+    T_RBRACE, T_RBRACKET, T_REGEXP, T_RPAREN, T_SEMICOLON, T_STRING, T_TEMPLATE, T_TILDE,
+    W_ARGUMENTS, W_AS, W_ASYNC, W_AWAIT, W_BREAK, W_CASE, W_CATCH, W_CLASS, W_CONST, W_CONSTRUCTOR, W_CONTINUE,
+    W_DEBUGGER, W_DEFAULT, W_DEFAULT_NAME, W_DELETE, W_DO, W_ELSE, W_EVAL, W_EXPORT, W_EXTENDS, W_FALSE, W_FINALLY,
+    W_FIRST_STRICT, W_FOR, W_FROM, W_FUNCTION, W_GET, W_IF, W_IMPORT, W_IN, W_INSTANCEOF, W_LET, W_META, W_NEW,
+    W_NULL, W_OF, W_PRIVATE_CONSTRUCTOR, W_PROTOTYPE, W_PROTO_KEY, W_RETURN, W_SET, W_STATIC, W_SUPER, W_SWITCH,
+    W_TARGET, W_THIS, W_THROW, W_TRUE, W_TRY, W_TYPEOF, W_USE_STRICT, W_VAR, W_VOID, W_WHILE, W_WITH, W_YIELD);
+from fezzik.js.regexp_compile import (compileRegExp);
+
+const OP_MUL: int = 3;
+const OP_DIV: int = 4;
+
+## A SyntaxError. Line and column count from 1.
+pub struct ParseProblem {
+    pub let message: string;
+    pub let line: int;
+    pub let column: int;
+}
+
+## What the code around a direct `eval` allows. An indirect one allows nothing: `EvalPlace()`.
+pub struct EvalPlace {
+    pub let strict: bool = false;
+    pub let newTarget: bool = false;
+    pub let superProperty: bool = false;
+    pub let superCall: bool = false;
+    ## In a class's field initialiser, where `arguments` is not allowed.
+    pub let noArguments: bool = false;
+}
+
+# How deep statements, expressions and patterns may stand in each other. A native build needs less than 1 MB of stack for this.
+const MAX_DEPTH: int = 500;
+
+# Where a statement stands.
+const IN_LIST: int = 0;
+const IN_BODY: int = 1;
+# After a label, or in an `if`: sloppy code may have a function there.
+const AFTER_LABEL: int = 2;
+const IN_IF: int = 3;
+
+# What the code of a function may have in it.
+struct Context {
+    pub let strict: bool;
+    pub let returns: bool;
+    pub let generator_: bool;
+    pub let async_: bool;
+    pub let newTarget: bool;
+    pub let superProperty: bool;
+    pub let superCall: bool;
+    pub let noArguments: bool;
+    pub let noAwaitName: bool;
+    pub let parameters: bool;
+    pub let topLevel: bool;
+    pub let inBlock: bool;
+    pub let loops: int;
+    pub let switches: int;
+    pub let labels: list[int];
+    pub let labelLoops: list[bool];
+    pub let noIn: bool;
+}
+
+func contextOf(place: EvalPlace, isModule: bool): Context {
+    return Context(strict = place.strict or isModule, returns = false, generator_ = false, async_ = isModule,
+        newTarget = place.newTarget, superProperty = place.superProperty, superCall = place.superCall,
+        noArguments = place.noArguments, noAwaitName = isModule, parameters = false, topLevel = true, inBlock = false, loops = 0,
+        switches = 0, labels = [], labelLoops = [], noIn = false);
+}
+
+func precedenceOf(op: int): int {
+    # NULLISH and OR, AND, BIT_OR, BIT_XOR, BIT_AND, equality, relation, shift, sum, product, power.
+    if (op == OP_NULLISH or op == OP_OR) { return 1; }
+    if (op == OP_AND) { return 2; }
+    if (op <= 2) { return 9; }
+    if (op <= 5) { return 10; }
+    if (op == OP_EXP) { return 11; }
+    if (op <= 9) { return 8; }
+    if (op == 11) { return 3; }
+    if (op == 12) { return 4; }
+    if (op == 10) { return 5; }
+    if (op <= 16) { return 6; }
+    return 7;
+}
+
+class Parser {
+    let lex: Lexer;
+    let ast: Ast;
+    let isModule: bool;
+    var depth: int;
+
+    # The context: see Context.
+    var strict: bool;
+    var returns: bool;
+    var generator_: bool;
+    var async_: bool;
+    var newTarget: bool;
+    var superProperty: bool;
+    var superCall: bool;
+    var noArguments: bool;
+    var noAwaitName: bool;
+    # In the parameters of a function: no `yield` or `await` there.
+    var parameters: bool;
+    # Not in any function.
+    var topLevel: bool;
+    var inBlock: bool;
+    var loops: int;
+    var switches: int;
+    var labels: list[int];
+    var labelLoops: list[bool];
+    # In the head of a `for`, where `in` is not an operator.
+    var noIn: bool;
+
+    # Where something stands that is only right in a pattern, like `{x = 1}`, or -1; and what is wrong with it otherwise.
+    var coverAt: int;
+    var coverMessage: string;
+    # The place of the last `yield` or `await` expression, and of the last `await` that is a name.
+    var lastSuspend: int;
+    var lastAwaitName: int;
+    # Where an arrow function may start, and the last one that was read there: nothing can be applied to it.
+    var arrowAt: int;
+    var arrowNode: int;
+    # Expressions that stand in parentheses.
+    var parens: dict[int, bool];
+    # Whether the key that was read last is computed.
+    var keyComputed: bool;
+
+    pub func constructor(ast: Ast, isModule: bool, context: Context) {
+        self.lex = Lexer(ast, !isModule);
+        self.ast = ast;
+        self.isModule = isModule;
+        self.depth = 0;
+        self.strict = context.strict;
+        self.returns = context.returns;
+        self.generator_ = context.generator_;
+        self.async_ = context.async_;
+        self.newTarget = context.newTarget;
+        self.superProperty = context.superProperty;
+        self.superCall = context.superCall;
+        self.noArguments = context.noArguments;
+        self.noAwaitName = context.noAwaitName;
+        self.parameters = context.parameters;
+        self.topLevel = context.topLevel;
+        self.inBlock = context.inBlock;
+        self.loops = 0;
+        self.switches = 0;
+        self.labels = [];
+        self.labelLoops = [];
+        self.noIn = false;
+        self.coverAt = -1;
+        self.coverMessage = "";
+        self.lastSuspend = -1;
+        self.lastAwaitName = -1;
+        self.arrowAt = -1;
+        self.arrowNode = -1;
+        let none: dict[int, bool] = {};
+        self.parens = none;
+        self.keyComputed = false;
+    }
+
+    func context(): Context {
+        return Context(strict = self.strict, returns = self.returns, generator_ = self.generator_, async_ = self.async_,
+            newTarget = self.newTarget, superProperty = self.superProperty, superCall = self.superCall,
+            noArguments = self.noArguments, noAwaitName = self.noAwaitName, parameters = self.parameters,
+            topLevel = self.topLevel, inBlock = self.inBlock, loops = self.loops, switches = self.switches,
+            labels = self.labels, labelLoops = self.labelLoops, noIn = self.noIn);
+    }
+
+    safe modifier func restore(c: Context): void {
+        self.strict = c.strict;
+        self.returns = c.returns;
+        self.generator_ = c.generator_;
+        self.async_ = c.async_;
+        self.newTarget = c.newTarget;
+        self.superProperty = c.superProperty;
+        self.superCall = c.superCall;
+        self.noArguments = c.noArguments;
+        self.noAwaitName = c.noAwaitName;
+        self.parameters = c.parameters;
+        self.topLevel = c.topLevel;
+        self.inBlock = c.inBlock;
+        self.loops = c.loops;
+        self.switches = c.switches;
+        self.labels = c.labels;
+        self.labelLoops = c.labelLoops;
+        self.noIn = c.noIn;
+    }
+
+    # The context of the code of a new function with these flags.
+    safe modifier func enterFunction(flags: int): void {
+        let arrow = (flags & FN_ARROW) != 0;
+        if ((flags & FN_STRICT) != 0) { self.strict = true; }
+        self.returns = (flags & (FN_FIELD | FN_STATIC_BLOCK)) == 0;
+        self.generator_ = (flags & FN_GENERATOR) != 0;
+        self.async_ = (flags & FN_ASYNC) != 0;
+        if (!arrow) {
+            self.newTarget = true;
+            self.superProperty = (flags & FN_METHOD) != 0;
+            self.superCall = (flags & FN_DERIVED) != 0;
+            self.noArguments = (flags & (FN_FIELD | FN_STATIC_BLOCK)) != 0;
+            self.noAwaitName = self.isModule or (flags & FN_STATIC_BLOCK) != 0;
+        }
+        self.parameters = false;
+        self.topLevel = false;
+        self.inBlock = false;
+        self.loops = 0;
+        self.switches = 0;
+        self.labels = [];
+        self.labelLoops = [];
+        self.noIn = false;
+    }
+
+    # ---- Tokens ----
+
+    safe modifier func fail(message: string, at: int): void { self.lex.fail(message, at); }
+
+    safe modifier func unexpected(): void {
+        let k = self.lex.kind;
+        if (k == T_EOF) {
+            self.fail("Unexpected end of input", self.lex.start);
+        } else if (k == T_STRING) {
+            self.fail("Unexpected string", self.lex.start);
+        } else if (k == T_NUMBER or k == T_BIGINT) {
+            self.fail("Unexpected number", self.lex.start);
+        } else if (k == T_TEMPLATE) {
+            self.fail("Unexpected template string", self.lex.start);
+        } else if (k == T_NAME and self.lex.value >= W_AWAIT) {
+            self.fail("Unexpected identifier '" + self.ast.texts[self.lex.value] + "'", self.lex.start);
+        } else {
+            self.fail("Unexpected token '" + self.ast.sourceBetween(self.lex.start, self.lex.end) + "'", self.lex.start);
+        }
+    }
+
+    safe modifier func expect(kind: int): void {
+        if (self.lex.kind == kind) { self.lex.next(); } else { self.unexpected(); }
+    }
+
+    # Goes over a token if it is there.
+    safe modifier func take(kind: int): bool {
+        if (self.lex.kind != kind) { return false; }
+        self.lex.next();
+        return true;
+    }
+
+    func atWord(word: int): bool { return self.lex.kind == T_NAME and self.lex.value == word and !self.lex.escaped; }
+
+    safe modifier func takeWord(word: int): bool {
+        if (!self.atWord(word)) { return false; }
+        self.lex.next();
+        return true;
+    }
+
+    safe modifier func expectWord(word: int): void {
+        if (!self.takeWord(word)) { self.unexpected(); }
+    }
+
+    # The end of a statement: a `;`, or a place where one is put in.
+    safe modifier func semicolon(): void {
+        if (self.lex.kind == T_SEMICOLON) {
+            self.lex.next();
+            return;
+        }
+        if (self.lex.kind == T_RBRACE or self.lex.kind == T_EOF or self.lex.newline) { return; }
+        self.unexpected();
+    }
+
+    safe modifier func enter(): bool {
+        self.depth = self.depth + 1;
+        if (self.depth <= MAX_DEPTH) { return true; }
+        self.fail("Too much nesting", self.lex.start);
+        return false;
+    }
+
+    safe modifier func leave(): void { self.depth = self.depth - 1; }
+
+    # A node that ends where the last token did.
+    safe modifier func node(kind: int, a: int, b: int, c: int, d: int, start: int): int {
+        return self.ast.add(kind, a, b, c, d, start, self.lex.lastEnd);
+    }
+
+    safe modifier func nothing(): int { return self.ast.add(N_HOLE, -1, -1, -1, -1, self.lex.start, self.lex.start); }
+
+    # A node with a list in the fields a and b.
+    safe modifier func listNode(kind: int, kids: list[int], c: int, d: int, start: int): int {
+        return self.node(kind, self.ast.children(kids), kids.length(), c, d, start);
+    }
+
+    # ---- Names ----
+
+    # Whether the current token can be a name here; else that is a problem.
+    safe modifier func nameHere(): bool {
+        if (self.lex.kind != T_NAME) {
+            self.unexpected();
+            return false;
+        }
+        return self.nameFine(self.lex.value, self.lex.start);
+    }
+
+    safe modifier func nameFine(w: int, at: int): bool {
+        if (w > W_AWAIT) { return true; }
+        if (w < W_FIRST_STRICT) {
+            self.fail("Unexpected token '" + self.ast.texts[w] + "'", at);
+            return false;
+        }
+        if (w == W_AWAIT) {
+            if (self.async_ or self.noAwaitName) {
+                self.fail("Unexpected reserved word", at);
+                return false;
+            }
+            self.lastAwaitName = at;
+            return true;
+        }
+        if (self.strict or (w == W_YIELD and self.generator_)) {
+            self.fail("Unexpected strict mode reserved word", at);
+            return false;
+        }
+        return true;
+    }
+
+    safe modifier func bindingFine(w: int, at: int): bool {
+        if (self.strict and (w == W_EVAL or w == W_ARGUMENTS)) {
+            self.fail("Unexpected eval or arguments in strict mode", at);
+            return false;
+        }
+        return self.nameFine(w, at);
+    }
+
+    safe modifier func bindingName(): int {
+        let start = self.lex.start;
+        let w = self.lex.value;
+        if (self.lex.kind != T_NAME) {
+            self.unexpected();
+            return self.nothing();
+        }
+        if (!self.bindingFine(w, start)) { return self.nothing(); }
+        self.lex.next();
+        return self.node(N_BINDING, w, -1, -1, -1, start);
+    }
+
+    # A name or pattern of a declaration.
+    safe modifier func bindingTarget(): int {
+        let k = self.lex.kind;
+        if (k != T_LBRACKET and k != T_LBRACE) { return self.bindingName(); }
+        if (!self.enter()) { return self.nothing(); }
+        let made = if (k == T_LBRACKET) { self.arrayBinding() } else { self.objectBinding() };
+        self.leave();
+        return made;
+    }
+
+    safe modifier func bindingElement(): int {
+        let start = self.lex.start;
+        return self.withDefault(self.bindingTarget(), start);
+    }
+
+    safe modifier func withDefault(target: int, start: int): int {
+        if (self.lex.kind != T_ASSIGN) { return target; }
+        self.lex.next();
+        let noIn = self.noIn;
+        self.noIn = false;
+        let value = self.assignment();
+        self.noIn = noIn;
+        self.nameAfter(value, target);
+        return self.node(N_DEFAULT, target, value, -1, -1, start);
+    }
+
+    safe modifier func arrayBinding(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        var kids: list[int] = [];
+        while (self.lex.kind != T_RBRACKET and self.lex.kind != T_EOF) {
+            if (self.lex.kind == T_COMMA) {
+                kids.push(self.nothing());
+                self.lex.next();
+                continue;
+            }
+            if (self.lex.kind == T_ELLIPSIS) {
+                let at = self.lex.start;
+                self.lex.next();
+                let target = self.bindingTarget();
+                kids.push(self.node(N_REST, target, -1, -1, -1, at));
+                break;
+            }
+            kids.push(self.bindingElement());
+            if (self.lex.kind != T_RBRACKET) { self.expect(T_COMMA); }
+        }
+        self.expect(T_RBRACKET);
+        return self.listNode(N_ARRAY_PATTERN, kids, -1, -1, start);
+    }
+
+    safe modifier func objectBinding(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        var kids: list[int] = [];
+        while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) {
+            let at = self.lex.start;
+            if (self.lex.kind == T_ELLIPSIS) {
+                self.lex.next();
+                let target = self.bindingName();
+                kids.push(self.node(N_REST, target, -1, -1, -1, at));
+                break;
+            }
+            let isName = self.lex.kind == T_NAME;
+            let w = self.lex.value;
+            let key = self.propertyKey();
+            let computed = if (self.keyComputed) { 1 } else { 0 };
+            var target = 0;
+            if (self.lex.kind == T_COLON) {
+                self.lex.next();
+                target = self.bindingElement();
+            } else if (isName) {
+                if (!self.bindingFine(w, at)) { break; }
+                target = self.withDefault(self.node(N_BINDING, w, -1, -1, -1, at), at);
+            } else {
+                self.unexpected();
+                break;
+            }
+            kids.push(self.node(N_PATTERN_PROPERTY, key, target, -1, computed, at));
+            if (self.lex.kind != T_RBRACE) { self.expect(T_COMMA); }
+        }
+        self.expect(T_RBRACE);
+        return self.listNode(N_OBJECT_PATTERN, kids, -1, -1, start);
+    }
+
+    # The texts of all names that a target declares.
+    func boundNames(n: int, edits out: list[int]): void {
+        let k = self.ast.kind[n];
+        if (k == N_BINDING) {
+            out.push(self.ast.a[n]);
+        } else if (k == N_DEFAULT or k == N_REST) {
+            self.boundNames(self.ast.a[n], edits: out);
+        } else if (k == N_PATTERN_PROPERTY) {
+            self.boundNames(self.ast.b[n], edits: out);
+        } else if (k == N_ARRAY_PATTERN or k == N_OBJECT_PATTERN) {
+            let first = self.ast.a[n];
+            for (var i = 0; i < self.ast.b[n]; i = i + 1) { self.boundNames(self.ast.kids[first + i], edits: out); }
+        }
+    }
+
+    # Whether a target has an expression in it.
+    func hasExpression(n: int): bool {
+        let k = self.ast.kind[n];
+        if (k == N_DEFAULT) { return true; }
+        if (k == N_REST) { return self.hasExpression(self.ast.a[n]); }
+        if (k == N_PATTERN_PROPERTY) { return self.ast.d[n] == 1 or self.hasExpression(self.ast.b[n]); }
+        if (k == N_ARRAY_PATTERN or k == N_OBJECT_PATTERN) {
+            let first = self.ast.a[n];
+            for (var i = 0; i < self.ast.b[n]; i = i + 1) {
+                if (self.hasExpression(self.ast.kids[first + i])) { return true; }
+            }
+        }
+        return false;
+    }
+
+    # Gives an anonymous function or class the name of what it is assigned to.
+    safe modifier func nameAfter(value: int, target: int): void {
+        let k = self.ast.kind[target];
+        if (k == N_BINDING or k == N_IDENTIFIER) { self.nameWith(value, self.ast.a[target]); }
+    }
+
+    safe modifier func nameWith(value: int, name: int): void {
+        let k = self.ast.kind[value];
+        if (k == N_FUNCTION) {
+            let f = self.ast.d[value];
+            if (self.ast.fnName[f] < 0) { self.ast.setFnName(f, name); }
+        } else if (k == N_CLASS) {
+            let c = self.ast.c[value];
+            if (self.ast.className[c] < 0) { self.ast.setClassName(c, name); }
+        }
+    }
+
+    # ---- Patterns from expressions ----
+
+    # Turns an expression that was read into the target of an assignment, or, with `declare`, of a parameter.
+    safe modifier func toPattern(n: int, declare: bool): void {
+        if (self.lex.failed) { return; }
+        let k = self.ast.kind[n];
+        let at = self.ast.start[n];
+        let first = self.ast.a[n];
+        if (declare and self.parens.containsKey(n)) {
+            self.fail("Invalid destructuring assignment target", at);
+            return;
+        }
+        if (k == N_IDENTIFIER) {
+            if (declare) {
+                if (self.bindingFine(first, at)) { self.ast.setKind(n, N_BINDING); }
+            } else {
+                self.bindingFine(first, at);
+            }
+            return;
+        }
+        if (k == N_MEMBER or k == N_INDEX or k == N_PRIVATE_MEMBER or k == N_SUPER_MEMBER) {
+            if (declare) { self.fail("Invalid destructuring assignment target", at); }
+            return;
+        }
+        if (k == N_HOLE) { return; }
+        if (k == N_ARRAY_PATTERN or k == N_OBJECT_PATTERN or k == N_DEFAULT or k == N_REST or k == N_PATTERN_PROPERTY) {
+            if (!declare) { return; }
+            if (k == N_DEFAULT or k == N_REST) {
+                self.toPattern(first, true);
+            } else if (k == N_PATTERN_PROPERTY) {
+                self.toPattern(self.ast.b[n], true);
+            } else {
+                for (var i = 0; i < self.ast.b[n]; i = i + 1) { self.toPattern(self.ast.kids[first + i], true); }
+            }
+            return;
+        }
+        if (self.parens.containsKey(n)) {
+            self.fail("Invalid destructuring assignment target", at);
+            return;
+        }
+        if (k == N_ASSIGN) {
+            self.toPattern(first, declare);
+            self.ast.setKind(n, N_DEFAULT);
+            return;
+        }
+        if (k == N_ARRAY or k == N_OBJECT) {
+            let count = self.ast.b[n];
+            for (var i = 0; i < count; i = i + 1) {
+                let kid = self.ast.kids[first + i];
+                let kind = self.ast.kind[kid];
+                if (kind == N_SPREAD) {
+                    # d: a comma stands after a spread.
+                    if (i + 1 < count or self.ast.d[n] == 1) {
+                        self.fail("Rest element must be last element", self.ast.start[kid]);
+                        return;
+                    }
+                    let target = self.ast.a[kid];
+                    let inside = self.ast.kind[target];
+                    if (inside == N_ASSIGN or (k == N_OBJECT and (inside == N_ARRAY or inside == N_OBJECT))) {
+                        self.fail("`...` must be followed by an assignable reference in assignment contexts", at);
+                        return;
+                    }
+                    self.toPattern(target, declare);
+                    self.ast.setKind(kid, N_REST);
+                } else if (kind == N_PROPERTY) {
+                    let sort_ = self.ast.c[kid];
+                    if (sort_ != PROPERTY_VALUE and sort_ != PROPERTY_SHORTHAND and sort_ != PROPERTY_PROTO) {
+                        self.fail("Invalid destructuring assignment target", self.ast.start[kid]);
+                        return;
+                    }
+                    self.toPattern(self.ast.b[kid], declare);
+                    self.ast.setKind(kid, N_PATTERN_PROPERTY);
+                    self.ast.setC(kid, -1);
+                } else {
+                    self.toPattern(kid, declare);
+                }
+            }
+            self.ast.setD(n, -1);
+            self.ast.setKind(n, if (k == N_ARRAY) { N_ARRAY_PATTERN } else { N_OBJECT_PATTERN });
+            return;
+        }
+        self.fail("Invalid destructuring assignment target", at);
+    }
+
+    # Whether an expression can be assigned to without being a pattern.
+    safe modifier func simpleTarget(n: int, call: bool, message: string): void {
+        let k = self.ast.kind[n];
+        if (k == N_IDENTIFIER) {
+            self.bindingFine(self.ast.a[n], self.ast.start[n]);
+            return;
+        }
+        if (k == N_MEMBER or k == N_INDEX or k == N_PRIVATE_MEMBER or k == N_SUPER_MEMBER) { return; }
+        if (k == N_CALL and call and !self.strict) { return; }
+        self.fail(message, self.ast.start[n]);
+    }
+
+    # What was read since `before` is an expression after all.
+    safe modifier func noPattern(): void {
+        if (self.coverAt >= 0) { self.fail(self.coverMessage, self.coverAt); }
+    }
+
+    safe modifier func onlyInPattern(at: int, message: string): void {
+        if (self.coverAt < 0) {
+            self.coverAt = at;
+            self.coverMessage = message;
+        }
+    }
+
+    # ---- Expressions ----
+
+    # Expressions with commas.
+    pub safe modifier func expression(): int {
+        let before = self.coverAt;
+        self.coverAt = -1;
+        let n = self.expressionCover();
+        self.noPattern();
+        self.coverAt = before;
+        return n;
+    }
+
+    safe modifier func expressionCover(): int {
+        let start = self.lex.start;
+        let first = self.assignmentCover();
+        if (self.lex.kind != T_COMMA) { return first; }
+        var kids = [first];
+        while (self.take(T_COMMA)) { kids.push(self.assignmentCover()); }
+        return self.listNode(N_SEQUENCE, kids, -1, -1, start);
+    }
+
+    # An expression where `in` is an operator again.
+    safe modifier func expressionInside(): int {
+        let noIn = self.noIn;
+        self.noIn = false;
+        let n = self.expression();
+        self.noIn = noIn;
+        return n;
+    }
+
+    pub safe modifier func assignment(): int {
+        let before = self.coverAt;
+        self.coverAt = -1;
+        let n = self.assignmentCover();
+        self.noPattern();
+        self.coverAt = before;
+        return n;
+    }
+
+    # An assignment expression that may still become a pattern: `coverAt` is then set.
+    safe modifier func assignmentCover(): int {
+        if (!self.enter()) {
+            self.leave();
+            return self.nothing();
+        }
+        let n = self.assignmentInner();
+        self.leave();
+        return n;
+    }
+
+    safe modifier func assignmentInner(): int {
+        let start = self.lex.start;
+        if (self.generator_ and self.atWord(W_YIELD)) { return self.yieldExpression(); }
+        let before = self.coverAt;
+        self.coverAt = -1;
+        self.arrowAt = start;
+        let left = self.conditional(start);
+        if (left == self.arrowNode) {
+            self.coverAt = before;
+            return left;
+        }
+        let k = self.lex.kind;
+        let kind = self.ast.kind[left];
+        if (k == T_ARROW and kind == N_IDENTIFIER and !self.lex.newline and self.ast.start[left] == start
+            and !self.parens.containsKey(left)) {
+            self.coverAt = before;
+            return self.arrow([left], 0, start);
+        }
+        let literal = (kind == N_ARRAY or kind == N_OBJECT) and !self.parens.containsKey(left);
+        if (k == T_ASSIGN) {
+            if (literal) {
+                self.toPattern(left, false);
+                self.coverAt = -1;
+            } else {
+                self.noPattern();
+                self.simpleTarget(left, true, "Invalid left-hand side in assignment");
+            }
+            self.lex.next();
+            let value = self.assignment();
+            if (!self.parens.containsKey(left)) { self.nameAfter(value, left); }
+            self.coverAt = before;
+            return self.node(N_ASSIGN, left, value, -1, -1, start);
+        }
+        if (k > T_ASSIGNMENT) {
+            let op = k - T_ASSIGNMENT;
+            let logical = op == OP_AND or op == OP_OR or op == OP_NULLISH;
+            self.noPattern();
+            self.simpleTarget(left, !logical, "Invalid left-hand side in assignment");
+            self.lex.next();
+            let value = self.assignment();
+            if (logical and !self.parens.containsKey(left)) { self.nameAfter(value, left); }
+            self.coverAt = before;
+            return self.node(N_COMPOUND_ASSIGN, op, left, value, -1, start);
+        }
+        if (self.coverAt >= 0 and !literal) { self.noPattern(); }
+        # A literal's problem is the caller's: it may be part of a pattern.
+        if (before >= 0) { self.coverAt = before; }
+        return left;
+    }
+
+    safe modifier func yieldExpression(): int {
+        let start = self.lex.start;
+        if (self.parameters) {
+            self.fail("Yield expression not allowed in formal parameter", start);
+            return self.nothing();
+        }
+        self.lastSuspend = start;
+        self.lex.next();
+        let k = self.lex.kind;
+        if (self.lex.newline or k == T_RPAREN or k == T_RBRACKET or k == T_RBRACE or k == T_COMMA or k == T_SEMICOLON
+            or k == T_COLON or k == T_EOF or self.atWord(W_IN) or self.atWord(W_OF)) {
+            return self.node(N_YIELD, -1, 0, -1, -1, start);
+        }
+        let all = self.take(T_BINARY + OP_MUL);
+        let value = self.assignment();
+        return self.node(N_YIELD, value, if (all) { 1 } else { 0 }, -1, -1, start);
+    }
+
+    safe modifier func conditional(start: int): int {
+        let test = self.binary(1);
+        if (self.lex.kind != T_QUESTION or test == self.arrowNode) { return test; }
+        self.noPattern();
+        self.lex.next();
+        let noIn = self.noIn;
+        self.noIn = false;
+        let yes = self.assignment();
+        self.noIn = noIn;
+        self.expect(T_COLON);
+        let no = self.assignment();
+        return self.node(N_CONDITIONAL, test, yes, no, -1, start);
+    }
+
+    # The binary operator that the current token is, or 0.
+    func operatorHere(): int {
+        let k = self.lex.kind;
+        if (k > T_BINARY and k < T_ASSIGNMENT) { return k - T_BINARY; }
+        if (k == T_NAME and !self.lex.escaped) {
+            if (self.lex.value == W_INSTANCEOF) { return OP_INSTANCEOF; }
+            if (self.lex.value == W_IN and !self.noIn) { return OP_IN; }
+        }
+        return 0;
+    }
+
+    safe modifier func binary(least: int): int {
+        let start = self.lex.start;
+        var left = 0;
+        if (self.lex.kind == T_PRIVATE) {
+            left = self.node(N_PRIVATE_NAME, self.lex.value, -1, -1, -1, start);
+            self.ast.setEnd(left, self.lex.end);
+            self.lex.next();
+            if (least > 7 or self.operatorHere() != OP_IN) {
+                self.unexpected();
+                return left;
+            }
+        } else {
+            left = self.unary();
+            if (left == self.arrowNode) { return left; }
+        }
+        while (true) {
+            let op = self.operatorHere();
+            if (op == 0) { return left; }
+            let level = precedenceOf(op);
+            if (level < least) { return left; }
+            self.noPattern();
+            if (op == OP_EXP) {
+                let k = self.ast.kind[left];
+                if ((k == N_UNARY or k == N_AWAIT) and !self.parens.containsKey(left)) {
+                    self.fail("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence",
+                        start);
+                    return left;
+                }
+            }
+            self.lex.next();
+            let right = if (op == OP_EXP) { self.power() } else { self.binary(level + 1) };
+            self.noPattern();
+            if (op >= OP_AND) {
+                if (self.mixes(op, left) or self.mixes(op, right)) {
+                    self.unexpected();
+                    return left;
+                }
+                left = self.node(N_LOGICAL, op, left, right, -1, start);
+            } else if (self.ast.kind[left] == N_PRIVATE_NAME) {
+                left = self.node(N_PRIVATE_IN, left, right, -1, -1, start);
+            } else {
+                left = self.node(N_BINARY, op, left, right, -1, start);
+            }
+        }
+    }
+
+    # `a ** b ** c` leans to the right.
+    safe modifier func power(): int {
+        if (!self.enter()) {
+            self.leave();
+            return self.nothing();
+        }
+        let n = self.binary(precedenceOf(OP_EXP));
+        self.leave();
+        return n;
+    }
+
+    # `??` next to `||` or `&&` without parentheses.
+    func mixes(op: int, side: int): bool {
+        if (self.ast.kind[side] != N_LOGICAL or self.parens.containsKey(side)) { return false; }
+        return (op == OP_NULLISH) != (self.ast.a[side] == OP_NULLISH);
+    }
+
+    safe modifier func unary(): int {
+        let k = self.lex.kind;
+        var op = 0;
+        if (k == T_NAME) {
+            if (self.lex.value > W_AWAIT or self.lex.escaped) { return self.postfix(); }
+            let w = self.lex.value;
+            if (w == W_TYPEOF) {
+                op = OP_TYPEOF;
+            } else if (w == W_VOID) {
+                op = OP_VOID;
+            } else if (w == W_DELETE) {
+                op = OP_DELETE;
+            } else if (w == W_AWAIT and self.async_) {
+                return self.awaitExpression();
+            } else {
+                return self.postfix();
+            }
+        } else if (k == T_BANG) {
+            op = OP_NOT;
+        } else if (k == T_TILDE) {
+            op = OP_BITNOT;
+        } else if (k == T_BINARY + OP_SUB) {
+            op = OP_NEG;
+        } else if (k == T_BINARY + OP_ADD) {
+            op = OP_PLUS;
+        } else if (k == T_INCREMENT or k == T_DECREMENT) {
+            let start = self.lex.start;
+            self.lex.next();
+            if (!self.enter()) { return self.nothing(); }
+            let target = self.unary();
+            self.leave();
+            self.noPattern();
+            self.simpleTarget(target, true, "Invalid left-hand side expression in prefix operation");
+            return self.node(N_UPDATE, if (k == T_INCREMENT) { 1 } else { -1 }, target, 1, -1, start);
+        } else {
+            return self.postfix();
+        }
+        let start = self.lex.start;
+        self.lex.next();
+        if (!self.enter()) { return self.nothing(); }
+        let operand = self.unary();
+        self.leave();
+        self.noPattern();
+        if (op == OP_DELETE) {
+            let kind = self.ast.kind[operand];
+            if (kind == N_IDENTIFIER and self.strict) {
+                self.fail("Delete of an unqualified identifier in strict mode.", start);
+            } else if (kind == N_PRIVATE_MEMBER) {
+                self.fail("Private fields can not be deleted", start);
+            } else if (kind == N_OPTIONAL_CHAIN) {
+                if (self.ast.kind[self.ast.a[operand]] == N_PRIVATE_MEMBER) {
+                    self.fail("Private fields can not be deleted", start);
+                }
+            }
+        }
+        return self.node(N_UNARY, op, operand, -1, -1, start);
+    }
+
+    safe modifier func awaitExpression(): int {
+        let start = self.lex.start;
+        if (self.parameters) {
+            self.fail("Illegal await-expression in formal parameters of async function", start);
+            return self.nothing();
+        }
+        self.lastSuspend = start;
+        if (self.topLevel) { self.ast.setTopLevelAwait(); }
+        self.lex.next();
+        if (!self.enter()) { return self.nothing(); }
+        let value = self.unary();
+        self.leave();
+        self.noPattern();
+        return self.node(N_AWAIT, value, -1, -1, -1, start);
+    }
+
+    safe modifier func postfix(): int {
+        let start = self.lex.start;
+        let n = self.leftHandSide();
+        let k = self.lex.kind;
+        if ((k != T_INCREMENT and k != T_DECREMENT) or self.lex.newline or n == self.arrowNode) { return n; }
+        self.noPattern();
+        self.simpleTarget(n, true, "Invalid left-hand side expression in postfix operation");
+        self.lex.next();
+        return self.node(N_UPDATE, if (k == T_INCREMENT) { 1 } else { -1 }, n, 0, -1, start);
+    }
+
+    # A primary expression with members and calls after it.
+    safe modifier func leftHandSide(): int {
+        let start = self.lex.start;
+        let maybeAsync = self.atWord(W_ASYNC) and start == self.arrowAt;
+        var n = 0;
+        if (self.lex.kind == T_NAME and self.lex.value <= W_WITH) {
+            if (self.atWord(W_NEW)) {
+                n = self.newExpression();
+            } else if (self.atWord(W_SUPER)) {
+                n = self.superExpression();
+            } else if (self.atWord(W_IMPORT)) {
+                n = self.importExpression(false);
+            } else {
+                n = self.primary();
+            }
+        } else {
+            n = self.primary();
+        }
+        if (n == self.arrowNode) { return n; }
+        return self.suffixes(n, start, true, maybeAsync and self.ast.kind[n] == N_IDENTIFIER);
+    }
+
+    safe modifier func suffixes(base: int, start: int, calls: bool, maybeAsync: bool): int {
+        var n = base;
+        var chain = false;
+        while (true) {
+            let k = self.lex.kind;
+            if (k == T_DOT) {
+                self.noPattern();
+                self.lex.next();
+                n = self.memberName(n, start);
+            } else if (k == T_LPAREN) {
+                if (!calls) { return n; }
+                self.noPattern();
+                if (maybeAsync and !self.lex.newline and n == base) {
+                    n = self.asyncCall(n, start);
+                    if (n == self.arrowNode) { return n; }
+                } else {
+                    n = self.call(n, start);
+                }
+            } else if (k == T_LBRACKET) {
+                self.noPattern();
+                n = self.indexed(n, start);
+            } else if (k == T_TEMPLATE) {
+                self.noPattern();
+                if (chain) {
+                    self.fail("Invalid tagged template on optional chain", self.lex.start);
+                    return n;
+                }
+                let quasi = self.template_(true);
+                n = self.node(N_TAGGED_TEMPLATE, n, quasi, -1, -1, start);
+            } else if (k == T_OPTIONAL) {
+                self.noPattern();
+                if (!calls) {
+                    self.fail("Invalid optional chain from new expression", self.lex.start);
+                    return n;
+                }
+                chain = true;
+                n = self.node(N_OPTIONAL, n, -1, -1, -1, start);
+                self.lex.next();
+                if (self.lex.kind == T_LPAREN) {
+                    n = self.call(n, start);
+                } else if (self.lex.kind == T_LBRACKET) {
+                    n = self.indexed(n, start);
+                } else {
+                    n = self.memberName(n, start);
+                }
+            } else {
+                break;
+            }
+        }
+        if (chain) { return self.node(N_OPTIONAL_CHAIN, n, -1, -1, -1, start); }
+        return n;
+    }
+
+    safe modifier func memberName(object: int, start: int): int {
+        let w = self.lex.value;
+        if (self.lex.kind == T_NAME) {
+            self.lex.next();
+            return self.node(N_MEMBER, object, w, -1, -1, start);
+        }
+        if (self.lex.kind == T_PRIVATE) {
+            let at = self.lex.start;
+            self.lex.next();
+            let name = self.node(N_PRIVATE_NAME, w, -1, -1, -1, at);
+            return self.node(N_PRIVATE_MEMBER, object, name, -1, -1, start);
+        }
+        self.unexpected();
+        return object;
+    }
+
+    safe modifier func indexed(object: int, start: int): int {
+        self.lex.next();
+        let key = self.expressionInside();
+        self.expect(T_RBRACKET);
+        return self.node(N_INDEX, object, key, -1, -1, start);
+    }
+
+    safe modifier func call(callee: int, start: int): int {
+        let args = self.arguments_();
+        let direct = self.ast.kind[callee] == N_IDENTIFIER and self.ast.a[callee] == W_EVAL;
+        return self.node(N_CALL, callee, self.ast.children(args), args.length(), if (direct) { 1 } else { 0 }, start);
+    }
+
+    safe modifier func arguments_(): list[int] {
+        let before = self.coverAt;
+        self.coverAt = -1;
+        let args = self.argumentsCover();
+        self.noPattern();
+        self.coverAt = before;
+        return args;
+    }
+
+    # `(…)` after a callee. A comma after a last spread is noted as something that no pattern has.
+    safe modifier func argumentsCover(): list[int] {
+        self.lex.next();
+        let noIn = self.noIn;
+        self.noIn = false;
+        var args: list[int] = [];
+        while (self.lex.kind != T_RPAREN and self.lex.kind != T_EOF) {
+            let at = self.lex.start;
+            if (self.lex.kind == T_ELLIPSIS) {
+                self.lex.next();
+                let value = self.assignmentCover();
+                let comma = if (self.lex.kind == T_COMMA) { 1 } else { 0 };
+                args.push(self.node(N_SPREAD, value, -1, -1, comma, at));
+            } else {
+                args.push(self.assignmentCover());
+            }
+            if (self.lex.kind != T_RPAREN) { self.expect(T_COMMA); }
+        }
+        self.expect(T_RPAREN);
+        self.noIn = noIn;
+        return args;
+    }
+
+    # `async (…)`: a call, or the start of an arrow function.
+    safe modifier func asyncCall(callee: int, start: int): int {
+        let before = self.coverAt;
+        self.coverAt = -1;
+        let args = self.argumentsCover();
+        if (self.lex.kind == T_ARROW and !self.lex.newline) {
+            self.coverAt = before;
+            for (n in args) {
+                if (self.ast.kind[n] != N_SPREAD) { continue; }
+                if (self.ast.d[n] == 1 or self.ast.kind[self.ast.a[n]] == N_ASSIGN) {
+                    self.fail("Rest parameter must be last formal parameter", self.ast.start[n]);
+                    return callee;
+                }
+                self.toPattern(self.ast.a[n], true);
+                self.ast.setKind(n, N_REST);
+                self.ast.setD(n, -1);
+            }
+            return self.arrow(args, FN_ASYNC, start);
+        }
+        self.noPattern();
+        self.coverAt = before;
+        return self.node(N_CALL, callee, self.ast.children(args), args.length(), 0, start);
+    }
+
+    safe modifier func newExpression(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        if (self.take(T_DOT)) {
+            if (!self.atWord(W_TARGET)) {
+                self.unexpected();
+                return self.nothing();
+            }
+            if (!self.newTarget) {
+                self.fail("new.target expression is not allowed here", start);
+                return self.nothing();
+            }
+            self.lex.next();
+            return self.node(N_NEW_TARGET, -1, -1, -1, -1, start);
+        }
+        if (!self.enter()) { return self.nothing(); }
+        let at = self.lex.start;
+        var callee = 0;
+        if (self.atWord(W_NEW)) {
+            callee = self.newExpression();
+        } else if (self.atWord(W_SUPER)) {
+            callee = self.superExpression();
+        } else if (self.atWord(W_IMPORT)) {
+            callee = self.importExpression(true);
+        } else {
+            # No arrow function here.
+            self.arrowAt = -1;
+            callee = self.primary();
+        }
+        callee = self.suffixes(callee, at, false, false);
+        self.leave();
+        self.noPattern();
+        var args: list[int] = [];
+        if (self.lex.kind == T_LPAREN) { args = self.arguments_(); }
+        return self.node(N_NEW, callee, self.ast.children(args), args.length(), -1, start);
+    }
+
+    safe modifier func superExpression(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        let end = self.lex.lastEnd;
+        if (self.lex.kind == T_LPAREN) {
+            if (!self.superCall) {
+                self.fail("'super' keyword unexpected here", start);
+                return self.nothing();
+            }
+            let args = self.arguments_();
+            let self_ = self.ast.add(N_THIS, -1, -1, -1, -1, start, end);
+            self.ast.add(N_NEW_TARGET, -1, -1, -1, -1, start, end);
+            self.ast.add(N_CALLEE, -1, -1, -1, -1, start, end);
+            return self.listNode(N_SUPER_CALL, args, self_, -1, start);
+        }
+        if (!self.superProperty or (self.lex.kind != T_DOT and self.lex.kind != T_LBRACKET)) {
+            self.fail("'super' keyword unexpected here", start);
+            return self.nothing();
+        }
+        let home = self.ast.add(N_HOME_OBJECT, -1, -1, -1, -1, start, end);
+        let self_ = self.ast.add(N_THIS, -1, -1, -1, -1, start, end);
+        if (self.take(T_DOT)) {
+            if (self.lex.kind != T_NAME) {
+                self.unexpected();
+                return self.nothing();
+            }
+            let at = self.lex.start;
+            let w = self.lex.value;
+            self.lex.next();
+            let key = self.node(N_STRING, w, -1, 0, -1, at);
+            return self.node(N_SUPER_MEMBER, home, self_, key, 0, start);
+        }
+        self.lex.next();
+        let key = self.expressionInside();
+        self.expect(T_RBRACKET);
+        return self.node(N_SUPER_MEMBER, home, self_, key, 1, start);
+    }
+
+    safe modifier func importExpression(afterNew: bool): int {
+        let start = self.lex.start;
+        self.lex.next();
+        if (self.take(T_DOT)) {
+            if (!self.atWord(W_META)) {
+                self.unexpected();
+                return self.nothing();
+            }
+            if (!self.isModule) {
+                self.fail("Cannot use 'import.meta' outside a module", start);
+                return self.nothing();
+            }
+            self.lex.next();
+            return self.node(N_IMPORT_META, -1, -1, -1, -1, start);
+        }
+        if (self.lex.kind != T_LPAREN or afterNew) {
+            if (self.lex.kind == T_LPAREN) {
+                self.fail("Cannot use new with import", start);
+            } else {
+                self.fail("Cannot use import statement outside a module", start);
+            }
+            return self.nothing();
+        }
+        self.lex.next();
+        let noIn = self.noIn;
+        self.noIn = false;
+        let specifier = self.assignment();
+        var options = -1;
+        if (self.take(T_COMMA)) {
+            if (self.lex.kind != T_RPAREN) {
+                options = self.assignment();
+                self.take(T_COMMA);
+            }
+        }
+        self.noIn = noIn;
+        self.expect(T_RPAREN);
+        return self.node(N_IMPORT_CALL, specifier, options, -1, -1, start);
+    }
+
+    safe modifier func simple(kind: int, a: int): int {
+        let start = self.lex.start;
+        self.lex.next();
+        return self.node(kind, a, -1, -1, -1, start);
+    }
+
+    safe modifier func primary(): int {
+        let k = self.lex.kind;
+        let start = self.lex.start;
+        if (k == T_NAME) { return self.nameOrWord(); }
+        if (k == T_NUMBER) {
+            if (self.lex.octal and self.strict) {
+                self.fail("Octal literals and decimals with leading zeros are not allowed in strict mode.", start);
+            }
+            return self.simple(N_NUMBER, self.lex.value);
+        }
+        if (k == T_STRING) { return self.stringNode(); }
+        if (k == T_LPAREN) { return self.parenthesized(); }
+        if (k == T_LBRACKET) { return self.arrayLiteral(); }
+        if (k == T_LBRACE) { return self.objectLiteral(); }
+        if (k == T_TEMPLATE) { return self.template_(false); }
+        if (k == T_BIGINT) { return self.simple(N_BIGINT, self.lex.value); }
+        if (k == T_BINARY + OP_DIV or k == T_ASSIGNMENT + OP_DIV) {
+            self.lex.regExp();
+            if (self.lex.failed) { return self.nothing(); }
+            let pattern = self.lex.value;
+            let flags = self.lex.raw;
+            match (compileRegExp(self.ast.texts[pattern], self.ast.texts[flags])) {
+                Ok(p) => {}
+                Err(message) => {
+                    self.fail("Invalid regular expression: /" + self.ast.texts[pattern] + "/" + self.ast.texts[flags] + ": " + message,
+                        start);
+                    return self.nothing();
+                }
+            }
+            self.lex.next();
+            return self.node(N_REGEXP, pattern, flags, -1, -1, start);
+        }
+        self.unexpected();
+        return self.nothing();
+    }
+
+    safe modifier func stringNode(): int {
+        let start = self.lex.start;
+        let v = self.lex.value;
+        let at = self.lex.unitsAt;
+        let count = self.lex.unitsCount;
+        if (self.lex.octal and self.strict) {
+            self.fail("Octal escape sequences are not allowed in strict mode.", start);
+        }
+        self.lex.next();
+        return self.node(N_STRING, v, at, count, -1, start);
+    }
+
+    safe modifier func nameOrWord(): int {
+        let start = self.lex.start;
+        let w = self.lex.value;
+        if (w < W_FIRST_STRICT and !self.lex.escaped) {
+            if (w == W_THIS) { return self.simple(N_THIS, -1); }
+            if (w == W_NULL) { return self.simple(N_NULL, -1); }
+            if (w == W_TRUE) { return self.simple(N_TRUE, -1); }
+            if (w == W_FALSE) { return self.simple(N_FALSE, -1); }
+            if (w == W_FUNCTION) { return self.functionExpression(0, start); }
+            if (w == W_CLASS) { return self.classExpression(); }
+        }
+        if (w == W_ASYNC and !self.lex.escaped) {
+            self.lex.next();
+            if (self.lex.kind == T_NAME and !self.lex.newline) {
+                if (self.atWord(W_FUNCTION)) { return self.functionExpression(FN_ASYNC, start); }
+                if (self.lex.value > W_WITH and self.arrowAt == start) {
+                    let at = self.lex.start;
+                    let name = self.lex.value;
+                    # `for (async of …)` is not a function without its arrow.
+                    let place = self.lex.place();
+                    self.lex.next();
+                    if (self.lex.kind == T_ARROW and !self.lex.newline) {
+                        if (name == W_AWAIT) {
+                            self.fail("Unexpected reserved word", at);
+                            return self.nothing();
+                        }
+                        let parameter = self.node(N_IDENTIFIER, name, -1, -1, -1, at);
+                        return self.arrow([parameter], FN_ASYNC, start);
+                    }
+                    self.lex.goTo(place);
+                }
+            }
+            return self.ast.add(N_IDENTIFIER, w, -1, -1, -1, start, start + 5);
+        }
+        if (!self.nameFine(w, start)) { return self.nothing(); }
+        if (w == W_ARGUMENTS and self.noArguments) {
+            self.fail("'arguments' is not allowed in class field initializer or static initialization block", start);
+            return self.nothing();
+        }
+        self.lex.next();
+        return self.node(N_IDENTIFIER, w, -1, -1, -1, start);
+    }
+
+    # `(…)`: an expression, or the parameters of an arrow function.
+    safe modifier func parenthesized(): int {
+        let start = self.lex.start;
+        let maybeArrow = start == self.arrowAt;
+        let before = self.coverAt;
+        self.coverAt = -1;
+        self.lex.next();
+        let noIn = self.noIn;
+        self.noIn = false;
+        let at = self.lex.start;
+        var items: list[int] = [];
+        # Something that only parameters have, and where.
+        var only = -1;
+        while (self.lex.kind != T_RPAREN and self.lex.kind != T_EOF) {
+            if (self.lex.kind == T_ELLIPSIS) {
+                only = self.lex.start;
+                self.lex.next();
+                let target = self.bindingTarget();
+                items.push(self.node(N_REST, target, -1, -1, -1, only));
+                break;
+            }
+            items.push(self.assignmentCover());
+            if (self.lex.kind == T_RPAREN) { break; }
+            let comma = self.lex.start;
+            self.expect(T_COMMA);
+            if (self.lex.kind == T_RPAREN) { only = comma; }
+        }
+        let inside = self.lex.lastEnd;
+        self.noIn = noIn;
+        let close = self.lex.start;
+        self.expect(T_RPAREN);
+        if (maybeArrow and self.lex.kind == T_ARROW and !self.lex.newline) {
+            self.coverAt = before;
+            return self.arrow(items, 0, start);
+        }
+        if (only >= 0 or items.length() == 0) {
+            self.fail(if (only >= 0) { "Unexpected token" } else { "Unexpected token ')'" }, if (only >= 0) { only } else { close });
+            return self.nothing();
+        }
+        self.noPattern();
+        self.coverAt = before;
+        let n = if (items.length() == 1) {
+            items[0]
+        } else {
+            self.ast.add(N_SEQUENCE, self.ast.children(items), items.length(), -1, -1, at, inside)
+        };
+        self.parens[n] = true;
+        # An arrow function in parentheses is an expression like others.
+        self.arrowNode = -1;
+        return n;
+    }
+
+    safe modifier func arrayLiteral(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        let noIn = self.noIn;
+        self.noIn = false;
+        var kids: list[int] = [];
+        var comma = 0;
+        while (self.lex.kind != T_RBRACKET and self.lex.kind != T_EOF) {
+            if (self.lex.kind == T_COMMA) {
+                kids.push(self.nothing());
+                self.lex.next();
+                continue;
+            }
+            if (self.lex.kind == T_ELLIPSIS) {
+                let at = self.lex.start;
+                self.lex.next();
+                let value = self.assignmentCover();
+                kids.push(self.node(N_SPREAD, value, -1, -1, -1, at));
+                if (self.lex.kind == T_COMMA) { comma = 1; }
+            } else {
+                kids.push(self.assignmentCover());
+            }
+            if (self.lex.kind != T_RBRACKET) { self.expect(T_COMMA); }
+        }
+        self.noIn = noIn;
+        self.expect(T_RBRACKET);
+        self.arrowNode = -1;
+        return self.listNode(N_ARRAY, kids, -1, comma, start);
+    }
+
+    # The key of a property, a method or a pattern. Sets `keyComputed`.
+    safe modifier func propertyKey(): int {
+        let k = self.lex.kind;
+        self.keyComputed = false;
+        if (k == T_NAME) {
+            let start = self.lex.start;
+            let w = self.lex.value;
+            self.lex.next();
+            return self.node(N_STRING, w, -1, 0, -1, start);
+        }
+        if (k == T_STRING) { return self.stringNode(); }
+        if (k == T_NUMBER or k == T_BIGINT) { return self.primary(); }
+        if (k == T_LBRACKET) {
+            self.lex.next();
+            let noIn = self.noIn;
+            self.noIn = false;
+            let key = self.assignment();
+            self.noIn = noIn;
+            self.expect(T_RBRACKET);
+            self.keyComputed = true;
+            return key;
+        }
+        self.unexpected();
+        return self.nothing();
+    }
+
+    # Whether the current token can start a key: then the word before it was `get`, `set`, `async` or `static`.
+    func atKey(): bool {
+        let k = self.lex.kind;
+        return k == T_NAME or k == T_STRING or k == T_NUMBER or k == T_BIGINT or k == T_LBRACKET or k == T_PRIVATE;
+    }
+
+    safe modifier func objectLiteral(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        let noIn = self.noIn;
+        self.noIn = false;
+        var kids: list[int] = [];
+        var comma = 0;
+        var proto = false;
+        while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) {
+            if (self.lex.kind == T_ELLIPSIS) {
+                let at = self.lex.start;
+                self.lex.next();
+                let value = self.assignmentCover();
+                kids.push(self.node(N_SPREAD, value, -1, -1, -1, at));
+                if (self.lex.kind == T_COMMA) { comma = 1; }
+            } else {
+                let n = self.property();
+                if (self.lex.failed) { break; }
+                if (self.ast.c[n] == PROPERTY_PROTO) {
+                    if (proto) {
+                        self.onlyInPattern(self.ast.start[n], "Duplicate __proto__ fields are not allowed in object literals");
+                    }
+                    proto = true;
+                }
+                kids.push(n);
+            }
+            if (self.lex.kind != T_RBRACE) { self.expect(T_COMMA); }
+        }
+        self.noIn = noIn;
+        self.expect(T_RBRACE);
+        self.arrowNode = -1;
+        return self.listNode(N_OBJECT, kids, -1, comma, start);
+    }
+
+    safe modifier func property(): int {
+        let start = self.lex.start;
+        var flags = 0;
+        var isName = self.lex.kind == T_NAME;
+        var escaped = self.lex.escaped;
+        var w = self.lex.value;
+        var at = start;
+        if (isName and !escaped and (w == W_ASYNC or w == W_GET or w == W_SET)) {
+            self.lex.next();
+            if (w == W_ASYNC and !self.lex.newline and (self.atKey() or self.lex.kind == T_BINARY + OP_MUL)) {
+                flags = FN_ASYNC;
+            } else if (w != W_ASYNC and self.atKey()) {
+                let key = self.propertyKey();
+                let computed = self.keyComputed;
+                let value = self.method(if (w == W_GET) { FN_GETTER } else { FN_SETTER }, key, computed, start);
+                return self.node(N_PROPERTY, key, value, if (w == W_GET) { PROPERTY_GET } else { PROPERTY_SET },
+                    if (computed) { 1 } else { 0 }, start);
+            } else {
+                let key = self.node(N_STRING, w, -1, 0, -1, start);
+                return self.propertyAfterKey(key, false, true, w, start);
+            }
+            isName = false;
+        }
+        if (self.lex.kind == T_BINARY + OP_MUL) {
+            flags = flags | FN_GENERATOR;
+            self.lex.next();
+        }
+        if (self.lex.kind == T_PRIVATE) {
+            self.unexpected();
+            return self.nothing();
+        }
+        let isString = self.lex.kind == T_STRING;
+        w = self.lex.value;
+        let key = self.propertyKey();
+        let computed = self.keyComputed;
+        if (flags != 0) {
+            let value = self.method(flags, key, computed, start);
+            return self.node(N_PROPERTY, key, value, PROPERTY_METHOD, if (computed) { 1 } else { 0 }, start);
+        }
+        return self.propertyAfterKey(key, computed, isName, if (isName or isString) { w } else { -1 }, start);
+    }
+
+    # w: the text of the key, or -1.
+    safe modifier func propertyAfterKey(key: int, computed: bool, isName: bool, w: int, start: int): int {
+        let d = if (computed) { 1 } else { 0 };
+        if (self.lex.kind == T_COLON) {
+            self.lex.next();
+            let value = self.assignmentCover();
+            let proto = w == W_PROTO_KEY and !computed;
+            if (!computed and !proto and w >= 0) { self.nameWith(value, w); }
+            return self.node(N_PROPERTY, key, value, if (proto) { PROPERTY_PROTO } else { PROPERTY_VALUE }, d, start);
+        }
+        if (self.lex.kind == T_LPAREN) {
+            let value = self.method(0, key, computed, start);
+            return self.node(N_PROPERTY, key, value, PROPERTY_METHOD, d, start);
+        }
+        if (!isName) {
+            self.unexpected();
+            return self.nothing();
+        }
+        if (!self.nameFine(w, start)) { return self.nothing(); }
+        if (w == W_ARGUMENTS and self.noArguments) {
+            self.fail("'arguments' is not allowed in class field initializer or static initialization block", start);
+            return self.nothing();
+        }
+        var value = self.node(N_IDENTIFIER, w, -1, -1, -1, start);
+        if (self.lex.kind == T_ASSIGN) {
+            self.onlyInPattern(self.lex.start, "Invalid shorthand property initializer");
+            self.lex.next();
+            let given = self.assignment();
+            self.nameWith(given, w);
+            value = self.node(N_ASSIGN, value, given, -1, -1, start);
+        }
+        return self.node(N_PROPERTY, key, value, PROPERTY_SHORTHAND, 0, start);
+    }
+
+    safe modifier func template_(tagged: bool): int {
+        let start = self.lex.start;
+        let noIn = self.noIn;
+        self.noIn = false;
+        var kids: list[int] = [];
+        while (true) {
+            if (self.lex.value < 0 and !tagged) {
+                self.fail("Invalid escape sequence in template", self.lex.start);
+                break;
+            }
+            kids.push(self.ast.add(N_TEMPLATE_PART, self.lex.value, self.lex.raw, self.lex.unitsAt, self.lex.unitsCount,
+                self.lex.start, self.lex.end));
+            let tail = self.lex.tail;
+            self.lex.next();
+            if (tail) { break; }
+            kids.push(self.expression());
+            if (self.lex.kind != T_RBRACE) {
+                self.unexpected();
+                break;
+            }
+            self.lex.continueTemplate();
+            if (self.lex.failed) { break; }
+        }
+        self.noIn = noIn;
+        return self.listNode(N_TEMPLATE, kids, -1, -1, start);
+    }
+
+    # ---- Functions ----
+
+    # An arrow function whose parameters were read as expressions; the current token is its `=>`.
+    safe modifier func arrow(items: list[int], flags: int, start: int): int {
+        if (self.lastSuspend >= start) {
+            self.fail("Yield or await expression not allowed in formal parameter", self.lastSuspend);
+            return self.nothing();
+        }
+        if ((flags & FN_ASYNC) != 0 and self.lastAwaitName >= start) {
+            self.fail("Unexpected reserved word", self.lastAwaitName);
+            return self.nothing();
+        }
+        for (var i = 0; i < items.length(); i = i + 1) {
+            if (self.ast.kind[items[i]] == N_REST) {
+                if (i + 1 < items.length()) { self.fail("Rest parameter must be last formal parameter", start); }
+                continue;
+            }
+            self.toPattern(items[i], true);
+        }
+        if (self.lex.failed) { return self.nothing(); }
+        let saved = self.context();
+        let f = self.ast.newFunction(0, start);
+        self.enterFunction(flags | FN_ARROW);
+        self.lex.next();
+        var all = flags | FN_ARROW;
+        var body = 0;
+        if (self.lex.kind == T_LBRACE) {
+            body = self.functionBody(items, all, -1);
+        } else {
+            all = all | FN_EXPRESSION_BODY;
+            self.noIn = saved.noIn;
+            self.checkParameters(items, all);
+            body = self.assignment();
+        }
+        let n = self.finishFunction(f, items, body, all, start);
+        self.restore(saved);
+        self.arrowNode = n;
+        return n;
+    }
+
+    # Makes the node of a function whose code was read just now.
+    safe modifier func finishFunction(f: int, parameters: list[int], body: int, flags: int, start: int): int {
+        var all = flags;
+        if (self.strict) { all = all | FN_STRICT; }
+        var length = 0;
+        var counting = true;
+        var plain = true;
+        for (p in parameters) {
+            let k = self.ast.kind[p];
+            if (k != N_BINDING) { plain = false; }
+            if (k == N_DEFAULT or k == N_REST) { counting = false; }
+            if (counting) { length = length + 1; }
+            if (self.hasExpression(p)) { all = all | FN_PARAMETER_EXPRESSIONS; }
+        }
+        if (plain) { all = all | FN_SIMPLE_PARAMETERS; }
+        let n = self.listNode(N_FUNCTION, parameters, body, f, start);
+        self.ast.setFunction(f, n, all, length);
+        return n;
+    }
+
+    # `(parameters) {body}`. name: the text of the function's name or -1; self_: the N_BINDING by which it knows itself, or -1.
+    safe modifier func functionRest(flags: int, name: int, self_: int, sourceStart: int): int {
+        let start = self.lex.start;
+        let saved = self.context();
+        let f = self.ast.newFunction(0, sourceStart);
+        if (name >= 0) { self.ast.setFnName(f, name); }
+        if (self_ >= 0) { self.ast.setFnSelf(f, self_); }
+        self.enterFunction(flags);
+        self.parameters = true;
+        var parameters: list[int] = [];
+        self.expect(T_LPAREN);
+        while (self.lex.kind != T_RPAREN and self.lex.kind != T_EOF) {
+            let at = self.lex.start;
+            if (self.lex.kind == T_ELLIPSIS) {
+                self.lex.next();
+                let target = self.bindingTarget();
+                parameters.push(self.node(N_REST, target, -1, -1, -1, at));
+                if (self.lex.kind != T_RPAREN) { self.fail("Rest parameter must be last formal parameter", at); }
+                break;
+            }
+            parameters.push(self.bindingElement());
+            if (self.lex.kind != T_RPAREN) { self.expect(T_COMMA); }
+        }
+        self.expect(T_RPAREN);
+        self.parameters = false;
+        if ((flags & FN_GETTER) != 0 and parameters.length() != 0) {
+            self.fail("Getter must not have any formal parameters.", start);
+        }
+        if ((flags & FN_SETTER) != 0) {
+            var fine = parameters.length() == 1;
+            if (fine and !self.lex.failed) { fine = self.ast.kind[parameters[0]] != N_REST; }
+            if (!fine) { self.fail("Setter must have exactly one formal parameter.", start); }
+        }
+        let selfName = if (self_ >= 0) { name } else { -1 };
+        let body = self.functionBody(parameters, flags, selfName);
+        let n = self.finishFunction(f, parameters, body, flags, start);
+        self.restore(saved);
+        return n;
+    }
+
+    # The early errors of parameters, once it is known whether the function is strict.
+    safe modifier func checkParameters(parameters: list[int], flags: int): void {
+        if (self.lex.failed) { return; }
+        var names: list[int] = [];
+        var plain = true;
+        for (p in parameters) {
+            if (self.ast.kind[p] != N_BINDING) { plain = false; }
+            self.boundNames(p, edits: names);
+        }
+        if (names.length() == 0) { return; }
+        let at = self.ast.start[parameters[0]];
+        if (self.strict) {
+            for (w in names) {
+                if (w == W_EVAL or w == W_ARGUMENTS) {
+                    self.fail("Unexpected eval or arguments in strict mode", at);
+                    return;
+                }
+                if (w < W_AWAIT) {
+                    self.fail("Unexpected strict mode reserved word", at);
+                    return;
+                }
+            }
+        }
+        if (!self.strict and plain and (flags & (FN_ARROW | FN_METHOD)) == 0) { return; }
+        var twice = false;
+        if (names.length() < 8) {
+            for (var i = 1; i < names.length(); i = i + 1) {
+                for (var j = 0; j < i; j = j + 1) {
+                    if (names[i] == names[j]) { twice = true; }
+                }
+            }
+        } else {
+            var seen: dict[int, bool] = {};
+            for (w in names) { seen[w] = true; }
+            twice = seen.len() != names.length();
+        }
+        if (twice) { self.fail("Duplicate parameter name not allowed in this context", at); }
+    }
+
+    # `{…}` of a function, with its directives. name: the text of a name to check as well, or -1.
+    safe modifier func functionBody(parameters: list[int], flags: int, name: int): int {
+        let start = self.lex.start;
+        self.expect(T_LBRACE);
+        let kids = self.directives(parameters);
+        if (self.strict and name >= 0) {
+            if (name == W_EVAL or name == W_ARGUMENTS) {
+                self.fail("Unexpected eval or arguments in strict mode", start);
+            } else if (name < W_AWAIT) {
+                self.fail("Unexpected strict mode reserved word", start);
+            }
+        }
+        self.checkParameters(parameters, flags);
+        let all = self.statements(kids);
+        self.expect(T_RBRACE);
+        return self.listNode(N_FUNCTION_BODY, all, -1, -1, start);
+    }
+
+    # The strings at the start of a script or function. Sets `strict` at "use strict".
+    safe modifier func directives(parameters: list[int]): list[int] {
+        var kids: list[int] = [];
+        var octalAt = -1;
+        while (self.lex.kind == T_STRING) {
+            let start = self.lex.start;
+            let plain = self.lex.value == W_USE_STRICT and self.lex.end - start == 12;
+            if (self.lex.octal and octalAt < 0) { octalAt = start; }
+            let n = self.statement(IN_LIST);
+            kids.push(n);
+            if (self.lex.failed) { break; }
+            let e = self.ast.a[n];
+            if (self.ast.kind[e] != N_STRING or self.parens.containsKey(e)) { break; }
+            if (plain) {
+                for (p in parameters) {
+                    if (self.ast.kind[p] != N_BINDING) {
+                        self.fail("Illegal 'use strict' directive in function with non-simple parameter list", start);
+                        return kids;
+                    }
+                }
+                self.strict = true;
+            }
+            if (self.strict and octalAt >= 0) {
+                self.fail("Octal escape sequences are not allowed in strict mode.", octalAt);
+                break;
+            }
+        }
+        return kids;
+    }
+
+    # `function name(…) {…}` as an expression; the current token is `function`.
+    safe modifier func functionExpression(given: int, start: int): int {
+        self.lex.next();
+        var flags = given;
+        if (self.take(T_BINARY + OP_MUL)) { flags = flags | FN_GENERATOR; }
+        var name = -1;
+        var self_ = -1;
+        if (self.lex.kind == T_NAME) {
+            # Its name is subject to its own kind.
+            let generator_ = self.generator_;
+            let async_ = self.async_;
+            self.generator_ = (flags & FN_GENERATOR) != 0;
+            self.async_ = (flags & FN_ASYNC) != 0;
+            name = self.lex.value;
+            self_ = self.bindingName();
+            self.generator_ = generator_;
+            self.async_ = async_;
+        }
+        return self.functionRest(flags, name, self_, start);
+    }
+
+    # A method, getter or setter from its `(` on.
+    safe modifier func method(flags: int, key: int, computed: bool, start: int): int {
+        var name = -1;
+        if (!computed) {
+            let k = self.ast.kind[key];
+            if (k == N_STRING or k == N_PRIVATE_NAME) { name = self.ast.a[key]; }
+        }
+        return self.functionRest(flags | FN_METHOD, name, -1, start);
+    }
+
+    # ---- Classes ----
+
+    safe modifier func classExpression(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        let strict = self.strict;
+        self.strict = true;
+        var binding = -1;
+        if (self.lex.kind == T_NAME and !self.atWord(W_EXTENDS)) { binding = self.bindingName(); }
+        let n = self.classRest(binding, start);
+        self.strict = strict;
+        return n;
+    }
+
+    # A class from after its name; `strict` is set.
+    safe modifier func classRest(binding: int, start: int): int {
+        var heritage = -1;
+        if (self.takeWord(W_EXTENDS)) {
+            self.arrowAt = -1;
+            if (!self.enter()) { return self.nothing(); }
+            heritage = self.leftHandSide();
+            self.leave();
+            self.noPattern();
+        }
+        let derived = heritage >= 0;
+        self.expect(T_LBRACE);
+        var kids: list[int] = [];
+        var maker = -1;
+        while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) {
+            if (self.take(T_SEMICOLON)) { continue; }
+            let at = self.lex.start;
+            let n = self.classElement(derived);
+            if (self.lex.failed) { break; }
+            if (self.ast.kind[n] == N_FUNCTION) {
+                if (maker >= 0) { self.fail("A class may only have one constructor", at); }
+                maker = n;
+            } else {
+                kids.push(n);
+            }
+        }
+        self.expect(T_RBRACE);
+        let first = self.ast.children(kids);
+        let name = if (binding >= 0) { self.ast.a[binding] } else { -1 };
+        let k = self.ast.newClass(first, kids.length(), maker, name);
+        if (maker >= 0 and name >= 0) { self.ast.setFnName(self.ast.d[maker], name); }
+        return self.node(N_CLASS, binding, heritage, k, -1, start);
+    }
+
+    # An N_CLASS_ELEMENT, or the N_FUNCTION of the constructor.
+    safe modifier func classElement(derived: bool): int {
+        let start = self.lex.start;
+        var bits = 0;
+        var flags = 0;
+        var sort_ = ELEMENT_METHOD;
+        # A modifier that turned out to be the key.
+        var word = -1;
+        var wordAt = start;
+        if (self.atWord(W_STATIC)) {
+            self.lex.next();
+            if (self.lex.kind == T_LBRACE) { return self.staticBlock(start); }
+            if (self.atKey() or self.lex.kind == T_BINARY + OP_MUL) { bits = 1; } else { word = W_STATIC; }
+        }
+        # `toString` of a method starts after `static`.
+        let sourceStart = if (bits == 1) { self.lex.start } else { start };
+        if (word < 0 and (self.atWord(W_ASYNC) or self.atWord(W_GET) or self.atWord(W_SET))) {
+            let w = self.lex.value;
+            wordAt = self.lex.start;
+            self.lex.next();
+            if (w == W_ASYNC) {
+                if (!self.lex.newline and (self.atKey() or self.lex.kind == T_BINARY + OP_MUL)) { flags = FN_ASYNC; } else { word = w; }
+            } else if (self.atKey()) {
+                sort_ = if (w == W_GET) { ELEMENT_GET } else { ELEMENT_SET };
+                flags = if (w == W_GET) { FN_GETTER } else { FN_SETTER };
+            } else {
+                word = w;
+            }
+        }
+        if (word < 0 and self.lex.kind == T_BINARY + OP_MUL) {
+            if ((flags & (FN_GETTER | FN_SETTER)) != 0) { self.unexpected(); }
+            flags = flags | FN_GENERATOR;
+            self.lex.next();
+        }
+        var key = 0;
+        # The text of a key that is not computed, else -1.
+        var name = -1;
+        var private_ = false;
+        self.keyComputed = false;
+        if (word >= 0) {
+            key = self.node(N_STRING, word, -1, 0, -1, wordAt);
+            name = word;
+        } else if (self.lex.kind == T_PRIVATE) {
+            name = self.lex.value;
+            private_ = true;
+            if (name == W_PRIVATE_CONSTRUCTOR) {
+                self.fail("Classes may not have a private field named '#constructor'", self.lex.start);
+                return self.nothing();
+            }
+            key = self.simple(N_PRIVATE_NAME, name);
+        } else {
+            if (self.lex.kind == T_NAME or self.lex.kind == T_STRING) { name = self.lex.value; }
+            key = self.propertyKey();
+        }
+        if (self.lex.failed) { return self.nothing(); }
+        let computed = self.keyComputed;
+        if (computed) {
+            bits = bits | 2;
+            name = -1;
+        }
+        let isStatic = (bits & 1) == 1;
+        if (self.lex.kind == T_LPAREN) {
+            if (isStatic and name == W_PROTOTYPE) {
+                self.fail("Classes may not have a static property named 'prototype'", start);
+                return self.nothing();
+            }
+            if (name == W_CONSTRUCTOR and !isStatic) {
+                if (flags != 0) {
+                    self.fail("Class constructor may not be a generator, an async method or an accessor", start);
+                    return self.nothing();
+                }
+                return self.functionRest(FN_METHOD | FN_CONSTRUCTOR | FN_STRICT | (if (derived) { FN_DERIVED } else { 0 }), -1, -1, start);
+            }
+            let value = self.functionRest(flags | FN_METHOD | FN_STRICT, name, -1, sourceStart);
+            return self.node(N_CLASS_ELEMENT, key, value, sort_, bits, start);
+        }
+        if (flags != 0) {
+            self.unexpected();
+            return self.nothing();
+        }
+        if (name == W_CONSTRUCTOR or (isStatic and name == W_PROTOTYPE)) {
+            self.fail("Classes may not have a field named '" + self.ast.texts[name] + "'", start);
+            return self.nothing();
+        }
+        var value = -1;
+        if (self.take(T_ASSIGN)) {
+            let at = self.lex.start;
+            let saved = self.context();
+            let code = FN_FIELD | FN_EXPRESSION_BODY | FN_METHOD | FN_STRICT;
+            let f = self.ast.newFunction(0, at);
+            self.enterFunction(code);
+            let body = self.assignment();
+            if (name >= 0) { self.nameWith(body, name); }
+            value = self.finishFunction(f, [], body, code, at);
+            self.restore(saved);
+        }
+        self.semicolon();
+        return self.node(N_CLASS_ELEMENT, key, value, ELEMENT_FIELD, bits, start);
+    }
+
+    safe modifier func staticBlock(start: int): int {
+        let at = self.lex.start;
+        let saved = self.context();
+        let code = FN_STATIC_BLOCK | FN_METHOD | FN_STRICT;
+        let f = self.ast.newFunction(0, at);
+        self.enterFunction(code);
+        self.lex.next();
+        let kids = self.statements([]);
+        self.expect(T_RBRACE);
+        let body = self.listNode(N_FUNCTION_BODY, kids, -1, -1, at);
+        let value = self.finishFunction(f, [], body, code, at);
+        self.restore(saved);
+        return self.node(N_CLASS_ELEMENT, -1, value, ELEMENT_STATIC_BLOCK, 1, start);
+    }
+
+    # ---- Statements ----
+
+    # Statements up to a `}` or the end, after those that were read already.
+    safe modifier func statements(before: list[int]): list[int] {
+        var kids = before;
+        while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) { kids.push(self.statement(IN_LIST)); }
+        return kids;
+    }
+
+    safe modifier func statement(place: int): int {
+        if (!self.enter()) {
+            self.leave();
+            return self.nothing();
+        }
+        let n = self.statementInner(place);
+        self.leave();
+        return n;
+    }
+
+    safe modifier func statementInner(place: int): int {
+        let k = self.lex.kind;
+        let start = self.lex.start;
+        if (k == T_LBRACE) { return self.block(); }
+        if (k == T_SEMICOLON) { return self.simple(N_EMPTY, -1); }
+        if (k != T_NAME) { return self.expressionStatement(); }
+        let w = self.lex.value;
+        if (self.lex.escaped) { return self.labelOrExpression(place); }
+        if (w > W_WITH) {
+            if (w == W_LET) {
+                if (self.letDeclares(place)) {
+                    if (place != IN_LIST) {
+                        self.fail("Lexical declaration cannot appear in a single-statement context", start);
+                        return self.nothing();
+                    }
+                    self.lex.next();
+                    let n = self.variables(DECLARE_LET, start, false);
+                    self.semicolon();
+                    return n;
+                }
+            } else if (w == W_ASYNC) {
+                let here = self.lex.place();
+                self.lex.next();
+                if (self.atWord(W_FUNCTION) and !self.lex.newline) {
+                    if (place != IN_LIST) {
+                        self.fail("Async functions can only be declared at the top level or inside a block.", start);
+                        return self.nothing();
+                    }
+                    return self.functionDeclaration(FN_ASYNC, start, place, false);
+                }
+                self.lex.goTo(here);
+            }
+            return self.labelOrExpression(place);
+        }
+        if (w == W_VAR) {
+            self.lex.next();
+            let n = self.variables(DECLARE_VAR, start, false);
+            self.semicolon();
+            return n;
+        }
+        if (w == W_IF) { return self.ifStatement(); }
+        if (w == W_RETURN) {
+            if (!self.returns) {
+                self.fail("Illegal return statement", start);
+                return self.nothing();
+            }
+            self.lex.next();
+            var value = -1;
+            if (self.lex.kind != T_SEMICOLON and self.lex.kind != T_RBRACE and self.lex.kind != T_EOF and !self.lex.newline) {
+                value = self.expression();
+            }
+            self.semicolon();
+            return self.node(N_RETURN, value, -1, -1, -1, start);
+        }
+        if (w == W_FOR) { return self.forStatement(); }
+        if (w == W_FUNCTION) { return self.functionDeclaration(0, start, place, false); }
+        if (w == W_CONST) {
+            if (place != IN_LIST) {
+                self.fail("Lexical declaration cannot appear in a single-statement context", start);
+                return self.nothing();
+            }
+            self.lex.next();
+            let n = self.variables(DECLARE_CONST, start, false);
+            self.semicolon();
+            return n;
+        }
+        if (w == W_THROW) {
+            self.lex.next();
+            if (self.lex.newline) {
+                self.fail("Illegal newline after throw", self.lex.start);
+                return self.nothing();
+            }
+            let value = self.expression();
+            self.semicolon();
+            return self.node(N_THROW, value, -1, -1, -1, start);
+        }
+        if (w == W_BREAK or w == W_CONTINUE) { return self.jump(w == W_BREAK); }
+        if (w == W_WHILE) {
+            self.lex.next();
+            self.expect(T_LPAREN);
+            let test = self.expression();
+            self.expect(T_RPAREN);
+            let body = self.loopBody();
+            return self.node(N_WHILE, test, body, -1, -1, start);
+        }
+        if (w == W_DO) {
+            self.lex.next();
+            let body = self.loopBody();
+            self.expectWord(W_WHILE);
+            self.expect(T_LPAREN);
+            let test = self.expression();
+            self.expect(T_RPAREN);
+            self.take(T_SEMICOLON);
+            return self.node(N_DO_WHILE, body, test, -1, -1, start);
+        }
+        if (w == W_TRY) { return self.tryStatement(); }
+        if (w == W_SWITCH) { return self.switchStatement(); }
+        if (w == W_CLASS) {
+            if (place != IN_LIST) {
+                self.unexpected();
+                return self.nothing();
+            }
+            return self.classDeclaration(false);
+        }
+        if (w == W_WITH) {
+            if (self.strict) {
+                self.fail("Strict mode code may not include a with statement", start);
+                return self.nothing();
+            }
+            self.lex.next();
+            self.expect(T_LPAREN);
+            let object = self.expression();
+            self.expect(T_RPAREN);
+            let body = self.statement(IN_BODY);
+            return self.node(N_WITH, object, body, -1, -1, start);
+        }
+        if (w == W_DEBUGGER) {
+            self.lex.next();
+            self.semicolon();
+            return self.node(N_DEBUGGER, -1, -1, -1, -1, start);
+        }
+        if (w == W_IMPORT or w == W_EXPORT) { return self.moduleItem(place); }
+        return self.expressionStatement();
+    }
+
+    safe modifier func expressionStatement(): int {
+        let start = self.lex.start;
+        let e = self.expression();
+        self.semicolon();
+        return self.node(N_EXPRESSION_STATEMENT, e, -1, -1, -1, start);
+    }
+
+    # Whether the `let` here starts a declaration.
+    safe modifier func letDeclares(place: int): bool {
+        let here = self.lex.place();
+        self.lex.next();
+        let k = self.lex.kind;
+        var declares = k == T_LBRACKET or k == T_LBRACE or k == T_NAME;
+        if (k == T_NAME and !self.lex.escaped) {
+            if (self.lex.value == W_IN or self.lex.value == W_INSTANCEOF) { declares = false; }
+        }
+        # `if (x) let` and a new line: an expression, and what follows is another statement.
+        if (place != IN_LIST and self.lex.newline and k != T_LBRACKET) { declares = false; }
+        self.lex.goTo(here);
+        return declares;
+    }
+
+    safe modifier func labelOrExpression(place: int): int {
+        let start = self.lex.start;
+        let e = self.expression();
+        if (self.lex.kind != T_COLON or self.lex.failed) {
+            self.semicolon();
+            return self.node(N_EXPRESSION_STATEMENT, e, -1, -1, -1, start);
+        }
+        if (self.ast.kind[e] != N_IDENTIFIER or self.parens.containsKey(e)) {
+            self.unexpected();
+            return e;
+        }
+        let label = self.ast.a[e];
+        if (self.labels.contains(label)) {
+            self.fail("Label '" + self.ast.texts[label] + "' has already been declared", start);
+            return e;
+        }
+        self.lex.next();
+        # Whether, after all labels, there is a loop.
+        self.labels.push(label);
+        self.labelLoops.push(self.atWord(W_FOR) or self.atWord(W_WHILE) or self.atWord(W_DO));
+        let mine = self.labels.length() - 1;
+        if (self.lex.kind == T_NAME and !self.labelLoops[mine]) { self.labelLoops[mine] = self.loopAfterLabels(); }
+        let body = self.statement(if (place == IN_LIST or place == AFTER_LABEL) { AFTER_LABEL } else { IN_BODY });
+        self.labels.pop();
+        self.labelLoops.pop();
+        return self.node(N_LABELLED, label, body, -1, -1, start);
+    }
+
+    safe modifier func loopAfterLabels(): bool {
+        let here = self.lex.place();
+        var loop_ = false;
+        for (var i = 0; i < 64; i = i + 1) {
+            if (self.lex.kind != T_NAME) { break; }
+            if (self.atWord(W_FOR) or self.atWord(W_WHILE) or self.atWord(W_DO)) {
+                loop_ = true;
+                break;
+            }
+            self.lex.next();
+            if (self.lex.kind != T_COLON) { break; }
+            self.lex.next();
+        }
+        self.lex.goTo(here);
+        return loop_;
+    }
+
+    safe modifier func block(): int {
+        let start = self.lex.start;
+        self.expect(T_LBRACE);
+        let inBlock = self.inBlock;
+        self.inBlock = true;
+        let kids = self.statements([]);
+        self.inBlock = inBlock;
+        self.expect(T_RBRACE);
+        return self.listNode(N_BLOCK, kids, -1, -1, start);
+    }
+
+    # The declarators after `var`, `let` or `const`. head: in a `for`, where a missing initialiser is for the caller to judge.
+    safe modifier func variables(sort_: int, start: int, head: bool): int {
+        var kids: list[int] = [];
+        while (true) {
+            let at = self.lex.start;
+            if (sort_ != DECLARE_VAR and self.lex.kind == T_NAME and self.lex.value == W_LET) {
+                self.fail("let is disallowed as a lexically bound name", at);
+                break;
+            }
+            let target = self.bindingTarget();
+            if (self.lex.failed) { break; }
+            var value = -1;
+            if (self.take(T_ASSIGN)) {
+                value = self.assignment();
+                self.nameAfter(value, target);
+            } else if (!head or self.lex.kind == T_COMMA or self.lex.kind == T_SEMICOLON) {
+                self.checkInitialiser(sort_, target);
+            }
+            kids.push(self.node(N_DECLARATOR, target, value, -1, -1, at));
+            if (!self.take(T_COMMA)) { break; }
+        }
+        return self.listNode(N_VARIABLES, kids, sort_, -1, start);
+    }
+
+    safe modifier func checkInitialiser(sort_: int, target: int): void {
+        if (self.ast.kind[target] != N_BINDING) {
+            self.fail("Missing initializer in destructuring declaration", self.lex.start);
+        } else if (sort_ == DECLARE_CONST) {
+            self.fail("Missing initializer in const declaration", self.lex.start);
+        }
+    }
+
+    safe modifier func ifStatement(): int {
+        # The tests and branches of an `else if` chain, which can be long.
+        var starts: list[int] = [];
+        var tests: list[int] = [];
+        var branches: list[int] = [];
+        var last = -1;
+        while (true) {
+            starts.push(self.lex.start);
+            self.lex.next();
+            self.expect(T_LPAREN);
+            tests.push(self.expression());
+            self.expect(T_RPAREN);
+            branches.push(self.branch());
+            if (!self.takeWord(W_ELSE)) { break; }
+            if (!self.atWord(W_IF)) {
+                last = self.branch();
+                break;
+            }
+        }
+        for (var i = tests.length() - 1; i >= 0; i = i - 1) {
+            last = self.node(N_IF, tests[i], branches[i], last, -1, starts[i]);
+        }
+        return last;
+    }
+
+    # A branch of an `if`. A function there stands in a block of its own.
+    safe modifier func branch(): int {
+        if (!self.atWord(W_FUNCTION)) { return self.statement(IN_BODY); }
+        let start = self.lex.start;
+        let inBlock = self.inBlock;
+        self.inBlock = true;
+        let n = self.functionDeclaration(0, start, IN_IF, false);
+        self.inBlock = inBlock;
+        return self.listNode(N_BLOCK, [n], -1, -1, start);
+    }
+
+    safe modifier func loopBody(): int {
+        self.loops = self.loops + 1;
+        let n = self.statement(IN_BODY);
+        self.loops = self.loops - 1;
+        return n;
+    }
+
+    safe modifier func forStatement(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        var isAwait = false;
+        if (self.lex.kind == T_NAME and self.lex.value == W_AWAIT) {
+            if (!self.async_) {
+                self.unexpected();
+                return self.nothing();
+            }
+            if (self.topLevel) { self.ast.setTopLevelAwait(); }
+            isAwait = true;
+            self.lex.next();
+        }
+        self.expect(T_LPAREN);
+        let at = self.lex.start;
+        var head = -1;
+        var declares = -1;
+        if (self.atWord(W_VAR)) {
+            declares = DECLARE_VAR;
+        } else if (self.atWord(W_CONST)) {
+            declares = DECLARE_CONST;
+        } else if (self.atWord(W_LET)) {
+            if (self.letDeclares(IN_LIST)) { declares = DECLARE_LET; }
+        }
+        let startsLet = self.atWord(W_LET);
+        let startsAsync = self.atWord(W_ASYNC);
+        if (declares >= 0) {
+            self.lex.next();
+            self.noIn = true;
+            head = self.variables(declares, at, true);
+            self.noIn = false;
+        } else if (self.lex.kind != T_SEMICOLON) {
+            let before = self.coverAt;
+            self.coverAt = -1;
+            self.noIn = true;
+            head = self.expressionCover();
+            self.noIn = false;
+            if (self.atWord(W_OF) or self.atWord(W_IN)) {
+                let k = self.ast.kind[head];
+                if ((k == N_ARRAY or k == N_OBJECT) and !self.parens.containsKey(head)) {
+                    self.toPattern(head, false);
+                    self.coverAt = -1;
+                } else {
+                    self.simpleTarget(head, true, "Invalid left-hand side in for-loop");
+                }
+                if (self.atWord(W_OF) and !isAwait) {
+                    if (startsAsync and k == N_IDENTIFIER and !self.parens.containsKey(head)) {
+                        self.fail("The left-hand side of a for-of loop may not be 'async'.", at);
+                    }
+                }
+                if (self.atWord(W_OF) and startsLet) { self.fail("The left-hand side of a for-of loop may not be 'let'.", at); }
+            }
+            self.noPattern();
+            self.coverAt = before;
+        }
+        if (self.lex.failed) { return self.nothing(); }
+        if (head >= 0 and (self.atWord(W_OF) or (self.atWord(W_IN) and !isAwait))) {
+            let of_ = self.atWord(W_OF);
+            if (declares >= 0) {
+                let first = self.ast.kids[self.ast.a[head]];
+                if (self.ast.b[head] != 1) {
+                    self.fail("Invalid left-hand side in for-loop: Must have a single binding.", at);
+                    return self.nothing();
+                }
+                if (self.ast.b[first] >= 0) {
+                    let old = !of_ and !self.strict and declares == DECLARE_VAR and self.ast.kind[self.ast.a[first]] == N_BINDING;
+                    if (!old) {
+                        self.fail("for-loop variable declaration may not have an initializer.", at);
+                        return self.nothing();
+                    }
+                }
+            }
+            self.lex.next();
+            let object = if (of_) { self.assignment() } else { self.expression() };
+            self.expect(T_RPAREN);
+            let body = self.loopBody();
+            return self.node(if (of_) { N_FOR_OF } else { N_FOR_IN }, head, object, body, if (isAwait) { 1 } else { 0 }, start);
+        }
+        if (isAwait) {
+            self.unexpected();
+            return self.nothing();
+        }
+        self.expect(T_SEMICOLON);
+        var test = -1;
+        var update = -1;
+        if (self.lex.kind != T_SEMICOLON) { test = self.expression(); }
+        self.expect(T_SEMICOLON);
+        if (self.lex.kind != T_RPAREN) { update = self.expression(); }
+        self.expect(T_RPAREN);
+        let body = self.loopBody();
+        return self.node(N_FOR, head, test, update, body, start);
+    }
+
+    safe modifier func jump(isBreak: bool): int {
+        let start = self.lex.start;
+        self.lex.next();
+        var label = -1;
+        if (self.lex.kind == T_NAME and !self.lex.newline) {
+            if (!self.nameHere()) { return self.nothing(); }
+            label = self.lex.value;
+            var known = false;
+            for (var i = 0; i < self.labels.length(); i = i + 1) {
+                if (self.labels[i] == label) {
+                    known = true;
+                    if (!isBreak and !self.labelLoops[i]) {
+                        self.fail("Illegal continue statement: '" + self.ast.texts[label] + "' does not denote an iteration statement",
+                            start);
+                        return self.nothing();
+                    }
+                }
+            }
+            if (!known) {
+                self.fail("Undefined label '" + self.ast.texts[label] + "'", self.lex.start);
+                return self.nothing();
+            }
+            self.lex.next();
+        } else if (self.loops == 0 and !(isBreak and self.switches > 0)) {
+            self.fail(if (isBreak) { "Illegal break statement" } else { "Illegal continue statement: no surrounding iteration statement" },
+                start);
+            return self.nothing();
+        }
+        self.semicolon();
+        return self.node(if (isBreak) { N_BREAK } else { N_CONTINUE }, label, -1, -1, -1, start);
+    }
+
+    safe modifier func tryStatement(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        let body = self.block();
+        var handler = -1;
+        var last = -1;
+        if (self.atWord(W_CATCH)) {
+            let at = self.lex.start;
+            self.lex.next();
+            var target = -1;
+            if (self.take(T_LPAREN)) {
+                target = self.bindingTarget();
+                self.expect(T_RPAREN);
+            }
+            let inside = self.block();
+            handler = self.node(N_CATCH, target, inside, -1, -1, at);
+        }
+        if (self.takeWord(W_FINALLY)) { last = self.block(); }
+        if (handler < 0 and last < 0) {
+            self.fail("Missing catch or finally after try", self.lex.start);
+            return self.nothing();
+        }
+        return self.node(N_TRY, body, handler, last, -1, start);
+    }
+
+    safe modifier func switchStatement(): int {
+        let start = self.lex.start;
+        self.lex.next();
+        self.expect(T_LPAREN);
+        let value = self.expression();
+        self.expect(T_RPAREN);
+        self.expect(T_LBRACE);
+        let inBlock = self.inBlock;
+        self.inBlock = true;
+        self.switches = self.switches + 1;
+        var cases: list[int] = [];
+        var hasDefault = false;
+        while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) {
+            let at = self.lex.start;
+            var test = -1;
+            if (self.takeWord(W_CASE)) {
+                test = self.expression();
+            } else {
+                if (hasDefault and self.atWord(W_DEFAULT)) {
+                    self.fail("More than one default clause in switch statement", at);
+                    break;
+                }
+                self.expectWord(W_DEFAULT);
+                hasDefault = true;
+            }
+            self.expect(T_COLON);
+            var kids: list[int] = [];
+            while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF and !self.atWord(W_CASE) and !self.atWord(W_DEFAULT)) {
+                kids.push(self.statement(IN_LIST));
+            }
+            cases.push(self.node(N_CASE, test, self.ast.children(kids), kids.length(), -1, at));
+        }
+        self.switches = self.switches - 1;
+        self.inBlock = inBlock;
+        self.expect(T_RBRACE);
+        return self.node(N_SWITCH, value, self.ast.children(cases), cases.length(), -1, start);
+    }
+
+    # The current token is `function`. anonymous: after `export default`, where the name may be missing.
+    safe modifier func functionDeclaration(given: int, start: int, place: int, anonymous: bool): int {
+        self.lex.next();
+        var flags = given;
+        if (self.take(T_BINARY + OP_MUL)) { flags = flags | FN_GENERATOR; }
+        if (place != IN_LIST) {
+            if (self.strict or flags != 0 or place == IN_BODY) {
+                self.fail(if (self.strict) {
+                    "In strict mode code, functions can only be declared at top level or inside a block."
+                } else {
+                    "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement."
+                }, start);
+                return self.nothing();
+            }
+        }
+        var name = W_DEFAULT_NAME;
+        var binding = 0;
+        if (anonymous and self.lex.kind == T_LPAREN) {
+            binding = self.ast.add(N_BINDING, name, -1, -1, -1, start, start);
+        } else {
+            name = self.lex.value;
+            binding = self.bindingName();
+        }
+        if (self.lex.failed) { return self.nothing(); }
+        # The name must also be right for the function's own strictness.
+        let f = self.ast.fnNode.length();
+        let value = self.functionRest(flags, if (name == W_DEFAULT_NAME) { W_DEFAULT } else { name }, -1, start);
+        if (self.lex.failed) { return self.nothing(); }
+        if ((self.ast.fnFlags[f] & FN_STRICT) != 0 and !self.strict and (name == W_EVAL or name == W_ARGUMENTS or name < W_AWAIT)) {
+            self.fail("Unexpected eval or arguments in strict mode", start);
+        }
+        var outer = -1;
+        if (self.inBlock and !self.strict and flags == 0) { outer = self.ast.add(N_BINDING, name, -1, -1, -1, start, start); }
+        return self.node(N_FUNCTION_DECLARATION, binding, value, outer, -1, start);
+    }
+
+    safe modifier func classDeclaration(anonymous: bool): int {
+        let start = self.lex.start;
+        self.lex.next();
+        let strict = self.strict;
+        self.strict = true;
+        var outer = 0;
+        var inner = -1;
+        if (anonymous and (self.lex.kind == T_LBRACE or self.atWord(W_EXTENDS))) {
+            outer = self.ast.add(N_BINDING, W_DEFAULT_NAME, -1, -1, -1, start, start);
+        } else {
+            let w = self.lex.value;
+            outer = self.bindingName();
+            if (self.lex.failed) { return self.nothing(); }
+            inner = self.ast.add(N_BINDING, w, -1, -1, -1, self.ast.start[outer], self.ast.end[outer]);
+        }
+        let value = self.classRest(inner, start);
+        self.strict = strict;
+        if (inner < 0 and !self.lex.failed) { self.nameWith(value, W_DEFAULT); }
+        return self.node(N_CLASS_DECLARATION, outer, value, -1, -1, start);
+    }
+
+    # ---- Modules ----
+
+    safe modifier func moduleItem(place: int): int {
+        let start = self.lex.start;
+        if (self.atWord(W_IMPORT)) {
+            let here = self.lex.place();
+            self.lex.next();
+            let expression = self.lex.kind == T_LPAREN or self.lex.kind == T_DOT;
+            if (expression) {
+                self.lex.goTo(here);
+                return self.expressionStatement();
+            }
+            if (!self.isModule) {
+                self.fail("Cannot use import statement outside a module", start);
+                return self.nothing();
+            }
+        } else if (!self.isModule) {
+            self.unexpected();
+            return self.nothing();
+        }
+        if (place != IN_LIST or !self.topLevel or self.inBlock or self.depth > 1) {
+            self.fail("Imports and exports can only stand at the top level of a module", start);
+            return self.nothing();
+        }
+        if (self.atWord(W_EXPORT)) {
+            self.lex.next();
+            return self.exportItem(start);
+        }
+        return self.importItem(start);
+    }
+
+    # A name that a module gives something: any word, or a string. Its text, or -1.
+    safe modifier func exportName(): int {
+        let w = self.lex.value;
+        if (self.lex.kind == T_NAME) {
+            self.lex.next();
+            return w;
+        }
+        if (self.lex.kind == T_STRING) {
+            if (self.lex.unitsAt >= 0) {
+                self.fail("Invalid module export name: contains unpaired surrogate character", self.lex.start);
+                return -1;
+            }
+            self.lex.next();
+            return w;
+        }
+        self.unexpected();
+        return -1;
+    }
+
+    # `"module" with {…};`. The number of the request.
+    safe modifier func fromClause(): int {
+        if (self.lex.kind != T_STRING) {
+            self.unexpected();
+            return -1;
+        }
+        let specifier = self.ast.texts[self.lex.value];
+        self.lex.next();
+        var attributes: list[string] = [];
+        if (self.takeWord(W_WITH)) {
+            self.expect(T_LBRACE);
+            while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) {
+                if (self.lex.kind != T_NAME and self.lex.kind != T_STRING) {
+                    self.unexpected();
+                    break;
+                }
+                let key = self.ast.texts[self.lex.value];
+                for (var i = 0; i < attributes.length(); i = i + 2) {
+                    if (attributes[i] == key) { self.fail("Import attributes has a duplicate key '" + key + "'", self.lex.start); }
+                }
+                self.lex.next();
+                self.expect(T_COLON);
+                if (self.lex.kind != T_STRING) {
+                    self.unexpected();
+                    break;
+                }
+                attributes.push(key);
+                attributes.push(self.ast.texts[self.lex.value]);
+                self.lex.next();
+                if (self.lex.kind != T_RBRACE) { self.expect(T_COMMA); }
+            }
+            self.expect(T_RBRACE);
+        }
+        self.semicolon();
+        return self.ast.addRequest(ModuleRequest(specifier = specifier, attributes = attributes));
+    }
+
+    # The current token is the one after `import`.
+    safe modifier func importItem(start: int): int {
+        var kids: list[int] = [];
+        if (self.lex.kind != T_STRING) {
+            var more = true;
+            if (self.lex.kind == T_NAME) {
+                let at = self.lex.start;
+                let binding = self.bindingName();
+                kids.push(self.node(N_IMPORT_SPECIFIER, W_DEFAULT, binding, -1, -1, at));
+                more = self.take(T_COMMA);
+            }
+            if (more and self.lex.kind == T_BINARY + OP_MUL) {
+                let at = self.lex.start;
+                self.lex.next();
+                self.expectWord(W_AS);
+                let binding = self.bindingName();
+                kids.push(self.node(N_IMPORT_SPECIFIER, -1, binding, -1, -1, at));
+            } else if (more) {
+                self.expect(T_LBRACE);
+                while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) {
+                    let at = self.lex.start;
+                    let isName = self.lex.kind == T_NAME;
+                    let w = self.exportName();
+                    var binding = 0;
+                    if (self.takeWord(W_AS) or !isName) {
+                        binding = self.bindingName();
+                    } else {
+                        if (!self.bindingFine(w, at)) { break; }
+                        binding = self.node(N_BINDING, w, -1, -1, -1, at);
+                    }
+                    kids.push(self.node(N_IMPORT_SPECIFIER, w, binding, -1, -1, at));
+                    if (self.lex.kind != T_RBRACE) { self.expect(T_COMMA); }
+                }
+                self.expect(T_RBRACE);
+            }
+            self.expectWord(W_FROM);
+        }
+        let request = self.fromClause();
+        if (self.lex.failed) { return self.nothing(); }
+        for (n in kids) {
+            let w = self.ast.a[n];
+            self.ast.addImport(ImportEntry(request = request, importName = if (w < 0) { "" } else { self.ast.texts[w] },
+                localName = self.ast.texts[self.ast.a[self.ast.b[n]]]));
+        }
+        return self.node(N_IMPORT, request, self.ast.children(kids), kids.length(), -1, start);
+    }
+
+    safe modifier func exported(kind: int, exportName: string, name: string, request: int): void {
+        self.ast.addExport(ExportEntry(kind = kind, exportName = exportName, name = name, request = request));
+    }
+
+    safe modifier func exportItem(start: int): int {
+        if (self.take(T_BINARY + OP_MUL)) {
+            var name = -1;
+            if (self.takeWord(W_AS)) { name = self.exportName(); }
+            self.expectWord(W_FROM);
+            let request = self.fromClause();
+            if (self.lex.failed) { return self.nothing(); }
+            if (name >= 0) {
+                self.exported(EXPORT_NAMESPACE, self.ast.texts[name], "", request);
+            } else {
+                self.exported(EXPORT_STAR, "", "", request);
+            }
+            return self.node(N_EXPORT_NAMES, -1, -1, -1, -1, start);
+        }
+        if (self.take(T_LBRACE)) { return self.exportNames(start); }
+        if (self.takeWord(W_DEFAULT)) { return self.exportDefault(start); }
+        var n = 0;
+        var names: list[int] = [];
+        if (self.atWord(W_VAR) or self.atWord(W_LET) or self.atWord(W_CONST)) {
+            n = self.statement(IN_LIST);
+            if (self.lex.failed) { return n; }
+            let first = self.ast.a[n];
+            for (var i = 0; i < self.ast.b[n]; i = i + 1) { self.boundNames(self.ast.a[self.ast.kids[first + i]], edits: names); }
+        } else if (self.atWord(W_FUNCTION) or self.atWord(W_CLASS) or self.atWord(W_ASYNC)) {
+            n = self.statement(IN_LIST);
+            if (self.lex.failed) { return n; }
+            let k = self.ast.kind[n];
+            if (k != N_FUNCTION_DECLARATION and k != N_CLASS_DECLARATION) {
+                self.fail("Unexpected token 'export'", start);
+                return n;
+            }
+            names.push(self.ast.a[self.ast.a[n]]);
+        } else {
+            self.unexpected();
+            return self.nothing();
+        }
+        for (w in names) { self.exported(EXPORT_LOCAL, self.ast.texts[w], self.ast.texts[w], -1); }
+        return self.node(N_EXPORT_DECLARATION, n, -1, -1, -1, start);
+    }
+
+    safe modifier func exportNames(start: int): int {
+        var names: list[int] = [];
+        var outside: list[int] = [];
+        # The first local name that no binding can have.
+        var wrong = -1;
+        while (self.lex.kind != T_RBRACE and self.lex.kind != T_EOF) {
+            if (wrong < 0 and (self.lex.kind == T_STRING or self.lex.value < W_AWAIT)) { wrong = self.lex.start; }
+            let w = self.exportName();
+            names.push(w);
+            outside.push(if (self.takeWord(W_AS)) { self.exportName() } else { w });
+            if (self.lex.kind != T_RBRACE) { self.expect(T_COMMA); }
+        }
+        self.expect(T_RBRACE);
+        var request = -1;
+        if (self.takeWord(W_FROM)) {
+            request = self.fromClause();
+        } else {
+            if (wrong >= 0) { self.fail("Unexpected token in export", wrong); }
+            self.semicolon();
+        }
+        if (self.lex.failed) { return self.nothing(); }
+        for (var i = 0; i < names.length(); i = i + 1) {
+            self.exported(if (request < 0) { EXPORT_LOCAL } else { EXPORT_INDIRECT }, self.ast.texts[outside[i]],
+                self.ast.texts[names[i]], request);
+        }
+        return self.node(N_EXPORT_NAMES, -1, -1, -1, -1, start);
+    }
+
+    safe modifier func exportDefault(start: int): int {
+        let at = self.lex.start;
+        var flags = -1;
+        if (self.atWord(W_FUNCTION)) {
+            flags = 0;
+        } else if (self.atWord(W_ASYNC)) {
+            let here = self.lex.place();
+            self.lex.next();
+            if (self.atWord(W_FUNCTION) and !self.lex.newline) { flags = FN_ASYNC; } else { self.lex.goTo(here); }
+        }
+        if (flags >= 0 or self.atWord(W_CLASS)) {
+            let n = if (flags >= 0) { self.functionDeclaration(flags, at, IN_LIST, true) } else { self.classDeclaration(true) };
+            if (self.lex.failed) { return n; }
+            self.exported(EXPORT_LOCAL, "default", self.ast.texts[self.ast.a[self.ast.a[n]]], -1);
+            return self.node(N_EXPORT_DECLARATION, n, -1, -1, -1, start);
+        }
+        let value = self.assignment();
+        self.nameWith(value, W_DEFAULT);
+        self.semicolon();
+        self.exported(EXPORT_LOCAL, "default", "*default*", -1);
+        let binding = self.ast.add(N_BINDING, W_DEFAULT_NAME, -1, -1, -1, start, start);
+        return self.node(N_EXPORT_DEFAULT, value, binding, -1, -1, start);
+    }
+
+    # An export of an import is one of the other module's; and no name is exported twice.
+    safe modifier func settleExports(): void {
+        var imports: dict[string, int] = {};
+        for (var i = 0; i < self.ast.importEntries.length(); i = i + 1) { imports[self.ast.importEntries[i].localName] = i; }
+        var seen: dict[string, bool] = {};
+        for (var i = 0; i < self.ast.exportEntries.length(); i = i + 1) {
+            let e = self.ast.exportEntries[i];
+            if (e.kind == EXPORT_STAR) { continue; }
+            if (seen.containsKey(e.exportName)) {
+                self.fail("Duplicate export of '" + e.exportName + "'", 0);
+                return;
+            }
+            seen[e.exportName] = true;
+            if (e.kind != EXPORT_LOCAL) { continue; }
+            let from_ = imports.get(e.name) ?? -1;
+            if (from_ < 0) { continue; }
+            let source = self.ast.importEntries[from_];
+            if (source.importName == "") { continue; }
+            self.ast.setExport(i, ExportEntry(kind = EXPORT_INDIRECT, exportName = e.exportName, name = source.importName,
+                request = source.request));
+        }
+    }
+
+    # ---- The whole ----
+
+    pub safe modifier func program(): void {
+        self.lex.skipHashbang();
+        let f = self.ast.newFunction(0, 0);
+        self.lex.next();
+        let first = self.directives([]);
+        var kids = first;
+        while (self.lex.kind != T_EOF) { kids.push(self.statement(IN_LIST)); }
+        if (self.isModule and !self.lex.failed) { self.settleExports(); }
+        let size = self.ast.source.byteLength();
+        let root = self.ast.add(if (self.isModule) { N_MODULE } else { N_SCRIPT }, self.ast.children(kids), kids.length(), -1, -1, 0,
+            size);
+        var flags = if (self.strict) { FN_STRICT } else { 0 };
+        if (self.ast.topLevelAwait) { flags = flags | FN_ASYNC; }
+        self.ast.setFunction(f, root, flags, 0);
+        self.ast.setRoot(root);
+        self.ast.setLineStarts(self.lex.lineStarts);
+    }
+
+    pub func problem(): ParseProblem? {
+        if (!self.lex.failed) { return None; }
+        return Some(ParseProblem(message = self.lex.problem, line = self.ast.lineOf(self.lex.problemAt),
+            column = self.ast.columnOf(self.lex.problemAt)));
+    }
+}
+
+safe func parse(source: string, isModule: bool, place: EvalPlace): Result[Ast, ParseProblem] {
+    let ast = Ast(source);
+    let p = Parser(ast, isModule, contextOf(place, isModule));
+    p.program();
+    match (p.problem()) {
+        Some(e) => { return Err(e); }
+        None => { return Ok(ast); }
+    }
+}
+
+pub safe func parseScript(source: string, strict: bool): Result[Ast, ParseProblem] {
+    return parse(source, false, EvalPlace(strict = strict));
+}
+
+pub safe func parseModule(source: string): Result[Ast, ParseProblem] { return parse(source, true, EvalPlace()); }
+
+pub safe func parseEval(source: string, place: EvalPlace): Result[Ast, ParseProblem] { return parse(source, false, place); }
+
+## The function that `Function(…)` and its relatives make. kind: FN_ASYNC and FN_GENERATOR bits. The script has one statement, whose
+## expression is the function; its name is "anonymous".
+pub safe func parseFunctionBody(kind: int, parameters: string, body: string): Result[Ast, ParseProblem] {
+    let head = (if ((kind & FN_ASYNC) != 0) { "async " } else { "" }) + "function"
+        + (if ((kind & FN_GENERATOR) != 0) { "*" } else { "" }) + " anonymous(" + parameters + "\n) ";
+    # The parentheses make it an expression.
+    let source = "(" + head + "{\n" + body + "\n})";
+    match (parse(source, false, EvalPlace())) {
+        Err(e) => { return Err(e); }
+        Ok(ast) => {
+            # Neither text may close what it stands in: the one function must start its body and end where it was written to.
+            var fine = ast.b[ast.root] == 1;
+            if (fine) {
+                let e = ast.a[ast.kids[ast.a[ast.root]]];
+                fine = ast.kind[e] == N_FUNCTION;
+                if (fine) {
+                    fine = ast.start[ast.c[e]] == head.byteLength() + 1 and ast.end[e] == source.byteLength() - 1;
+                }
+            }
+            if (!fine) { return Err(ParseProblem(message = "Unexpected token '}'", line = 1, column = 1)); }
+            # The function does not know itself by its name.
+            ast.setFnSelf(1, -1);
+            return Ok(ast);
+        }
+    }
+}

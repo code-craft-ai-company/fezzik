@@ -1,0 +1,230 @@
+@mode(host.native)
+
+# GIF89a with its animations.
+
+from fezzik.base.bitmap import (DecodedImage);
+from fezzik.codec.common import (ImageError, Canvas, le16, isAt);
+
+final class GifReader {
+    let d: bytes;
+    var at: int = 0;
+    var width: int = 0;
+    var height: int = 0;
+    # LZW: for each code the one before it and its last byte, and the bytes of a string, last one first.
+    var prefix: list[int];
+    var suffix: list[int];
+    var stack: list[int];
+
+    pub func constructor(d: bytes) {
+        self.d = d;
+        self.prefix = [0 for i in 0..4097];
+        self.suffix = [0 for i in 0..4097];
+        self.stack = [0 for i in 0..4098];
+    }
+
+    pub safe modifier func read(maxPixels: int): DecodedImage {
+        let size = self.d.len();
+        if (size < 13) { throw ImageError("gif: no header"); }
+        self.width = le16(self.d, 6);
+        self.height = le16(self.d, 8);
+        let canvas = Canvas(self.width, self.height, maxPixels);
+        let flags = self.d[10] as int;
+        self.at = 13;
+        var globalColors: list[int] = [];
+        if ((flags & 0x80) != 0) { globalColors = self.colors(flags & 7); }
+        var loops = 1;
+        # From the graphic control extension before an image.
+        var delay = 0;
+        var clear = -1;
+        var disposal = 0;
+        while (self.at < size and canvas.hasRoom()) {
+            let block = self.d[self.at];
+            self.at = self.at + 1;
+            if (block == 0x21) {
+                if (self.at + 1 >= size) { break; }
+                let label = self.d[self.at];
+                let start = self.at + 2;
+                self.at = self.at + 1;
+                if (label == 0xF9 and start + 4 <= size) {
+                    let f = self.d[start] as int;
+                    delay = le16(self.d, start + 1) * 10;
+                    clear = if ((f & 1) != 0) { self.d[start + 3] as int } else { -1 };
+                    disposal = (f >> 2) & 7;
+                } else if (label == 0xFF and (isAt(self.d, start, b"NETSCAPE2.0") or isAt(self.d, start, b"ANIMEXTS1.0"))
+                    and start + 15 <= size and self.d[start + 12] == 1) {
+                    let n = le16(self.d, start + 13);
+                    loops = if (n == 0) { 0 } else { n + 1 };
+                }
+                self.skipBlocks();
+            } else if (block == 0x2C) {
+                if (self.at + 9 > size) { break; }
+                let x = le16(self.d, self.at);
+                let y = le16(self.d, self.at + 2);
+                let w = le16(self.d, self.at + 4);
+                let h = le16(self.d, self.at + 6);
+                let f = self.d[self.at + 8] as int;
+                self.at = self.at + 9;
+                var colors = globalColors;
+                if ((f & 0x80) != 0) { colors = self.colors(f & 7); }
+                if (w == 0 or h == 0) {
+                    self.at = self.at + 1;
+                    self.skipBlocks();
+                } else {
+                    if (w * h > maxPixels) { throw ImageError("the image is too large"); }
+                    let pix = self.image(w, h, (f & 0x40) != 0, colors, clear);
+                    if (pix.len() == 0) { throw ImageError("gif: damaged image data"); }
+                    if (disposal == 3) { canvas.save(); }
+                    canvas.place(x, y, w, h, pix, true);
+                    canvas.show(delay);
+                    if (disposal == 2) {
+                        canvas.clear(x, y, w, h);
+                    } else if (disposal == 3) {
+                        canvas.restore();
+                    }
+                }
+                delay = 0;
+                clear = -1;
+                disposal = 0;
+            } else if (block == 0x3B) {
+                break;
+            }
+        }
+        return canvas.result(loops);
+    }
+
+    safe modifier func skipBlocks(): void {
+        while (self.at < self.d.len()) {
+            let n = self.d[self.at] as int;
+            self.at = self.at + 1 + n;
+            if (n == 0) { return; }
+        }
+    }
+
+    safe modifier func colors(bits: int): list[int] {
+        var out: list[int] = [];
+        for (i in 0..(2 << bits)) {
+            if (self.at + 3 > self.d.len()) { break; }
+            out.push(0xFF000000 | ((self.d[self.at] as int) << 16) | ((self.d[self.at + 1] as int) << 8) | (self.d[self.at + 2] as int));
+            self.at = self.at + 3;
+        }
+        return out;
+    }
+
+    # The pixels of one image, transparent where it has none; empty when it has no data at all.
+    safe modifier func image(w: int, h: int, interlaced: bool, colors: list[int], clear: int): list[uint32] {
+        var pix: list[uint32] = [0 as uint32 for i in 0..w * h];
+        if (self.at >= self.d.len()) { return []; }
+        let least = self.d[self.at] as int;
+        self.at = self.at + 1;
+        if (least < 1 or least > 11) { return []; }
+        var palette: list[uint32] = [];
+        for (i in 0..(1 << least)) {
+            palette.push((if (i == clear) { 0 } else if (i < colors.len()) { colors[i] } else { 0xFF000000 }) as uint32);
+        }
+        let clearCode = 1 << least;
+        for (i in 0..clearCode) {
+            self.suffix[i] = i;
+        }
+        var bits = least + 1;
+        var next = clearCode + 2;
+        var old = -1;
+        var firstByte = 0;
+        var acc = 0;
+        var n = 0;
+        var left = 0;
+        var x = 0;
+        var y = 0;
+        var row = 0;
+        var pass = 0;
+        var done = false;
+        let size = self.d.len();
+        while (!done) {
+            while (n < bits) {
+                if (left == 0) {
+                    if (self.at >= size or self.d[self.at] == 0) {
+                        done = true;
+                        break;
+                    }
+                    left = self.d[self.at] as int;
+                    self.at = self.at + 1;
+                }
+                if (self.at >= size) {
+                    done = true;
+                    break;
+                }
+                acc = acc | ((self.d[self.at] as int) << n);
+                n = n + 8;
+                self.at = self.at + 1;
+                left = left - 1;
+            }
+            if (done) { break; }
+            var code = acc & ((1 << bits) - 1);
+            acc = acc >> bits;
+            n = n - bits;
+            if (code == clearCode) {
+                bits = least + 1;
+                next = clearCode + 2;
+                old = -1;
+                continue;
+            }
+            if (code == clearCode + 1) { break; }
+            if (code > next or (old < 0 and code >= clearCode) or (code == next and next >= 4096)) { break; }
+            let current = code;
+            var top = 0;
+            if (code == next) {
+                self.stack[0] = firstByte;
+                top = 1;
+                code = old;
+            }
+            while (code >= clearCode) {
+                self.stack[top] = self.suffix[code];
+                top = top + 1;
+                code = self.prefix[code];
+            }
+            firstByte = code;
+            self.stack[top] = code;
+            top = top + 1;
+            if (old >= 0 and next < 4096) {
+                self.prefix[next] = old;
+                self.suffix[next] = firstByte;
+                next = next + 1;
+                if (next == (1 << bits) and bits < 12) { bits = bits + 1; }
+            }
+            old = current;
+            while (top > 0) {
+                top = top - 1;
+                pix[row + x] = palette[self.stack[top]];
+                x = x + 1;
+                if (x == w) {
+                    x = 0;
+                    if (!interlaced) {
+                        y = y + 1;
+                    } else {
+                        y = y + (if (pass == 0) { 8 } else { 16 >> pass });
+                        while (y >= h and pass < 3) {
+                            pass = pass + 1;
+                            y = 8 >> pass;
+                        }
+                    }
+                    if (y >= h) {
+                        done = true;
+                        break;
+                    }
+                    row = y * w;
+                }
+            }
+        }
+        self.at = self.at + left;
+        self.skipBlocks();
+        return pix;
+    }
+}
+
+pub func isGif(d: bytes): bool { return isAt(d, 0, b"GIF87a") or isAt(d, 0, b"GIF89a"); }
+
+pub func gifSize(d: bytes): (int, int)? { return Some((le16(d, 6), le16(d, 8))); }
+
+pub func decodeGif(d: bytes, maxPixels: int): DecodedImage {
+    let r = GifReader(d);
+    safe { return r.read(maxPixels); }
+}

@@ -33,7 +33,7 @@ kept at other rates (`preservesPitch`); subtitle tracks; Media Source Extensions
 
 **Sources.** Written from RFC 6716 (Opus), RFC 9639 (FLAC), RFC 6386 (VP8), RFC 9559 (Matroska), RFC 3533 (Ogg) and the Vorbis I
 specification. Ported or tables taken from: libopus (BSD 3-clause, `LICENSE-opus.txt`), libvpx (BSD 3-clause, `LICENSE-libvpx.txt`),
-minimp3 (CC0). Nothing comes from FFmpeg. `tooling/gen_tables.py` makes the `*_tables.loup` files from those sources. VP8's tables are
+minimp3 (CC0). Nothing comes from FFmpeg. `tooling/gen_tables.py` makes the `*_tables.lphc` files from those sources. VP8's tables are
 those of `fezzik.codec`. loup.game's Vorbis decoder is not used: it wants whole files and at most two channels.
 
-`tools/t media` runs the tests; their files, in `tests/samples.loup`, were made with ffmpeg.
+`tools/t media` runs the tests; their files, in `tests/samples.lphc`, were made with ffmpeg.

@@ -58,7 +58,7 @@ Other data about nodes stands in lists or dicts of your own, by node number.
 
 ## Code
 
-- `@mode(host.dual)` first in every module, so that it runs on the interpreter and builds natively. Loup source only: no C, no FFI.
+- `@mode(host.native)` first in every module, and `.lphc` as its extension (see File names). Loup source only: no C, no FFI.
 - Layout lengths are whole numbers, 64 to the px (`fezzik.base.units`). No result may depend on the platform.
 - Speed matters: prefer parallel `list[int]`, `bytes` and integer constants to many small objects; collect parts in a list and join
   them; no quadratic loops over input. A list, dict or struct is a VALUE: assigning it or passing it on may copy. Keep big ones in a class
@@ -102,8 +102,9 @@ What it does, its public functions with one line each, "Not yet", and the source
 
 ## File names
 
-The extension states the mode (maintainer, 2026-12-24): `.lphc` for what is only ever compiled (`@mode(host.native)`: `extern native`, raw memory,
-an app's main); `.loup` only for a module that is meant to be dual, compiled or scripted (`@mode(host.dual)`); `.lpscr` for scripts and tests.
+The extension states the mode (maintainer, 2026-12-24). Fezzik is a compiled product, so its modules, parsers and engine alike, are host-compiled:
+`.lphc` with `@mode(host.native)`. `.loup` with `@mode(host.dual)` is only for a module that is meant to be used by scripts too; there is none now.
+Tests are `.lpscr`; `tools/native_test.py` compiles them.
 
 ## Building fast
 

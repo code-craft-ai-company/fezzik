@@ -30,14 +30,14 @@ Stack: a call of a page's function takes about 30 KB of the native stack in a bu
 the limit of `nesting` crashed such a build with 64 MB and ran with 128 MB; that build gives itself 512 MB where it may. An -O2 build has smaller
 frames and was not measured: give the thread that calls `runScript` 128 MB, or lower `nesting`.
 
-Test: `tools/check` runs `tests/cases.loup` on Stage0's interpreter (5 to 10 minutes, nearly all of it compiling Loup's compiler), `tools/check test`
+Test: `tools/check` runs `tests/cases.lphc` on Stage0's interpreter (5 to 10 minutes, nearly all of it compiling Loup's compiler), `tools/check test`
 the same from the test file (Stage0's test runner cannot run Loup's compiler itself: "unsupported instruction: FfiBoundaryCheck"), `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
 code generator. It runs the 31 scripts of the cases in 2.3 s of processor time, compiling included, with 274 MB at most.
 
 ## Wanted in Loup (paths under loup/source/runtime/compiler)
 
-- A web host, permissions and builtin names for each interpreter: `interp/interp.loup:107`, `:26617`, `:26611` are module variables.
-- Permission checks for `execShell`, `execReplace`, `exit`, `readLine`, `executablePath` (`interp.loup:11077-11131`) and the environment
+- A web host, permissions and builtin names for each interpreter: `interp/interp.lphc:107`, `:26617`, `:26611` are module variables.
+- Permission checks for `execShell`, `execReplace`, `exit`, `readLine`, `executablePath` (`interp.lphc:11077-11131`) and the environment
   (`:18277-18300`). Until then nothing but `guard` keeps a page from them.
 - Limits set by the embedder: time, steps, call depth, memory. There is only a step count for each call (`:8071`, `:8369`, `:8437`, `:16647`);
   endless recursion overflows the native stack. A string that doubles itself is bounded by nothing, here neither.
@@ -46,7 +46,7 @@ code generator. It runs the 31 scripts of the cases in 2.3 s of processor time, 
 - `println`, `print`, `printErr` and `runtime.ui().stdout` to a sink of the embedder's (`:11048-11136`, `:18438`).
 - `compile_source_program` for an entry that keeps its statements (`pipeline/whole_program.loup:1732`, `:3282`), and modules from memory.
 - A nesting limit in the parser and the checker: without `wrap`'s own count, a text of many brackets overflows the native stack.
-- `exc_frame_names` (`interp.loup:18128`) steps through the trace by two; its records are triples.
+- `exc_frame_names` (`interp.lphc:18128`) steps through the trace by two; its records are triples.
 - Stage0: what a call may write is summed up by method NAME over the program (`loup-compiler/src/typecheck/enum_narrow.rs:2360`). A method called
   `enter` or `call` here broke narrowing in `typecheck/expr_checker.loup:13206`. So some names here are longer than they need to be.
 

@@ -1,0 +1,500 @@
+@mode(host.native)
+
+# Text: <text>, <tspan>, <textPath>, <a>. From the characters and their attributes to runs of glyphs, each with its place.
+# https://svgwg.org/svg2-draft/text.html
+
+from fezzik.base.glyphs import (FontMetrics, GlyphRun);
+from fezzik.base.path import (Matrix, identity, multiply);
+from fezzik.font.unicode import (bidiLevels, bidiVisualOrder, isDefaultIgnorable, isMark, needsBidi);
+from fezzik.svg.geometry import (SvgBox, PathWalk, boxOf, boxThrough, joinBoxes, scaleOf, transformPath);
+from fezzik.svg.path_data import (parseNumbers, parseTransformList, readPathData, rotation, scaling, translation);
+from fezzik.svg.reader import (ALONG_X, ALONG_Y, SvgReader, conditionsHold, inUser);
+from fezzik.svg.style import (ANCHOR_END, ANCHOR_START, BASE_AFTER, BASE_BEFORE, BASE_CENTRAL, BASE_HANGING, BASE_MATHEMATICAL, BASE_MIDDLE,
+    SvgLen, SvgStyle);
+from loup.html.tree import (HTML_TEXT);
+
+const MOST_CHARACTERS: int = 100000;
+const DEEPEST: int = 64;
+
+## Glyphs of one style in a straight line.
+pub class TextPiece {
+    pub let run: GlyphRun;
+    pub let style: SvgStyle;
+    ## The element that the characters stand in.
+    pub let node: int;
+    ## From the run's px to user space; the run starts at (0, 0).
+    pub var matrix: Matrix = identity();
+    ## What of the line it takes, in the run's px.
+    pub let area: SvgBox;
+    pub let metrics: FontMetrics;
+
+    pub func constructor(run: GlyphRun, style: SvgStyle, node: int, area: SvgBox, metrics: FontMetrics) {
+        self.run = run;
+        self.style = style;
+        self.node = node;
+        self.area = area;
+        self.metrics = metrics;
+    }
+
+    pub safe modifier func place(m: Matrix): void { self.matrix = m; }
+}
+
+## A run of characters while the line is being made. Lengths are user units.
+class Fragment {
+    pub let piece: TextPiece;
+    pub let level: int;
+    pub var x: float = 0.0;
+    pub var y: float = 0.0;
+    pub let width: float;
+    pub let turn: float;
+    ## User units to the px of the run.
+    pub let unit: float;
+    pub let path: int;
+
+    pub func constructor(piece: TextPiece, level: int, width: float, turn: float, unit: float, path: int) {
+        self.piece = piece;
+        self.level = level;
+        self.width = width;
+        self.turn = turn;
+        self.unit = unit;
+        self.path = path;
+    }
+}
+
+class TextPath {
+    pub let walk: PathWalk;
+    pub let start: float;
+    pub func constructor(walk: PathWalk, start: float) {
+        self.walk = walk;
+        self.start = start;
+    }
+}
+
+class TextLayout {
+    let reader: SvgReader;
+    let w: float;
+    let h: float;
+    ## How much larger the text will be drawn: runs are shaped at that size.
+    let scale: float;
+
+    var text: list[int] = [];
+    var styles: list[SvgStyle] = [];
+    var nodes: list[int] = [];
+    var styleAt: list[int] = [];
+    var pathAt: list[int] = [];
+    # By character; what is missing is not in them.
+    var xs: dict[int, float] = {};
+    var ys: dict[int, float] = {};
+    var dxs: dict[int, float] = {};
+    var dys: dict[int, float] = {};
+    var turns: dict[int, float] = {};
+    var paths: list[TextPath] = [];
+    var afterSpace: bool = true;
+
+    pub var pieces: list[TextPiece] = [];
+
+    pub func constructor(reader: SvgReader, w: float, h: float, scale: float) {
+        self.reader = reader;
+        self.w = w;
+        self.h = h;
+        self.scale = scale;
+    }
+
+    # ---- Characters ----
+
+    safe modifier func characters(s: string, style: int, path: int): void {
+        let keep = self.styles[style].keepsSpace;
+        for (c in s.chars()) {
+            var cp = codeOf(c);
+            if (cp == 9 or cp == 10 or cp == 13 or cp == 12) {
+                cp = 32;
+            }
+            if (cp == 32 and not keep) {
+                if (self.afterSpace) {
+                    continue;
+                }
+                self.afterSpace = true;
+            } else {
+                self.afterSpace = false;
+            }
+            if (self.text.length() >= MOST_CHARACTERS) {
+                return;
+            }
+            self.text.push(cp);
+            self.styleAt.push(style);
+            self.pathAt.push(path);
+        }
+    }
+
+    safe modifier func collect(node: int, style: SvgStyle, path: int, depth: int): void {
+        if (depth > DEEPEST) {
+            return;
+        }
+        let r = self.reader;
+        let t = r.tree;
+        let start = self.text.length();
+        let index = self.styles.length();
+        self.styles.push(style);
+        self.nodes.push(node);
+        var c = t.first[node];
+        while (c >= 0) {
+            if (t.kind[c] == HTML_TEXT) {
+                self.characters(t.textOf(c), index, path);
+            } else if (r.isElement(c)) {
+                let name = t.name[c];
+                if (name == "tspan" or name == "a" or (name == "textPath" and path < 0)) {
+                    let s = r.context.style(c, style);
+                    if (s.displayed and conditionsHold(r, c)) {
+                        var on = path;
+                        if (name == "textPath") {
+                            on = self.pathOf(c, s);
+                        }
+                        # A path that is not there takes its text with it.
+                        if (name != "textPath" or on >= 0) {
+                            self.collect(c, s, on, depth + 1);
+                        }
+                    }
+                }
+            }
+            c = t.next[c];
+        }
+        # Characters that an element inside has placed keep that place.
+        self.positions(node, "x", ALONG_X, style, start, edits: self.xs);
+        self.positions(node, "y", ALONG_Y, style, start, edits: self.ys);
+        self.positions(node, "dx", ALONG_X, style, start, edits: self.dxs);
+        self.positions(node, "dy", ALONG_Y, style, start, edits: self.dys);
+        let angles = parseNumbers(r.attribute(node, "rotate"));
+        var i = start;
+        while (angles.length() > 0 and i < self.text.length()) {
+            if (not self.turns.containsKey(i)) {
+                self.turns[i] = angles[if (i - start < angles.length()) { i - start } else { angles.length() - 1 }];
+            }
+            i = i + 1;
+        }
+    }
+
+    safe modifier func positions(node: int, name: string, along: int, style: SvgStyle, start: int, edits into: dict[int, float]): void {
+        let text = self.reader.attribute(node, name);
+        if (text == "") {
+            return;
+        }
+        var i = start;
+        for (l in self.reader.values.lengthsOfText(text, style.fontSize)) {
+            if (i >= self.text.length()) {
+                return;
+            }
+            if (not into.containsKey(i)) {
+                into[i] = inUser(l, along, self.w, self.h);
+            }
+            i = i + 1;
+        }
+    }
+
+    safe modifier func pathOf(node: int, style: SvgStyle): int {
+        let r = self.reader;
+        let own = r.attribute(node, "path");
+        var d = own;
+        var m = identity();
+        if (own == "") {
+            let target = r.linked(node);
+            if (target < 0 or r.tree.name[target] != "path") {
+                return -1;
+            }
+            d = r.attribute(target, "d");
+            m = parseTransformList(r.attribute(target, "transform")) ?? identity();
+        }
+        let walk = PathWalk(transformPath(readPathData(d).path, m));
+        let offset = r.length(node, "startOffset", style, SvgLen());
+        self.paths.push(TextPath(walk, offset.px + offset.percent * walk.length / 100.0));
+        return self.paths.length() - 1;
+    }
+
+    # ---- Lines ----
+
+    func fontOf(style: SvgStyle, cp: int): int {
+        return self.reader.context.fonts().fontFor(style.families, style.fontWeight, style.fontSlant, style.fontStretch, cp);
+    }
+
+    safe modifier func fragment(from_: int, to: int, font: int, level: int): Fragment {
+        let index = self.styleAt[from_];
+        let style = self.styles[index];
+        let fonts = self.reader.context.fonts();
+        # Shaped at about the size on the screen, but within what whole numbers can say.
+        var size = style.fontSize * self.scale;
+        size = if (size > 2000.0) { 2000.0 } else if (size < 4.0) { 4.0 } else { size };
+        let units = (size * 64.0 + 0.5) as int;
+        let unit = style.fontSize / (units as float) * 64.0;
+        var features: list[string] = [];
+        if (style.letterSpacing != 0.0) {
+            features = ["liga=0", "clig=0"];
+        }
+        var run = fonts.shape(font, units, self.text.slice(from_, to), level % 2 == 1, features);
+        if ((style.letterSpacing != 0.0 or style.wordSpacing != 0.0) and unit > 0.0) {
+            run = spaced(run, self.text.slice(from_, to), (style.letterSpacing / unit * 64.0) as int, (style.wordSpacing / unit * 64.0) as int);
+        }
+        let metrics = fonts.metrics(font, units);
+        let w = (run.width as float) / 64.0;
+        let area = boxOf(0.0, -(metrics.ascent as float) / 64.0, w, ((metrics.ascent + metrics.descent) as float) / 64.0);
+        return Fragment(TextPiece(run, style, self.nodes[index], area, metrics), level, w * unit, self.turns.get(from_) ?? 0.0, unit,
+            self.pathAt[from_]);
+    }
+
+    pub safe modifier func run(node: int, style: SvgStyle): void {
+        self.collect(node, style, -1, 0);
+        var n = self.text.length();
+        if (n > 0 and self.text[n - 1] == 32 and not self.styles[self.styleAt[n - 1]].keepsSpace) {
+            self.text.pop();
+            n = n - 1;
+        }
+        if (n == 0) {
+            return;
+        }
+        var levels: list[int] = [];
+        if (style.rightToLeft or needsBidi(self.text)) {
+            levels = bidiLevels(self.text, style.rightToLeft);
+        }
+        var x = 0.0;
+        var y = 0.0;
+        var chunk: list[Fragment] = [];
+        var chunkX = 0.0;
+        var path = -1;
+        var i = 0;
+        var font = self.fontOf(self.styles[self.styleAt[0]], self.text[0]);
+        while (i < n) {
+            let from_ = i;
+            let first = font;
+            let level = if (levels.length() > 0) { levels[i] } else { 0 };
+            let turned = (self.turns.get(i) ?? 0.0) != 0.0;
+            i = i + 1;
+            while (i < n) {
+                let sameStyle = self.styleAt[i] == self.styleAt[from_];
+                # Marks stay with the font of what they stand on.
+                if (not sameStyle or not (isMark(self.text[i]) or isDefaultIgnorable(self.text[i]))) {
+                    font = self.fontOf(self.styles[self.styleAt[i]], self.text[i]);
+                }
+                if (not sameStyle or font != first or turned or self.pathAt[i] != self.pathAt[from_] or self.xs.containsKey(i)
+                        or self.ys.containsKey(i) or self.dxs.containsKey(i) or self.dys.containsKey(i)
+                        or (self.turns.get(i) ?? 0.0) != 0.0 or (levels.length() > 0 and levels[i] != level)) {
+                    break;
+                }
+                i = i + 1;
+            }
+            let f = self.fragment(from_, i, first, level);
+            let entering = f.path != path;
+            if (self.xs.containsKey(from_) or self.ys.containsKey(from_) or entering) {
+                self.finish(chunk, chunkX, x);
+                chunk = [];
+                if (entering and path >= 0) {
+                    # The text goes on where the path ends.
+                    let end = self.paths[path].walk.at(self.paths[path].walk.length);
+                    x = end.e;
+                    y = end.f;
+                }
+                if (entering and f.path >= 0) {
+                    x = self.paths[f.path].start;
+                    y = 0.0;
+                }
+                path = f.path;
+                x = self.xs.get(from_) ?? x;
+                if (f.path < 0) {
+                    y = self.ys.get(from_) ?? y;
+                }
+                chunkX = x;
+            }
+            x = x + (self.dxs.get(from_) ?? 0.0);
+            y = y + (self.dys.get(from_) ?? 0.0);
+            f.x = x;
+            f.y = y - baselineOf(f);
+            chunk.push(f);
+            x = x + f.width;
+        }
+        self.finish(chunk, chunkX, x);
+        self.fit(node, style);
+    }
+
+    ## A chunk has all its fragments: puts them in visual order and moves it by its anchor.
+    safe modifier func finish(chunk: list[Fragment], start: float, end: float): void {
+        if (chunk.length() == 0) {
+            return;
+        }
+        var mixed = false;
+        var levels: list[int] = [];
+        for (f in chunk) {
+            levels.push(f.level);
+            mixed = mixed or f.level > 0;
+        }
+        if (mixed) {
+            var x = chunk[0].x;
+            for (k in bidiVisualOrder(levels)) {
+                chunk[k].x = x;
+                x = x + chunk[k].width;
+            }
+        }
+        let style = chunk[0].piece.style;
+        var shift = 0.0;
+        if (style.anchor != ANCHOR_START or style.rightToLeft) {
+            let width = end - start;
+            let atEnd = (style.anchor == ANCHOR_END) != style.rightToLeft;
+            shift = if (style.anchor != ANCHOR_START and style.anchor != ANCHOR_END) { -width / 2.0 } else if (atEnd) { -width } else { 0.0 };
+        }
+        for (f in chunk) {
+            if (f.path >= 0) {
+                self.onPath(f, shift);
+                continue;
+            }
+            var m = translation(f.x + shift, f.y);
+            if (f.turn != 0.0) {
+                m = multiply(m, rotation(f.turn));
+            }
+            f.piece.place(multiply(m, scaling(f.unit, f.unit)));
+            self.pieces.push(f.piece);
+        }
+    }
+
+    ## Each glyph on its own, with its middle on the path.
+    safe modifier func onPath(f: Fragment, shift: float): void {
+        let walk = self.paths[f.path].walk;
+        let run = f.piece.run;
+        var pen = 0.0;
+        var i = 0;
+        while (i < run.glyphs.length()) {
+            let advance = (run.advances[i] as float) / 64.0;
+            let middle = f.x + shift + (pen + advance / 2.0) * f.unit;
+            if (middle >= 0.0 and middle <= walk.length) {
+                let one = GlyphRun(run.font, run.size, [run.glyphs[i]], [run.advances[i]], [run.xOffsets[i]], [run.yOffsets[i]], [0],
+                    run.advances[i]);
+                let area = SvgBox(x0 = 0.0, y0 = f.piece.area.y0, x1 = advance, y1 = f.piece.area.y1);
+                let p = TextPiece(one, f.piece.style, f.piece.node, area, f.piece.metrics);
+                var m = multiply(walk.at(middle), translation(-advance / 2.0 * f.unit, f.y));
+                if (f.turn != 0.0) {
+                    m = multiply(m, rotation(f.turn));
+                }
+                p.place(multiply(m, scaling(f.unit, f.unit)));
+                self.pieces.push(p);
+            }
+            pen = pen + advance;
+            i = i + 1;
+        }
+    }
+
+    ## textLength: stretches a text in one line to a length, by the spaces between the glyphs or the glyphs too.
+    safe modifier func fit(node: int, style: SvgStyle): void {
+        let want = self.reader.length(node, "textLength", style, SvgLen());
+        if (not want.set or self.paths.length() > 0 or self.pieces.length() == 0) {
+            return;
+        }
+        var all = SvgBox();
+        var glyphs = 0;
+        for (p in self.pieces) {
+            all = joinBoxes(all, boxThrough(p.matrix, p.area));
+            glyphs = glyphs + p.run.glyphs.length();
+        }
+        let width = all.x1 - all.x0;
+        let target = inUser(want, ALONG_X, self.w, self.h);
+        if (not (width > 0.0) or not (target > 0.0)) {
+            return;
+        }
+        let from_ = if (style.anchor == ANCHOR_START) { all.x0 } else if (style.anchor == ANCHOR_END) { all.x1 } else { (all.x0 + all.x1) / 2.0 };
+        if (self.reader.attribute(node, "lengthAdjust").trim() == "spacingAndGlyphs") {
+            let k = target / width;
+            let m = multiply(multiply(translation(from_, 0.0), scaling(k, 1.0)), translation(-from_, 0.0));
+            for (p in self.pieces) {
+                p.place(multiply(m, p.matrix));
+            }
+            return;
+        }
+        if (glyphs < 2) {
+            return;
+        }
+        let more = (target - width) / ((glyphs - 1) as float);
+        var moved = if (style.anchor == ANCHOR_START) { 0.0 } else if (style.anchor == ANCHOR_END) { width - target } else {
+            (width - target) / 2.0 };
+        var out: list[TextPiece] = [];
+        for (p in self.pieces) {
+            let unit = scaleOf(p.matrix);
+            if (not (unit > 0.0)) {
+                continue;
+            }
+            let run = spaced(p.run, [], (more / unit * 64.0) as int, 0);
+            let area = SvgBox(x0 = 0.0, y0 = p.area.y0, x1 = (run.width as float) / 64.0, y1 = p.area.y1);
+            let q = TextPiece(run, p.style, p.node, area, p.metrics);
+            q.place(multiply(translation(moved, 0.0), p.matrix));
+            moved = moved + more * (run.glyphs.length() as float);
+            out.push(q);
+        }
+        self.pieces = out;
+    }
+}
+
+func codeOf(c: string): int {
+    let n = c.byteLength();
+    let a = c.byteAt(0) as int;
+    if (n == 1) {
+        return a;
+    }
+    let b = (c.byteAt(1) as int) & 63;
+    if (n == 2) {
+        return ((a & 31) << 6) | b;
+    }
+    let d = (c.byteAt(2) as int) & 63;
+    if (n == 3) {
+        return ((a & 15) << 12) | (b << 6) | d;
+    }
+    return ((a & 7) << 18) | (b << 12) | (d << 6) | ((c.byteAt(3) as int) & 63);
+}
+
+## How far the baseline of a fragment is above the line's, in user units; below zero is lower.
+func baselineOf(f: Fragment): float {
+    let m = f.piece.metrics;
+    let style = f.piece.style;
+    let k = f.unit / 64.0;
+    var up = style.baselineShift.px + style.baselineShift.percent * style.fontSize / 100.0;
+    match (style.baseline) {
+        BASE_MIDDLE => { up = up - (m.xHeight as float) / 2.0 * k; }
+        BASE_CENTRAL => { up = up - ((m.ascent - m.descent) as float) / 2.0 * k; }
+        BASE_HANGING => { up = up - (m.ascent as float) * 0.8 * k; }
+        BASE_MATHEMATICAL => { up = up - (m.ascent as float) * 0.5 * k; }
+        BASE_BEFORE => { up = up - (m.ascent as float) * k; }
+        BASE_AFTER => { up = up + (m.descent as float) * k; }
+        _ => {}
+    }
+    return up;
+}
+
+## A run with more room after each cluster, and after each blank.
+func spaced(run: GlyphRun, text: list[int], letter: int, word: int): GlyphRun {
+    var advances: list[int] = [];
+    var width = 0;
+    let n = run.glyphs.length();
+    var i = 0;
+    while (i < n) {
+        var a = run.advances[i];
+        if (i + 1 == n or run.clusters[i + 1] != run.clusters[i]) {
+            a = a + letter;
+        }
+        if (word != 0 and run.clusters[i] < text.length()) {
+            if (text[run.clusters[i]] == 32 or text[run.clusters[i]] == 160) {
+                a = a + word;
+            }
+        }
+        advances.push(a);
+        width = width + a;
+        i = i + 1;
+    }
+    return GlyphRun(run.font, run.size, run.glyphs, advances, run.xOffsets, run.yOffsets, run.clusters, width);
+}
+
+## The pieces of a <text>, in the order to draw them. `scale` is how much larger user units come out on the screen.
+pub safe func layOutText(edits reader: SvgReader, node: int, style: SvgStyle, w: float, h: float, scale: float): list[TextPiece] {
+    let l = TextLayout(reader, w, h, if (scale > 1.0e-3 and scale < 1.0e4) { scale } else { 1.0 });
+    l.run(node, style);
+    return l.pieces;
+}
+
+pub func textBounds(pieces: list[TextPiece]): SvgBox {
+    var out = SvgBox();
+    for (p in pieces) {
+        out = joinBoxes(out, boxThrough(p.matrix, p.area));
+    }
+    return out;
+}

@@ -1,0 +1,1111 @@
+@mode(host.native)
+
+# Grid layout: CSS Grid 1, placement (§8) and track sizing (§12). What several boxes over the same tracks ask for is given to
+# the tracks one box after another, not planned together.
+#
+# Ported in part from Ladybird (Libraries/LibWeb/Rust/src/layout/grid_formatting_context.rs), Copyright (c) 2018-present, the
+# Ladybird developers. BSD-2-Clause; see LICENSES/ladybird.txt.
+
+from fezzik.base.order import (orderOf);
+from fezzik.base.style import (ALIGN_AUTO, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END, ALIGN_FLEX_END, ALIGN_LEFT,
+    ALIGN_NORMAL, ALIGN_RIGHT, ALIGN_STRETCH, ComputedStyle, GridLine, LEN_AUTO, LEN_MAX_CONTENT, LEN_MIN_CONTENT,
+    LEN_VALUE, Len, GridTrackSize);
+from fezzik.layout.box import (LayoutBox, BoxTree, K_GRID, K_MARKER, K_REPLACED, Layouter, clampSize, gapOf, lengthOf, max0,
+    maxOf, minOf, scaled, shareOut);
+
+# More tracks than this are not made in an axis.
+const MOST: int = 10000;
+const WIDEST: int = 1000;
+# Work on the map of taken cells, for one grid.
+const MARKS: int = 4000000;
+
+const T_FIXED: int = 0;
+const T_AUTO: int = 1;
+const T_MIN: int = 2;
+const T_MAX: int = 3;
+const T_FLEX: int = 4;
+const T_FIT: int = 5;
+
+const FREELY: int = 0;
+const TO_MIN: int = 1;
+const TO_MAX: int = 2;
+
+class Track {
+    pub var low: int = T_AUTO;
+    pub var lowUnits: int = 0;
+    pub var high: int = T_AUTO;
+    pub var highUnits: int = 0;
+    pub var fr: float = 0.0;
+    pub var base: int = 0;
+    ## The growth limit; -1 for infinite.
+    pub var limit: int = -1;
+    pub var gap: int = 0;
+    pub var gone: bool = false;
+    pub var at: int = 0;
+}
+
+class Placed {
+    pub let bx: int;
+    # First track and number of tracks: columns, rows. -1: not placed yet.
+    pub var column: int = -1;
+    pub var columns: int = 1;
+    pub var row: int = -1;
+    pub var rows: int = 1;
+    pub var hasColumn: bool = false;
+    pub var hasRow: bool = false;
+    ## The outer height, and what baseline alignment adds above it.
+    pub var height: int = 0;
+    pub var shift: int = 0;
+    ## An item of a subgrid: what the subgrid's own edges add to it. The subgrid itself then asks for nothing.
+    pub var edge: int = 0;
+    pub var asksNothing: bool = false;
+    pub func constructor(bx: int) { self.bx = bx; }
+}
+
+# One axis: its explicit tracks, the names of its lines, and how many tracks stand before the explicit ones.
+class GridAxis {
+    pub var sizes: list[GridTrackSize] = [];
+    pub var names: list[string] = [];
+    pub var autos: list[GridTrackSize] = [];
+    pub var count: int = 0;
+    pub var before: int = 0;
+    pub var total: int = 0;
+    ## Repeated tracks that vanish when they are empty: from, to.
+    pub var fitFrom: int = 0;
+    pub var fitTo: int = 0;
+}
+
+func hasName(names: string, name: string): bool {
+    if (names == name) { return true; }
+    if (not names.contains(name)) { return false; }
+    for (x in names.split(" ")) { if (x == name) { return true; } }
+    return false;
+}
+
+pub class GridLayout {
+    let c: BoxTree;
+    let lay: Layouter;
+    var columns: GridAxis;
+    var rows: GridAxis;
+    var items: list[Placed];
+    # The items of subgrids that stand in our columns, or in our rows.
+    var inColumns: list[Placed];
+    var inRows: list[Placed];
+
+    pub func constructor(c: BoxTree, lay: Layouter) {
+        self.c = c;
+        self.lay = lay;
+        self.columns = GridAxis();
+        self.rows = GridAxis();
+        self.items = [];
+        self.inColumns = [];
+        self.inRows = [];
+    }
+
+    pub safe modifier func widths(n: int): (int, int) {
+        self.place(n, -1, -1);
+        let gap = gapOf(self.c.boxes[n].style.columnGap, -1);
+        let low = self.tracks(self.columns, true, -1, gap);
+        self.size(low, true, -1, TO_MIN);
+        let high = self.tracks(self.columns, true, -1, gap);
+        self.size(high, true, -1, TO_MAX);
+        return (sumOf(low), sumOf(high));
+    }
+
+    # The explicit grid.
+
+    # The fixed size of a track for counting repetitions; 0 when it has none.
+    func definite(t: GridTrackSize, available: int): int {
+        match (t) {
+            GridTrackSize.Fixed(l) => { return max0(lengthOf(l, available, 0)); }
+            GridTrackSize.MinMax(low, high, fr) => {
+                let a = max0(lengthOf(low, available, 0));
+                return if (fr > 0.0) { a } else { maxOf(max0(lengthOf(high, available, 0)), a) };
+            }
+            _ => { return 0; }
+        }
+    }
+
+    safe func explicitAxis(edits a: GridAxis, sizes: list[GridTrackSize], names: list[string], at: int, repeated: int, fit: bool, available: int,
+            gap: int): void {
+        if (at < 0 or repeated <= 0 or at + repeated > sizes.length()) {
+            a.sizes = sizes;
+            a.names = names;
+            a.count = sizes.length();
+            return;
+        }
+        var times = 1;
+        if (available >= 0) {
+            var fixed = 0;
+            var part = 0;
+            for (var i = 0; i < sizes.length(); i = i + 1) {
+                let v = self.definite(sizes[i], available) + gap;
+                if (i >= at and i < at + repeated) { part = part + v; } else { fixed = fixed + v; }
+            }
+            if (part > 0) { times = maxOf((available + gap - fixed) // part, 1); }
+            times = minOf(times, maxOf(WIDEST // repeated, 1));
+        }
+        var outS: list[GridTrackSize] = [];
+        var outN: list[string] = [];
+        for (var i = 0; i < at; i = i + 1) {
+            outS.push(sizes[i]);
+            outN.push(if (i < names.length()) { names[i] } else { "" });
+        }
+        for (var k = 0; k < times; k = k + 1) {
+            for (var i = at; i < at + repeated; i = i + 1) {
+                outS.push(sizes[i]);
+                var name = if (i < names.length()) { names[i] } else { "" };
+                if (i == at and k > 0 and at + repeated < names.length()) { name = name + " " + names[at + repeated]; }
+                outN.push(name);
+            }
+        }
+        for (var i = at + repeated; i <= sizes.length(); i = i + 1) {
+            if (i < sizes.length()) { outS.push(sizes[i]); }
+            outN.push(if (i < names.length()) { names[i] } else { "" });
+        }
+        a.sizes = outS;
+        a.names = outN;
+        a.count = outS.length();
+        if (fit) {
+            a.fitFrom = at;
+            a.fitTo = at + repeated * times;
+        }
+    }
+
+    # The number of the line that `l` names, from 0; None for auto and span.
+    func lineAt(l: GridLine, axis: GridAxis, s: ComputedStyle, isColumn: bool, isStart: bool): int? {
+        if (l.span > 0) { return None; }
+        if (l.name == "") {
+            if (l.line == 0) { return None; }
+            let v = if (l.line > 0) { l.line - 1 } else { axis.count + 1 + l.line };
+            return Some(clampLine(v));
+        }
+        if (l.line == 0) {
+            # An area's edge.
+            var first = -1;
+            var last = -1;
+            for (var r = 0; r < s.gridAreas.length(); r = r + 1) {
+                for (var q = 0; q < s.gridAreas[r].length(); q = q + 1) {
+                    if (s.gridAreas[r][q] != l.name) { continue; }
+                    let v = if (isColumn) { q } else { r };
+                    if (first < 0 or v < first) { first = v; }
+                    if (v > last) { last = v; }
+                }
+            }
+            if (first >= 0) { return Some(if (isStart) { first } else { last + 1 }); }
+            let edge = l.name + (if (isStart) { "-start" } else { "-end" });
+            for (var i = 0; i < axis.names.length(); i = i + 1) { if (hasName(axis.names[i], edge)) { return Some(i); } }
+        }
+        let want = if (l.line == 0) { 1 } else { l.line };
+        var seen = 0;
+        if (want > 0) {
+            for (var i = 0; i < axis.names.length(); i = i + 1) {
+                if (hasName(axis.names[i], l.name)) {
+                    seen = seen + 1;
+                    if (seen == want) { return Some(i); }
+                }
+            }
+            # Every line of the implicit grid has all names.
+            return Some(clampLine(axis.count + want - seen));
+        }
+        for (var i = axis.names.length() - 1; i >= 0; i = i - 1) {
+            if (hasName(axis.names[i], l.name)) {
+                seen = seen - 1;
+                if (seen == want) { return Some(i); }
+            }
+        }
+        return Some(clampLine(want - seen));
+    }
+
+    # Where an item stands in one axis: whether it says so, the first line, the span.
+    func area(a: GridLine, z: GridLine, axis: GridAxis, s: ComputedStyle, isColumn: bool): (bool, int, int) {
+        let from_ = self.lineAt(a, axis, s, isColumn, true);
+        let to = self.lineAt(z, axis, s, isColumn, false);
+        match (from_) {
+            Some(x) => {
+                match (to) {
+                    Some(y) => {
+                        if (x == y) { return (true, x, 1); }
+                        return if (x < y) { (true, x, y - x) } else { (true, y, x - y) };
+                    }
+                    None => { return (true, x, minOf(maxOf(z.span, 1), WIDEST)); }
+                }
+            }
+            None => {
+                let span = minOf(maxOf(a.span, 1), WIDEST);
+                match (to) {
+                    Some(y) => { return (true, y - span, span); }
+                    None => { return (false, 0, if (a.span > 0) { span } else { minOf(maxOf(z.span, 1), WIDEST) }); }
+                }
+            }
+        }
+    }
+
+    # The two lines of a positioned box, from the grid's border box: `low` and `high`, those of the padding box, for auto.
+    func lines(a: GridLine, z: GridLine, axis: GridAxis, s: ComputedStyle, isColumn: bool, ts: list[Track], start: int, low: int, high: int):
+            (int, int) {
+        var first = -1;
+        var last = -1;
+        match (self.lineAt(a, axis, s, isColumn, true)) {
+            Some(x) => { first = x + axis.before; }
+            None => {}
+        }
+        match (self.lineAt(z, axis, s, isColumn, false)) {
+            Some(x) => { last = x + axis.before; }
+            None => {}
+        }
+        let n = ts.length();
+        if (first > n) { first = -1; }
+        if (last > n) { last = -1; }
+        if (first >= 0 and last >= 0 and last < first) {
+            let v = first;
+            first = last;
+            last = v;
+        }
+        let from_ = if (first < 0 or n == 0) { low } else if (first < n) { start + ts[first].at } else { start + ts[n - 1].at + ts[n - 1].base };
+        let to = if (last < 0 or n == 0) { high } else if (last > 0) { start + ts[last - 1].at + ts[last - 1].base } else { start + ts[0].at };
+        return (from_, maxOf(from_, to));
+    }
+
+    safe modifier func place(n: int, innerW: int, innerH: int): void {
+        let b = self.c.boxes[n];
+        let s = b.style;
+        self.explicitAxis(edits: self.columns, s.gridColumns, s.gridColumnNames, s.gridColumnsAutoAt, s.gridColumnsAutoCount,
+            s.gridColumnsAutoFit, innerW, gapOf(s.columnGap, innerW));
+        self.explicitAxis(edits: self.rows, s.gridRows, s.gridRowNames, s.gridRowsAutoAt, s.gridRowsAutoCount, s.gridRowsAutoFit, innerH,
+            gapOf(s.rowGap, innerH));
+        if (s.gridColumnsSub and b.subColumnCount > 0) { subAxis(edits: self.columns, b.subColumnCount, s.gridColumnNames, b.subColumnNames); }
+        if (s.gridRowsSub and b.subRowCount > 0) { subAxis(edits: self.rows, b.subRowCount, s.gridRowNames, b.subRowNames); }
+        self.columns.autos = s.gridAutoColumns;
+        self.rows.autos = s.gridAutoRows;
+        var areaColumns = 0;
+        for (r in s.gridAreas) { areaColumns = maxOf(areaColumns, r.length()); }
+        self.columns.count = maxOf(self.columns.count, areaColumns);
+        self.rows.count = maxOf(self.rows.count, s.gridAreas.length());
+        var found: list[Placed] = [];
+        var orders: list[int] = [];
+        var ordered = false;
+        for (kid in b.kids) {
+            let k = self.c.boxes[kid];
+            if (k.outOfFlow() or k.kind == K_MARKER) { continue; }
+            let p = Placed(kid);
+            let t = k.style;
+            let (hc, fc, sc) = self.area(t.gridColumnStart, t.gridColumnEnd, self.columns, s, true);
+            let (hr, fr, sr) = self.area(t.gridRowStart, t.gridRowEnd, self.rows, s, false);
+            p.hasColumn = hc;
+            p.column = fc;
+            p.columns = sc;
+            p.hasRow = hr;
+            p.row = fr;
+            p.rows = sr;
+            if (t.order != 0) { ordered = true; }
+            orders.push(t.order);
+            found.push(p);
+        }
+        self.items = [];
+        if (ordered) { for (i in orderOf(orders)) { self.items.push(found[i]); } } else { self.items = found; }
+        # Tracks before the explicit ones.
+        for (p in self.items) {
+            if (p.hasColumn) { self.columns.before = maxOf(self.columns.before, -p.column); }
+            if (p.hasRow) { self.rows.before = maxOf(self.rows.before, -p.row); }
+        }
+        for (p in self.items) {
+            if (p.hasColumn) { p.column = p.column + self.columns.before; }
+            if (p.hasRow) { p.row = p.row + self.rows.before; }
+        }
+        self.flow(s.gridFlowColumn, s.gridFlowDense);
+        self.columns.total = self.columns.count + self.columns.before;
+        self.rows.total = self.rows.count + self.rows.before;
+        for (p in self.items) {
+            self.columns.total = maxOf(self.columns.total, p.column + p.columns);
+            self.rows.total = maxOf(self.rows.total, p.row + p.rows);
+        }
+        # A subgrid has just the tracks that it spans.
+        if (s.gridColumnsSub and b.subColumnCount > 0) { hold(self.items, true, b.subColumnCount, edits: self.columns); }
+        if (s.gridRowsSub and b.subRowCount > 0) { hold(self.items, false, b.subRowCount, edits: self.rows); }
+        self.subgrids();
+    }
+
+    # What stands in subgrids asks our tracks for its size.
+    safe modifier func subgrids(): void {
+        self.inColumns = [];
+        self.inRows = [];
+        for (p in self.items) {
+            let k = self.c.boxes[p.bx];
+            let ks = k.style;
+            if (k.kind != K_GRID or not (ks.gridColumnsSub or ks.gridRowsSub)) { continue; }
+            k.subColumnCount = if (ks.gridColumnsSub) { p.columns } else { 0 };
+            k.subRowCount = if (ks.gridRowsSub) { p.rows } else { 0 };
+            k.subColumnNames = namesFrom(self.columns, p.column - self.columns.before, p.columns);
+            k.subRowNames = namesFrom(self.rows, p.row - self.rows.before, p.rows);
+            let inner = GridLayout(self.c, self.lay);
+            inner.place(p.bx, -1, -1);
+            self.c.edges(p.bx, -1);
+            if (ks.gridColumnsSub) {
+                p.asksNothing = inner.items.length() > 0;
+                for (q in both(inner.items, inner.inColumns)) {
+                    if (q.asksNothing) { continue; }
+                    let v = Placed(q.bx);
+                    v.column = p.column + q.column;
+                    v.columns = q.columns;
+                    v.edge = q.edge + (if (q.column == 0) { k.ml + k.bl + k.pl } else { 0 }) + (if (q.column + q.columns == p.columns) {
+                        k.mr + k.br + k.pr } else { 0 });
+                    self.inColumns.push(v);
+                }
+            }
+            if (ks.gridRowsSub) {
+                for (q in both(inner.items, inner.inRows)) {
+                    let v = Placed(q.bx);
+                    v.column = q.column;
+                    v.columns = q.columns;
+                    v.row = p.row + q.row;
+                    v.rows = q.rows;
+                    v.edge = q.edge + (if (q.row == 0) { k.mt + k.bt + k.pt } else { 0 }) + (if (q.row + q.rows == p.rows) {
+                        k.mb + k.bb + k.pb } else { 0 });
+                    self.inRows.push(v);
+                }
+            }
+        }
+    }
+
+    # §8.5. The minor axis is the one that a line of items runs along.
+    safe modifier func flow(byColumn: bool, dense: bool): void {
+        let minorAxis = if (byColumn) { self.rows } else { self.columns };
+        var width = maxOf(minorAxis.count + minorAxis.before, 1);
+        for (p in self.items) {
+            let span = if (byColumn) { p.rows } else { p.columns };
+            let fixed = if (byColumn) { p.hasRow } else { p.hasColumn };
+            let at = if (byColumn) { p.row } else { p.column };
+            width = maxOf(width, if (fixed) { at + span } else { span });
+        }
+        # The taken cells, line by line.
+        var taken: list[bool] = [];
+        var marks = 0;
+        var tries = 0;
+        for (var round = 0; round < 3; round = round + 1) {
+            var major = 0;
+            var minor = 0;
+            var rowEnds: dict[int, int] = {};
+            for (p in self.items) {
+                let hasMajor = if (byColumn) { p.hasColumn } else { p.hasRow };
+                let hasMinor = if (byColumn) { p.hasRow } else { p.hasColumn };
+                let mine = if (hasMajor and hasMinor) { 0 } else if (hasMajor) { 1 } else { 2 };
+                if (mine != round) { continue; }
+                let long = if (byColumn) { p.columns } else { p.rows };
+                let wide = if (byColumn) { p.rows } else { p.columns };
+                var y = if (byColumn) { p.column } else { p.row };
+                var x = if (byColumn) { p.row } else { p.column };
+                if (round == 1) {
+                    x = if (dense) { 0 } else { rowEnds.get(y) ?? 0 };
+                    while (x + wide <= width and not free(taken, width, y, x, long, wide)) { x = x + 1; }
+                    rowEnds[y] = x + wide;
+                    if (x + wide > width) {
+                        # The grid grows: the map is made anew.
+                        let grown = x + wide;
+                        var wider: list[bool] = [];
+                        for (var i = 0; i < taken.length(); i = i + width) {
+                            for (var q = 0; q < grown; q = q + 1) { wider.push(if (q < width) { taken[i + q] } else { false }); }
+                        }
+                        taken = wider;
+                        width = grown;
+                    }
+                } else if (round == 2) {
+                    if (dense and tries < MARKS) {
+                        major = 0;
+                        minor = 0;
+                    }
+                    if (hasMinor) {
+                        if (x < minor) { major = major + 1; }
+                        minor = x;
+                        while (major < MOST and not free(taken, width, major, x, long, wide)) {
+                            major = major + 1;
+                            tries = tries + 1;
+                        }
+                    } else {
+                        while (major < MOST) {
+                            tries = tries + 1;
+                            if (minor + wide > width) {
+                                major = major + 1;
+                                minor = 0;
+                                continue;
+                            }
+                            if (free(taken, width, major, minor, long, wide)) { break; }
+                            minor = minor + 1;
+                        }
+                        x = minor;
+                        minor = minor + wide;
+                    }
+                    y = major;
+                }
+                marks = marks + long * wide;
+                if (marks < MARKS) {
+                    while (taken.length() < (y + long) * width) { taken.push(false); }
+                    for (var r = y; r < y + long; r = r + 1) {
+                        for (var q = x; q < x + wide; q = q + 1) { if (q < width) { taken[r * width + q] = true; } }
+                    }
+                }
+                if (byColumn) {
+                    p.column = y;
+                    p.row = x;
+                } else {
+                    p.row = y;
+                    p.column = x;
+                }
+            }
+        }
+    }
+
+    # Tracks.
+
+    safe func setLow(edits t: Track, l: Len, available: int): void {
+        if (l.kind == LEN_VALUE and (l.percent == 0.0 or available >= 0)) {
+            t.low = T_FIXED;
+            t.lowUnits = max0(lengthOf(l, available, 0));
+        } else {
+            t.low = if (l.kind == LEN_MIN_CONTENT) { T_MIN } else if (l.kind == LEN_MAX_CONTENT) { T_MAX } else { T_AUTO };
+        }
+    }
+
+    safe func setHigh(edits t: Track, l: Len, available: int): void {
+        if (l.kind == LEN_VALUE and (l.percent == 0.0 or available >= 0)) {
+            t.high = T_FIXED;
+            t.highUnits = max0(lengthOf(l, available, 0));
+        } else {
+            t.high = if (l.kind == LEN_MIN_CONTENT) { T_MIN } else if (l.kind == LEN_MAX_CONTENT) { T_MAX } else { T_AUTO };
+        }
+    }
+
+    safe func trackOf(size: GridTrackSize, available: int): Track {
+        let t = Track();
+        match (size) {
+            GridTrackSize.Fixed(l) => {
+                self.setLow(edits: t, l, available);
+                self.setHigh(edits: t, l, available);
+            }
+            GridTrackSize.Fr(v) => {
+                t.high = T_FLEX;
+                t.fr = if (v > 0.0) { v } else { 0.0 };
+            }
+            GridTrackSize.MinMax(low, high, fr) => {
+                self.setLow(edits: t, low, available);
+                if (fr > 0.0) {
+                    t.high = T_FLEX;
+                    t.fr = fr;
+                } else {
+                    self.setHigh(edits: t, high, available);
+                }
+            }
+            GridTrackSize.FitContent(l) => {
+                t.high = T_FIT;
+                t.highUnits = max0(lengthOf(l, available, 1 << 31));
+            }
+        }
+        return t;
+    }
+
+    safe func tracks(a: GridAxis, isColumn: bool, available: int, gap: int): list[Track] {
+        var out: list[Track] = [];
+        let autos = a.autos.length();
+        for (var i = 0; i < a.total; i = i + 1) {
+            let e = i - a.before;
+            if (e >= 0 and e < a.sizes.length()) {
+                out.push(self.trackOf(a.sizes[e], available));
+            } else if (autos > 0) {
+                let at = if (e < 0) { ((e % autos) + autos) % autos } else { (e - maxOf(a.sizes.length(), 0)) % autos };
+                out.push(self.trackOf(a.autos[at], available));
+            } else {
+                out.push(Track());
+            }
+        }
+        if (a.fitTo > a.fitFrom) {
+            var used: list[bool] = [];
+            for (t in out) { used.push(false); }
+            for (p in self.items) {
+                let from_ = if (isColumn) { p.column } else { p.row };
+                let span = if (isColumn) { p.columns } else { p.rows };
+                for (var i = from_; i < from_ + span; i = i + 1) { used[i] = true; }
+            }
+            for (var i = a.fitFrom + a.before; i < a.fitTo + a.before; i = i + 1) {
+                if (used[i]) { continue; }
+                let t = out[i];
+                t.gone = true;
+                t.low = T_FIXED;
+                t.high = T_FIXED;
+                t.lowUnits = 0;
+                t.highUnits = 0;
+            }
+        }
+        var first = true;
+        for (t in out) {
+            if (t.gone) { continue; }
+            if (not first) { t.gap = gap; }
+            first = false;
+        }
+        return out;
+    }
+
+    # What an item asks for in an axis: its minimum, min-content and max-content contributions.
+    safe func asks(p: Placed, isColumn: bool): (int, int, int) {
+        if (p.asksNothing and isColumn) { return (0, 0, 0); }
+        if (not isColumn) {
+            let h = p.height + p.shift;
+            return (h, h, h);
+        }
+        let low = self.lay.outerNarrow(p.bx) + p.edge;
+        let high = self.lay.outerWide(p.bx) + p.edge;
+        let k = self.c.boxes[p.bx];
+        let s = k.style;
+        var least = low;
+        if (s.width.kind != LEN_VALUE or s.width.percent != 0.0) {
+            if (k.scrolls() or s.minWidth.kind == LEN_VALUE) {
+                self.c.prepare(p.bx, -1, -1);
+                least = max0(k.minW + k.ml + k.mr + p.edge);
+            }
+        }
+        return (minOf(least, low), low, high);
+    }
+
+    # §12.3 to §12.8. `available` is -1 for indefinite; `goal` says what an indefinite axis is sized for.
+    safe func size(ts: list[Track], isColumn: bool, available: int, goal: int): void {
+        var gaps = 0;
+        for (t in ts) {
+            gaps = gaps + t.gap;
+            t.base = if (t.low == T_FIXED) { t.lowUnits } else { 0 };
+            t.limit = if (t.high == T_FIXED) { maxOf(t.highUnits, t.base) } else { -1 };
+        }
+        # Items by span: those of one track first.
+        var spans: list[int] = [];
+        var spanning: list[Placed] = [];
+        let all = both(self.items, if (isColumn) { self.inColumns } else { self.inRows });
+        for (p in all) {
+            let from_ = if (isColumn) { p.column } else { p.row };
+            let span = if (isColumn) { p.columns } else { p.rows };
+            if (span > 1) {
+                spans.push(span);
+                spanning.push(p);
+                continue;
+            }
+            let t = ts[from_];
+            if (t.low == T_FIXED and (t.high == T_FIXED or t.high == T_FLEX)) { continue; }
+            var (least, low, high) = self.asks(p, isColumn);
+            if (goal != FREELY and t.low == T_AUTO) { least = low; }
+            if (t.high == T_FIXED) { least = minOf(least, maxOf(t.highUnits, 0)); }
+            if (t.low == T_AUTO) { t.base = maxOf(t.base, least); } else if (t.low == T_MIN) { t.base = maxOf(t.base, low); } else if (
+                t.low == T_MAX) { t.base = maxOf(t.base, high); }
+            if (t.high == T_MIN) { t.limit = maxOf(t.limit, low); }
+            if (t.high == T_MAX or t.high == T_AUTO) { t.limit = maxOf(t.limit, high); }
+            if (t.high == T_FIT) { t.limit = maxOf(t.limit, minOf(high, t.highUnits)); }
+            if (t.limit >= 0 and t.limit < t.base) { t.limit = t.base; }
+        }
+        for (at in orderOf(spans)) {
+            let p = spanning[at];
+            let span = spans[at];
+            let from_ = if (isColumn) { p.column } else { p.row };
+            self.spread(ts, from_, span, self.asks(p, isColumn), goal);
+        }
+        for (t in ts) { if (t.limit < 0 or t.limit < t.base) { t.limit = if (t.high == T_FLEX) { t.base } else { maxOf(t.limit, t.base) }; } }
+        # Maximise.
+        if (available >= 0) {
+            var free = available - gaps;
+            for (t in ts) { free = free - t.base; }
+            fill(ts, 0, ts.length(), free, func(t: Track): bool { return t.high != T_FLEX; }, true);
+        } else if (goal == TO_MAX) {
+            for (t in ts) { if (t.high != T_FLEX) { t.base = t.limit; } }
+        }
+        self.flexible(ts, isColumn, available, gaps, goal);
+    }
+
+    # Gives the tracks that an item spans what it needs beyond what they have.
+    safe func spread(ts: list[Track], from_: int, span: int, asks: (int, int, int), goal: int): void {
+        let (minimum, low, high) = asks;
+        var flex = false;
+        var bases = 0;
+        var gaps = 0;
+        for (var i = from_; i < from_ + span; i = i + 1) {
+            if (ts[i].high == T_FLEX) { flex = true; }
+            bases = bases + ts[i].base;
+            if (i > from_) { gaps = gaps + ts[i].gap; }
+        }
+        let least = if (goal != FREELY) { low } else { minimum };
+        if (flex) {
+            # Only the flexible tracks take it, by their factors.
+            var sum = 0.0;
+            for (var i = from_; i < from_ + span; i = i + 1) { if (ts[i].high == T_FLEX and ts[i].low != T_FIXED) { sum = sum + ts[i].fr; } }
+            let extra = least - bases - gaps;
+            if (extra <= 0 or sum <= 0.0) { return; }
+            for (var i = from_; i < from_ + span; i = i + 1) {
+                let t = ts[i];
+                if (t.high == T_FLEX and t.low != T_FIXED) { t.base = t.base + scaled(extra, t.fr / sum); }
+            }
+            return;
+        }
+        self.toBases(ts, from_, span, least - gaps, func(t: Track): bool { return t.low != T_FIXED; });
+        self.toBases(ts, from_, span, low - gaps, func(t: Track): bool { return t.low == T_MIN or t.low == T_MAX; });
+        self.toBases(ts, from_, span, high - gaps, func(t: Track): bool { return t.low == T_MAX; });
+        for (var i = from_; i < from_ + span; i = i + 1) { if (ts[i].limit >= 0 and ts[i].limit < ts[i].base) { ts[i].limit = ts[i].base; } }
+        self.toLimits(ts, from_, span, low - gaps, func(t: Track): bool { return t.high != T_FIXED; });
+        self.toLimits(ts, from_, span, high - gaps, func(t: Track): bool { return t.high != T_FIXED and t.high != T_MIN; });
+    }
+
+    safe func toBases(ts: list[Track], from_: int, span: int, need: int, takes_: fn(Track): bool): void {
+        var extra = need;
+        var count = 0;
+        for (var i = from_; i < from_ + span; i = i + 1) {
+            extra = extra - ts[i].base;
+            if (takes_(ts[i])) { count = count + 1; }
+        }
+        if (extra <= 0 or count == 0) { return; }
+        extra = fill(ts, from_, from_ + span, extra, takes_, true);
+        if (extra > 0) { fill(ts, from_, from_ + span, extra, takes_, false); }
+    }
+
+    safe func toLimits(ts: list[Track], from_: int, span: int, need: int, takes_: fn(Track): bool): void {
+        var extra = need;
+        var count = 0;
+        for (var i = from_; i < from_ + span; i = i + 1) {
+            extra = extra - (if (ts[i].limit >= 0) { ts[i].limit } else { ts[i].base });
+            if (takes_(ts[i])) { count = count + 1; }
+        }
+        if (count == 0) { return; }
+        var given = 0;
+        var seen = 0;
+        for (var i = from_; i < from_ + span; i = i + 1) {
+            let t = ts[i];
+            if (not takes_(t)) { continue; }
+            seen = seen + 1;
+            let upTo = max0(extra) * seen // count;
+            let old = if (t.limit >= 0) { t.limit } else { t.base };
+            t.limit = old + upTo - given;
+            if (t.high == T_FIT) { t.limit = maxOf(minOf(t.limit, t.highUnits), t.base); }
+            given = upTo;
+        }
+    }
+
+    # §12.7, §12.8.
+    safe func flexible(ts: list[Track], isColumn: bool, available: int, gaps: int, goal: int): void {
+        var sum = 0.0;
+        for (t in ts) { if (t.high == T_FLEX) { sum = sum + t.fr; } }
+        if (sum <= 0.0) { return; }
+        var one = 0.0;
+        if (available >= 0) {
+            one = self.fraction(ts, 0, ts.length(), available - gaps);
+        } else if (goal == TO_MIN) {
+            return;
+        } else {
+            for (t in ts) {
+                if (t.high != T_FLEX) { continue; }
+                let v = (t.base as float) / (if (t.fr > 1.0) { t.fr } else { 1.0 });
+                if (v > one) { one = v; }
+            }
+            for (p in self.items) {
+                let from_ = if (isColumn) { p.column } else { p.row };
+                let span = if (isColumn) { p.columns } else { p.rows };
+                var flex = false;
+                var between = 0;
+                for (var i = from_; i < from_ + span; i = i + 1) {
+                    if (ts[i].high == T_FLEX) { flex = true; }
+                    if (i > from_) { between = between + ts[i].gap; }
+                }
+                if (not flex) { continue; }
+                let (least, low, high) = self.asks(p, isColumn);
+                let v = self.fraction(ts, from_, from_ + span, high - between);
+                if (v > one) { one = v; }
+            }
+        }
+        for (t in ts) { if (t.high == T_FLEX) { t.base = maxOf(t.base, scaled(1, one * t.fr)); } }
+        if (available >= 0) {
+            # What rounding left over.
+            var used = gaps;
+            var last = -1;
+            for (var i = 0; i < ts.length(); i = i + 1) {
+                used = used + ts[i].base;
+                if (ts[i].high == T_FLEX and ts[i].fr > 0.0) { last = i; }
+            }
+            let rest = available - used;
+            if (last >= 0 and rest > -64 and rest < 64 and sum >= 1.0) { ts[last].base = max0(ts[last].base + rest); }
+        }
+    }
+
+    # The size of an fr that fills `space` with the tracks from..to.
+    func fraction(ts: list[Track], from_: int, to: int, space: int): float {
+        var stiff: list[bool] = [];
+        for (var i = from_; i < to; i = i + 1) { stiff.push(ts[i].high != T_FLEX); }
+        while (true) {
+            var left = space;
+            var sum = 0.0;
+            for (var i = from_; i < to; i = i + 1) {
+                if (stiff[i - from_]) { left = left - ts[i].base; } else { sum = sum + ts[i].fr; }
+            }
+            if (sum <= 0.0 or left <= 0) { return 0.0; }
+            let one = (left as float) / (if (sum < 1.0) { 1.0 } else { sum });
+            var again = false;
+            for (var i = from_; i < to; i = i + 1) {
+                if (not stiff[i - from_] and one * ts[i].fr < (ts[i].base as float)) {
+                    stiff[i - from_] = true;
+                    again = true;
+                }
+            }
+            if (not again) { return one; }
+        }
+        return 0.0;
+    }
+
+    # `stretch`: the auto tracks take what is left.
+    safe func stretch(ts: list[Track], available: int): void {
+        var free = available;
+        var count = 0;
+        for (t in ts) {
+            free = free - t.base - t.gap;
+            if (t.high == T_AUTO and not t.gone) { count = count + 1; }
+        }
+        if (free <= 0 or count == 0) { return; }
+        var seen = 0;
+        var given = 0;
+        for (t in ts) {
+            if (t.high != T_AUTO or t.gone) { continue; }
+            seen = seen + 1;
+            let upTo = free * seen // count;
+            t.base = t.base + upTo - given;
+            given = upTo;
+        }
+    }
+
+    # Gives each track its place.
+    safe func settle(ts: list[Track], available: int, align: int): void {
+        var count = 0;
+        for (t in ts) { if (not t.gone) { count = count + 1; } }
+        let (before, between) = shareOut(align, available - sumOf(ts), maxOf(count, 1), false);
+        var at = before;
+        for (t in ts) {
+            if (t.gap > 0 or (between > 0 and at > before)) {
+                if (not t.gone) {
+                    t.gap = t.gap + between;
+                }
+            }
+            at = at + t.gap;
+            t.at = at;
+            at = at + t.base;
+        }
+    }
+
+    func alignOf(own: int, items: int): int { return if (own == ALIGN_AUTO) { items } else { own }; }
+
+    # The width of an item in an area.
+    safe func itemWidth(k: LayoutBox, bx: int, areaW: int, justify: int): int {
+        if (k.kind == K_REPLACED) {
+            if (justify == ALIGN_STRETCH and k.style.width.kind == LEN_AUTO) { return clampSize(max0(areaW - k.ml - k.mr), k.minW, k.maxW); }
+            let (w, h) = self.lay.replacedSize(bx, -1, -1);
+            return w;
+        }
+        let autos = k.style.marginLeft.kind == LEN_AUTO or k.style.marginRight.kind == LEN_AUTO;
+        let fills = (justify == ALIGN_NORMAL or justify == ALIGN_STRETCH) and not autos;
+        return self.lay.widthFor(bx, areaW, not fills);
+    }
+
+    pub safe modifier func layout(n: int, w: int, h: int): void {
+        let b = self.c.boxes[n];
+        let s = b.style;
+        let innerW = b.innerW();
+        let innerH = if (h >= 0) { max0(h - b.edgeY()) } else { -1 };
+        self.place(n, innerW, innerH);
+        let cols = self.columnTracks(b, innerW);
+        let rowGap = gapOf(s.rowGap, innerH);
+        # Heights at those widths.
+        self.heights(s, cols);
+        self.deeper(self.items, cols, 0);
+        let ownRows = s.gridRowsSub and b.subRows.length() > 0;
+        let rowTracks = if (ownRows) { fixedTracks(b.subRows) } else { self.tracks(self.rows, false, innerH, rowGap) };
+        var height = innerH;
+        if (not ownRows) { self.size(rowTracks, false, innerH, if (innerH >= 0) { FREELY } else { TO_MAX }); }
+        if (height < 0) {
+            let content = if (ownRows) { across(rowTracks, 0, rowTracks.length()) } else { sumOf(rowTracks) };
+            height = max0(clampSize(content + b.edgeY(), b.minH, b.maxH) - b.edgeY());
+            if (height > content and not ownRows) { self.size(rowTracks, false, height, FREELY); }
+            b.h = height + b.edgeY();
+        }
+        if (not ownRows) {
+            if (s.alignContent == ALIGN_NORMAL or s.alignContent == ALIGN_STRETCH or s.alignContent == ALIGN_AUTO) {
+                self.stretch(rowTracks, height);
+            }
+            self.settle(rowTracks, height, s.alignContent);
+        }
+        self.put(n, cols, rowTracks, innerW);
+    }
+
+    safe func columnTracks(b: LayoutBox, innerW: int): list[Track] {
+        let s = b.style;
+        if (s.gridColumnsSub and b.subColumns.length() > 0) { return fixedTracks(b.subColumns); }
+        let cols = self.tracks(self.columns, true, innerW, gapOf(s.columnGap, innerW));
+        self.size(cols, true, innerW, FREELY);
+        let spreadsX = s.justifyContent == ALIGN_NORMAL or s.justifyContent == ALIGN_STRETCH or s.justifyContent == ALIGN_AUTO;
+        if (spreadsX) { self.stretch(cols, innerW); }
+        self.settle(cols, innerW, s.justifyContent);
+        return cols;
+    }
+
+    # The heights of the items of our subgrids, which stand in our rows.
+    safe modifier func deeper(items: list[Placed], cols: list[Track], from_: int): void {
+        for (p in items) {
+            let k = self.c.boxes[p.bx];
+            if (k.kind != K_GRID or k.subRowCount == 0) { continue; }
+            p.height = 0;
+            p.shift = 0;
+            let inner = GridLayout(self.c, self.lay);
+            inner.place(p.bx, -1, -1);
+            let justify = self.alignOf(k.style.justifySelf, ALIGN_NORMAL);
+            let w = self.itemWidth(k, p.bx, across(cols, p.column, p.columns), justify);
+            self.give(edits: k, cols, p.column, p.columns, true);
+            let tracks = inner.columnTracks(k, max0(w - k.edgeX()));
+            inner.heights(k.style, tracks);
+            inner.deeper(inner.items, tracks, 0);
+            for (q in both(inner.items, inner.inRows)) { for (v in self.inRows) { if (v.bx == q.bx) { v.height = q.height + v.edge; } } }
+        }
+    }
+
+    # Tells a subgrid its tracks: their places from its content box.
+    safe func give(edits k: LayoutBox, ts: list[Track], from_: int, count: int, columns: bool): void {
+        let before = if (columns) { k.ml + k.bl + k.pl } else { k.mt + k.bt + k.pt };
+        let after = if (columns) { k.mr + k.br + k.pr } else { k.mb + k.bb + k.pb };
+        var out: list[int] = [];
+        for (i in from_..from_ + count) {
+            var at = ts[i].at - ts[from_].at - before;
+            var size = ts[i].base;
+            if (i == from_) {
+                at = 0;
+                size = size - before;
+            }
+            if (i == from_ + count - 1) { size = size - after; }
+            out.push(at);
+            out.push(max0(size));
+        }
+        let old = if (columns) { k.subColumns } else { k.subRows };
+        if (old == out) { return; }
+        if (columns) { k.subColumns = out; } else { k.subRows = out; }
+        k.cache = [];
+        k.lastKey = [];
+    }
+
+    # The height of each item in the columns, and how far a common baseline moves it.
+    safe func heights(s: ComputedStyle, cols: list[Track]): void {
+        var ascents: dict[int, int] = {};
+        for (p in self.items) {
+            let k = self.c.boxes[p.bx];
+            let areaW = across(cols, p.column, p.columns);
+            self.c.prepare(p.bx, areaW, -1);
+            let justify = self.alignOf(k.style.justifySelf, s.justifyItems);
+            let iw = self.itemWidth(k, p.bx, areaW, justify);
+            var ih = 0;
+            if (k.subColumnCount > 0 and k.kind == K_GRID) { self.give(edits: k, cols, p.column, p.columns, true); }
+            if (k.kind == K_REPLACED) {
+                let (rw, rh) = self.lay.replacedSize(p.bx, iw, -1);
+                ih = rh;
+            } else {
+                ih = self.lay.measure(p.bx, iw, k.wantH);
+            }
+            p.height = max0(ih + k.mt + k.mb);
+            if (self.alignOf(k.style.alignSelf, s.alignItems) == ALIGN_BASELINE) {
+                p.shift = k.mt + (if (k.baseline >= 0) { k.baseline } else { ih });
+                ascents[p.row] = maxOf(ascents.get(p.row) ?? 0, p.shift);
+            }
+        }
+        for (p in self.items) {
+            let k = self.c.boxes[p.bx];
+            if (self.alignOf(k.style.alignSelf, s.alignItems) == ALIGN_BASELINE) { p.shift = (ascents.get(p.row) ?? 0) - p.shift; }
+        }
+    }
+
+    # Puts the items into their areas.
+    safe func put(n: int, cols: list[Track], rowTracks: list[Track], innerW: int): void {
+        let b = self.c.boxes[n];
+        let s = b.style;
+        let x0 = b.bl + b.pl;
+        let y0 = b.bt + b.pt;
+        for (p in self.items) {
+            let k = self.c.boxes[p.bx];
+            let t = k.style;
+            let areaW = across(cols, p.column, p.columns);
+            let areaH = across(rowTracks, p.row, p.rows);
+            self.c.prepare(p.bx, areaW, areaH);
+            self.lay.relative(p.bx, areaW, areaH);
+            let justify = self.alignOf(t.justifySelf, s.justifyItems);
+            let align = self.alignOf(t.alignSelf, s.alignItems);
+            var iw = self.itemWidth(k, p.bx, areaW, justify);
+            var ih = k.wantH;
+            let autoT = t.marginTop.kind == LEN_AUTO;
+            let autoB = t.marginBottom.kind == LEN_AUTO;
+            if (k.kind == K_REPLACED) {
+                let (rw, rh) = self.lay.replacedSize(p.bx, iw, -1);
+                ih = if (align == ALIGN_STRETCH and t.height.kind == LEN_AUTO) { clampSize(max0(areaH - k.mt - k.mb), k.minH, k.maxH) } else {
+                    rh };
+            } else if (ih < 0 and (align == ALIGN_NORMAL or align == ALIGN_STRETCH) and t.height.kind == LEN_AUTO and not autoT
+                    and not autoB and (t.aspectRatio <= 0.0 or align == ALIGN_STRETCH)) {
+                ih = clampSize(max0(areaH - k.mt - k.mb), k.minH, k.maxH);
+            }
+            if (k.kind == K_GRID) {
+                if (k.subColumnCount > 0) { self.give(edits: k, cols, p.column, p.columns, true); }
+                if (k.subRowCount > 0) {
+                    self.give(edits: k, rowTracks, p.row, p.rows, false);
+                    ih = max0(areaH - k.mt - k.mb);
+                }
+            }
+            self.lay.inside(p.bx, iw, ih);
+            if (k.kind == K_REPLACED) { k.h = ih; }
+            let freeX = areaW - iw - k.ml - k.mr;
+            let freeY = areaH - k.h - k.mt - k.mb;
+            var x = offsetIn(justify, freeX, t.marginLeft.kind == LEN_AUTO, t.marginRight.kind == LEN_AUTO, s.rightToLeft);
+            var y = offsetIn(align, freeY, autoT, autoB, false);
+            if (align == ALIGN_BASELINE) { y = p.shift; }
+            let left = cols[p.column].at;
+            k.x = x0 + (if (s.rightToLeft) { innerW - left - areaW } else { left }) + x + k.ml;
+            k.y = y0 + rowTracks[p.row].at + y + k.mt;
+            if (p.row == 0 and b.baseline < 0) { b.baseline = k.y + (if (k.baseline >= 0) { k.baseline } else { k.h }); }
+        }
+        b.lastBaseline = b.baseline;
+        for (kid in b.kids) {
+            let k = self.c.boxes[kid];
+            if (not k.outOfFlow()) { continue; }
+            k.staticX = x0;
+            k.staticY = y0;
+            k.staticAlignX = side(self.alignOf(k.style.justifySelf, s.justifyItems));
+            k.staticAlignY = side(self.alignOf(k.style.alignSelf, s.alignItems));
+            k.area = [];
+            if (k.holder != n) { continue; }
+            let t = k.style;
+            let (left, right) = self.lines(t.gridColumnStart, t.gridColumnEnd, self.columns, s, true, cols, x0, b.bl, b.w - b.br);
+            let (top, bottom) = self.lines(t.gridRowStart, t.gridRowEnd, self.rows, s, false, rowTracks, y0, b.bt, b.h - b.bb);
+            k.area = if (s.rightToLeft) { [b.w - right, top, right - left, bottom - top] } else { [left, top, right - left, bottom - top] };
+        }
+    }
+}
+
+# The names of a grid's lines that a subgrid over some of its tracks has.
+func namesFrom(a: GridAxis, from_: int, count: int): list[string] {
+    var out: list[string] = [];
+    for (i in from_..from_ + count + 1) { out.push(if (i >= 0 and i < a.names.length()) { a.names[i] } else { "" }); }
+    return out;
+}
+
+safe func subAxis(edits a: GridAxis, count: int, own: list[string], given: list[string]): void {
+    a.sizes = [];
+    a.count = count;
+    a.names = [];
+    for (i in 0..count + 1) {
+        let mine = if (i < own.length()) { own[i] } else { "" };
+        let theirs = if (i < given.length()) { given[i] } else { "" };
+        a.names.push(if (mine == "" or theirs == "") { mine + theirs } else { mine + " " + theirs });
+    }
+}
+
+# Puts what stands outside of a subgrid's tracks into the nearest ones.
+safe func hold(items: list[Placed], columns: bool, count: int, edits a: GridAxis): void {
+    for (p in items) {
+        var at = (if (columns) { p.column } else { p.row }) - a.before;
+        var span = minOf(if (columns) { p.columns } else { p.rows }, count);
+        if (at < 0) {
+            span = maxOf(span + at, 1);
+            at = 0;
+        }
+        at = minOf(at, count - 1);
+        span = minOf(span, count - at);
+        if (columns) {
+            p.column = at;
+            p.columns = span;
+        } else {
+            p.row = at;
+            p.rows = span;
+        }
+    }
+    a.before = 0;
+    a.total = count;
+}
+
+safe func fixedTracks(places: list[int]): list[Track] {
+    var out: list[Track] = [];
+    for (i in 0..places.length() // 2) {
+        let t = Track();
+        t.at = places[2 * i];
+        t.base = places[2 * i + 1];
+        out.push(t);
+    }
+    return out;
+}
+
+func both(a: list[Placed], b: list[Placed]): list[Placed] {
+    var out: list[Placed] = [];
+    for (p in a) { out.push(p); }
+    for (p in b) { out.push(p); }
+    return out;
+}
+
+func side(align: int): int {
+    if (align == ALIGN_CENTER) { return 1; }
+    return if (align == ALIGN_END or align == ALIGN_FLEX_END or align == ALIGN_RIGHT) { 2 } else { 0 };
+}
+
+func offsetIn(align: int, free: int, autoA: bool, autoZ: bool, rtl: bool): int {
+    if (autoA or autoZ) {
+        if (free <= 0) { return 0; }
+        return if (autoA and autoZ) { free // 2 } else if (autoA) { free } else { 0 };
+    }
+    if (align == ALIGN_CENTER) { return free // 2; }
+    if (align == ALIGN_RIGHT) { return free; }
+    if (align == ALIGN_LEFT) { return 0; }
+    let atEnd = align == ALIGN_END or align == ALIGN_FLEX_END;
+    return if (atEnd != rtl) { free } else { 0 };
+}
+
+func clampLine(v: int): int {
+    if (v > WIDEST) { return WIDEST; }
+    return if (v < -WIDEST) { -WIDEST } else { v };
+}
+
+func sumOf(ts: list[Track]): int {
+    var sum = 0;
+    for (t in ts) { sum = sum + t.gap + t.base; }
+    return sum;
+}
+
+func across(ts: list[Track], from_: int, span: int): int {
+    let last = ts[from_ + span - 1];
+    return last.at + last.base - ts[from_].at;
+}
+
+func free(taken: list[bool], width: int, y: int, x: int, long: int, wide: int): bool {
+    for (var r = y; r < y + long; r = r + 1) {
+        for (var q = x; q < x + wide; q = q + 1) {
+            let i = r * width + q;
+            if (i >= taken.length()) { return true; }
+            if (q < width) { if (taken[i]) { return false; } }
+        }
+    }
+    return true;
+}
+
+# Shares `extra` out evenly among the tracks from..to that `takes_` wants, up to their limits when `limited`. Answers the rest.
+safe func fill(ts: list[Track], from_: int, to: int, extra: int, takes_: fn(Track): bool, limited: bool): int {
+    var left = extra;
+    var open: list[Track] = [];
+    for (var i = from_; i < to; i = i + 1) { if (takes_(ts[i]) and (not limited or ts[i].limit < 0 or ts[i].limit > ts[i].base)) { open.push(ts[i]); } }
+    while (left > 0 and open.length() > 0) {
+        let count = open.length();
+        # The smallest room decides how far all can go.
+        var step = left // count;
+        if (limited) { for (t in open) { if (t.limit >= 0) { step = minOf(step, t.limit - t.base); } } }
+        if (step == 0) {
+            # Less than one unit for each.
+            for (t in open) {
+                if (left == 0) { break; }
+                t.base = t.base + 1;
+                left = left - 1;
+            }
+        } else {
+            for (t in open) { t.base = t.base + step; }
+            left = left - step * count;
+        }
+        if (not limited) { continue; }
+        var still: list[Track] = [];
+        for (t in open) { if (t.limit < 0 or t.limit > t.base) { still.push(t); } }
+        open = still;
+    }
+    return left;
+}

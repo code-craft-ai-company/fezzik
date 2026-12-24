@@ -48,7 +48,7 @@ characters are kept, 500,000 characters in all, so that a second layout does not
 
 ## Sources
 
-- `unicode_data.loup`, `syllable_data.loup`: made by `tools/gen_unicode.py` and `tools/gen_syllables.py` from the Unicode Character Database
+- `unicode_data.lphc`, `syllable_data.lphc`: made by `tools/gen_unicode.py` and `tools/gen_syllables.py` from the Unicode Character Database
   (Unicode License v3) and HarfBuzz's syllable grammars.
 - `shape`, `plan`, `otl`, `indic`, `use`, `syllables` follow HarfBuzz ("Old MIT" licence). The files, WOFF and matching follow the OpenType,
   WOFF, WOFF2 and CSS Fonts 4 specifications.

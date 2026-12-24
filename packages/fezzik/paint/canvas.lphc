@@ -1,0 +1,1001 @@
+@mode(host.native)
+
+# The drawing of an HTML canvas's 2D context, without a script language: numbers and classes in, pixels out. Bindings check their arguments as
+# Web IDL says; here a number that is not finite makes a call do nothing.
+
+from core.math import (sqrt, floor);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.display import (ColorStop);
+from fezzik.base.glyphs import (FontSource, GlyphRun);
+from fezzik.base.path import (Path, Matrix, identity, multiply, PATH_MOVE, PATH_LINE, PATH_QUAD, PATH_CUBIC);
+from fezzik.paint.blend import (OP_OVER, OP_CLEAR, isUnbounded);
+from fezzik.paint.blur import (blurPlane, boxWidth, reach, roundRectPath, fitRadii);
+from fezzik.paint.device import (Device, roundPx);
+from fezzik.paint.raster import (StrokeStyle, strokePath, pathContains);
+from fezzik.paint.scale import (scaled);
+from fezzik.paint.shader import (inverse);
+from fezzik.paint.surface import (Surface, premultiply, unpremultiply, scalePixel, fillRow);
+from fezzik.paint.text import (GlyphCache);
+from fezzik.paint.trig import (sine, cosine, PI, TAU);
+
+pub const ALIGN_TEXT_START: int = 0;
+pub const ALIGN_TEXT_END: int = 1;
+pub const ALIGN_TEXT_LEFT: int = 2;
+pub const ALIGN_TEXT_RIGHT: int = 3;
+pub const ALIGN_TEXT_CENTER: int = 4;
+pub const BASELINE_ALPHABETIC: int = 0;
+pub const BASELINE_TOP: int = 1;
+pub const BASELINE_HANGING: int = 2;
+pub const BASELINE_MIDDLE: int = 3;
+pub const BASELINE_IDEOGRAPHIC: int = 4;
+pub const BASELINE_BOTTOM: int = 5;
+
+const STYLE_COLOR: int = 0;
+const STYLE_LINEAR: int = 1;
+const STYLE_RADIAL: int = 2;
+const STYLE_CONIC: int = 3;
+const STYLE_PATTERN: int = 4;
+const MOST_SAVED: int = 10000;
+
+func finite(v: float): bool { return v < 1.0e30 and v > -1.0e30; }
+
+## What fillStyle and strokeStyle hold: a colour, a gradient or a pattern. Gradients take stops after they were set, as in the standard.
+pub class CanvasStyle {
+    pub let kind: int;
+    pub let color: int;
+    # The two points and radii of a gradient; for a conic one the centre and the angle in degrees from the top.
+    pub let numbers: list[float];
+    pub var stops: list[ColorStop] = [];
+    pub let bitmap: Bitmap;
+    pub let repeatX: bool;
+    pub let repeatY: bool;
+    ## A pattern's own transform.
+    pub var matrix: Matrix = identity();
+
+    pub func constructor(kind: int, color: int, numbers: list[float], bitmap: Bitmap, repeatX: bool, repeatY: bool) {
+        self.kind = kind;
+        self.color = color;
+        self.numbers = numbers;
+        self.bitmap = bitmap;
+        self.repeatX = repeatX;
+        self.repeatY = repeatY;
+    }
+
+    ## Stops stand in the order of their places; of two at one place the one that was added first comes first.
+    pub safe modifier func addStop(at: float, color: int): void {
+        var i = self.stops.len();
+        self.stops.push(ColorStop(at = at, color = color));
+        while (i > 0 and self.stops[i - 1].at > at) {
+            self.stops[i] = self.stops[i - 1];
+            i = i - 1;
+        }
+        self.stops[i] = ColorStop(at = at, color = color);
+    }
+
+    pub safe modifier func setTransform(m: Matrix): void { self.matrix = m; }
+}
+
+func noBitmap(): Bitmap { return Bitmap(0, 0, true, []); }
+
+## 0xAARRGGBB, not premultiplied.
+pub func colorStyle(color: int): CanvasStyle { return CanvasStyle(STYLE_COLOR, color, [], noBitmap(), false, false); }
+
+pub func linearStyle(x0: float, y0: float, x1: float, y1: float): CanvasStyle {
+    return CanvasStyle(STYLE_LINEAR, 0, [x0, y0, x1, y1], noBitmap(), false, false);
+}
+
+pub func radialStyle(x0: float, y0: float, r0: float, x1: float, y1: float, r1: float): CanvasStyle {
+    return CanvasStyle(STYLE_RADIAL, 0, [x0, y0, r0, x1, y1, r1], noBitmap(), false, false);
+}
+
+## `angle` in radians from the x axis, as createConicGradient has it.
+pub func conicStyle(angle: float, x: float, y: float): CanvasStyle {
+    return CanvasStyle(STYLE_CONIC, 0, [x, y, angle * 180.0 / PI + 90.0], noBitmap(), false, false);
+}
+
+pub func patternStyle(bitmap: Bitmap, repeatX: bool, repeatY: bool): CanvasStyle {
+    return CanvasStyle(STYLE_PATTERN, 0, [], bitmap, repeatX, repeatY);
+}
+
+pub struct TextMeasure {
+    pub let width: float;
+    ## Distances from the alignment point, as in TextMetrics.
+    pub let left: float;
+    pub let right: float;
+    pub let fontAscent: float;
+    pub let fontDescent: float;
+}
+
+## What save() keeps. The clip is kept by the device.
+pub class CanvasState {
+    pub var matrix: Matrix = identity();
+    pub var fill: CanvasStyle = colorStyle(4278190080);
+    pub var stroke: CanvasStyle = colorStyle(4278190080);
+    ## Width, joins, caps, dashes.
+    pub var line: StrokeStyle = StrokeStyle(1.0);
+    pub var alpha: float = 1.0;
+    pub var op: int = OP_OVER;
+    pub var smooth: bool = true;
+    pub var shadowColor: int = 0;
+    pub var shadowBlur: float = 0.0;
+    pub var shadowX: float = 0.0;
+    pub var shadowY: float = 0.0;
+    pub var families: list[string] = ["sans-serif"];
+    ## CSS px.
+    pub var fontSize: float = 10.0;
+    pub var fontWeight: int = 400;
+    pub var fontSlant: int = 0;
+    pub var fontStretch: int = 100;
+    pub var textAlign: int = ALIGN_TEXT_START;
+    pub var textBaseline: int = BASELINE_ALPHABETIC;
+    pub var rightToLeft: bool = false;
+
+    pub func constructor() {}
+
+    safe func copy(): CanvasState {
+        let c = CanvasState();
+        c.matrix = self.matrix;
+        c.fill = self.fill;
+        c.stroke = self.stroke;
+        let line = StrokeStyle(self.line.width);
+        line.join = self.line.join;
+        line.cap = self.line.cap;
+        line.miterLimit = self.line.miterLimit;
+        line.dashes = self.line.dashes;
+        line.dashOffset = self.line.dashOffset;
+        c.line = line;
+        c.alpha = self.alpha;
+        c.op = self.op;
+        c.smooth = self.smooth;
+        c.shadowColor = self.shadowColor;
+        c.shadowBlur = self.shadowBlur;
+        c.shadowX = self.shadowX;
+        c.shadowY = self.shadowY;
+        c.families = self.families;
+        c.fontSize = self.fontSize;
+        c.fontWeight = self.fontWeight;
+        c.fontSlant = self.fontSlant;
+        c.fontStretch = self.fontStretch;
+        c.textAlign = self.textAlign;
+        c.textBaseline = self.textBaseline;
+        c.rightToLeft = self.rightToLeft;
+        return c;
+    }
+}
+
+const DRAW_PATH: int = 0;
+const DRAW_IMAGE: int = 1;
+const DRAW_TEXT: int = 2;
+
+pub class Canvas2D {
+    pub var surface: Surface;
+    ## The attributes: set its fields directly, in a `safe` block.
+    pub var state: CanvasState = CanvasState();
+    let fonts: FontSource;
+    let glyphs: GlyphCache;
+    var device: Device;
+    var saved: list[CanvasState] = [];
+    # The current path, in px of the canvas: a point is transformed when it is added.
+    var path: Path = Path();
+    var hasPoint: bool = false;
+    var lastX: float = 0.0;
+    var lastY: float = 0.0;
+    var startX: float = 0.0;
+    var startY: float = 0.0;
+
+    pub safe func constructor(width: int, height: int, fonts: FontSource) {
+        self.fonts = fonts;
+        self.glyphs = GlyphCache(fonts);
+        let s = Surface(width, height);
+        self.surface = s;
+        let d = Device(s);
+        d.start(shares: s, 0, 0);
+        self.device = d;
+    }
+
+    ## A new size: all is as in a new canvas.
+    pub safe modifier func resize(width: int, height: int): void {
+        self.surface = Surface(width, height);
+        self.device = Device(self.surface);
+        self.reset();
+    }
+
+    pub safe modifier func reset(): void {
+        self.device.start(shares: self.surface, 0, 0);
+        self.surface.erase(self.surface.width, self.surface.height);
+        self.state = CanvasState();
+        self.saved = [];
+        self.beginPath();
+    }
+
+    ## The picture, which lives on and changes with the canvas.
+    pub func bitmap(): Bitmap { return self.surface.bitmap; }
+
+    pub safe modifier func save(): void {
+        if (self.saved.len() >= MOST_SAVED) {
+            return;
+        }
+        self.saved.push(self.state.copy());
+        self.device.saveClip();
+    }
+
+    pub safe modifier func restore(): void {
+        if (self.saved.len() == 0) {
+            return;
+        }
+        self.state = self.saved.pop();
+        self.device.restoreClip();
+    }
+
+    # ---- Transforms ----
+
+    pub safe modifier func setTransform(m: Matrix): void {
+        if (finite(m.a) and finite(m.b) and finite(m.c) and finite(m.d) and finite(m.e) and finite(m.f)) {
+            self.state.matrix = m;
+        }
+    }
+
+    pub safe modifier func transform(m: Matrix): void { self.setTransform(multiply(self.state.matrix, m)); }
+
+    pub safe modifier func translate(x: float, y: float): void { self.transform(Matrix(a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = x, f = y)); }
+
+    pub safe modifier func scale(x: float, y: float): void { self.transform(Matrix(a = x, b = 0.0, c = 0.0, d = y, e = 0.0, f = 0.0)); }
+
+    ## Radians.
+    pub safe modifier func rotate(angle: float): void {
+        let s = sine(angle);
+        let c = cosine(angle);
+        self.transform(Matrix(a = c, b = s, c = -s, d = c, e = 0.0, f = 0.0));
+    }
+
+    # ---- The path ----
+
+    pub safe modifier func beginPath(): void {
+        self.path = Path();
+        self.hasPoint = false;
+    }
+
+    func tx(x: float, y: float): float { return self.state.matrix.a * x + self.state.matrix.c * y + self.state.matrix.e; }
+
+    func ty(x: float, y: float): float { return self.state.matrix.b * x + self.state.matrix.d * y + self.state.matrix.f; }
+
+    pub safe modifier func moveTo(x: float, y: float): void {
+        if (not (finite(x) and finite(y))) {
+            return;
+        }
+        self.lastX = self.tx(x, y);
+        self.lastY = self.ty(x, y);
+        self.startX = self.lastX;
+        self.startY = self.lastY;
+        self.path.moveTo(self.lastX, self.lastY);
+        self.hasPoint = true;
+    }
+
+    pub safe modifier func lineTo(x: float, y: float): void {
+        if (not (finite(x) and finite(y))) {
+            return;
+        }
+        if (not self.hasPoint) {
+            self.moveTo(x, y);
+            return;
+        }
+        self.lastX = self.tx(x, y);
+        self.lastY = self.ty(x, y);
+        self.path.lineTo(self.lastX, self.lastY);
+    }
+
+    pub safe modifier func quadraticCurveTo(cx: float, cy: float, x: float, y: float): void {
+        if (not (finite(cx) and finite(cy) and finite(x) and finite(y))) {
+            return;
+        }
+        if (not self.hasPoint) {
+            self.moveTo(cx, cy);
+        }
+        self.lastX = self.tx(x, y);
+        self.lastY = self.ty(x, y);
+        self.path.quadTo(self.tx(cx, cy), self.ty(cx, cy), self.lastX, self.lastY);
+    }
+
+    pub safe modifier func bezierCurveTo(ax: float, ay: float, bx: float, by: float, x: float, y: float): void {
+        if (not (finite(ax) and finite(ay) and finite(bx) and finite(by) and finite(x) and finite(y))) {
+            return;
+        }
+        if (not self.hasPoint) {
+            self.moveTo(ax, ay);
+        }
+        self.lastX = self.tx(x, y);
+        self.lastY = self.ty(x, y);
+        self.path.cubicTo(self.tx(ax, ay), self.ty(ax, ay), self.tx(bx, by), self.ty(bx, by), self.lastX, self.lastY);
+    }
+
+    pub safe modifier func closePath(): void {
+        if (self.hasPoint) {
+            self.path.close();
+            self.path.moveTo(self.startX, self.startY);
+            self.lastX = self.startX;
+            self.lastY = self.startY;
+        }
+    }
+
+    pub safe modifier func rect(x: float, y: float, w: float, h: float): void {
+        if (not (finite(x) and finite(y) and finite(w) and finite(h))) {
+            return;
+        }
+        self.moveTo(x, y);
+        self.lineTo(x + w, y);
+        self.lineTo(x + w, y + h);
+        self.lineTo(x, y + h);
+        self.closePath();
+    }
+
+    ## Radii x and y of the top left, top right, bottom right and bottom left corner.
+    pub safe modifier func roundRect(x: float, y: float, w: float, h: float, radii: list[float]): void {
+        if (not (finite(x) and finite(y) and finite(w) and finite(h))) {
+            return;
+        }
+        let x0 = if (w < 0.0) { x + w } else { x };
+        let y0 = if (h < 0.0) { y + h } else { y };
+        let x1 = if (w < 0.0) { x } else { x + w };
+        let y1 = if (h < 0.0) { y } else { y + h };
+        self.addPath(roundRectPath(x0, y0, x1, y1, fitRadii(radii, x1 - x0, y1 - y0)), identity());
+        self.moveTo(x, y);
+    }
+
+    ## Radii below 0 are an IndexSizeError for the bindings; here nothing happens.
+    pub safe modifier func arc(x: float, y: float, r: float, start: float, end: float, counterclockwise: bool): void {
+        self.ellipse(x, y, r, r, 0.0, start, end, counterclockwise);
+    }
+
+    pub safe modifier func ellipse(x: float, y: float, rx: float, ry: float, rotation: float, start: float, end: float, counterclockwise: bool): void {
+        if (not (finite(x) and finite(y) and rx >= 0.0 and ry >= 0.0 and finite(rx) and finite(ry) and finite(rotation) and finite(start) and finite(end))) {
+            return;
+        }
+        var sweep = end - start;
+        if (counterclockwise) {
+            if (sweep <= -TAU) {
+                sweep = -TAU;
+            } else {
+                sweep = sweep - floor(sweep / TAU) * TAU;
+                sweep = if (sweep > 0.0) { sweep - TAU } else { sweep };
+            }
+        } else if (sweep >= TAU) {
+            sweep = TAU;
+        } else {
+            sweep = sweep - floor(sweep / TAU) * TAU;
+        }
+        let rc = cosine(rotation);
+        let rs = sine(rotation);
+        let size = if (sweep < 0.0) { -sweep } else { sweep };
+        let n = (floor(size / (PI / 2.0) - 1.0e-9) as int) + 1;
+        let step = sweep / (n as float);
+        let quarter = step / 4.0;
+        let k = 4.0 / 3.0 * sine(quarter) / cosine(quarter);
+        var c0 = cosine(start);
+        var s0 = sine(start);
+        self.lineTo(x + rx * c0 * rc - ry * s0 * rs, y + rx * c0 * rs + ry * s0 * rc);
+        if (sweep == 0.0) {
+            return;
+        }
+        var i = 1;
+        while (i <= n) {
+            let a = start + (i as float) * step;
+            let c1 = cosine(a);
+            let s1 = sine(a);
+            let ux = rx * (c0 - k * s0);
+            let uy = ry * (s0 + k * c0);
+            let vx = rx * (c1 + k * s1);
+            let vy = ry * (s1 - k * c1);
+            self.bezierCurveTo(x + ux * rc - uy * rs, y + ux * rs + uy * rc, x + vx * rc - vy * rs, y + vx * rs + vy * rc,
+                x + rx * c1 * rc - ry * s1 * rs, y + rx * c1 * rs + ry * s1 * rc);
+            c0 = c1;
+            s0 = s1;
+            i = i + 1;
+        }
+    }
+
+    pub safe modifier func arcTo(x1: float, y1: float, x2: float, y2: float, r: float): void {
+        if (not (finite(x1) and finite(y1) and finite(x2) and finite(y2) and finite(r) and r >= 0.0)) {
+            return;
+        }
+        if (not self.hasPoint) {
+            self.moveTo(x1, y1);
+        }
+        match inverse(self.state.matrix) {
+            Some(back) => {
+                let x0 = back.a * self.lastX + back.c * self.lastY + back.e;
+                let y0 = back.b * self.lastX + back.d * self.lastY + back.f;
+                let ax = x0 - x1;
+                let ay = y0 - y1;
+                let bx = x2 - x1;
+                let by = y2 - y1;
+                let la = sqrt(ax * ax + ay * ay);
+                let lb = sqrt(bx * bx + by * by);
+                let cross = ax * by - ay * bx;
+                if (la == 0.0 or lb == 0.0 or r == 0.0 or cross == 0.0) {
+                    self.lineTo(x1, y1);
+                    return;
+                }
+                # The circle touches both lines at `t` from the corner: t = r / tan(half the angle between them).
+                let dot = (ax * bx + ay * by) / (la * lb);
+                let sin = (if (cross < 0.0) { -cross } else { cross }) / (la * lb);
+                let t = r * (1.0 + dot) / sin;
+                let px = x1 + ax / la * t;
+                let py = y1 + ay / la * t;
+                let qx = x1 + bx / lb * t;
+                let qy = y1 + by / lb * t;
+                self.lineTo(px, py);
+                # The arc turns by 180° less the angle; it is drawn in two halves about its middle, each less than a quarter turn.
+                let ex = ax / la + bx / lb;
+                let ey = ay / la + by / lb;
+                let el = sqrt(ex * ex + ey * ey);
+                if (el < 1.0e-9) {
+                    self.lineTo(qx, qy);
+                    return;
+                }
+                let far = sqrt(r * r + t * t);
+                let mx = x1 + ex / el * (far - r);
+                let my = y1 + ey / el * (far - r);
+                # t / r is the tangent of half the arc's turn; a handle is 4/3 of the tangent of an eighth of the turn, times r.
+                let h = 4.0 / 3.0 * tangentHalf(tangentHalf(t / r)) * r;
+                let gx = qx - px;
+                let gy = qy - py;
+                let gl = sqrt(gx * gx + gy * gy);
+                self.bezierCurveTo(px - ax / la * h, py - ay / la * h, mx - gx / gl * h, my - gy / gl * h, mx, my);
+                self.bezierCurveTo(mx + gx / gl * h, my + gy / gl * h, qx - bx / lb * h, qy - by / lb * h, qx, qy);
+            },
+            None => { self.lineTo(x1, y1); },
+        }
+    }
+
+    ## Adds another path (a Path2D), through `m` and the current transform.
+    pub safe modifier func addPath(other: Path, m: Matrix): void {
+        appendPath(edits: self.path, other, multiply(self.state.matrix, m));
+        let n = self.path.points.len();
+        if (n >= 2) {
+            self.hasPoint = true;
+            self.lastX = self.path.points[n - 2];
+            self.lastY = self.path.points[n - 1];
+            self.startX = self.lastX;
+            self.startY = self.lastY;
+        }
+    }
+
+    ## The current path, in px of the canvas.
+    pub func currentPath(): Path { return self.path; }
+
+    pub safe func isPointInPath(x: float, y: float, evenOdd: bool): bool {
+        return finite(x) and finite(y) and pathContains(self.path, identity(), evenOdd, x, y);
+    }
+
+    pub safe func isPointInStroke(x: float, y: float): bool {
+        return finite(x) and finite(y) and pathContains(self.outlineOf(self.path, true), self.state.matrix, false, x, y);
+    }
+
+    # ---- Filling and stroking ----
+
+    pub safe modifier func fill(evenOdd: bool): void { self.drawPath(self.path, identity(), evenOdd, self.state.fill); }
+
+    ## Fills a path of its own, in the current space.
+    pub safe modifier func fillPath(path: Path, evenOdd: bool): void { self.drawPath(path, self.state.matrix, evenOdd, self.state.fill); }
+
+    pub safe modifier func stroke(): void { self.drawPath(self.outlineOf(self.path, true), self.state.matrix, false, self.state.stroke); }
+
+    pub safe modifier func strokeOwnPath(path: Path): void {
+        self.drawPath(self.outlineOf(path, false), self.state.matrix, false, self.state.stroke);
+    }
+
+    pub safe modifier func clip(evenOdd: bool): void { self.device.clipPath(self.path, identity(), evenOdd, false); }
+
+    pub safe modifier func clipOwnPath(path: Path, evenOdd: bool): void { self.device.clipPath(path, self.state.matrix, evenOdd, false); }
+
+    pub safe modifier func fillRect(x: float, y: float, w: float, h: float): void {
+        if (finite(x) and finite(y) and finite(w) and finite(h) and w != 0.0 and h != 0.0) {
+            self.fillPath(roundRectPath(x, y, x + w, y + h, []), false);
+        }
+    }
+
+    pub safe modifier func strokeRect(x: float, y: float, w: float, h: float): void {
+        if (finite(x) and finite(y) and finite(w) and finite(h) and (w != 0.0 or h != 0.0)) {
+            self.strokeOwnPath(roundRectPath(x, y, x + w, y + h, []));
+        }
+    }
+
+    pub safe modifier func clearRect(x: float, y: float, w: float, h: float): void {
+        if (not (finite(x) and finite(y) and finite(w) and finite(h))) {
+            return;
+        }
+        let d = self.device;
+        d.useColor(0);
+        d.op = OP_CLEAR;
+        d.fillPath(roundRectPath(x, y, x + w, y + h, []), self.state.matrix, false);
+        d.op = OP_OVER;
+    }
+
+    ## The outline of a stroke in the current space; `placed`: the path is already in px of the canvas.
+    safe func outlineOf(path: Path, placed: bool): Path {
+        let m = self.state.matrix;
+        let det = m.a * m.d - m.b * m.c;
+        let size = sqrt(if (det < 0.0) { -det } else { det });
+        if (not placed) {
+            return strokePath(path, self.state.line, size);
+        }
+        let own = Path();
+        match inverse(m) {
+            Some(back) => { appendPath(edits: own, path, back); },
+            None => {},
+        }
+        return strokePath(own, self.state.line, size);
+    }
+
+    safe modifier func drawPath(path: Path, m: Matrix, evenOdd: bool, style: CanvasStyle): void {
+        let state = self.state;
+        if (casts(state)) {
+            let side = self.shadowDevice();
+            if (usePaint(edits: side, style, state)) {
+                side.fillPath(path, m, evenOdd);
+                self.castShadow(side);
+            }
+        }
+        let d = self.device;
+        if (not usePaint(edits: d, style, state)) {
+            return;
+        }
+        if (isUnbounded(state.op)) {
+            d.pushLayer(255, state.op);
+            d.fillPath(path, m, evenOdd);
+            d.popLayer();
+        } else {
+            d.op = state.op;
+            d.fillPath(path, m, evenOdd);
+            d.op = OP_OVER;
+        }
+    }
+
+    # ---- Shadows ----
+
+    ## A device to draw the shape on that casts a shadow into the canvas.
+    safe func shadowDevice(): Device {
+        let state = self.state;
+        let far = reach(boxWidth(state.shadowBlur / 2.0));
+        let s = Surface(self.surface.width + 2 * far, self.surface.height + 2 * far);
+        let d = Device(s);
+        d.start(shares: s, -far - roundPx(state.shadowX), -far - roundPx(state.shadowY));
+        return d;
+    }
+
+    ## Draws the shadow of what stands on `side`.
+    safe modifier func castShadow(side: Device): void {
+        let state = self.state;
+        let w = side.target.width;
+        let h = side.target.height;
+        let width = boxWidth(state.shadowBlur / 2.0);
+        var cells: list[int] = [];
+        for (p in side.target.bitmap.pixels) {
+            cells.push(((p as int) >> 24) << 8);
+        }
+        blurPlane(edits: cells, w, h, width);
+        let color = premultiply(state.shadowColor);
+        let shadow = Surface(w, h);
+        var i = 0;
+        while (i < w * h) {
+            shadow.bitmap.pixels[i] = scalePixel(color, (cells[i] + 128) >> 8) as uint32;
+            i = i + 1;
+        }
+        let d = self.device;
+        d.shader.pixels(shadow.bitmap, side.originX + roundPx(state.shadowX), side.originY + roundPx(state.shadowY), 255);
+        d.useShader();
+        d.op = state.op;
+        d.fillRect(d.x0, d.y0, d.x1, d.y1);
+        d.op = OP_OVER;
+    }
+
+    # ---- Pictures ----
+
+    ## The part (sx, sy, sw, sh) of a picture in the place (dx, dy, dw, dh).
+    pub safe modifier func drawImage(image: Bitmap, sx: float, sy: float, sw: float, sh: float, dx: float, dy: float, dw: float, dh: float): void {
+        if (not (finite(sx) and finite(sy) and finite(sw) and finite(sh) and finite(dx) and finite(dy) and finite(dw) and finite(dh))) {
+            return;
+        }
+        # Sides below 0 turn the rectangles over, not the picture. The source is cut to the picture and the target with it.
+        var ax = if (sw < 0.0) { sx + sw } else { sx };
+        var ay = if (sh < 0.0) { sy + sh } else { sy };
+        var bx = if (sw < 0.0) { sx } else { sx + sw };
+        var by = if (sh < 0.0) { sy } else { sy + sh };
+        var px = if (dw < 0.0) { dx + dw } else { dx };
+        var py = if (dh < 0.0) { dy + dh } else { dy };
+        var qx = if (dw < 0.0) { dx } else { dx + dw };
+        var qy = if (dh < 0.0) { dy } else { dy + dh };
+        if (not (bx > ax and by > ay)) {
+            return;
+        }
+        let kx = (qx - px) / (bx - ax);
+        let ky = (qy - py) / (by - ay);
+        let w = image.width as float;
+        let h = image.height as float;
+        if (ax < 0.0) {
+            px = px - ax * kx;
+            ax = 0.0;
+        }
+        if (ay < 0.0) {
+            py = py - ay * ky;
+            ay = 0.0;
+        }
+        if (bx > w) {
+            qx = qx - (bx - w) * kx;
+            bx = w;
+        }
+        if (by > h) {
+            qy = qy - (by - h) * ky;
+            by = h;
+        }
+        if (not (bx > ax and by > ay and qx > px and qy > py)) {
+            return;
+        }
+        let state = self.state;
+        let m = state.matrix;
+        let alpha = alphaOf(state);
+        # The size it comes out at.
+        let outW = (qx - px) * sqrt(m.a * m.a + m.b * m.b);
+        let outH = (qy - py) * sqrt(m.c * m.c + m.d * m.d);
+        if (not (outW > 0.0 and outH > 0.0)) {
+            return;
+        }
+        let x0 = m.a * px + m.e;
+        let y0 = m.d * py + m.f;
+        var from_ = image;
+        var straight = false;
+        let place = roundRectPath(px, py, qx, qy, []);
+        if (m.b == 0.0 and m.c == 0.0 and m.a > 0.0 and m.d > 0.0 and floor(x0) == x0 and floor(y0) == y0 and floor(outW) == outW and floor(outH) == outH) {
+            # On whole px: made in the size it has there, only where it shows.
+            let vx = clampInt(-x0, 0, outW);
+            let vy = clampInt(-y0, 0, outH);
+            let ux = clampInt((self.surface.width as float) - x0, 0, outW);
+            let uy = clampInt((self.surface.height as float) - y0, 0, outH);
+            if (not casts(state)) {
+                if (ux <= vx or uy <= vy) {
+                    return;
+                }
+                if (not (image.premultiplied and outW == bx - ax and outH == by - ay and floor(ax) == ax and floor(ay) == ay and image != self.surface.bitmap)) {
+                    from_ = scaled(image, ax, ay, bx - ax, by - ay, outW as int, outH as int, vx, vy, ux, uy, not state.smooth);
+                    self.device.shader.pixels(from_, (x0 as int) + vx, (y0 as int) + vy, alpha);
+                } else {
+                    self.device.shader.pixels(image, (x0 as int) - (ax as int), (y0 as int) - (ay as int), alpha);
+                }
+                straight = true;
+            }
+        }
+        var toImage = identity();
+        if (not straight) {
+            # Cut out, and made smaller first where it comes out smaller; then put through the matrix.
+            let cw = sizeFor(bx - ax, outW);
+            let ch = sizeFor(by - ay, outH);
+            if (image == self.surface.bitmap or ax != 0.0 or ay != 0.0 or cw != image.width or ch != image.height) {
+                from_ = scaled(image, ax, ay, bx - ax, by - ay, cw, ch, 0, 0, cw, ch, not state.smooth);
+            }
+            match inverse(m) {
+                Some(back) => {
+                    let fx = (cw as float) / (qx - px);
+                    let fy = (ch as float) / (qy - py);
+                    toImage = multiply(Matrix(a = fx, b = 0.0, c = 0.0, d = fy, e = -px * fx, f = -py * fy), back);
+                },
+                None => { return; },
+            }
+        }
+        if (casts(state)) {
+            let side = self.shadowDevice();
+            side.shader.image(from_, toImage, state.smooth, 0.0, 0.0, alpha);
+            side.useShader();
+            side.fillPath(place, m, false);
+            self.castShadow(side);
+        }
+        let d = self.device;
+        if (not straight) {
+            d.shader.image(from_, toImage, state.smooth, 0.0, 0.0, alpha);
+        }
+        let layered = isUnbounded(state.op);
+        if (layered) {
+            d.pushLayer(255, state.op);
+        } else {
+            d.op = state.op;
+        }
+        d.useShader();
+        d.fillPath(place, m, false);
+        if (layered) {
+            d.popLayer();
+        }
+        d.op = OP_OVER;
+    }
+
+    ## A copy of the px, not premultiplied; transparent outside the canvas. None when a side is 0 or it would be larger than any canvas.
+    pub safe func getImageData(x: int, y: int, w: int, h: int): Option[Bitmap] {
+        let x0 = if (w < 0) { x + w } else { x };
+        let y0 = if (h < 0) { y + h } else { y };
+        let cols = if (w < 0) { -w } else { w };
+        let rows = if (h < 0) { -h } else { h };
+        if (cols == 0 or rows == 0 or cols > 32767 or rows > 32767 or cols * rows > 268435456) {
+            return None;
+        }
+        var px: list[uint32] = [];
+        var r = 0;
+        while (r < rows) {
+            var c = 0;
+            while (c < cols) {
+                px.push(unpremultiply(self.surface.pixel(x0 + c, y0 + r)) as uint32);
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return Some(Bitmap(cols, rows, false, px));
+    }
+
+    ## Writes px over what is there, without transform, clip or alpha: the part (dirtyX, dirtyY, dirtyW, dirtyH) of `data`, whose corner goes to x, y.
+    pub safe modifier func putImageData(data: Bitmap, x: int, y: int, dirtyX: int, dirtyY: int, dirtyW: int, dirtyH: int): void {
+        var x0 = if (dirtyW < 0) { dirtyX + dirtyW } else { dirtyX };
+        var y0 = if (dirtyH < 0) { dirtyY + dirtyH } else { dirtyY };
+        var x1 = if (dirtyW < 0) { dirtyX } else { dirtyX + dirtyW };
+        var y1 = if (dirtyH < 0) { dirtyY } else { dirtyY + dirtyH };
+        x0 = maxOf(maxOf(x0, 0), -x);
+        y0 = maxOf(maxOf(y0, 0), -y);
+        x1 = minOf(minOf(x1, data.width), self.surface.width - x);
+        y1 = minOf(minOf(y1, data.height), self.surface.height - y);
+        while (y0 < y1) {
+            let from_ = y0 * data.width;
+            let to = (y + y0) * self.surface.width + x;
+            var c = x0;
+            while (c < x1) {
+                let v = data.pixels[from_ + c] as int;
+                self.surface.bitmap.pixels[to + c] = (if (data.premultiplied) { v } else { premultiply(v) }) as uint32;
+                c = c + 1;
+            }
+            y0 = y0 + 1;
+        }
+    }
+
+    # ---- Text ----
+
+    ## The text as runs of one font each. White space is one blank each, as the standard has it.
+    safe func runsOf(text: list[int]): list[GlyphRun] {
+        let state = self.state;
+        let size = roundPx(state.fontSize * 64.0);
+        var out: list[GlyphRun] = [];
+        var part: list[int] = [];
+        var font = -1;
+        for (c in text) {
+            let ch = if (c == 9 or c == 10 or c == 12 or c == 13) { 32 } else { c };
+            let f = self.fonts.fontFor(state.families, state.fontWeight, state.fontSlant, state.fontStretch, ch);
+            if (f != font and part.len() > 0) {
+                out.push(self.fonts.shape(font, size, part, state.rightToLeft, []));
+                part = [];
+            }
+            font = f;
+            part.push(ch);
+        }
+        if (part.len() > 0) {
+            out.push(self.fonts.shape(font, size, part, state.rightToLeft, []));
+        }
+        if (not state.rightToLeft) {
+            return out;
+        }
+        # list.reverse() does not build natively.
+        var turned: list[GlyphRun] = [];
+        var i = out.len() - 1;
+        while (i >= 0) {
+            turned.push(out[i]);
+            i = i - 1;
+        }
+        return turned;
+    }
+
+    ## `text` as code points.
+    pub safe func measureText(text: list[int]): TextMeasure {
+        let width = widthOf(self.runsOf(text));
+        let state = self.state;
+        let m = self.fonts.metrics(self.mainFont(), roundPx(state.fontSize * 64.0));
+        let left = -startOf(state, width);
+        let shift = self.baselineShift();
+        return TextMeasure(width = width, left = left, right = width - left, fontAscent = (m.ascent as float) / 64.0 - shift,
+            fontDescent = (m.descent as float) / 64.0 + shift);
+    }
+
+    func mainFont(): int {
+        let state = self.state;
+        return self.fonts.fontFor(state.families, state.fontWeight, state.fontSlant, state.fontStretch, 32);
+    }
+
+    ## How far below the given y the alphabetic baseline lies.
+    func baselineShift(): float {
+        let state = self.state;
+        if (state.textBaseline == BASELINE_ALPHABETIC) {
+            return 0.0;
+        }
+        let m = self.fonts.metrics(self.mainFont(), roundPx(state.fontSize * 64.0));
+        let up = (m.ascent as float) / 64.0;
+        let down = (m.descent as float) / 64.0;
+        if (state.textBaseline == BASELINE_TOP) {
+            return up;
+        }
+        if (state.textBaseline == BASELINE_HANGING) {
+            return up * 0.8;
+        }
+        if (state.textBaseline == BASELINE_MIDDLE) {
+            return (up - down) / 2.0;
+        }
+        return -down;
+    }
+
+    ## maxWidth: 0.0 for none.
+    pub safe modifier func fillText(text: list[int], x: float, y: float, maxWidth: float): void { self.drawText(text, x, y, maxWidth, false); }
+
+    pub safe modifier func strokeText(text: list[int], x: float, y: float, maxWidth: float): void { self.drawText(text, x, y, maxWidth, true); }
+
+    safe modifier func drawText(text: list[int], x: float, y: float, maxWidth: float, stroked: bool): void {
+        if (not (finite(x) and finite(y)) or maxWidth < 0.0) {
+            return;
+        }
+        let state = self.state;
+        let runs = self.runsOf(text);
+        let width = widthOf(runs);
+        # Too wide a text is pressed together.
+        let press = if (maxWidth > 0.0 and width > maxWidth) { maxWidth / width } else { 1.0 };
+        let m = multiply(state.matrix, Matrix(a = press, b = 0.0, c = 0.0, d = 1.0, e = x, f = y + self.baselineShift()));
+        let start = startOf(state, width) * 64.0;
+        if (stroked) {
+            let outline = Path();
+            var pen = start;
+            for (run in runs) {
+                let em = self.fonts.unitsPerEm(run.font);
+                let k = (run.size as float) / 64.0 / ((if (em > 0) { em } else { 1000 }) as float);
+                var i = 0;
+                while (i < run.glyphs.len()) {
+                    appendPath(edits: outline, self.fonts.outline(run.font, run.glyphs[i]), Matrix(a = k * press, b = 0.0, c = 0.0, d = -k,
+                        e = (pen + (run.xOffsets[i] as float)) / 64.0 * press + x, f = y + self.baselineShift() - (run.yOffsets[i] as float) / 64.0));
+                    pen = pen + (run.advances[i] as float);
+                    i = i + 1;
+                }
+            }
+            self.strokeOwnPath(outline);
+            return;
+        }
+        if (casts(state)) {
+            let side = self.shadowDevice();
+            if (usePaint(edits: side, state.fill, state)) {
+                self.drawRuns(edits: side, runs, start, m);
+                self.castShadow(side);
+            }
+        }
+        let d = self.device;
+        if (not usePaint(edits: d, state.fill, state)) {
+            return;
+        }
+        if (isUnbounded(state.op)) {
+            d.pushLayer(255, state.op);
+            self.drawRuns(edits: d, runs, start, m);
+            d.popLayer();
+        } else {
+            d.op = state.op;
+            self.drawRuns(edits: d, runs, start, m);
+            d.op = OP_OVER;
+        }
+    }
+
+    safe modifier func drawRuns(edits device: Device, runs: list[GlyphRun], start: float, m: Matrix): void {
+        var pen = start;
+        for (run in runs) {
+            self.glyphs.draw(edits: device, run, pen, 0.0, m);
+            pen = pen + (run.width as float);
+        }
+    }
+}
+
+func maxOf(a: int, b: int): int { return if (a > b) { a } else { b }; }
+
+func minOf(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+func clampInt(v: float, lo: int, hi: float): int {
+    if (not (v > (lo as float))) {
+        return lo;
+    }
+    let h = if (hi > 1.0e9) { 1.0e9 } else { hi };
+    return (if (v > h) { h } else { v }) as int;
+}
+
+## The px to keep of a side that is `from_` px long and comes out `to` px long.
+func sizeFor(from_: float, to: float): int {
+    let v = if (to < from_) { to } else { from_ };
+    let n = roundPx(v);
+    return if (n < 1) { 1 } else if (n > 16384) { 16384 } else { n };
+}
+
+func alphaOf(state: CanvasState): int { return roundPx((if (state.alpha > 1.0) { 1.0 } else { state.alpha }) * 255.0); }
+
+func casts(state: CanvasState): bool {
+    return ((state.shadowColor >> 24) & 255) != 0 and (state.shadowBlur > 0.0 or state.shadowX != 0.0 or state.shadowY != 0.0);
+}
+
+func widthOf(runs: list[GlyphRun]): float {
+    var w = 0;
+    for (r in runs) {
+        w = w + r.width;
+    }
+    return (w as float) / 64.0;
+}
+
+## Where the text starts, left of the given x.
+func startOf(state: CanvasState, width: float): float {
+    let a = state.textAlign;
+    if (a == ALIGN_TEXT_CENTER) {
+        return -width / 2.0;
+    }
+    if (a == ALIGN_TEXT_RIGHT or (a == ALIGN_TEXT_START and state.rightToLeft) or (a == ALIGN_TEXT_END and not state.rightToLeft)) {
+        return -width;
+    }
+    return 0.0;
+}
+
+## Gives the device the paint of a style; false when it paints nothing.
+safe func usePaint(edits d: Device, style: CanvasStyle, state: CanvasState): bool {
+    let alpha = alphaOf(state);
+    if (style.kind == STYLE_COLOR) {
+        d.useColor(scalePixel(premultiply(style.color), alpha));
+        return true;
+    }
+    let n = style.numbers;
+    return match inverse(state.matrix) {
+        Some(back) => {
+            var shows = true;
+            if (style.kind == STYLE_PATTERN) {
+                match inverse(style.matrix) {
+                    Some(own) => {
+                        d.shader.image(style.bitmap, multiply(own, back), state.smooth, if (style.repeatX) { style.bitmap.width as float } else { 1.0e9 },
+                            if (style.repeatY) { style.bitmap.height as float } else { 1.0e9 }, alpha);
+                        shows = style.bitmap.width > 0;
+                    },
+                    None => { shows = false; },
+                }
+            } else {
+                shows = style.stops.len() > 0;
+                d.shader.stops(style.stops, false, alpha);
+                if (style.kind == STYLE_LINEAR) {
+                    shows = shows and (n[0] != n[2] or n[1] != n[3]);
+                    d.shader.linear(back, n[0], n[1], n[2], n[3], 0.0, 0.0);
+                } else if (style.kind == STYLE_RADIAL) {
+                    shows = shows and (n[0] != n[3] or n[1] != n[4] or n[2] != n[5]);
+                    d.shader.circles(back, n[0], n[1], n[2], n[3], n[4], n[5]);
+                } else {
+                    d.shader.conic(back, n[0], n[1], n[2], 0.0, 0.0);
+                }
+            }
+            d.useShader();
+            shows
+        },
+        None => false,
+    };
+}
+
+## tan(a / 2) from tan(a), for 0 <= a < 90°.
+func tangentHalf(t: float): float { return t / (1.0 + sqrt(1.0 + t * t)); }
+
+## Adds the parts of `path`, through m, to `out`.
+pub safe func appendPath(edits out: Path, path: Path, m: Matrix): void {
+    let p = path.points;
+    var i = 0;
+    for (verb in path.verbs) {
+        if (verb == PATH_MOVE) {
+            out.moveTo(m.a * p[i] + m.c * p[i + 1] + m.e, m.b * p[i] + m.d * p[i + 1] + m.f);
+            i = i + 2;
+        } else if (verb == PATH_LINE) {
+            out.lineTo(m.a * p[i] + m.c * p[i + 1] + m.e, m.b * p[i] + m.d * p[i + 1] + m.f);
+            i = i + 2;
+        } else if (verb == PATH_QUAD) {
+            out.quadTo(m.a * p[i] + m.c * p[i + 1] + m.e, m.b * p[i] + m.d * p[i + 1] + m.f, m.a * p[i + 2] + m.c * p[i + 3] + m.e,
+                m.b * p[i + 2] + m.d * p[i + 3] + m.f);
+            i = i + 4;
+        } else if (verb == PATH_CUBIC) {
+            out.cubicTo(m.a * p[i] + m.c * p[i + 1] + m.e, m.b * p[i] + m.d * p[i + 1] + m.f, m.a * p[i + 2] + m.c * p[i + 3] + m.e,
+                m.b * p[i + 2] + m.d * p[i + 3] + m.f, m.a * p[i + 4] + m.c * p[i + 5] + m.e, m.b * p[i + 4] + m.d * p[i + 5] + m.f);
+            i = i + 6;
+        } else {
+            out.close();
+        }
+    }
+}

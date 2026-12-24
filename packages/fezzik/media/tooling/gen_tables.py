@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the *_tables.loup files from the arrays in the C sources of minimp3 (CC0), libopus and libvpx (BSD-3-Clause).
+"""Writes the *_tables.lphc files from the arrays in the C sources of minimp3 (CC0), libopus and libvpx (BSD-3-Clause).
 
     gen_tables.py MINIMP3_DIR OPUS_DIR LIBVPX_DIR
 """
@@ -44,13 +44,13 @@ def func(name, doc, values):
 
 
 def write(name, head, funcs):
-    (OUT / name).write_text("@mode(host.dual)\n\n# " + head + " Made by tooling/gen_tables.py.\n\n" + "\n".join(funcs))
+    (OUT / name).write_text("@mode(host.native)\n\n# " + head + " Made by tooling/gen_tables.py.\n\n" + "\n".join(funcs))
     print(name)
 
 
 def mp3(d):
     h = Path(d) / "minimp3.h"
-    write("mp3_tables.loup", "Tables of MPEG audio layer III, from minimp3 (CC0).", [
+    write("mp3_tables.lphc", "Tables of MPEG audio layer III, from minimp3 (CC0).", [
         func("mp3Long", "Widths of the scale factor bands of long blocks: 8 sample rates of 23.", numbers(h, "g_scf_long")),
         func("mp3Short", "The same of short blocks, three windows each: 8 of 40.", pad(h, "g_scf_short", 40)),
         func("mp3Mixed", "The same of mixed blocks: 8 of 40.", pad(h, "g_scf_mixed", 40)),
@@ -63,7 +63,7 @@ def mp3(d):
 def celt(d):
     c = Path(d) / "celt"
     m = c / "static_modes_float.h"
-    write("celt_tables.loup", "Tables of CELT, from libopus (BSD-3-Clause, LICENSE-opus.txt).", [
+    write("celt_tables.lphc", "Tables of CELT, from libopus (BSD-3-Clause, LICENSE-opus.txt).", [
         func("celtBands", "Where the 21 bands start, in units of a short block's lines, and the end.", numbers(c / "modes.c", "eband5ms")),
         func("celtAllocation", "Bits by quality and band: 11 rows of 21, in 1/32 bit for each line.", numbers(c / "modes.c", "band_allocation")),
         func("celtLogN", "log2 of the bands' widths, in eighths.", numbers(m, "logN400")),
@@ -109,7 +109,7 @@ def silk(d):
             (f"silk_NLSF_DELTA_MIN_{kind}_Q15", "Apart", "How far the frequencies are apart at least"),
         ):
             funcs.append(func(f"silk{title}{name}", f"{doc} ({what}).", numbers(f, c)))
-    write("silk_tables.loup", "Tables of SILK, from libopus (BSD-3-Clause, LICENSE-opus.txt).", funcs)
+    write("silk_tables.lphc", "Tables of SILK, from libopus (BSD-3-Clause, LICENSE-opus.txt).", funcs)
 
 
 def numbers_after(path, name, mark):
@@ -153,8 +153,8 @@ def vp9(d):
     assert len(probs) == 2933, len(probs)
     scans = sum((numbers(scan, f"{k}_scan_{n}x{n}") for n in (4, 8, 16) for k in ("default", "row", "col")), [])
     filters = ("sub_pel_filters_8", "sub_pel_filters_8lp", "sub_pel_filters_8s", "bilinear_filters")
-    write("vp9_tables.loup", "Tables of VP9, from libvpx (BSD-3-Clause, LICENSE-libvpx.txt).", [
-        func("vp9Probs", "The first probabilities, in the order of the constants P_... of vp9.loup.", probs),
+    write("vp9_tables.lphc", "Tables of VP9, from libvpx (BSD-3-Clause, LICENSE-libvpx.txt).", [
+        func("vp9Probs", "The first probabilities, in the order of the constants P_... of vp9.lphc.", probs),
         func("vp9Scans", "The orders of coefficients: default, by rows and by columns for 4x4, 8x8 and 16x16, then 32x32.",
              scans + numbers(scan, "default_scan_32x32")),
         func("vp9Pareto", "The probabilities of the tokens over 1 by the one that is sent: 255 rows of 8.", numbers(coefs, "vp9_pareto8_full")),

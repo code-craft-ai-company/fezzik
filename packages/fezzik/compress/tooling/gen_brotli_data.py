@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gen_brotli_data.py <c/common of google/brotli>: writes ../brotli_data.loup, the static dictionary, transforms and context tables."""
+"""gen_brotli_data.py <c/common of google/brotli>: writes ../brotli_data.lphc, the static dictionary, transforms and context tables."""
 import os
 import re
 import sys
@@ -68,7 +68,7 @@ ctx = read("context.c")
 ctx = re.sub(r"/\*.*?\*/", "", ctx[ctx.index("[2048]") + 6:], flags=re.S)
 table = [int(x) for x in re.findall(r"\d+", ctx)][:2048]
 
-out = ["""@mode(host.dual)
+out = ["""@mode(host.native)
 
 # Made by tooling/gen_brotli_data.py from google/brotli 1.2.1 (c/common), the data of RFC 7932's appendices.
 # Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors; MIT licence, see README.md.
@@ -126,5 +126,5 @@ out.append("## The 121 transforms: prefix * 65536 + kind * 256 + suffix. A kind 
            "pub func brotliTransforms(): list[int] {\n    return [\n        %s];\n}\n" % numbers(flat))
 out.append("## For the four context modes 512 numbers each: the last byte's part, then that of the byte before.\n"
            "pub func brotliContexts(): list[int] {\n    return [\n        %s];\n}" % numbers(table))
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "brotli_data.loup"), "w") as f:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "brotli_data.lphc"), "w") as f:
     f.write("\n".join(out) + "\n")

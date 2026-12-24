@@ -1,0 +1,400 @@
+@mode(host.native)
+
+# HTTP/1.1 (RFC 9112) without I/O: requests as bytes, and a parser of responses that takes them cut anywhere.
+
+from fezzik.net.types import (Header, headerValues, isFieldValue, isToken, latinBytes, latinText, splitList, trimHttp, wholeNumber);
+
+const MAX_HEAD: int = 262144;
+const MAX_LINE: int = 4096;
+const MAX_HEADERS: int = 1000;
+
+# What the parser reads now.
+const AT_HEAD: int = 0;
+const AT_LENGTH: int = 1;
+const AT_CLOSE: int = 2;
+const AT_CHUNK_SIZE: int = 3;
+const AT_CHUNK: int = 4;
+const AT_CHUNK_END: int = 5;
+const AT_TRAILER: int = 6;
+const AT_END: int = 7;
+
+pub func appendAll(edits out: list[int], more: list[int]): void {
+    for (x in more) {
+        out.push(x);
+    }
+}
+
+## A request; [] when a part of it could not be written without changing its meaning. `target` is a path, or a URL for a proxy.
+pub func writeRequest(method: string, target: string, headers: list[Header], body: bytes): list[int] {
+    if (not isToken(method) or target == "" or not isFieldValue(target) or target.contains(" ")) {
+        return [];
+    }
+    var out: list[int] = [];
+    appendAll(edits: out, latinBytes(method + " " + target + " HTTP/1.1\r\n"));
+    for (h in headers) {
+        if (not isToken(h.name) or not isFieldValue(h.value)) {
+            return [];
+        }
+        appendAll(edits: out, latinBytes(h.name + ": " + h.value + "\r\n"));
+    }
+    if (body.length() > 0 or method == "POST" or method == "PUT") {
+        appendAll(edits: out, latinBytes("Content-Length: " + body.length().to_string() + "\r\n"));
+    }
+    out.push(13);
+    out.push(10);
+    for (x in body) {
+        out.push(x as int);
+    }
+    return out;
+}
+
+pub class Http1Parser {
+    # The answer to a HEAD has no body whatever its headers say, nor has one to CONNECT.
+    let bodiless: bool;
+    let maxBody: int;
+    var at: int;
+    var input: list[int];
+    var left: int;
+    var interim: int;
+    var reusable: bool;
+    pub var status: int;
+    pub var statusText: string;
+    pub var headers: list[Header];
+    ## Still coded as the server sent it.
+    pub var body: list[int];
+    ## What Content-Length said, or -1.
+    pub var length: int;
+    ## "" or what is wrong with the answer.
+    pub var error: string;
+
+    pub func constructor(method: string, maxBody: int) {
+        self.bodiless = method == "HEAD" or method == "CONNECT";
+        self.maxBody = maxBody;
+        self.at = AT_HEAD;
+        self.input = [];
+        self.left = 0;
+        self.interim = 0;
+        self.reusable = false;
+        self.status = 0;
+        self.statusText = "";
+        self.headers = [];
+        self.body = [];
+        self.length = -1;
+        self.error = "";
+    }
+
+    pub func headDone(): bool {
+        return self.at != AT_HEAD;
+    }
+
+    pub func done(): bool {
+        return self.at == AT_END;
+    }
+
+    ## May the connection carry another request?
+    pub func keepAlive(): bool {
+        return self.at == AT_END and self.reusable and self.error == "" and self.input.length() == 0;
+    }
+
+    ## The bytes after the end of the answer: the other protocol's after CONNECT or 101.
+    pub func rest(): list[int] {
+        return self.input;
+    }
+
+    safe modifier func broken(why: string): void {
+        self.error = why;
+        self.at = AT_END;
+        self.reusable = false;
+    }
+
+    ## The connection ended.
+    pub safe modifier func endOfStream(): void {
+        if (self.at == AT_END) {
+            return;
+        }
+        if (self.at == AT_CLOSE) {
+            self.at = AT_END;
+            return;
+        }
+        self.broken(if (self.at == AT_HEAD) { "The server closed the connection without an answer." } else { "The answer was cut short." });
+    }
+
+    pub safe modifier func feed(data: list[int]): void {
+        if (self.input.length() == 0) {
+            self.input = data;
+        } else {
+            for (x in data) {
+                self.input.push(x);
+            }
+        }
+        self.advance();
+    }
+
+    ## The same with bytes. Not over data.toList(), which a native build never frees (docs/loup-findings.md).
+    pub safe modifier func feedBytes(data: bytes): void {
+        for (x in data) {
+            self.input.push(x as int);
+        }
+        self.advance();
+    }
+
+    safe modifier func advance(): void {
+        var p = 0;
+        var going = true;
+        while (going and self.at != AT_END) {
+            let before = p;
+            let state = self.at;
+            if (state == AT_HEAD) {
+                p = self.head(p);
+            } else if (state == AT_LENGTH or state == AT_CHUNK or state == AT_CLOSE) {
+                p = self.content(p);
+            } else {
+                p = self.line(p);
+            }
+            going = p != before or self.at != state;
+        }
+        if (p > 0) {
+            self.input = self.input.slice(p, self.input.length());
+        }
+    }
+
+    # Where the line that starts at `p` ends (at its LF), or -1.
+    func lineEnd(p: int, most: int): int {
+        var i = p;
+        let n = self.input.length();
+        while (i < n and i - p <= most) {
+            if (self.input[i] == 10) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    func lineText(p: int, end: int): string {
+        var e = end;
+        if (e > p and self.input[e - 1] == 13) {
+            e = e - 1;
+        }
+        return latinText(self.input.slice(p, e));
+    }
+
+    safe modifier func head(start: int): int {
+        # The head must be there as a whole: find the empty line first.
+        var p = start;
+        let n = self.input.length();
+        # Empty lines before an answer are left from the one before.
+        while (p < n and (self.input[p] == 13 or self.input[p] == 10)) {
+            p = p + 1;
+        }
+        var end = -1;
+        var i = p;
+        while (i < n and end < 0) {
+            if (self.input[i] == 10) {
+                if (i + 1 < n and self.input[i + 1] == 10) {
+                    end = i + 1;
+                } else if (i + 2 < n and self.input[i + 1] == 13 and self.input[i + 2] == 10) {
+                    end = i + 2;
+                }
+            }
+            i = i + 1;
+        }
+        if (end < 0) {
+            if (n - p > MAX_HEAD) {
+                self.broken("The head of the answer is too long.");
+            }
+            return p;
+        }
+        if (end - p > MAX_HEAD) {
+            self.broken("The head of the answer is too long.");
+            return p;
+        }
+        let first = self.lineEnd(p, MAX_HEAD);
+        let parts = self.lineText(p, first).split(" ");
+        self.status = if (parts.length() >= 2 and parts[1].length() == 3) { wholeNumber(parts[1]) } else { -1 };
+        if (not parts[0].startsWith("HTTP/1.") or self.status < 100) {
+            self.broken("The server did not answer with HTTP.");
+            return p;
+        }
+        self.statusText = parts.slice(2, parts.length()).join(" ");
+        self.headers = [];
+        p = first + 1;
+        while (p < end) {
+            let e = self.lineEnd(p, MAX_HEAD);
+            let line = self.lineText(p, e);
+            p = e + 1;
+            if (line == "") {
+                break;
+            }
+            if (line.startsWith(" ") or line.startsWith("\t")) {
+                # A folded line belongs to the header before it.
+                if (self.headers.length() > 0) {
+                    let h = self.headers[self.headers.length() - 1];
+                    self.headers[self.headers.length() - 1] = Header(name = h.name, value = trimHttp(h.value + " " + trimHttp(line)));
+                }
+                continue;
+            }
+            let colon = line.index_of(":");
+            if (colon > 0 and isToken(line.slice(0, colon))) {
+                let value = trimHttp(line.slice(colon + 1));
+                if (isFieldValue(value)) {
+                    self.headers.push(Header(name = line.slice(0, colon), value = value));
+                }
+            }
+            if (self.headers.length() > MAX_HEADERS) {
+                self.broken("The answer has too many headers.");
+                return end + 1;
+            }
+        }
+        if (self.status < 200 and self.status != 101) {
+            self.interim = self.interim + 1;
+            if (self.interim > 16) {
+                self.broken("The server never gives its final answer.");
+            }
+            return end + 1;
+        }
+        self.frame(parts[0] == "HTTP/1.0");
+        return end + 1;
+    }
+
+    # Decides how the body ends (RFC 9112 §6.3).
+    safe modifier func frame(old: bool): void {
+        var connection: list[string] = [];
+        for (v in headerValues(self.headers, "connection")) {
+            for (t in splitList(v.toLowerCase())) {
+                connection.push(t);
+            }
+        }
+        self.reusable = if (old) { connection.contains("keep-alive") } else { not connection.contains("close") };
+        var codings: list[string] = [];
+        for (v in headerValues(self.headers, "transfer-encoding")) {
+            for (t in splitList(v.toLowerCase())) {
+                codings.push(t);
+            }
+        }
+        var bad = false;
+        for (v in headerValues(self.headers, "content-length")) {
+            for (t in splitList(v)) {
+                let n = wholeNumber(t);
+                bad = bad or n < 0 or (self.length >= 0 and self.length != n);
+                self.length = n;
+            }
+        }
+        if (self.bodiless or self.status == 204 or self.status == 304 or self.status == 101) {
+            self.at = AT_END;
+            return;
+        }
+        if (codings.length() > 0) {
+            # A length beside a coding smells of request smuggling: the connection is not used again.
+            self.reusable = self.reusable and self.length < 0;
+            self.length = -1;
+            if (codings == ["chunked"]) {
+                self.at = AT_CHUNK_SIZE;
+            } else if (codings == ["identity"]) {
+                self.at = AT_CLOSE;
+            } else {
+                self.broken("The answer has a transfer coding that this browser does not know.");
+            }
+            return;
+        }
+        if (bad) {
+            self.broken("The answer gives two different lengths.");
+            return;
+        }
+        if (self.length > self.maxBody) {
+            self.broken("The answer is too large.");
+            return;
+        }
+        if (self.length < 0) {
+            self.at = AT_CLOSE;
+            self.reusable = false;
+        } else {
+            self.left = self.length;
+            self.at = if (self.length == 0) { AT_END } else { AT_LENGTH };
+        }
+    }
+
+    safe modifier func content(start: int): int {
+        let have = self.input.length() - start;
+        let take = if (self.at == AT_CLOSE or have < self.left) { have } else { self.left };
+        if (self.body.length() + take > self.maxBody) {
+            self.broken("The answer is too large.");
+            return start;
+        }
+        var i = start;
+        while (i < start + take) {
+            self.body.push(self.input[i]);
+            i = i + 1;
+        }
+        if (self.at != AT_CLOSE) {
+            self.left = self.left - take;
+            if (self.left == 0) {
+                self.at = if (self.at == AT_CHUNK) { AT_CHUNK_END } else { AT_END };
+            }
+        }
+        return start + take;
+    }
+
+    # A line of the chunked coding: a size, the end of a chunk or a trailer.
+    safe modifier func line(start: int): int {
+        let end = self.lineEnd(start, MAX_LINE);
+        if (end < 0) {
+            if (self.input.length() - start > MAX_LINE) {
+                self.broken("The answer is damaged.");
+            }
+            return start;
+        }
+        let text = self.lineText(start, end);
+        if (self.at == AT_CHUNK_END) {
+            if (text != "") {
+                self.broken("The answer is damaged.");
+            } else {
+                self.at = AT_CHUNK_SIZE;
+            }
+        } else if (self.at == AT_TRAILER) {
+            self.interim = self.interim + 1;
+            if (text == "") {
+                self.at = AT_END;
+            } else if (self.interim > MAX_HEADERS) {
+                self.broken("The answer has too many headers.");
+            }
+        } else {
+            let size = hexNumber(trimHttp(text.split(";")[0]));
+            if (size < 0 or size > self.maxBody) {
+                self.broken(if (size < 0) { "The answer is damaged." } else { "The answer is too large." });
+            } else if (size == 0) {
+                self.at = AT_TRAILER;
+            } else {
+                self.left = size;
+                self.at = AT_CHUNK;
+            }
+        }
+        return end + 1;
+    }
+}
+
+func hexNumber(s: string): int {
+    let n = s.byteLength();
+    if (n == 0 or n > 12) {
+        return -1;
+    }
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        let c = s.byteAt(i);
+        var d = -1;
+        if (c >= 48 and c <= 57) {
+            d = c - 48;
+        } else if (c >= 97 and c <= 102) {
+            d = c - 87;
+        } else if (c >= 65 and c <= 70) {
+            d = c - 55;
+        }
+        if (d < 0) {
+            return -1;
+        }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}

@@ -36,6 +36,6 @@ URLPattern; blob URL entries; MP3 without an ID3 tag in `sniffAudioOrVideo`.
 
 ## Sources
 
-`tooling/gen_url.py` writes the `*_data.loup` modules: `suffix_data` from the Public Suffix List (Mozilla Public License 2.0; the module stays
+`tooling/gen_url.py` writes the `*_data.lphc` modules: `suffix_data` from the Public Suffix List (Mozilla Public License 2.0; the module stays
 under it), `idna_data` and `unicode_data` from Unicode 18 (the Unicode licence). The parser follows Ladybird (BSD-2-Clause,
 `LICENSES/ladybird.txt`); the rest is written from the WHATWG standards, UTS 46, RFC 3492, RFC 5892 and RFC 5893.

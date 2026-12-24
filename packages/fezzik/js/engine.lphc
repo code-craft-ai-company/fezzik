@@ -1,0 +1,802 @@
+@mode(host.native)
+
+# The engine as an embedder sees it. README.md, "Embedding", tells how to use it.
+
+from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, isObj, isStr, isPtr, isInt, isSym, ofInt, ofFloat, ofBool, JsThrow, JsStop);
+from fezzik.js.heap import (FINAL);
+from fezzik.js.objects import (D0, D1, D2, D4, O_HOST, O_NATIVE, O_ERROR, O_PROMISE, O_TYPED, O_DATAVIEW, O_BUFFER, I_BUFFER, I_TYPED_FIRST, D3, F_CTOR, F_EXOTIC, F_LAZY, F_PROTO, A_WRITE, A_ENUM, A_CONF, A_HIDDEN, A_ALL,
+    INTRINSICS, SHAPE, I_OBJECT, I_FUNCTION, I_GLOBAL, I_GLOBAL_THIS, I_LEXICAL, I_OBJECT_SHAPE, I_ARRAY_SHAPE, I_RESULT_SHAPE, I_ARRAY, I_TYPE_ERROR, I_ITERATOR, I_ASYNC_ITERATOR,
+    I_GENERATOR, I_ASYNC_GENERATOR);
+from fezzik.js.exotics import (elementSize);
+from fezzik.js.machine import (Machine, FULFILLED, REJECTED, FR_SIZE);
+from fezzik.js.interp import (Interp);
+from fezzik.js.modules import (Modules, ModuleSource);
+from fezzik.js.builtins_object import (installObject, installFunction, installSymbol, installErrors, installReflect, installGlobals);
+from fezzik.js.builtins_array import (installArray);
+from fezzik.js.builtins_iterator import (installIterator);
+from fezzik.js.builtins_collection import (installCollections);
+from fezzik.js.builtins_string import (installString);
+from fezzik.js.builtins_regexp import (installRegExp, makeRegExp);
+from fezzik.js.builtins_number import (installNumbers);
+from fezzik.js.builtins_json import (installJson, parseJson, stringify);
+from fezzik.js.builtins_promise import (installPromise);
+from fezzik.js.builtins_date import (installDate);
+from fezzik.js.builtins_typed import (installTypedArrays, newBuffer, typedOn, detach);
+from fezzik.js.builtins_console import (installConsole, inspect);
+from fezzik.js.builtins_intl import (installIntl, localeNumber, localeDate, compareTexts);
+
+## What the engine asks of whoever embeds it.
+pub interface JsHost {
+    ## Milliseconds since 1970.
+    func now(): float;
+    ## In [0, 1).
+    func random(): float;
+    ## The minutes that local time is ahead of UTC at a time.
+    func zoneOffset(ms: float): int;
+    ## `console`: level is log, info, warn, error or debug.
+    func log(level: string, text: string): void;
+    ## The full URL of a module specifier in the script or module `referrer`; None when it has none.
+    func resolveModule(specifier: string, referrer: string): Option[string];
+    ## The source of a module, or ModuleSource.Later and then `provideModule`.
+    func loadModule(url: string): ModuleSource;
+    ## A promise was still rejected without a handler when the jobs were done; or (handled) got one after that.
+    func promiseRejection(promise: int, reason: int, handled: bool): void;
+    ## An exception left a job, such as a callback of queueMicrotask.
+    func uncaught(error: JsResult): void;
+    ## Asked every now and then while a script runs: true stops it.
+    func interrupted(): bool;
+}
+
+pub struct JsLimits {
+    ## Memory for the scripts' heap, in words of 8 bytes. Beyond it a script gets a RangeError.
+    pub let heapWords: int = 64000000;
+    ## Calls and turns of loops that one entry from outside may make; 0: no limit.
+    pub let steps: int = 0;
+    ## Registers of all calls together.
+    pub let stack: int = 400000;
+    ## Calls of scripts from built-in functions, inside each other.
+    pub let nesting: int = 200;
+}
+
+pub struct JsResult {
+    pub let ok: bool;
+    ## The value, or what was thrown.
+    pub let value: int = -2251799813685248;
+    ## Of what was thrown: "TypeError: …", and the same with the calls.
+    pub let message: string = "";
+    pub let stack: string = "";
+    ## Where the error was made; line 0 when that is not known.
+    pub let source: string = "";
+    pub let line: int = 0;
+    pub let column: int = 0;
+    ## The host or the step limit stopped it; value is then undefined.
+    pub let stopped: bool = false;
+}
+
+## Keeps a value alive until it is released.
+pub class Root {
+    let engine: JsEngine;
+    let at: int;
+    var held: bool = true;
+
+    pub func constructor(engine: JsEngine, at: int) {
+        self.engine = engine;
+        self.at = at;
+    }
+
+    pub func value(): int { return if (self.held) { self.engine.roots[self.at] } else { UNDEF }; }
+
+    pub func set_(v: int): void { if (self.held) { self.engine.roots[self.at] = v; } }
+
+    pub modifier func release(): void {
+        if (self.held) { self.engine.unroot(self.at); }
+        self.held = false;
+    }
+}
+
+## Indexed and named access to the objects of a class. Keys: ints (`isInt`, `intOf`) or strings (`isStr`).
+pub interface HostAccess {
+    ## The value, or HOLE when there is none.
+    func read(e: JsEngine, o: int, key: int): int;
+    ## False when the ordinary way holds.
+    func write(e: JsEngine, o: int, key: int, v: int): bool;
+    ## 0: the ordinary way holds; 1: deleted; 2: refused.
+    func remove(e: JsEngine, o: int, key: int): int;
+    func keys(e: JsEngine, o: int): list[int];
+}
+
+const M_METHOD: int = 0;
+const M_GETTER: int = 1;
+const M_SETTER: int = 2;
+const M_STATIC: int = 3;
+const M_CONSTANT: int = 4;
+
+struct HostMember {
+    pub let kind: int;
+    pub let name: string;
+    pub let length: int;
+    # The number of the function, or the value of the constant.
+    pub let value: int;
+    # A well-known symbol instead of the name, or 0.
+    pub let symbol: int;
+}
+
+## A class of the embedder's objects. Fill it, give it to `defineClass`, and make objects with `newHostObject`.
+pub class HostClass {
+    pub let name: string;
+    ## The number of the class it extends, or -1.
+    pub let parent: int;
+    pub var members: list[HostMember] = [];
+    ## `new`: makes the object, usually with `newHostObjectFor`. None: "Illegal constructor".
+    pub var construct: Option[fn(JsEngine, int, list[int]): int] = None;
+    pub var length: int = 0;
+    pub var access: Option[HostAccess] = None;
+    ## Names of `access` win over properties of the prototypes.
+    pub var overrides: bool = false;
+    ## Marks (`e.mark(v)`) the values that the object with this payload holds outside of the heap.
+    pub var trace: Option[fn(JsEngine, int): void] = None;
+    ## The object with this payload is gone. It may not touch the engine.
+    pub var finalizer: Option[fn(int): void] = None;
+    ## Not on the global object.
+    pub var hidden: bool = false;
+    let engine: JsEngine;
+
+    pub func constructor(engine: JsEngine, name: string, parent: int) {
+        self.engine = engine;
+        self.name = name;
+        self.parent = parent;
+    }
+
+    pub func method(name: string, length: int, f: fn(JsEngine, int, list[int]): int): void { self.add(M_METHOD, name, length, self.engine.addHostFunction(f), 0); }
+    pub func symbolMethod(symbol: int, name: string, length: int, f: fn(JsEngine, int, list[int]): int): void {
+        self.add(M_METHOD, name, length, self.engine.addHostFunction(f), symbol);
+    }
+    pub func getter(name: string, f: fn(JsEngine, int, list[int]): int): void { self.add(M_GETTER, name, 0, self.engine.addHostFunction(f), 0); }
+    pub func setter(name: string, f: fn(JsEngine, int, list[int]): int): void { self.add(M_SETTER, name, 1, self.engine.addHostFunction(f), 0); }
+    pub func staticMethod(name: string, length: int, f: fn(JsEngine, int, list[int]): int): void { self.add(M_STATIC, name, length, self.engine.addHostFunction(f), 0); }
+    pub func constant(name: string, v: int): void { self.add(M_CONSTANT, name, 0, v, 0); }
+
+    func add(kind: int, name: string, length: int, value: int, symbol: int): void {
+        let m = self;
+        safe { m.members.push(HostMember(kind = kind, name = name, length = length, value = value, symbol = symbol)); }
+    }
+}
+
+## Several realms that share a heap, so that values pass between them. Values are ints: see value.lphc.
+pub class JsEngine : Modules {
+    let host: JsHost;
+    let limits: JsLimits;
+    var realms: int = 0;
+    var used: int = 0;
+    var slice: int = 0;
+    var inside: int = 0;
+    var freeRoots: list[int] = [];
+    var hostFunctions: list[fn(JsEngine, int, list[int]): int] = [];
+    var classes: list[HostClass] = [];
+    # By realm * 100000 + class.
+    var classProtos: dict[int, int] = {};
+    var classCtors: dict[int, int] = {};
+    var rejections: list[int] = [];
+    var tracers: list[fn(JsEngine): void] = [];
+    var numberOfHostCall: int = -1;
+    var numberOfHostConstruct: int = -1;
+
+    var zone: string = "UTC";
+    pub func constructor(host: JsHost, limits: JsLimits) {
+        self.host = host;
+        self.limits = limits;
+        self.initHeap(limits.heapWords);
+        self.initStrings();
+        self.initObjects();
+        self.maxStack = limits.stack;
+        self.maxDepth = limits.nesting;
+    }
+
+    # ---- Realms ----
+
+    ## A new global object with all built-ins; the number of the realm, which is current from then on.
+    pub func newRealm(): int { return self.newRealmWith(-1, 0); }
+
+    ## The same, whose global object is of a class of the embedder.
+    pub func newRealmWith(globalClass: int, payload: int): int {
+        let m = self;
+        let r = self.realms;
+        safe {
+            m.realms = r + 1;
+            m.realm = r;
+            for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics.push(UNDEF); }
+        }
+        let proto = self.newObjectOf(NULL);
+        self.setIntrinsic(I_OBJECT, proto);
+        self.setIntrinsic(I_OBJECT_SHAPE, self.rootShape(proto));
+        # The prototype of functions is one itself, and is there before `native` can be used.
+        self.setIntrinsic(I_FUNCTION, proto);
+        let f = self.native(self.emptyStr, 0, func(vm: Interp, t: int, a: int, n: int): int { return UNDEF; });
+        self.setIntrinsic(I_FUNCTION, f);
+        self.setIntrinsic(I_LEXICAL, self.newObjectOf(NULL));
+        let array = self.newKind(17, 5, self.rootShape(proto));
+        self.setIntrinsic(I_ARRAY, array);
+        self.setIntrinsic(I_ARRAY_SHAPE, self.rootShape(array));
+        self.setIntrinsic(I_ITERATOR, self.newObject());
+        self.setIntrinsic(I_ASYNC_ITERATOR, self.newObject());
+        self.setIntrinsic(I_GENERATOR, self.newObjectOf(self.intrinsic(I_ITERATOR)));
+        self.setIntrinsic(I_ASYNC_GENERATOR, self.newObjectOf(self.intrinsic(I_ASYNC_ITERATOR)));
+        let x = self.newObject();
+        self.create(x, self.kValue, UNDEF);
+        self.create(x, self.kDone, UNDEF);
+        self.setIntrinsic(I_RESULT_SHAPE, self.word(x, SHAPE));
+        if (self.numberOfHostCall < 0) {
+            let call = self.native(self.emptyStr, 0, func(vm: Interp, t: int, a: int, n: int): int { return vm.hostCall(vm.word(vm.callee, D2), t, a, n); });
+            let make = self.native(self.emptyStr, 0, func(vm: Interp, t: int, a: int, n: int): int { return vm.hostConstruct(vm.word(vm.callee, D2), a, n); });
+            safe {
+                m.numberOfHostCall = m.word(call, D0);
+                m.numberOfHostConstruct = m.word(make, D0);
+            }
+        }
+        let g = if (globalClass < 0) { self.newObject() } else { self.newHostObject(globalClass, payload) };
+        self.setIntrinsic(I_GLOBAL, g);
+        self.setIntrinsic(I_GLOBAL_THIS, g);
+        installObject(self);
+        installFunction(self);
+        installSymbol(self);
+        installErrors(self);
+        installReflect(self);
+        installArray(self);
+        installIterator(self);
+        installCollections(self);
+        installString(self);
+        installRegExp(self);
+        installNumbers(self);
+        installJson(self);
+        installPromise(self);
+        installDate(self);
+        installTypedArrays(self);
+        installConsole(self);
+        installIntl(self);
+        installGlobals(self);
+        if (globalClass >= 0) { self.showClass(globalClass); }
+        return r;
+    }
+
+    ## The global object of a realm; `setGlobalThis` puts another object before it, as a WindowProxy is.
+    pub func globalOf(realm: int): int { return self.intrinsics[realm * INTRINSICS + I_GLOBAL]; }
+    pub func setGlobalThis(realm: int, o: int): void {
+        self.intrinsics[realm * INTRINSICS + I_GLOBAL_THIS] = o;
+        self.define(self.globalOf(realm), self.key("globalThis"), o, A_HIDDEN);
+    }
+
+    # ---- Entering ----
+
+    # Runs f in a realm. Only here do exceptions become results.
+    func enterWith(realm: int, f: fn(): int): JsResult {
+        let m = self;
+        let top = self.top;
+        let sp = self.sp;
+        let depth = self.depth;
+        let was = self.realm;
+        let callee = self.callee;
+        let target = self.target;
+        safe {
+            m.inside = m.inside + 1;
+            if (m.inside == 1) {
+                m.used = 0;
+                m.nextSlice();
+            }
+            m.realm = realm;
+        }
+        var stopped = false;
+        var v = UNDEF;
+        var ok = true;
+        try {
+            v = f();
+        } catch (JsThrow as e) {
+            ok = false;
+            v = self.thrown;
+        } catch (JsStop as e) {
+            ok = false;
+            stopped = true;
+        }
+        safe {
+            m.top = top;
+            m.sp = sp;
+            m.depth = depth;
+            m.realm = was;
+            m.callee = callee;
+            m.target = target;
+            m.thrown = UNDEF;
+            m.inside = m.inside - 1;
+        }
+        self.keepTemp(v);
+        if (ok) { return JsResult(ok = true, value = v); }
+        if (stopped) { return JsResult(ok = false, message = "The script was stopped", stopped = true); }
+        return self.failure(v);
+    }
+
+    func failure(v: int): JsResult {
+        let isError = self.isKind(v, O_ERROR);
+        let message = self.errorText(v);
+        let (source, line, column) = self.placeOfError(v);
+        return JsResult(ok = false, value = v, message = message, source = source, line = line, column = column, stack = if (isError) { self.stackText(v) } else { message });
+    }
+
+    ## Runs a script; the value of its last statement.
+    pub func evalScript(realm: int, source: string, name: string): JsResult {
+        let m = self;
+        return self.enterWith(realm, func(): int { return m.runScript(source, name, 1); });
+    }
+
+    ## The same for a script that begins at a line of its file, as one in HTML does.
+    pub func evalScriptAt(realm: int, source: string, name: string, line: int): JsResult {
+        let m = self;
+        return self.enterWith(realm, func(): int { return m.runScript(source, name, line); });
+    }
+
+    ## Loads a module, or, with a source, takes that for the module at the URL; links and evaluates it. The value is a promise for its
+    ## namespace object: run the jobs.
+    pub func evalModule(realm: int, url: string, source: Option[string]): JsResult {
+        let m = self;
+        return self.enterWith(realm, func(): int {
+            match source {
+                Some(text) => { return m.importSource(url, text); }
+                None => { return m.importModule(url); }
+            }
+        });
+    }
+
+    ## Calls a function, in the current realm (the function itself always runs in its own).
+    pub func callFunction(f: int, this_: int, args: list[int]): JsResult {
+        let m = self;
+        return self.enterWith(self.realm, func(): int { return m.call(f, this_, args); });
+    }
+
+    ## `new f(…)`
+    pub func constructObject(f: int, args: list[int]): JsResult {
+        let m = self;
+        return self.enterWith(self.realm, func(): int { return m.construct(f, args, f); });
+    }
+
+    ## Runs Loup code that uses the engine's throwing functions (`get`, `put`, `toStr`, …) outside of a host function.
+    pub func attempt_(realm: int, f: fn(): int): JsResult { return self.enterWith(realm, f); }
+
+    ## Runs the jobs of promises until there are none, and tells the host of rejections that nothing handles. Called outside of all
+    ## scripts it also collects garbage when it is time: only values in a Root, or reachable, stay.
+    pub func runJobs(): void {
+        let m = self;
+        while (self.hasJobs()) {
+            let r = self.enterWith(self.realm, func(): int {
+                while (m.hasJobs()) { m.runJob(); }
+                return UNDEF;
+            });
+            if (!r.ok) { self.host.uncaught(r); }
+            if (r.stopped) { break; }
+        }
+        let list_ = self.rejections;
+        safe {
+            m.rejections = [];
+            m.kept = [];
+        }
+        for (p in list_) {
+            if (self.word(p, 8) == 0) {
+                self.setWord(p, 8, 2);
+                self.host.promiseRejection(p, self.word(p, D1), false);
+            }
+        }
+        if (self.inside == 0) { self.collectWhenDue(); }
+    }
+
+    ## Frees what cannot be reached, when enough was made since the last time. Not while a script runs.
+    pub func collectWhenDue(): void { if (self.fresh > self.due) { self.collectNow(); } }
+
+    ## The same at once.
+    pub func collectNow(): void {
+        if (self.inside > 0) { return; }
+        self.collect(0);
+        self.queueFinalizers();
+    }
+
+    ## Memory in use after the last collection, and since, in words.
+    pub func heapUse(): int { return self.liveWords + self.fresh; }
+
+    ## How a promise stands: 0 pending, 1 fulfilled, 2 rejected; and its value.
+    pub func promiseState(p: int): (int, int) { return if (self.isKind(p, O_PROMISE)) { (self.word(p, D0), self.word(p, D1)) } else { (FULFILLED, p) }; }
+
+    func nextSlice(): void {
+        let m = self;
+        safe {
+            m.slice = 1000000;
+            if (m.limits.steps > 0 and m.limits.steps - m.used < m.slice) { m.slice = m.limits.steps - m.used; }
+            m.steps = m.slice;
+        }
+    }
+
+    pub override func tick(): void {
+        let m = self;
+        safe { m.used = m.used + m.slice; }
+        if ((self.limits.steps > 0 and self.used >= self.limits.steps) or self.host.interrupted()) { throw JsStop("stopped"); }
+        self.nextSlice();
+    }
+
+    # ---- Roots ----
+
+    pub func root(v: int): Root {
+        if (self.freeRoots.length() > 0) {
+            let m = self;
+            let i = m.freeRoots.pop();
+            self.roots[i] = v;
+            return Root(self, i);
+        }
+        self.roots.push(v);
+        return Root(self, self.roots.length() - 1);
+    }
+
+    pub func unroot(i: int): void {
+        self.roots[i] = HOLE;
+        self.freeRoots.push(i);
+    }
+
+    ## Calls f at each collection, to mark (`e.mark(v)`) what the embedder holds.
+    pub func addTracer(f: fn(JsEngine): void): void { self.tracers.push(f); }
+
+    # ---- Host functions and classes ----
+
+    ## A function for scripts. `f(engine, this, arguments)` answers a value, or throws with `throwType`, `throwRange`, `throwValue`, ….
+    pub func hostFunction(name: string, length: int, f: fn(JsEngine, int, list[int]): int): int { return self.hostFunctionOf(self.key(name), length, self.addHostFunction(f)); }
+
+    ## hostFunction as a method of an object.
+    pub func defineFunction(o: int, name: string, length: int, f: fn(JsEngine, int, list[int]): int): void {
+        self.define(o, self.key(name), self.hostFunction(name, length, f), A_ALL);
+    }
+
+    pub func defineAccessorOn(o: int, name: string, get_: fn(JsEngine, int, list[int]): int, set_: Option[fn(JsEngine, int, list[int]): int]): void {
+        var s = UNDEF;
+        match set_ {
+            Some(f) => { s = self.hostFunction("set " + name, 1, f); }
+            None => { }
+        }
+        self.defineAccessor(o, self.key(name), self.hostFunction("get " + name, 0, get_), s, A_ENUM | A_CONF);
+    }
+
+    pub func addHostFunction(f: fn(JsEngine, int, list[int]): int): int {
+        self.hostFunctions.push(f);
+        return self.hostFunctions.length() - 1;
+    }
+
+    func hostFunctionOf(name: int, length: int, number: int): int {
+        let o = self.nativeOf(self.numberOfHostCall);
+        self.setWord(o, D2, number);
+        self.nameNative(o, name, length);
+        return o;
+    }
+
+    pub override func hostCall(i: int, t: int, a: int, n: int): int {
+        var args: list[int] = [];
+        for (var k = 0; k < n; k = k + 1) { args.push(self.st[a + k]); }
+        let f = self.hostFunctions[i];
+        return f(self, t, args);
+    }
+
+    ## Makes a class known; its number. In each realm its constructor appears when the class is first used there, or by `showClass`.
+    pub func defineClass(c: HostClass): int {
+        self.classes.push(c);
+        return self.classes.length() - 1;
+    }
+
+    ## Puts the constructor of a class on the global object of the current realm.
+    pub func showClass(c: int): void { self.classPrototype(c); }
+
+    ## The prototype of a class in the current realm.
+    pub func classPrototype(c: int): int {
+        let id = self.realm * 100000 + c;
+        let known = self.classProtos.get(id) ?? 0;
+        if (known != 0) { return known; }
+        let k = self.classes[c];
+        let proto = self.newObjectOf(if (k.parent < 0) { self.intrinsic(I_OBJECT) } else { self.classPrototype(k.parent) });
+        self.classProtos[id] = proto;
+        let ctor = self.nativeOf(self.numberOfHostConstruct);
+        self.setWord(ctor, D2, c);
+        self.nameNative(ctor, self.key(k.name), k.length);
+        self.setFlag(ctor, F_CTOR);
+        self.classCtors[id] = ctor;
+        if (k.parent >= 0) { self.setProto(ctor, self.classConstructor(k.parent)); }
+        self.define(ctor, self.kPrototype, proto, 0);
+        self.define(proto, self.kConstructor, ctor, A_HIDDEN);
+        self.define(proto, self.sToStringTag, self.str(k.name), A_CONF);
+        for (m in k.members) {
+            let name = if (m.symbol != 0) { m.symbol } else { self.key(m.name) };
+            match (m.kind) {
+                M_METHOD => { self.define(proto, name, self.hostFunctionOf(self.key(m.name), m.length, m.value), if (m.symbol != 0) { A_HIDDEN } else { A_ALL }); }
+                M_GETTER => { self.defineAccessor(proto, name, self.hostFunctionOf(self.key("get " + m.name), 0, m.value), UNDEF, A_ENUM | A_CONF); }
+                M_SETTER => { self.defineAccessor(proto, name, UNDEF, self.hostFunctionOf(self.key("set " + m.name), 1, m.value), A_ENUM | A_CONF); }
+                M_STATIC => { self.define(ctor, name, self.hostFunctionOf(self.key(m.name), m.length, m.value), A_ALL); }
+                _ => {
+                    self.define(ctor, name, m.value, A_ENUM);
+                    self.define(proto, name, m.value, A_ENUM);
+                }
+            }
+        }
+        if (!k.hidden and isObj(self.intrinsic(I_GLOBAL))) { self.define(self.intrinsic(I_GLOBAL), self.key(k.name), ctor, A_HIDDEN); }
+        return proto;
+    }
+
+    pub func classConstructor(c: int): int {
+        self.classPrototype(c);
+        return self.classCtors[self.realm * 100000 + c];
+    }
+
+    ## An object of a class in the current realm. payload: any int, such as a node's number.
+    pub func newHostObject(c: int, payload: int): int { return self.hostObjectWith(c, payload, self.classPrototype(c)); }
+
+    ## The same for a class's `construct`, with the prototype of new.target, which may be a script's class.
+    pub func newHostObjectFor(c: int, payload: int, newTarget: int): int {
+        let p = if (isObj(newTarget)) { self.get(newTarget, self.kPrototype) } else { UNDEF };
+        return self.hostObjectWith(c, payload, if (isObj(p)) { p } else { self.classPrototype(c) });
+    }
+
+    func hostObjectWith(c: int, payload: int, proto: int): int {
+        let o = self.newKind(O_HOST, 8, self.rootShape(proto));
+        self.setWord(o, D0, c);
+        # Split, for a word of the heap must not look like a pointer.
+        self.setWord(o, D1, payload & 0xFFFFFFFF);
+        self.setWord(o, D2, (payload >> 32) & 0xFFFFFFFF);
+        var k = c;
+        while (k >= 0) {
+            if (self.classes[k].access.is_some()) { self.setFlag(o, F_EXOTIC); }
+            if (self.classes[k].finalizer.is_some()) { self.setFlag(o, FINAL); }
+            k = self.classes[k].parent;
+        }
+        return o;
+    }
+
+    func payloadAt(a: int): int { return self.mem[a + D1] | (self.mem[a + D2] << 32); }
+
+    ## Whether v is an object of a class or of one that extends it.
+    pub func isInstance(v: int, c: int): bool {
+        if (!self.isKind(v, O_HOST)) { return false; }
+        var k = self.word(v, D0);
+        while (k >= 0) {
+            if (k == c) { return true; }
+            k = self.classes[k].parent;
+        }
+        return false;
+    }
+
+    ## The payload of `this` or an argument; a TypeError when it is no object of the class.
+    pub func payload(v: int, c: int): int {
+        if (!self.isInstance(v, c)) { return self.throwType(if (isObj(v)) { "Illegal invocation" } else { self.show(v) + " is not of type '" + self.classes[c].name + "'" }); }
+        return self.payloadAt(v & ADDR);
+    }
+
+    ## The class of a host object, or -1.
+    pub func classOfObject(v: int): int { return if (self.isKind(v, O_HOST)) { self.word(v, D0) } else { -1 }; }
+
+    pub func setPayload(v: int, payload: int): void {
+        self.setWord(v, D1, payload & 0xFFFFFFFF);
+        self.setWord(v, D2, (payload >> 32) & 0xFFFFFFFF);
+    }
+
+    pub override func hostConstruct(c: int, a: int, n: int): int {
+        match self.classes[c].construct {
+            Some(f) => {
+                if (self.target == UNDEF) { return self.throwType("Class constructor " + self.classes[c].name + " cannot be invoked without 'new'"); }
+                var args: list[int] = [];
+                for (var k = 0; k < n; k = k + 1) { args.push(self.st[a + k]); }
+                return f(self, self.target, args);
+            }
+            None => { return self.throwType("Illegal constructor"); }
+        }
+    }
+
+    func accessOf(o: int): Option[HostAccess] {
+        var k = self.word(o, D0);
+        while (k >= 0) {
+            if (self.classes[k].access.is_some()) { return self.classes[k].access; }
+            k = self.classes[k].parent;
+        }
+        return None;
+    }
+
+    # Whether the prototypes or the object itself have a name, which then wins.
+    func shadowed(o: int, key: int): bool {
+        if (!isStr(key) or self.classes[self.word(o, D0)].overrides) { return false; }
+        if (self.shapeFind(self.word(o, SHAPE) & ADDR, key) >= 0) { return true; }
+        let p = self.protoOf(o);
+        return p != NULL and self.hasProperty(p, key);
+    }
+
+    pub override func ownFirst(o: int): bool { return self.kind(o) == O_HOST and !self.classes[self.word(o, D0)].overrides; }
+
+    pub override func hostGet(o: int, key: int): int {
+        if (isSym(key)) { return HOLE; }
+        match self.accessOf(o) {
+            Some(x) => { return if (self.shadowed(o, key)) { HOLE } else { x.read(self, o, key) }; }
+            None => { return HOLE; }
+        }
+    }
+
+    pub override func hostSet(o: int, key: int, v: int): int {
+        if (isSym(key)) { return -2251799813685200; }
+        match self.accessOf(o) {
+            Some(x) => { return if (!self.shadowed(o, key) and x.write(self, o, key, v)) { TRUE } else { -2251799813685200 }; }
+            None => { return -2251799813685200; }
+        }
+    }
+
+    pub override func hostDelete(o: int, key: int): int {
+        if (isSym(key)) { return -2251799813685200; }
+        match self.accessOf(o) {
+            Some(x) => {
+                let r = if (self.shadowed(o, key)) { 0 } else { x.remove(self, o, key) };
+                return if (r == 0) { -2251799813685200 } else { ofBool(r == 1) };
+            }
+            None => { return -2251799813685200; }
+        }
+    }
+
+    pub override func hostKeys(o: int): list[int] {
+        match self.accessOf(o) {
+            Some(x) => { return x.keys(self, o); }
+            None => { return []; }
+        }
+    }
+
+    # ---- Bytes ----
+
+    ## An ArrayBuffer with a copy of the bytes.
+    pub func newArrayBuffer(data: bytes): int {
+        let n = data.length();
+        let o = newBuffer(self, n, self.intrinsic(I_BUFFER));
+        let a = (self.word(o, D0) & ADDR) + 1;
+        let m = self;
+        var i = 0;
+        while (i + 8 <= n) {
+            var w = 0;
+            for (var k = 7; k >= 0; k = k - 1) { w = (w << 8) | (data[i + k] as int); }
+            m.mem[a + (i >> 3)] = w;
+            i = i + 8;
+        }
+        while (i < n) {
+            self.store(self.word(o, D0), i, 1, data[i] as int);
+            i = i + 1;
+        }
+        return o;
+    }
+
+    ## A typed array (E_UINT8, E_CLAMPED, … of exotics.lphc) with a copy of the bytes.
+    pub func newTypedArray(type_: int, data: bytes): int {
+        return typedOn(self, type_, self.newArrayBuffer(data), 0, data.length() / elementSize(type_), self.intrinsic(I_TYPED_FIRST + type_));
+    }
+
+    ## A copy of the bytes of an ArrayBuffer, a typed array or a DataView; None for other values.
+    pub func bytesOf(v: int): Option[bytes] {
+        var b = v;
+        var at = 0;
+        var n = 0;
+        if (self.isKind(v, O_TYPED) or self.isKind(v, O_DATAVIEW)) {
+            b = self.word(v, D0);
+            at = self.word(v, D1);
+            n = self.viewLength(v) * (if (self.kind(v) == O_TYPED) { elementSize(self.word(v, D3)) } else { 1 });
+        } else if (self.isKind(v, O_BUFFER)) {
+            n = self.word(v, D1);
+        } else {
+            return None;
+        }
+        var out: list[int] = [];
+        let s = self.word(b, D0);
+        for (var i = 0; i < n; i = i + 1) { out.push(self.load(s, at + i, 1)); }
+        return Some(bytesFromInts(out));
+    }
+
+    ## Writes bytes into a buffer or a view; how many fitted.
+    pub func writeBytes(v: int, data: bytes): int {
+        let view = !self.isKind(v, O_BUFFER);
+        let b = if (view) { self.word(v, D0) } else { v };
+        let at = if (view) { self.word(v, D1) } else { 0 };
+        let room = if (view) { self.viewLength(v) * (if (self.kind(v) == O_TYPED) { elementSize(self.word(v, D3)) } else { 1 }) } else { self.word(v, D1) };
+        let n = if (data.length() < room) { data.length() } else { room };
+        for (var i = 0; i < n; i = i + 1) { self.store(self.word(b, D0), at + i, 1, data[i] as int); }
+        return n;
+    }
+
+    ## Takes the bytes from an ArrayBuffer, as a transfer does.
+    pub func detachBuffer(b: int): void { detach(self, b); }
+
+    ## A value as console.log shows it.
+    pub func inspectValue(v: int): string { return inspect(self, v, 2); }
+
+    ## The value of a JSON text; throws a SyntaxError.
+    pub func parseJsonText(text: string): int { return parseJson(self, self.str(text)); }
+    ## A value as JSON; None when it has no form there.
+    pub func jsonOf(v: int): Option[string] {
+        let s = stringify(self, v, UNDEF, UNDEF);
+        return if (s == UNDEF) { None } else { Some(self.text(s)) };
+    }
+
+    # ---- For the lower layers ----
+
+    pub override func traceMore(): void {
+        self.traceModules();
+        self.markAll(self.rejections);
+        self.markAll(self.registries);
+        self.mark(self.lastText);
+        self.markAll(self.joining);
+        for ((k, v) in self.classProtos.entries()) { self.mark(v); }
+        for ((k, v) in self.classCtors.entries()) { self.mark(v); }
+        for (c in self.classes) {
+            for (m in c.members) {
+                if (m.kind == M_CONSTANT) { self.mark(m.value); }
+                if (m.symbol != 0) { self.mark(m.symbol); }
+            }
+        }
+        for (f in self.tracers) { f(self); }
+    }
+
+    pub override func traceHost(a: int): void {
+        var k = self.mem[a + D0];
+        while (k >= 0) {
+            match self.classes[k].trace {
+                Some(f) => { f(self, self.payloadAt(a)); }
+                None => { }
+            }
+            k = self.classes[k].parent;
+        }
+    }
+
+    pub override func finalizeMore(a: int): void {
+        var k = self.mem[a + D0];
+        while (k >= 0) {
+            match self.classes[k].finalizer {
+                Some(f) => { f(self.payloadAt(a)); }
+                None => { }
+            }
+            k = self.classes[k].parent;
+        }
+    }
+
+    pub override func promiseRejection(promise: int, later: bool): void {
+        if (!later) {
+            self.rejections.push(promise);
+        } else if (self.word(promise, 8) == 2) {
+            self.host.promiseRejection(promise, self.word(promise, D1), true);
+        }
+    }
+
+    pub override func newRegExp(source: int, flags: int): int { return makeRegExp(self, source, flags); }
+    pub override func localeNumber(f: float, locales: int, options: int): string { return localeNumber(self, f, locales, options); }
+    pub override func localeDate(t: float, locales: int, options: int, what: int): string { return localeDate(self, t, locales, options, what); }
+    pub override func compareTexts(x: int, y: int, locales: int, options: int): int { return compareTexts(self, x, y, locales, options); }
+    pub override func resolveUrl(specifier: string, referrer: string): Option[string] { return self.host.resolveModule(specifier, referrer); }
+    pub override func requestModule(url: string): ModuleSource { return self.host.loadModule(url); }
+    pub override func clock(): float { return self.host.now(); }
+    pub override func random(): float { return self.host.random(); }
+    pub override func zoneOffset(ms: float): int { return self.host.zoneOffset(ms); }
+    pub override func zoneName(): string { return self.zone; }
+    ## The IANA name of the zone that `JsHost.zoneOffset` tells of; "UTC" at first.
+    pub safe modifier func setZoneName(name: string): void { self.zone = name; }
+    pub override func log(level: string, text: string): void { self.host.log(level, text); }
+}
+
+## A host that has no time, no modules and forgets what is logged: for tests, and to extend.
+pub class QuietHost implements JsHost {
+    pub var lines: list[string] = [];
+    pub var modules: dict[string, string] = {};
+    var seed: int = 1;
+
+    pub func now(): float { return 0.0; }
+    pub func random(): float {
+        let m = self;
+        safe { m.seed = (m.seed * 1103515245 + 12345) % 2147483648; }
+        return (self.seed as float) / 2147483648.0;
+    }
+    pub func zoneOffset(ms: float): int { return 0; }
+    pub func log(level: string, text: string): void { self.lines.push(text); }
+    pub func resolveModule(specifier: string, referrer: string): Option[string] { return Some(specifier); }
+    pub func loadModule(url: string): ModuleSource {
+        match self.modules.get(url) {
+            Some(s) => { return ModuleSource.Script(text = s); }
+            None => { return ModuleSource.Failed(message = "Cannot find module '" + url + "'"); }
+        }
+    }
+    pub func promiseRejection(promise: int, reason: int, handled: bool): void { self.lines.push(if (handled) { "handled" } else { "unhandled rejection" }); }
+    pub func uncaught(error: JsResult): void { self.lines.push("uncaught " + error.message); }
+    pub func interrupted(): bool { return false; }
+}

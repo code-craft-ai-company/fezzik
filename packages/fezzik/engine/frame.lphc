@@ -1,0 +1,1264 @@
+@mode(host.native)
+
+# A frame: the page's own or an `iframe`. It goes from document to document, takes the input for its document and does what the document asks
+# for in answer: follow a link, send a form, scroll.
+
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.glyphs import (FontSource);
+from fezzik.base.units import (LuRect, luFromFloat, luToFloat);
+from fezzik.dom.document import (S_TARGET);
+from fezzik.dom.events import (DefaultAction, EventDetail, KeyData, MouseData, WINDOW);
+from fezzik.dom.forms import (BodyPart, FormFile, TYPE_FILE, TYPE_SELECT);
+from fezzik.dom.syntax import (asciiLower, splitSpaces, trimSpaces, unitOfPoint);
+from fezzik.dom.view import (Box, Place);
+from fezzik.encoding.decode import (decodeText, sniffEncoding);
+from fezzik.engine.clone import (bytesOf);
+from fezzik.engine.content import (Content, ContentOwner);
+from fezzik.engine.embed import (ASK_FILES, ASK_VALUE, Choice, DownloadOffer, Embedder, MenuPlace, PageOptions, Question);
+from fezzik.engine.loading import (Partition, fileOf, originOfUrl, randomOf);
+from fezzik.engine.policy import (DocumentPolicy);
+from fezzik.engine.rendering import (Bar);
+from fezzik.engine.scripting import (ScriptHost, ScriptLanguage, ScriptSource);
+from fezzik.engine.tools_text import (escapeHtml);
+from fezzik.net.types import (Header, QuietObserver, Request, Response, headerOf, isError);
+from fezzik.shell.view import (MOUSE_DOWN, MOUSE_LEAVE, MOUSE_UP, MouseInput);
+from fezzik.url.mime import (sniffMimeType);
+from fezzik.url.percent import (percentDecode);
+from fezzik.url.url import (Url, parseUrl);
+
+const DEEPEST: int = 8;
+
+pub const HISTORY_PUSH: int = 0;
+pub const HISTORY_REPLACE: int = 1;
+## Going to an entry that is there, or loading again.
+pub const HISTORY_KEEP: int = 2;
+
+## `Embedder.onSelectMenu` gets one number for the node and its frame.
+pub const MENU_FRAMES: int = 4294967296;
+
+pub interface FrameOwner {
+    func number(): int;
+    func newNumber(): int;
+    func embedder(): Embedder;
+    func options(): PageOptions;
+    func partition(): Partition;
+    func languages(): list[ScriptLanguage];
+    func systemFonts(): FontSource;
+    func hostFor(frame: Frame, content: Content): ScriptHost;
+    func grantsFor(origin: string): list[string];
+    ## A new frame inside another, None when there are too many.
+    func addFrame(parent: Frame, node: int): Frame?;
+    func dropFrame(number: int): void;
+    ## The frame of this name for a target; None when there is none.
+    func frameNamed(name: string): Frame?;
+    func openWindow(url: string, target: string, features: string): int;
+    ## The frame's document is another, or its address: `how` is HISTORY_*.
+    func committed(frame: Frame, how: int): void;
+    func failed(url: string, reason: string): void;
+    func loaded(frame: Frame): void;
+    ## Asks the user; the answer comes to `answered` of the frame, with the node.
+    func askFor(frame: Frame, node: int, question: Question): void;
+    ## Files that the user gave to a form, by token.
+    func fileToken(path: string): int;
+    func filePath(token: int): string;
+}
+
+pub struct Navigation {
+    pub let url: string;
+    pub let how: int = HISTORY_PUSH;
+    pub let byUser: bool = false;
+    pub let method: string = "GET";
+    pub let contentType: string = "";
+    pub let body: bytes = b"";
+    ## The document that asked for it: its address and origin; "" for the user and the embedder.
+    pub let referrer: string = "";
+    pub let origin: string = "";
+    ## Text instead of a load.
+    pub let html: string? = None;
+    pub let reload: bool = false;
+}
+
+pub class Frame implements ContentOwner {
+    pub let number: int;
+    pub let parent: Frame?;
+    ## Its element in the parent.
+    pub let node: int;
+    let owner: FrameOwner;
+    pub var content: Content?;
+    pub var children: list[Frame];
+    # Its size changed and `resize` was not fired yet.
+    var resized: bool;
+    var waiting: Navigation?;
+    # A <meta refresh>: when, and where to.
+    var refreshAt: float;
+    var refreshUrl: string;
+    pub var width: int;
+    pub var height: int;
+    pub var scale: float;
+    pub var dark: bool;
+    pub var name: string;
+    ## What the `sandbox` attributes of this frame and those around it still allow; None: no sandbox.
+    pub var allowed: list[string]?;
+    # The scroll bar that the pointer holds, where it took it, and how far it was scrolled then.
+    var bar: Bar?;
+    var barFrom: float;
+    var barScroll: int;
+    var overChild: Frame?;
+    var grabbed: Frame?;
+    pub var cursor: string;
+    pub var hoverLink: string;
+    # The picture for the document around it, and what it was made from.
+    var shot: Bitmap?;
+    var shotKey: string;
+
+    pub func constructor(number: int, parent: Frame?, node: int, owner: FrameOwner, width: int, height: int, scale: float) {
+        self.number = number;
+        self.parent = parent;
+        self.node = node;
+        self.owner = owner;
+        self.content = None;
+        self.children = [];
+        self.resized = false;
+        self.waiting = None;
+        self.refreshAt = -1.0;
+        self.refreshUrl = "";
+        self.width = width;
+        self.height = height;
+        self.scale = scale;
+        self.dark = false;
+        self.name = "";
+        self.allowed = None;
+        self.bar = None;
+        self.barFrom = 0.0;
+        self.barScroll = 0;
+        self.overChild = None;
+        self.grabbed = None;
+        self.cursor = "default";
+        self.hoverLink = "";
+        self.shot = None;
+        self.shotKey = "";
+    }
+
+    # ---------------------------------------------------------------- ContentOwner
+
+    pub func page(): int { return self.owner.number(); }
+    pub func newNumber(): int { return self.owner.newNumber(); }
+    pub func embedder(): Embedder { return self.owner.embedder(); }
+    pub func options(): PageOptions { return self.owner.options(); }
+    pub func partition(): Partition { return self.owner.partition(); }
+    pub func languages(): list[ScriptLanguage] { return self.owner.languages(); }
+    pub func hostFor(content: Content): ScriptHost { return self.owner.hostFor(self, content); }
+    pub func grantsFor(content: Content): list[string] { return self.owner.grantsFor(content.policy.origin); }
+
+    pub safe modifier func frameWanted(node: int): void {
+        let c = self.content!;
+        var frame = self.childAt(node);
+        let fresh = frame == None;
+        if (fresh) {
+            if (self.depth() >= DEEPEST) { return; }
+            frame = self.owner.addFrame(self, node);
+            match (frame) {
+                Some(f) => { self.children.push(f); }
+                None => { return; }
+            }
+        }
+        let f = frame!;
+        f.name = c.doc.attributeOr(node, "name", "");
+        f.allowed = self.allowed;
+        match (c.doc.attribute(node, "sandbox")) {
+            Some(text) => {
+                var some: list[string] = [];
+                for (w in splitSpaces(asciiLower(text))) { if (self.allows(w)) { some.push(w); } }
+                f.allowed = Some(some);
+            }
+            None => {}
+        }
+        match (c.doc.attribute(node, "srcdoc")) {
+            Some(text) => {
+                f.navigate(Navigation(url = "about:srcdoc", how = HISTORY_REPLACE, html = Some(text), origin = c.policy.origin, referrer = c.policy.url.href()));
+                return;
+            }
+            None => {}
+        }
+        var url = "about:blank";
+        let text = trimSpaces(c.doc.attributeOr(node, "src", ""));
+        if (text != "") {
+            match (c.resolve(text)) {
+                Some(u) => { url = u.href(); }
+                None => {}
+            }
+        } else if (!fresh) { return; }
+        f.navigate(Navigation(url = url, how = HISTORY_REPLACE, origin = c.policy.origin, referrer = c.policy.url.href()));
+    }
+
+    pub safe modifier func frameGone(node: int): void {
+        var kept: list[Frame] = [];
+        for (f in self.children) {
+            if (f.node == node) {
+                f.close();
+                self.owner.dropFrame(f.number);
+            } else { kept.push(f); }
+        }
+        self.children = kept;
+        self.overChild = None;
+        self.grabbed = None;
+    }
+
+    pub func framesBusy(): bool {
+        for (f in self.children) { if (f.isBusy()) { return true; } }
+        return false;
+    }
+
+    pub safe modifier func frameBitmap(node: int, width: float, height: float): Bitmap? {
+        match (self.childAt(node)) {
+            Some(f) => {
+                f.resize((width + 0.5) as int, (height + 0.5) as int, self.scale);
+                return f.picture();
+            }
+            None => { return None; }
+        }
+    }
+
+    pub safe modifier func refresh(seconds: float, url: string): void {
+        self.refreshAt = self.owner.embedder().monotonic() + seconds * 1000.0;
+        self.refreshUrl = url;
+    }
+
+    pub safe modifier func loaded(): void {
+        match (self.parent) {
+            Some(p) => {
+                match (p.content) {
+                    Some(c) => { let done = c.events.fire(self.node, "load", false, false); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        self.owner.loaded(self);
+    }
+
+    # ---------------------------------------------------------------- the frame
+
+    ## `what` is a word of the `sandbox` attribute: "allow-scripts".
+    pub func allows(what: string): bool {
+        match (self.allowed) {
+            Some(a) => { return a.contains(what); }
+            None => { return true; }
+        }
+    }
+    pub func scriptsAllowed(): bool { return self.allows("allow-scripts"); }
+
+    func depth(): int {
+        var n = 0;
+        var at = self.parent;
+        while (at != None and n <= DEEPEST) {
+            n = n + 1;
+            at = at!.parent;
+        }
+        return n;
+    }
+
+    pub func childAt(node: int): Frame? {
+        for (f in self.children) { if (f.node == node) { return Some(f); } }
+        return None;
+    }
+
+    pub func isBusy(): bool {
+        if (self.waiting != None) { return true; }
+        match (self.content) {
+            Some(c) => { return !c.complete and !c.stopped; }
+            None => { return false; }
+        }
+    }
+
+    ## Whether the size changed since the last call.
+    pub safe modifier func takeResized(): bool {
+        let was = self.resized;
+        self.resized = false;
+        return was;
+    }
+
+    pub safe modifier func resize(width: int, height: int, scale: float): void {
+        let changed = width != self.width or height != self.height;
+        self.width = if (width > 0) { width } else { 1 };
+        self.height = if (height > 0) { height } else { 1 };
+        self.scale = scale;
+        match (self.content) {
+            Some(c) => {
+                c.rendering.setScale(scale);
+                c.rendering.resize(self.width, self.height);
+                if (changed) { self.resized = true; }
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func picture(): Bitmap? {
+        match (self.content) {
+            Some(c) => {
+                let items = c.rendering.displayList();
+                let key = i"{$ c.rendering.pictureVersion $} {$ self.width $} {$ self.height $} {$ self.scale $} {$ c.number $}";
+                if (key != self.shotKey) {
+                    self.shotKey = key;
+                    self.shot = Some(c.rendering.bitmap());
+                }
+                return self.shot;
+            }
+            None => { return None; }
+        }
+    }
+
+    ## Whether something in it or below looks different now.
+    pub func isStale(): bool {
+        match (self.content) {
+            Some(c) => { if (c.rendering.isStale()) { return true; } }
+            None => {}
+        }
+        for (f in self.children) { if (f.isStale()) { return true; } }
+        return false;
+    }
+
+    pub safe modifier func close(): void {
+        for (f in self.children) {
+            f.close();
+            self.owner.dropFrame(f.number);
+        }
+        self.children = [];
+        self.overChild = None;
+        self.grabbed = None;
+        self.bar = None;
+        self.waiting = None;
+        self.shot = None;
+        self.refreshAt = -1.0;
+        match (self.content) {
+            Some(c) => { c.close(); }
+            None => {}
+        }
+        self.content = None;
+    }
+
+    pub safe modifier func stop(): void {
+        self.waiting = None;
+        self.refreshAt = -1.0;
+        match (self.content) {
+            Some(c) => { c.stopped = true; }
+            None => {}
+        }
+        for (f in self.children) { f.stop(); }
+    }
+
+    # ---------------------------------------------------------------- going to another document
+
+    ## Goes somewhere, at the next step.
+    pub safe modifier func navigate(n: Navigation): void { self.waiting = Some(n); }
+
+    ## One piece of the work that a load is. False when nothing is to do.
+    pub safe modifier func step(now: float): bool {
+        match (self.waiting) {
+            Some(n) => {
+                self.waiting = None;
+                self.go(n);
+                return true;
+            }
+            None => {}
+        }
+        if (self.refreshAt >= 0.0 and now >= self.refreshAt and self.content != None) {
+            let url = self.refreshUrl;
+            self.refreshAt = -1.0;
+            let from_ = self.content!;
+            self.navigate(Navigation(url = url, how = HISTORY_REPLACE, origin = from_.policy.origin, referrer = from_.policy.url.href()));
+            return true;
+        }
+        match (self.content) {
+            Some(c) => { return c.step(); }
+            None => { return false; }
+        }
+    }
+
+    pub func waitingUrl(): string {
+        match (self.waiting) {
+            Some(n) => { return n.url; }
+            None => { return ""; }
+        }
+    }
+
+    pub safe modifier func setDark(on: bool): void {
+        self.dark = on;
+        match (self.content) {
+            Some(c) => { c.rendering.setDark(on); }
+            None => {}
+        }
+    }
+
+    ## When it wants a step for a <meta refresh>; -1.0 for never.
+    pub func nextRefresh(): float { return self.refreshAt; }
+
+    func parentPolicy(): DocumentPolicy? {
+        match (self.parent) {
+            Some(p) => {
+                match (p.content) {
+                    Some(c) => { return Some(c.policy); }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    func isLocal(): bool {
+        match (self.content) {
+            Some(c) => { return c.policy.local; }
+            None => {}
+        }
+        match (self.parentPolicy()) {
+            Some(p) => { return p.local; }
+            None => { return false; }
+        }
+    }
+
+    safe modifier func go(n: Navigation): void {
+        match (parseUrl(n.url, None)) {
+            Some(url) => { self.goTo(n, url); }
+            None => { self.owner.failed(n.url, "The address is not valid."); }
+        }
+    }
+
+    safe modifier func goTo(n: Navigation, url: Url): void {
+        let e = self.owner.embedder();
+        if (url.scheme == "javascript") {
+            self.runUrl(url);
+            return;
+        }
+        if (n.html == None and n.method == "GET" and !n.reload and url.fragment != None) {
+            match (self.content) {
+                Some(c) => {
+                    if (c.policy.url.withoutFragment() == url.withoutFragment()) {
+                        self.goInside(c, url, n.how);
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
+        # The web may not open files.
+        if (url.scheme == "file" and n.origin != "" and !self.isLocal()) {
+            self.fail(n, url, "A page of the web may not open a file.");
+            return;
+        }
+        if (n.html == None and url.scheme != "about") { if (!e.onNavigate(self.owner.number(), url.href(), n.byUser)) { return; } }
+        if (n.html != None or url.scheme == "about") {
+            self.put(url, Response(status = 200, statusText = "OK", url = url.href(), headers = [Header(name = "content-type", value = "text/html;charset=utf-8")],
+                body = bytesOf(n.html ?? ""), kind = "basic"), n);
+            return;
+        }
+        var r = Request(url = url.href());
+        r.method = n.method;
+        r.body = n.body;
+        if (n.contentType != "") { r.headers = [Header(name = "Content-Type", value = n.contentType)]; }
+        r.mode = "navigate";
+        r.destination = if (self.parent == None) { "document" } else { "iframe" };
+        r.origin = n.origin;
+        r.referrer = n.referrer;
+        r.topNavigation = self.parent == None;
+        r.topLevelUrl = self.topUrl(url.href());
+        r.cache = if (n.reload) { "no-cache" } else { "default" };
+        let policy = self.parentPolicy();
+        match (policy) {
+            Some(p) => { r.referrerPolicy = p.referrerPolicy; }
+            None => {
+                match (self.content) {
+                    Some(c) => { if (n.origin != "") { r.referrerPolicy = c.policy.referrerPolicy; } }
+                    None => {}
+                }
+            }
+        }
+        let answer = self.partition().load(r, self.owner.number(), policy, "", true, QuietObserver());
+        if (isError(answer)) {
+            self.fail(n, url, answer.error);
+            return;
+        }
+        if (answer.status == 204 or answer.status == 205) { return; }
+        if (answer.status >= 400 and answer.body.length() == 0) {
+            self.fail(n, url, "The server answered " + answer.status.to_string() + " " + answer.statusText + ", without a page.");
+            return;
+        }
+        let final_ = parseUrl(answer.url, None) ?? url;
+        if (final_.fragment == None) { final_.fragment = url.fragment; }
+        if (self.parent != None and self.refusesFrames(answer, final_)) {
+            self.fail(n, final_, "The page does not want to be shown inside another.");
+            return;
+        }
+        self.put(final_, answer, n);
+    }
+
+    func topUrl(own: string): string {
+        var at = self.parent;
+        if (at == None) { return own; }
+        for (i in 0..DEEPEST + 1) {
+            match (at!.parent) {
+                Some(p) => { at = Some(p); }
+                None => { break; }
+            }
+        }
+        match (at!.content) {
+            Some(c) => { return c.policy.url.href(); }
+            None => { return own; }
+        }
+    }
+
+    safe func refusesFrames(answer: Response, url: Url): bool {
+        let top = parseUrl(self.topUrl(""), None);
+        let mine = DocumentPolicy(url, originOfUrl(url, self.owner.embedder()), "");
+        mine.readHeaders(answer.headers);
+        for (p in mine.csp) {
+            if (p.reportOnly or !p.contains("frame-ancestors")) { continue; }
+            match (top) {
+                Some(t) => { return !mine.allowsUrl("frame-ancestors", t); }
+                None => { return true; }
+            }
+        }
+        match (asciiLower(trimSpaces(headerOf(answer.headers, "x-frame-options") ?? ""))) {
+            "deny" => { return true; }
+            "sameorigin" => {
+                match (top) {
+                    Some(t) => { return originOfUrl(t, self.owner.embedder()) != mine.origin; }
+                    None => { return true; }
+                }
+            }
+            _ => { return false; }
+        }
+    }
+
+    # An address of `javascript:` runs in the document that is there.
+    safe modifier func runUrl(url: Url): void {
+        match (self.content) {
+            Some(c) => {
+                var text = "";
+                try {
+                    text = percentDecode(url.href().slice(11)).decode();
+                } catch (Exception as e) {
+                    return;
+                }
+                if (!c.policy.allowsInline("script-src-elem", "", text)) { return; }
+                match (c.worldOf(0)) {
+                    Some(w) => { w.runScript(ScriptSource(text = text, url = c.policy.url.href())); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    # Goes to another place of the same document.
+    safe modifier func goInside(content: Content, url: Url, how: int): void {
+        let c = content;
+        let old = c.policy.url.href();
+        let now = url.href();
+        self.setAddress(url);
+        self.owner.committed(self, if (old == now and how == HISTORY_PUSH) { HISTORY_REPLACE } else { how });
+        self.goToFragment();
+        if (old != now) {
+            self.addressChanged(old, now);
+        }
+    }
+
+    pub safe modifier func addressChanged(old: string, now: string): void {
+        let done = self.content!.events.fireWith(WINDOW, "hashchange", false, false, false, EventDetail.HashChange(oldUrl = old, newUrl = now), -1);
+    }
+
+    ## Another address for the same document.
+    pub safe modifier func setAddress(url: Url): void {
+        let c = self.content!;
+        c.policy.setUrl(url);
+        c.doc.url = url.href();
+    }
+
+    pub safe modifier func goToFragment(): void {
+        let c = self.content!;
+        var target = -1;
+        let raw = c.policy.url.fragment ?? "";
+        if (raw != "") {
+            target = c.doc.elementById(0, raw);
+            if (target < 0) {
+                try {
+                    target = c.doc.elementById(0, percentDecode(raw).decode());
+                } catch (Exception as e) {
+                    target = -1;
+                }
+            }
+        }
+        for ((n, bits) in c.doc.state.enumerate()) { if ((bits & S_TARGET) != 0 and n != target) { c.doc.setState(n, S_TARGET, false); } }
+        if (target >= 0) {
+            c.doc.setState(target, S_TARGET, true);
+            c.rendering.revealNode(target, "start", "nearest");
+        } else if (raw == "" or asciiLower(raw) == "top") { let moved = c.rendering.scrollTo(0, 0, 0); }
+    }
+
+    safe modifier func fail(n: Navigation, url: Url, reason: string): void {
+        if (self.parent == None) { self.owner.failed(url.href(), reason); }
+        let text = "<!DOCTYPE html><html><head><title>" + escapeHtml(url.href()) +
+            "</title><style>body{font:16px/1.5 sans-serif;color:#333;max-width:36em;margin:15vh auto;padding:0 1em}" +
+            "h1{font-size:1.5em}p{overflow-wrap:anywhere}small{color:#777}</style></head><body><h1>This page cannot be shown</h1><p>" + escapeHtml(reason) +
+            "</p><p><small>" + escapeHtml(url.href()) + "</small></p></body></html>";
+        self.show(url, "null", "text/html", text, [], n, "utf-8");
+    }
+
+    # Shows an answer, or keeps it as a file.
+    safe modifier func put(url: Url, answer: Response, n: Navigation): void {
+        let noSniff = asciiLower(trimSpaces(headerOf(answer.headers, "x-content-type-options") ?? "")) == "nosniff";
+        let mime = sniffMimeType(answer.body, headerOf(answer.headers, "content-type"), noSniff);
+        let disposition = headerOf(answer.headers, "content-disposition") ?? "";
+        let kind = mime.essence();
+        let isText = mime.main == "text" or mime.isJson() or mime.isScript() or mime.isXml();
+        if (asciiLower(trimSpaces(disposition)).startsWith("attachment") or !(mime.isHtml() or isText or mime.isImage())) {
+            self.download(url, answer.body, disposition, "", kind);
+            if (self.content == None) { self.show(parseUrl("about:blank", None)!, "null", "text/html", "", [], n, "utf-8"); }
+            return;
+        }
+        var encoding = "utf-8";
+        var text = "";
+        if (mime.isHtml() or kind == "application/xhtml+xml") {
+            encoding = sniffEncoding(answer.body, mime.parameter("charset"));
+            text = decodeText(answer.body, encoding);
+        } else if (mime.isImage()) {
+            text = "<!DOCTYPE html><html><head><title>" + escapeHtml(lastName(url)) +
+                "</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#222}" +
+                "img{max-width:100%}</style></head><body><img src=\"" + escapeHtml(url.href()) + "\"></body></html>";
+        } else {
+            encoding = sniffEncoding(answer.body, mime.parameter("charset"));
+            text = "<!DOCTYPE html><html><head><style>pre{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body><pre>" +
+                escapeHtml(decodeText(answer.body, encoding)) + "</pre></body></html>";
+        }
+        let origin = if (url.scheme == "about" or url.scheme == "data") { "null" } else { originOfUrl(url, self.owner.embedder()) };
+        self.show(url, origin, kind, text, answer.headers, n, encoding);
+    }
+
+    pub safe modifier func download(url: Url, data: bytes, disposition: string, name: string, mime: string): void {
+        let e = self.owner.embedder();
+        let offer = DownloadOffer(url = url.href(), disposition = disposition, name = name, mime = mime, length = data.length());
+        match (e.onDownload(self.owner.number(), offer)) {
+            Some(path) => { if (!e.saveFile(path, data)) { self.owner.failed(url.href(), "The file could not be kept."); } }
+            None => {}
+        }
+    }
+
+    # Puts a document into the frame.
+    safe modifier func show(url: Url, origin: string, mime: string, text: string, headers: list[Header], n: Navigation, encoding: string): void {
+        let policy = DocumentPolicy(url, origin, self.topUrl(url.href()));
+        policy.readHeaders(headers);
+        policy.setEncoding(encoding);
+        if (url.scheme == "about" and n.origin != "") {
+            match (self.parentPolicy()) {
+                Some(p) => { policy.inherit(p); }
+                None => {}
+            }
+        }
+        if (origin.contains("://") and self.owner.embedder().isStandardScheme(url.scheme)) { policy.setSecure(true); }
+        if (!self.allows("allow-same-origin")) { policy.origin = "null"; }
+        match (self.content) {
+            Some(old) => {
+                if (old.events.isHeard("pagehide")) { let a = old.events.fire(WINDOW, "pagehide", false, false); }
+                if (old.events.isHeard("unload")) { let b = old.events.fire(WINDOW, "unload", false, false); }
+            }
+            None => {}
+        }
+        let next = self.waiting;
+        self.close();
+        self.waiting = next;
+        self.shotKey = "";
+        let c = Content(self, policy, mime, n.referrer, headerOf(headers, "last-modified") ?? "", self.owner.systemFonts(), self.width, self.height, self.scale,
+            self.dark);
+        self.content = Some(c);
+        if (self.parent != None) { c.rendering.transparent = true; }
+        self.owner.committed(self, n.how);
+        c.start(text);
+    }
+
+    # ---------------------------------------------------------------- input
+
+    # A point of the view on the page, layout units.
+    func onPage(c: Content, x: float, y: float): (int, int) {
+        let (sx, sy) = c.rendering.scrollOf(0);
+        return (luFromFloat(x) + sx, luFromFloat(y) + sy);
+    }
+
+    # A point of this view in that of a child.
+    safe modifier func into(content: Content, f: Frame, x: float, y: float): (float, float) {
+        let c = content;
+        match (c.rendering.freshLayout()) {
+            Some(l) => {
+                match (l.contentBox(f.node)) {
+                    Some(r) => {
+                        let p = c.rendering.viewport();
+                        return (x - luToFloat(r.x - p.x), y - luToFloat(r.y - p.y));
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return (x, y);
+    }
+
+    ## (x, y) is in CSS px of this frame's view.
+    pub safe modifier func mouse(kind: int, x: float, y: float, e: MouseInput): void {
+        match (self.content) {
+            Some(c) => { if (!self.mouseOnBar(c, kind, x, y, e)) { self.mouseIn(c, kind, x, y, e); } }
+            None => {}
+        }
+    }
+
+    # Scroll bars take the pointer before the page does.
+    safe modifier func mouseOnBar(content: Content, kind: int, x: float, y: float, e: MouseInput): bool {
+        let c = content;
+        let r = c.rendering;
+        match (self.bar) {
+            Some(b) => {
+                if (kind == MOUSE_UP) {
+                    self.bar = None;
+                    return true;
+                }
+                let moved = (if (b.vertical) { y } else { x }) - self.barFrom;
+                let to = self.barScroll + (moved * 64.0 * b.factor) as int;
+                let (ox, oy) = r.scrollOf(b.node);
+                let done = if (b.vertical) { r.scrollTo(b.node, ox, to) } else { r.scrollTo(b.node, to, oy) };
+                return true;
+            }
+            None => {}
+        }
+        if (kind != MOUSE_DOWN or e.button != 0) { return false; }
+        let (px, py) = self.onPage(c, x, y);
+        for (b in r.bars()) {
+            if (!inside(b.track, px, py)) { continue; }
+            let (ox, oy) = r.scrollOf(b.node);
+            if (inside(b.thumb, px, py)) {
+                self.bar = Some(b);
+                self.barFrom = if (b.vertical) { y } else { x };
+                self.barScroll = if (b.vertical) { oy } else { ox };
+                return true;
+            }
+            let long = if (b.vertical) { b.track.h } else { b.track.w };
+            let back = if (b.vertical) { py < b.thumb.y } else { px < b.thumb.x };
+            let by = if (back) { -(long * 9 // 10) } else { long * 9 // 10 };
+            let done = if (b.vertical) { r.scrollTo(b.node, ox, oy + by) } else { r.scrollTo(b.node, ox + by, oy) };
+            return true;
+        }
+        return false;
+    }
+
+    safe modifier func mouseIn(content: Content, kind: int, x: float, y: float, e: MouseInput): void {
+        let c = content;
+        let r = c.rendering;
+        match (self.grabbed) {
+            Some(f) => {
+                let (gx, gy) = self.into(c, f, x, y);
+                if (kind == MOUSE_UP) { self.grabbed = None; }
+                f.mouse(kind, gx, gy, e);
+                self.cursor = f.cursor;
+                return;
+            }
+            None => {}
+        }
+        let (px, py) = self.onPage(c, x, y);
+        var node = -1;
+        var place: Place? = None;
+        if (kind != MOUSE_LEAVE) {
+            match (r.freshLayout()) {
+                Some(l) => {
+                    let hit = l.hitTest(px, py);
+                    node = if (hit.node >= 0) { hit.node } else { c.doc.documentElement() };
+                    if (hit.textNode >= 0 and hit.offset >= 0) {
+                        place = Some(Place(node = hit.textNode, offset = unitOfPoint(c.doc.data(hit.textNode), hit.offset)));
+                    }
+                }
+                None => {}
+            }
+        }
+        match (self.childAt(node)) {
+            Some(f) => {
+                self.leaveChild(f.number, e);
+                self.overChild = Some(f);
+                let (fx, fy) = self.into(c, f, x, y);
+                if (kind == MOUSE_DOWN) {
+                    self.grabbed = Some(f);
+                    let focused = c.input.focus(node, false);
+                }
+                f.mouse(kind, fx, fy, e);
+                self.cursor = f.cursor;
+                self.hoverLink = f.hoverLink;
+                return;
+            }
+            None => { self.leaveChild(-1, e); }
+        }
+        match (r.controlText(node)) {
+            Some((text, left, top, shown)) => { place = Some(Place(node = node, offset = unitOfPoint(shown, text.pointAt(px - left, py - top)))); }
+            None => {}
+        }
+        c.events.now = c.now();
+        let (sx, sy) = r.scrollOf(0);
+        let good = c.input.mouse(kind, node, place, MouseData(clientX = x, clientY = y, pageX = x + luToFloat(sx), pageY = y + luToFloat(sy),
+            screenX = x, screenY = y, button = e.button, buttons = e.buttons, modifiers = e.mods, clicks = e.clicks));
+        self.afterInput();
+        if (self.content == None or c.closed) { return; }
+        self.findCursor(c, node, place);
+    }
+
+    # Tells the child under the pointer that it left, unless it is `now`.
+    safe modifier func leaveChild(now: int, e: MouseInput): void {
+        match (self.overChild) {
+            Some(old) => {
+                if (old.number == now) { return; }
+                old.mouse(MOUSE_LEAVE, -1.0, -1.0, e);
+                self.overChild = None;
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func findCursor(content: Content, node: int, place: Place?): void {
+        let c = content;
+        self.cursor = "default";
+        self.hoverLink = "";
+        if (node < 0) { return; }
+        if (!c.doc.isConnected(node)) { return; }
+        var at = node;
+        while (at > 0) {
+            if (c.doc.isHtml(at, "a") and c.doc.hasAttribute(at, "href")) {
+                match (c.resolve(c.doc.attributeOr(at, "href", ""))) {
+                    Some(u) => { self.hoverLink = u.href(); }
+                    None => {}
+                }
+                break;
+            }
+            at = c.doc.flatParent(at);
+        }
+        let style = c.rendering.styleOf(node);
+        if (style.cursor != "auto") {
+            self.cursor = style.cursor;
+        } else if (self.hoverLink != "") {
+            self.cursor = "pointer";
+        } else if (place != None) { self.cursor = "text"; }
+    }
+
+    ## False when nothing could move, and the frame around it may.
+    pub safe modifier func wheel(x: float, y: float, dx: float, dy: float, mods: int): bool {
+        match (self.content) {
+            Some(c) => {
+                let (px, py) = self.onPage(c, x, y);
+                var node = -1;
+                match (c.rendering.freshLayout()) {
+                    Some(l) => { node = l.hitTest(px, py).node; }
+                    None => {}
+                }
+                match (self.childAt(node)) {
+                    Some(f) => {
+                        let (fx, fy) = self.into(c, f, x, y);
+                        if (f.wheel(fx, fy, dx, dy, mods)) { return true; }
+                    }
+                    None => {}
+                }
+                c.events.now = c.now();
+                let (sx, sy) = c.rendering.scrollOf(0);
+                var moved = !c.input.wheel(node, MouseData(clientX = x, clientY = y, pageX = x + luToFloat(sx), pageY = y + luToFloat(sy), modifiers = mods),
+                    dx, dy, 0);
+                for (a in c.input.takeActions()) {
+                    if (c.closed) { break; }
+                    match (a) {
+                        DefaultAction.Scroll(n, ax, ay) => { if (self.scrollBy(c, n, ax, ay)) { moved = true; } }
+                        _ => { self.act(a); }
+                    }
+                }
+                return moved;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Scrolls what is around a node by CSS px. False when nothing could move.
+    pub safe modifier func scrollBy(content: Content, node: int, dx: float, dy: float): bool {
+        let c = content;
+        let x = luFromFloat(dx);
+        let y = luFromFloat(dy);
+        let r = c.rendering;
+        let at = r.scrollerFor(node, x, y);
+        if (at < 0) { return false; }
+        let (ox, oy) = r.scrollOf(at);
+        return r.scrollTo(at, ox + x, oy + y);
+    }
+
+    ## The frame that has the focus: this one or one below.
+    pub func focusedFrame(): Frame {
+        match (self.content) {
+            Some(c) => {
+                if (c.doc.focused >= 0) {
+                    match (self.childAt(c.doc.focused)) {
+                        Some(f) => { return f.focusedFrame(); }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        return self;
+    }
+
+    ## True when the document used the key.
+    pub safe modifier func key(down: bool, data: KeyData): bool {
+        match (self.content) {
+            Some(c) => {
+                c.events.now = c.now();
+                c.rendering.setCaret(true);
+                let used = !c.input.key(down, data, "");
+                self.afterInput();
+                self.followCaret();
+                return used;
+            }
+            None => { return false; }
+        }
+    }
+
+    pub safe modifier func text(s: string): void {
+        match (self.content) {
+            Some(c) => {
+                c.events.now = c.now();
+                c.rendering.setCaret(true);
+                c.input.commitText(s);
+                self.afterInput();
+                self.followCaret();
+            }
+            None => {}
+        }
+    }
+
+    # Brings the caret into view after a key.
+    safe modifier func followCaret(): void {
+        match (self.content) {
+            Some(c) => {
+                if (c.editor.host() < 0) { return; }
+                let n = c.editor.control();
+                if (n >= 0) {
+                    c.rendering.revealNode(n, "nearest", "nearest");
+                    return;
+                }
+                if (!c.editor.selection.exists()) { return; }
+                let at = c.editor.selection.end();
+                match (c.view.caretAt(at)) {
+                    Some(r) => { c.rendering.reveal(at.node, r, "nearest", "nearest"); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## Does what the document asked for because of an input.
+    pub safe modifier func afterInput(): void {
+        match (self.content) {
+            Some(c) => {
+                c.flush();
+                c.rendering.repaint();
+                let any = self.takeActions();
+            }
+            None => {}
+        }
+    }
+
+    ## Does what waits: a script may have clicked a link or sent a form. False when nothing did.
+    pub safe modifier func takeActions(): bool {
+        match (self.content) {
+            Some(c) => {
+                let all = c.input.takeActions();
+                for (a in all) { if (!c.closed) { self.act(a); } }
+                return all.length() > 0;
+            }
+            None => { return false; }
+        }
+    }
+
+    # A point of this view in the page's, CSS px.
+    func inPage(x: float, y: float): (float, float) {
+        var px = x;
+        var py = y;
+        var node = self.node;
+        var at = self.parent;
+        for (i in 0..DEEPEST + 1) {
+            match (at) {
+                Some(p) => {
+                    match (p.content) {
+                        Some(o) => {
+                            let b = o.view.boxOf(node) ?? Box(x = 0.0, y = 0.0, width = 0.0, height = 0.0);
+                            px = px + b.x;
+                            py = py + b.y;
+                        }
+                        None => {}
+                    }
+                    node = p.node;
+                    at = p.parent;
+                }
+                None => { break; }
+            }
+        }
+        return (px, py);
+    }
+
+    safe func menuPlace(c: Content, x: float, y: float, image: string): MenuPlace {
+        let (px, py) = self.inPage(x, y);
+        return MenuPlace(x = px, y = py, linkUrl = self.hoverLink, imageUrl = image, selectedText = c.editor.selectedText(), editable = c.editor.host() >= 0);
+    }
+
+    safe func below(c: Content, node: int): MenuPlace {
+        let b = c.view.boxOf(node) ?? Box(x = 0.0, y = 0.0, width = 0.0, height = 0.0);
+        return self.menuPlace(c, b.x, b.y + b.height, "");
+    }
+
+    safe modifier func act(a: DefaultAction): void {
+        let c = self.content!;
+        let r = c.rendering;
+        let e = self.owner.embedder();
+        let page = self.owner.number();
+        match (a) {
+            DefaultAction.FollowLink(node, href, target, newWindow, download) => {
+                match (c.resolve(href)) {
+                    Some(u) => {
+                        if (download != None) {
+                            let answer = c.load(u, "", None, "", false);
+                            if (!isError(answer)) {
+                                self.download(u, answer.body, headerOf(answer.headers, "content-disposition") ?? "", download!,
+                                    sniffMimeType(answer.body, headerOf(answer.headers, "content-type"), false).essence());
+                            }
+                            return;
+                        }
+                        let rel = splitSpaces(asciiLower(c.doc.attributeOr(node, "rel", "")));
+                        self.target(Navigation(url = u.href(), byUser = true, origin = c.policy.origin,
+                            referrer = if (rel.contains("noreferrer")) { "" } else { c.policy.url.withoutFragment() }), if (newWindow) { "_blank" } else { target });
+                    }
+                    None => {}
+                }
+            }
+            DefaultAction.SubmitForm(form, submitter, x, y) => { self.submit(c, form, submitter, x, y); }
+            DefaultAction.ReportInvalid(node, message) => {
+                r.revealNode(node, "nearest", "nearest");
+                e.onInvalid(page, message, self.below(c, node));
+            }
+            DefaultAction.OpenPicker(node, type_) => { self.pick(c, node, type_); }
+            DefaultAction.FocusMove(node) => {}
+            DefaultAction.Reveal(node) => { r.revealNode(node, "nearest", "nearest"); }
+            DefaultAction.Scroll(node, dx, dy) => { let moved = self.scrollBy(c, node, dx, dy); }
+            DefaultAction.ScrollBy(node, unit, direction) => {
+                let way = direction as float;
+                let high = luToFloat(r.viewport().h) * 0.875;
+                let moved = match unit {
+                    "line" => self.scrollBy(c, node, 0.0, 40.0 * way),
+                    "page" => self.scrollBy(c, node, 0.0, high * way),
+                    "end" => self.scrollBy(c, node, 0.0, 1.0e7 * way),
+                    "column" => self.scrollBy(c, node, 40.0 * way, 0.0),
+                    _ => false,
+                };
+            }
+            DefaultAction.ContextMenu(node, x, y) => {
+                e.onContextMenu(page, self.menuPlace(c, x, y, if (c.doc.isHtml(node, "img")) { c.pictureOf(node) } else { "" }));
+            }
+            DefaultAction.Copy(text, html) => { e.onCopy(page, text, html); }
+            DefaultAction.RequestPaste => {
+                if (e.onPaste(page)) { return; }
+                match (e.readClipboard()) {
+                    Some(text) => { let done = c.editor.paste(text, ""); }
+                    None => {}
+                }
+            }
+            DefaultAction.StartDrag(node) => {}
+        }
+    }
+
+    ## Shows something in the frame of this name; "" is this one.
+    pub safe modifier func target(n: Navigation, name: string): void {
+        let word = asciiLower(name);
+        if ((word == "_parent" or word == "_top") and self.parent != None and !self.allows("allow-top-navigation")) {
+            if (!(n.byUser and self.allows("allow-top-navigation-by-user-activation"))) { return; }
+        }
+        if (word == "" or word == "_self") {
+            self.navigate(n);
+            return;
+        }
+        if (word == "_parent") {
+            match (self.parent) {
+                Some(p) => { p.navigate(n); }
+                None => { self.navigate(n); }
+            }
+            return;
+        }
+        if (word != "_blank") {
+            match (self.owner.frameNamed(if (word == "_top") { word } else { name })) {
+                Some(f) => {
+                    if (self.allowed != None and !self.isAbove(f)) { return; }
+                    f.navigate(n);
+                    return;
+                }
+                None => {}
+            }
+        }
+        if (!self.allows("allow-popups")) { return; }
+        let opened = self.owner.openWindow(n.url, name, "");
+    }
+
+    # Whether a frame is this one or inside it: a sandboxed frame may send no other elsewhere.
+    func isAbove(f: Frame): bool {
+        var at: Frame? = Some(f);
+        for (i in 0..DEEPEST + 1) {
+            match (at) {
+                Some(x) => {
+                    if (x.number == self.number) { return true; }
+                    at = x.parent;
+                }
+                None => { return false; }
+            }
+        }
+        return false;
+    }
+
+    safe modifier func submit(content: Content, form: int, submitter: int, x: int, y: int): void {
+        let c = content;
+        if (!self.allows("allow-forms")) { return; }
+        let e = self.owner.embedder();
+        var base = c.policy.url.href();
+        let action = c.forms.actionOf(form, submitter);
+        if (action != "") {
+            match (c.resolve(action)) {
+                Some(u) => { base = u.href(); }
+                None => { return; }
+            }
+        }
+        var boundary = "----fezzik";
+        match (randomOf(e, 16)) {
+            Some(b) => { for (v in b) { boundary = boundary + "0123456789abcdefghijklmnopqrstuvwxyz".slice(v % 36, v % 36 + 1); } }
+            None => { boundary = ""; }
+        }
+        let s = c.forms.submission(form, submitter, base, c.forms.dataSet(form, submitter, x, y), boundary);
+        if (boundary == "" and s.contentType.startsWith("multipart/")) {
+            # With a boundary that can be guessed a field's text could pass for other fields.
+            self.owner.failed(base, "The form was not sent: the system gives no random numbers.");
+            return;
+        }
+        if (s.method == "DIALOG") {
+            var d = c.doc.parent(form);
+            while (d > 0) {
+                if (c.doc.isHtml(d, "dialog")) { break; }
+                d = c.doc.parent(d);
+            }
+            if (d <= 0) { return; }
+            var result = "";
+            for (p in s.body) {
+                match (p) {
+                    BodyPart.Text(t) => { result = t; }
+                    BodyPart.File(k) => {}
+                }
+            }
+            c.events.closeDialog(d, Some(result));
+            return;
+        }
+        match (parseUrl(s.url, None)) {
+            Some(u) => { if (!c.policy.allowsUrl("form-action", u)) { return; } }
+            None => { return; }
+        }
+        var body: list[int] = [];
+        for (p in s.body) {
+            match (p) {
+                BodyPart.Text(t) => { for (i in 0..t.byteLength()) { body.push(t.byteAt(i) as int); } }
+                BodyPart.File(k) => {
+                    match (fileOf(e, self.owner.filePath(k))) {
+                        Ok(b) => { for (v in b.toList()) { body.push(v as int); } }
+                        Err(why) => {}
+                    }
+                }
+            }
+        }
+        let sent = bytesFromInts(body);
+        self.target(Navigation(url = s.url, method = s.method, contentType = s.contentType, body = sent, byUser = true,
+            origin = c.policy.origin, referrer = c.policy.url.withoutFragment()), s.target);
+    }
+
+    safe modifier func pick(content: Content, node: int, type_: int): void {
+        let c = content;
+        let e = self.owner.embedder();
+        let page = self.owner.number();
+        if (type_ == TYPE_SELECT) {
+            var choices: list[Choice] = [];
+            for (o in c.forms.options(node)) {
+                let p = c.doc.parent(o);
+                choices.push(Choice(text = c.forms.optionText(o), enabled = !c.forms.isDisabled(o), selected = c.forms.isSelected(o),
+                    group = if (c.doc.isHtml(p, "optgroup")) { c.doc.attributeOr(p, "label", "") } else { "" }));
+            }
+            let shown = e.onSelectMenu(page, self.number * MENU_FRAMES + node, choices, self.below(c, node));
+            return;
+        }
+        if (type_ == TYPE_FILE) {
+            self.owner.askFor(self, node, Question(id = 0, page = page, origin = c.policy.origin, kind = ASK_FILES,
+                accept = c.doc.attributeOr(node, "accept", ""), several = c.doc.hasAttribute(node, "multiple"), place = self.below(c, node)));
+            return;
+        }
+        self.owner.askFor(self, node, Question(id = 0, page = page, origin = c.policy.origin, kind = ASK_VALUE,
+            text = asciiLower(c.doc.attributeOr(node, "type", "")), initial = c.forms.value(node), place = self.below(c, node)));
+    }
+
+    ## The user answered what `pick` asked for a control.
+    pub safe modifier func answered(node: int, kind: int, values: list[string]): void {
+        if (values.length() == 0) { return; }
+        match (self.content) {
+            Some(c) => {
+                if (node >= c.doc.state.length()) { return; }
+                if (!c.doc.isHtml(node, "input")) { return; }
+                if (kind == ASK_VALUE) {
+                    c.input.setPicked(node, values[0]);
+                    self.afterInput();
+                    return;
+                }
+                if (c.forms.typeOf(node) != TYPE_FILE) { return; }
+                var files: list[FormFile] = [];
+                for (path in values) {
+                    match (fileOf(self.owner.embedder(), path)) {
+                        Ok(data) => {
+                            let parts = path.replace("\\", "/").split("/");
+                            files.push(FormFile(name = parts[parts.length() - 1], mime = sniffMimeType(data, None, false).essence(), size = data.length(),
+                                token = self.owner.fileToken(path)));
+                        }
+                        Err(why) => {}
+                    }
+                    if (!c.doc.hasAttribute(node, "multiple")) { break; }
+                }
+                if (files.length() == 0) { return; }
+                c.forms.setFiles(node, files);
+                let a = c.events.fire(node, "input", true, false);
+                let b = c.events.fire(node, "change", true, false);
+                self.afterInput();
+            }
+            None => {}
+        }
+    }
+
+    ## The user chose an option in the list that `onSelectMenu` showed.
+    pub safe modifier func pickOption(node: int, index: int): void {
+        match (self.content) {
+            Some(c) => {
+                if (node < 0 or node >= c.doc.state.length()) { return; }
+                if (!c.doc.isHtml(node, "select")) { return; }
+                let all = c.forms.options(node);
+                if (index >= 0 and index < all.length()) { c.input.chooseOption(node, all[index]); }
+                self.afterInput();
+            }
+            None => {}
+        }
+    }
+}
+
+func inside(r: LuRect, x: int, y: int): bool { return x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h; }
+
+# The last part of the path, for a title.
+func lastName(url: Url): string {
+    let parts = url.path.split("/");
+    try {
+        let name = percentDecode(parts[parts.length() - 1]);
+        return name.decode();
+    } catch (Exception as e) {
+        return "";
+    }
+}

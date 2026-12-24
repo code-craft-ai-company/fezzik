@@ -1,0 +1,199 @@
+@mode(host.native)
+
+# What the image formats share: numbers from bytes, the canvas of animations, the EXIF orientation.
+
+from fezzik.base.bitmap import (Bitmap, DecodedImage);
+
+pub class ImageError : Exception {}
+
+pub func be16(d: bytes, at: int): int { return ((d[at] as int) << 8) | (d[at + 1] as int); }
+
+pub func be32(d: bytes, at: int): int { return (be16(d, at) << 16) | be16(d, at + 2); }
+
+pub func le16(d: bytes, at: int): int { return (d[at] as int) | ((d[at + 1] as int) << 8); }
+
+pub func le24(d: bytes, at: int): int { return le16(d, at) | ((d[at + 2] as int) << 16); }
+
+pub func le32(d: bytes, at: int): int { return le16(d, at) | (le16(d, at + 2) << 16); }
+
+## le32 as a signed number.
+pub func sle32(d: bytes, at: int): int {
+    let v = le32(d, at);
+    return if (v >= 0x80000000) { v - 0x100000000 } else { v };
+}
+
+pub func clampByte(v: int): int { return if (v < 0) { 0 } else if (v > 255) { 255 } else { v }; }
+
+## Whether the bytes of `tag` stand at `at`.
+pub func isAt(d: bytes, at: int, tag: bytes): bool {
+    if (at < 0 or at + tag.len() > d.len()) { return false; }
+    for (i in 0..tag.len()) {
+        if (d[at + i] != tag[i]) { return false; }
+    }
+    return true;
+}
+
+## Throws unless an image of this size may be decoded.
+pub func checkSize(width: int, height: int, maxPixels: int): void {
+    if (width <= 0 or height <= 0) { throw ImageError("the image is empty"); }
+    if (width > 0x7FFFFFFF or height > 0x7FFFFFFF or width * height > maxPixels) { throw ImageError("the image is too large"); }
+}
+
+pub func still(b: Bitmap): DecodedImage { return DecodedImage([b], [0], 1); }
+
+func over(s: int, d: int): int {
+    let sa = s >> 24;
+    if (sa == 255) { return s; }
+    if (sa == 0) { return d; }
+    let da = d >> 24;
+    let rest = da * (255 - sa);
+    let sum = sa * 255 + rest;
+    var out = (sum + 127) / 255;
+    for (k in 0..3) {
+        let shift = 16 - 8 * k;
+        let c = (((s >> shift) & 255) * sa * 255 + ((d >> shift) & 255) * rest + sum / 2) / sum;
+        out = (out << 8) | c;
+    }
+    return out;
+}
+
+## The canvas on which the frames of an animation are drawn one after the other.
+pub final class Canvas {
+    pub let width: int;
+    pub let height: int;
+    var room: int;
+    pub var pix: list[uint32];
+    var saved: list[uint32] = [];
+    var frames: list[Bitmap] = [];
+    var delays: list[int] = [];
+
+    ## All frames together may have `maxPixels`.
+    pub func constructor(width: int, height: int, maxPixels: int) {
+        checkSize(width, height, maxPixels);
+        self.width = width;
+        self.height = height;
+        self.room = maxPixels;
+        self.pix = [0 as uint32 for i in 0..width * height];
+    }
+
+    pub safe modifier func save(): void { self.saved = self.pix; }
+
+    pub safe modifier func restore(): void {
+        if (self.saved.len() == self.pix.len()) { self.pix = self.saved; }
+    }
+
+    ## Draws a frame of w * h pixels at (x, y), over what is there or in its place.
+    pub safe modifier func place(x: int, y: int, w: int, h: int, src: list[uint32], blend: bool): void {
+        let x0 = if (x < 0) { -x } else { 0 };
+        let x1 = if (x + w > self.width) { self.width - x } else { w };
+        for (row in 0..h) {
+            let dy = y + row;
+            if (dy < 0 or dy >= self.height) { continue; }
+            var s = row * w + x0;
+            var d = dy * self.width + x + x0;
+            let end = row * w + x1;
+            if (blend) {
+                while (s < end) {
+                    let v = src[s] as int;
+                    if (v >= 0xFF000000) {
+                        self.pix[d] = src[s];
+                    } else if (v >= 0x01000000) {
+                        self.pix[d] = over(v, self.pix[d] as int) as uint32;
+                    }
+                    s = s + 1;
+                    d = d + 1;
+                }
+            } else {
+                while (s < end) {
+                    self.pix[d] = src[s];
+                    s = s + 1;
+                    d = d + 1;
+                }
+            }
+        }
+    }
+
+    pub safe modifier func clear(x: int, y: int, w: int, h: int): void {
+        let x1 = if (x + w > self.width) { self.width } else { x + w };
+        let y1 = if (y + h > self.height) { self.height } else { y + h };
+        for (row in y..y1) {
+            var d = row * self.width + x;
+            let end = row * self.width + x1;
+            while (d < end) {
+                self.pix[d] = 0;
+                d = d + 1;
+            }
+        }
+    }
+
+    ## Whether there is room for another frame.
+    pub func hasRoom(): bool { return self.room >= self.width * self.height; }
+
+    pub func count(): int { return self.frames.len(); }
+
+    ## The canvas as it is now becomes a frame. As in all browsers, one of at most 10 ms is shown for 100 ms.
+    pub safe modifier func show(delay: int): void {
+        self.room = self.room - self.width * self.height;
+        self.frames.push(Bitmap(self.width, self.height, false, self.pix));
+        self.delays.push(if (delay <= 10) { 100 } else { delay });
+    }
+
+    pub func result(loops: int): DecodedImage {
+        if (self.frames.len() == 0) { throw ImageError("the image has no frame"); }
+        if (self.frames.len() == 1) { return still(self.frames[0]); }
+        return DecodedImage(self.frames, self.delays, loops);
+    }
+}
+
+## The orientation (1 .. 8) in the EXIF data d[at .. end), which starts with the TIFF header; 1 when there is none.
+pub func exifOrientation(d: bytes, at: int, end: int): int {
+    if (end - at < 14 or end > d.len()) { return 1; }
+    let big = d[at] == 0x4D;
+    if (!isAt(d, at, b"MM\x00\x2A") and !isAt(d, at, b"II\x2A\x00")) { return 1; }
+    let dir = at + (if (big) { be32(d, at + 4) } else { le32(d, at + 4) });
+    if (dir + 2 > end) { return 1; }
+    let count = if (big) { be16(d, dir) } else { le16(d, dir) };
+    for (i in 0..count) {
+        let e = dir + 2 + 12 * i;
+        if (e + 12 > end) { return 1; }
+        if ((if (big) { be16(d, e) } else { le16(d, e) }) == 0x112) {
+            let v = if (big) { be16(d, e + 8) } else { le16(d, e + 8) };
+            return if (v >= 1 and v <= 8) { v } else { 1 };
+        }
+    }
+    return 1;
+}
+
+## The picture turned as the EXIF orientation says.
+pub func oriented(b: Bitmap, orientation: int): Bitmap {
+    if (orientation < 2 or orientation > 8) { return b; }
+    let w = b.width;
+    let h = b.height;
+    # The place in `b` of the new first pixel, and the steps to the next one in its row and in its column.
+    var start = 0;
+    if (orientation == 2 or orientation == 8) {
+        start = w - 1;
+    } else if (orientation == 3 or orientation == 7) {
+        start = w * h - 1;
+    } else if (orientation == 4 or orientation == 6) {
+        start = w * (h - 1);
+    }
+    let left = orientation == 2 or orientation == 3 or orientation == 7 or orientation == 8;
+    let up = orientation == 3 or orientation == 4 or orientation == 6 or orientation == 7;
+    let across = if (left) { -1 } else { 1 };
+    let down = if (up) { -w } else { w };
+    let turned = orientation >= 5;
+    let dx = if (turned) { down } else { across };
+    let dy = if (turned) { across } else { down };
+    let nw = if (turned) { h } else { w };
+    let nh = if (turned) { w } else { h };
+    var out: list[uint32] = [];
+    for (y in 0..nh) {
+        var p = start + y * dy;
+        for (x in 0..nw) {
+            out.push(b.pixels[p]);
+            p = p + dx;
+        }
+    }
+    return Bitmap(nw, nh, b.premultiplied, out);
+}

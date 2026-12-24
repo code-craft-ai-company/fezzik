@@ -1,0 +1,1153 @@
+@mode(host.native)
+
+# What the interpreter's loop stands on: the stack of registers, the frames, functions of both kinds, errors with their stacks,
+# coroutines (generators and async functions), promises and their jobs.
+#
+# `st` holds the registers of all frames. A call's window is [function, this, arguments …]; the callee's frame starts at the arguments, so
+# they need no copying. A native function is `fn(vm, this, a, n)` (see `Interp.native`): its n arguments are st[a] .. ; at least six places from `a` can be read, the
+# missing ones being undefined. What it holds in its own variables across calls of scripts is safe as heap.lphc says.
+
+from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, OBJ_BASE, STR_BASE, PTR_END, isInt, isObj, isStr, isSym, isCell, isPtr, isNullish,
+    ofInt, intOf, ofBool, JsThrow, JsStop);
+from fezzik.js.heap import (KIND_SHIFT, SIZE_MASK, K_DATA, K_ENV, K_MISC);
+from fezzik.js.objects import (SHAPE, SLOTS, LEN, D0, D1, D2, D3, D4, D5, O_FUNCTION, O_NATIVE, O_ERROR, O_PROMISE, O_GENERATOR, O_ARRAY, O_BOUND, O_PROXY,
+    F_CALL, F_CTOR, F_LAZY, F_CLASS, F_PROTO, A_HIDDEN, A_CONF, A_WRITE, A_ENUM, A_ALL, INTRINSICS, S_PROTO, S_COUNT,
+    I_OBJECT, I_FUNCTION, I_GENERATOR, I_ASYNC_GENERATOR, I_GENERATOR_FUNCTION, I_ASYNC_GENERATOR_FUNCTION, I_ASYNC_FUNCTION, I_PROMISE, I_PROMISE_CTOR,
+    I_PROMISE_THEN, I_ERROR, I_TYPE_ERROR, I_RANGE_ERROR, I_SYNTAX_ERROR);
+from fezzik.js.exotics import (Exotics);
+from fezzik.js.ast import (FN_STRICT, FN_ARROW, FN_ASYNC, FN_GENERATOR, FN_METHOD, FN_GETTER, FN_SETTER, FN_CONSTRUCTOR, FN_DERIVED, FN_FIELD, FN_STATIC_BLOCK);
+from fezzik.js.scope import (analyze);
+from fezzik.js.parser import (parseScript, ParseProblem);
+from fezzik.js.bytecode import (Unit, Code, SPECIAL_BASE, SPECIAL_DERIVED, X_YIELDSTAR);
+from fezzik.js.compiler import (Compiler);
+
+# Words of a frame's record in `fr`.
+## Of a frame that waits for a call: the place of the call.
+pub const FR_PC: int = 0;
+pub const FR_FP: int = 1;
+pub const FR_CODE: int = 2;
+## Where in `st` the result goes.
+pub const FR_DST: int = 3;
+pub const FR_ARGC: int = 4;
+pub const FR_FLAGS: int = 5;
+pub const FR_TARGET: int = 6;
+pub const FR_CO: int = 7;
+## Where this frame goes on when a call returns.
+pub const FR_RETURN: int = 8;
+pub const FR_SP: int = 9;
+pub const FR_SIZE: int = 10;
+
+pub const FLAG_ENTRY: int = 1;
+pub const FLAG_NEW: int = 2;
+## A coroutine that has been suspended before: its caller is no longer there.
+pub const FLAG_RESUMED: int = 4;
+
+# Words of an environment.
+pub const E_PARENT: int = 1;
+## A data cell with the names of the slots, or UNDEF.
+pub const E_NAMES: int = 2;
+## The object of a `with`, or one with the variables of an eval.
+pub const E_OBJECT: int = 3;
+pub const E_SLOTS: int = 4;
+
+# A coroutine, O_GENERATOR: D0 state, D1 saved registers, D2 place, D3 kind, D4 promise or queue, D5 register for what it is sent.
+pub const CO_START: int = 0;
+pub const CO_YIELD: int = 1;
+pub const CO_RUNNING: int = 2;
+pub const CO_DONE: int = 3;
+pub const CO_AWAITING_RETURN: int = 4;
+pub const CO_GENERATOR: int = 0;
+pub const CO_ASYNC: int = 1;
+pub const CO_ASYNC_GENERATOR: int = 2;
+pub const CO_MODULE: int = 3;
+
+pub const SEND_NEXT: int = 0;
+pub const SEND_THROW: int = 1;
+pub const SEND_RETURN: int = 2;
+
+pub const EVENT_RETURN: int = 0;
+pub const EVENT_YIELD: int = 1;
+pub const EVENT_AWAIT: int = 2;
+## `yield*` hands the result object of the inner iterator on.
+pub const EVENT_YIELD_RESULT: int = 3;
+
+pub const PENDING: int = 0;
+pub const FULFILLED: int = 1;
+pub const REJECTED: int = 2;
+
+# A reaction is a data cell: [sort, promise, resolve, reject, onFulfilled, onRejected].
+pub const REACT_NORMAL: int = 0;
+## `promise` is the coroutine that waits.
+pub const REACT_AWAIT: int = 1;
+pub const REACT_ASYNC_RETURN: int = 2;
+## `resolve` is the number of a callback of the host.
+pub const REACT_HOST: int = 3;
+
+const JOB_REACTION: int = 0;
+const JOB_THENABLE: int = 1;
+const JOB_CALL: int = 2;
+
+# Words of a class's info cell, D4 of its constructor.
+## An array: key, function, kind, …
+pub const C_FIELDS: int = 1;
+pub const C_UNIT: int = 2;
+pub const C_START: int = 3;
+pub const C_END: int = 4;
+
+## `next` of array iterators, as it was made.
+pub const I_ARRAY_NEXT: int = 73;
+
+pub abstract class Machine : Exotics {
+    pub var st: list[int] = [];
+    pub var fr: list[int] = [];
+    ## The record of the running frame in `fr`; -FR_SIZE when there is none.
+    pub var top: int = -10;
+    ## The first free place of `st`.
+    pub var sp: int = 0;
+    pub var code: list[int] = [];
+    ## Four each: shape, slot + 1, holder or next shape, epoch.
+    pub var ic: list[int] = [];
+    ## By function, four each: start, registers, parameters, FN_* flags + 0x100000 when it needs its arguments.
+    pub var info: list[int] = [];
+    pub var codes: list[Code] = [];
+    pub var units: list[Unit] = [];
+    pub var constants: list[int] = [];
+
+    pub var nativeNames: list[int] = [];
+    pub var nativeLengths: list[int] = [];
+    ## While a native function runs: the function, and new.target or UNDEF.
+    pub var callee: int = -2251799813685248;
+    pub var target: int = -2251799813685248;
+
+    pub var event: int = 0;
+    pub var throwOnEntry: bool = false;
+    pub var depth: int = 0;
+    # The last SyntaxError and its place.
+    var problem: int = HOLE;
+    var problemPlace: (string, int, int) = ("", 0, 0);
+    pub var maxDepth: int = 200;
+    pub var maxStack: int = 400000;
+    var jobs: list[int] = [];
+    var jobHead: int = 0;
+    ## Values the embedder holds; HOLE marks a free place.
+    pub var roots: list[int] = [];
+    ## Targets that a WeakRef gave out, kept until the jobs are done.
+    pub var kept: list[int] = [];
+    pub var hostCallbacks: list[Option[fn(bool, int): void]] = [];
+
+    pub abstract func run(): int;
+    pub abstract func runNative(number: int, t: int, a: int, n: int): int;
+    ## 0: rejected without a handler; 1: a handler came later.
+    pub abstract func promiseRejection(promise: int, later: bool): void;
+    ## Has more after the ordinary roots.
+    pub abstract func traceMore(): void;
+    pub abstract func finalizeMore(a: int): void;
+    pub abstract func moduleFinished(co: int, ok: bool, v: int): void;
+
+    pub override func traceRoots(): void {
+        self.traceObjects();
+        for (var i = 0; i < self.sp; i = i + 1) { self.mark(self.st[i]); }
+        for (var i = 0; i < self.top + FR_SIZE; i = i + 1) { self.mark(self.fr[i]); }
+        for (var i = self.jobHead; i < self.jobs.length(); i = i + 1) { self.mark(self.jobs[i]); }
+        self.markAll(self.constants);
+        self.markAll(self.nativeNames);
+        self.markAll(self.roots);
+        self.markAll(self.kept);
+        self.mark(self.callee);
+        self.mark(self.target);
+        self.traceMore();
+    }
+
+    pub override func dropDead(): void {
+        self.dropAtoms();
+        self.dropShapes();
+        for (var i = 0; i < self.ic.length(); i = i + 4) {
+            if (self.ic[i] != 0 and !(self.lives(self.ic[i]) and self.lives(self.ic[i + 2]))) { self.ic[i] = 0; }
+        }
+    }
+
+    pub override func finalizeCell(a: int): void { self.finalizeMore(a); }
+
+    pub override func heapFull(): void {
+        self.raiseLimit(100000);
+        self.throwError(I_RANGE_ERROR, "Out of memory");
+    }
+
+    # ---- Functions ----
+
+    ## Another function object with registered code.
+    pub func nativeOf(number: int): int {
+        let o = self.newKind(O_NATIVE, 11, self.rootShape(self.intrinsic(I_FUNCTION)));
+        self.setWord(o, D0, number);
+        self.setWord(o, D1, self.realm);
+        self.setFlag(o, F_CALL | F_LAZY);
+        return o;
+    }
+
+    pub func nameNative(f: int, name: int, length: int): void {
+        self.setWord(f, D5, name);
+        self.setWord(f, D4, length + 1);
+    }
+
+    pub func newClosure(codeAt: int, env: int, home: int): int {
+        let flags = self.info[codeAt * 4 + 3];
+        let which = if ((flags & FN_GENERATOR) != 0) {
+            if ((flags & FN_ASYNC) != 0) { I_ASYNC_GENERATOR_FUNCTION } else { I_GENERATOR_FUNCTION }
+        } else if ((flags & FN_ASYNC) != 0) {
+            I_ASYNC_FUNCTION
+        } else {
+            I_FUNCTION
+        };
+        let o = self.newKind(O_FUNCTION, 11, self.rootShape(self.intrinsic(which)));
+        let a = o & ADDR;
+        self.mem[a + D0] = codeAt;
+        self.mem[a + D1] = env;
+        self.mem[a + D2] = home;
+        self.mem[a + D3] = self.realm;
+        self.mem[a + D4] = UNDEF;
+        var h = F_CALL | F_LAZY;
+        if ((flags & (FN_ARROW | FN_ASYNC | FN_GENERATOR | FN_METHOD | FN_GETTER | FN_SETTER | FN_FIELD | FN_STATIC_BLOCK)) == 0) { h = h | F_CTOR; }
+        self.setFlag(o, h);
+        return o;
+    }
+
+    pub override func materialise(o: int): void {
+        let a = o & ADDR;
+        self.mem[a] = self.mem[a] & bnot F_LAZY;
+        let was = self.realm;
+        let m = self;
+        if (self.kind(o) == O_NATIVE) {
+            let number = self.mem[a + D0];
+            let n = if (self.mem[a + D4] != 0) { self.mem[a + D4] - 1 } else { self.nativeLengths[number] };
+            self.addNamed(a, self.kLength, ofInt(n), A_CONF);
+            self.addNamed(a, self.kName, self.functionNameOf(if (self.mem[a + D5] != 0) { self.mem[a + D5] } else { self.nativeNames[number] }, ""), A_CONF);
+            return;
+        }
+        let c = self.codes[self.mem[a + D0]];
+        self.addNamed(a, self.kLength, ofInt(c.length), A_CONF);
+        if (c.name != UNDEF) {
+            let prefix = if ((c.flags & FN_GETTER) != 0) { "get " } else if ((c.flags & FN_SETTER) != 0) { "set " } else { "" };
+            self.addNamed(a, self.kName, self.functionNameOf(c.name, prefix), A_CONF);
+        }
+        if ((self.mem[a] & F_CLASS) != 0) { return; }
+        if ((c.flags & FN_GENERATOR) != 0) {
+            safe { m.realm = m.mem[a + D3]; }
+            let p = self.newObjectOf(self.intrinsic(if ((c.flags & FN_ASYNC) != 0) { I_ASYNC_GENERATOR } else { I_GENERATOR }));
+            safe { m.realm = was; }
+            self.addNamed(a, self.kPrototype, p, A_WRITE);
+        } else if ((self.mem[a] & F_CTOR) != 0) {
+            safe { m.realm = m.mem[a + D3]; }
+            let p = self.newObject();
+            safe { m.realm = was; }
+            self.addNamed(p & ADDR, self.kConstructor, o, A_HIDDEN);
+            self.addNamed(a, self.kPrototype, p, A_WRITE);
+        }
+    }
+
+    ## A key as the name of a function.
+    pub func functionNameOf(key: int, prefix: string): int {
+        var s = key;
+        if (isInt(key)) {
+            s = self.numStr(key);
+        } else if (!isStr(key)) {
+            let d = self.mem[(key & ADDR) + 1];
+            s = if (d == UNDEF) { self.emptyStr } else if (self.isPrivate(key)) { d } else { self.str("[" + self.text(d) + "]") };
+        }
+        return if (prefix == "") { s } else { self.concat(self.str(prefix), s) };
+    }
+
+    ## Names an anonymous function after a computed key.
+    pub func nameFunction(f: int, key: int, prefix: string): void {
+        if (self.has_(f, F_LAZY)) { self.materialise(f); }
+        if (self.ownValue(f, self.kName) == HOLE or (self.kind(f) == O_FUNCTION and self.ownValue(f, self.kName) == self.emptyStr)) {
+            self.define(f, self.kName, self.functionNameOf(key, prefix), A_CONF);
+        }
+    }
+
+    ## Registers the functions of a tree; answers its number.
+    pub func addUnit(unit: Unit): int {
+        let number = self.units.length();
+        self.units.push(unit);
+        let a = unit.ast;
+        for (var f = 0; f < a.fnNode.length(); f = f + 1) {
+            let c = Code(number, f);
+            safe {
+                c.flags = a.fnFlags[f];
+                c.length = a.fnLength[f];
+                c.name = UNDEF;
+            }
+            if (a.fnName[f] >= 0) {
+                let name = self.atom(a.texts[a.fnName[f]]);
+                safe { c.name = name; }
+                self.constants.push(name);
+            } else if ((a.fnFlags[f] & (FN_METHOD | FN_GETTER | FN_SETTER | FN_CONSTRUCTOR)) == 0) {
+                safe { c.name = self.emptyStr; }
+            }
+            self.addCode(c);
+        }
+        return number;
+    }
+
+    func addCode(c: Code): int {
+        self.codes.push(c);
+        self.info.push(-1);
+        self.info.push(0);
+        self.info.push(0);
+        self.info.push(c.flags);
+        return self.codes.length() - 1;
+    }
+
+    ## The code of a class's default constructor.
+    pub func specialCode(unit: int, name: int, derived: bool): int {
+        let c = Code(unit, 0);
+        safe {
+            c.name = name;
+            c.special = if (derived) { SPECIAL_DERIVED } else { SPECIAL_BASE };
+            c.flags = FN_STRICT | FN_CONSTRUCTOR | (if (derived) { FN_DERIVED } else { 0 });
+        }
+        self.constants.push(name);
+        return self.addCode(c);
+    }
+
+    ## Compiles a function that is called for the first time.
+    pub func prepare(codeAt: int): void {
+        let c = self.codes[codeAt];
+        let u = self.units[c.unit];
+        let comp = Compiler(self, u, c, self.ic.length());
+        safe { comp.compile(); }
+        let start = self.code.length();
+        for (w in comp.out) { self.code.push(w); }
+        for (v in comp.consts) { self.constants.push(v); }
+        while (self.ic.length() < comp.icNext) { self.ic.push(0); }
+        safe {
+            c.start = start;
+            c.size = comp.out.length();
+        }
+        self.info[codeAt * 4 + 1] = c.regs;
+        self.info[codeAt * 4 + 2] = c.params;
+        self.info[codeAt * 4 + 3] = c.flags | (if (c.needsArgs) { 0x100000 } else { 0 });
+        self.info[codeAt * 4] = start;
+    }
+
+    # ---- Frames ----
+
+    ## Makes `st` reach to n, or raises the script's error.
+    pub func room(n: int): void {
+        if (n > self.maxStack) { self.throwRange("Maximum call stack size exceeded"); }
+        while (self.st.length() < n + 64) { self.st.push(UNDEF); }
+    }
+
+    ## Pushes the frame of a script's function whose window starts at base.
+    pub func enter(base: int, argc: int, dst: int, flags: int, target: int): void {
+        let f = self.st[base] & ADDR;
+        let codeAt = self.mem[f + D0];
+        if (self.info[codeAt * 4] < 0) { self.prepare(codeAt); }
+        let regs = self.info[codeAt * 4 + 1];
+        let params = self.info[codeAt * 4 + 2];
+        let fp = base + 2;
+        if (fp + regs + 64 > self.st.length()) { self.room(fp + regs); }
+        if (self.top > 100000) { self.throwRange("Maximum call stack size exceeded"); }
+        var all = UNDEF;
+        if (self.info[codeAt * 4 + 3] >= 0x100000) {
+            var vs: list[int] = [];
+            for (var i = 0; i < argc; i = i + 1) { vs.push(self.st[fp + i]); }
+            all = self.arrayOf(vs);
+        }
+        for (var i = if (argc < params) { argc } else { params }; i < regs; i = i + 1) { self.st[fp + i] = UNDEF; }
+        self.st[fp + params] = self.mem[f + D1];
+        if (all != UNDEF) { self.st[fp + params + 1] = all; }
+        self.pushFrame(self.info[codeAt * 4], fp, codeAt, dst, argc, flags, target, fp + regs);
+        let m = self;
+        safe { m.realm = m.mem[f + D3]; }
+    }
+
+    func pushFrame(pc: int, fp: int, codeAt: int, dst: int, argc: int, flags: int, target: int, sp: int): void {
+        let m = self;
+        let t = self.top + FR_SIZE;
+        while (self.fr.length() < t + FR_SIZE) { m.fr.push(0); }
+        m.fr[t + FR_PC] = pc;
+        m.fr[t + FR_FP] = fp;
+        m.fr[t + FR_CODE] = codeAt;
+        m.fr[t + FR_DST] = dst;
+        m.fr[t + FR_ARGC] = argc;
+        m.fr[t + FR_FLAGS] = flags;
+        m.fr[t + FR_TARGET] = target;
+        m.fr[t + FR_CO] = 0;
+        m.fr[t + FR_SP] = sp;
+        safe {
+            m.top = t;
+            m.sp = sp;
+        }
+    }
+
+    ## Drops the running frame; `sp` is then for the caller to set when a native one waits below.
+    pub func leaveFrame(): void {
+        let m = self;
+        safe {
+            m.top = m.top - FR_SIZE;
+            if (m.top >= 0) {
+                m.sp = m.fr[m.top + FR_SP];
+                m.realm = m.mem[(m.st[m.fr[m.top + FR_FP] - 2] & ADDR) + D3];
+            }
+        }
+    }
+
+    ## Calls the native function in a window.
+    pub func callNative(base: int, argc: int, target: int): int {
+        let m = self;
+        let a = base + 2;
+        if (a + argc + 70 > self.st.length()) { self.room(a + argc + 6); }
+        for (var i = argc; i < 6; i = i + 1) { m.st[a + i] = UNDEF; }
+        let f = self.st[base] & ADDR;
+        let sp = self.sp;
+        let realm = self.realm;
+        let callee = self.callee;
+        let was = self.target;
+        safe {
+            m.sp = a + (if (argc < 6) { 6 } else { argc });
+            m.realm = m.mem[f + D1];
+            m.callee = m.st[base];
+            m.target = target;
+        }
+        try {
+            let r = self.runNative(self.mem[f + D0], self.st[base + 1], a, argc);
+            safe {
+                m.sp = sp;
+                m.realm = realm;
+                m.callee = callee;
+                m.target = was;
+            }
+            return r;
+        } catch (JsThrow as e) {
+            safe {
+                m.sp = sp;
+                m.realm = realm;
+                m.callee = callee;
+                m.target = was;
+            }
+            throw e;
+        }
+    }
+
+    ## Calls what is in a window that stands at `sp` or, from the loop, in the running frame.
+    pub func invoke(base: int, argc: int): int {
+        let f = self.st[base];
+        if (!self.isCallable(f)) { return self.throwType(self.show(f) + " is not a function"); }
+        let kind = self.kind(f);
+        if (kind == O_NATIVE) { return self.callNative(base, argc, UNDEF); }
+        if (kind == O_FUNCTION) {
+            if (self.has_(f, F_CLASS)) { return self.throwType("Class constructor " + self.functionName(f) + " cannot be invoked without 'new'"); }
+            return self.runFrame(base, argc, 0, UNDEF);
+        }
+        if (kind == O_BOUND) {
+            var args = self.boundArgs(f);
+            for (var i = 0; i < argc; i = i + 1) { args.push(self.st[base + 2 + i]); }
+            return self.callAbove(base + 2 + argc, self.word(f, D0), self.word(f, D1), args);
+        }
+        # A proxy.
+        let target = self.proxyTarget(f, "apply");
+        let trap = self.getMethod(self.word(f, D1), self.key("apply"));
+        var args: list[int] = [];
+        for (var i = 0; i < argc; i = i + 1) { args.push(self.st[base + 2 + i]); }
+        if (trap == UNDEF) { return self.callAbove(base + 2 + argc, target, self.st[base + 1], args); }
+        return self.callAbove(base + 2 + argc, trap, self.word(f, D1), [target, self.st[base + 1], self.arrayOf(args)]);
+    }
+
+    pub func boundArgs(f: int): list[int] {
+        var args: list[int] = [];
+        let d = self.word(f, D2) & ADDR;
+        for (var i = 1; i < self.sizeOf(d); i = i + 1) { args.push(self.mem[d + i]); }
+        return args;
+    }
+
+    func callAbove(at: int, f: int, t: int, args: list[int]): int {
+        let m = self;
+        let sp = self.sp;
+        if (at > sp) {
+            safe { m.sp = at; }
+        }
+        let r = self.call(f, t, args);
+        safe { m.sp = sp; }
+        return r;
+    }
+
+    # Runs a script's function to its end.
+    func runFrame(base: int, argc: int, flags: int, target: int): int {
+        let m = self;
+        let sp = self.sp;
+        let realm = self.realm;
+        if (self.depth >= self.maxDepth) { return self.throwRange("Maximum call stack size exceeded"); }
+        self.enter(base, argc, 0, flags | FLAG_ENTRY, target);
+        safe { m.depth = m.depth + 1; }
+        try {
+            let r = self.run();
+            safe {
+                m.depth = m.depth - 1;
+                m.sp = sp;
+                m.realm = realm;
+            }
+            if (isPtr(r)) { self.temps.push(r & ADDR); }
+            return r;
+        } catch (JsThrow as e) {
+            safe {
+                m.depth = m.depth - 1;
+                m.sp = sp;
+                m.realm = realm;
+            }
+            if (isPtr(self.thrown)) { self.temps.push(self.thrown & ADDR); }
+            throw e;
+        }
+    }
+
+    pub override func call(f: int, t: int, args: list[int]): int {
+        let base = self.sp;
+        let n = args.length();
+        self.room(base + n + 8);
+        self.st[base] = f;
+        self.st[base + 1] = t;
+        for (var i = 0; i < n; i = i + 1) { self.st[base + 2 + i] = args[i]; }
+        let m = self;
+        safe { m.sp = base + 2 + n; }
+        try {
+            let r = self.invoke(base, n);
+            safe { m.sp = base; }
+            return r;
+        } catch (JsThrow as e) {
+            safe { m.sp = base; }
+            throw e;
+        }
+    }
+
+    ## [[Construct]]
+    pub func construct(f: int, args: list[int], target: int): int {
+        if (!self.isCtor(f)) { return self.throwType(self.show(f) + " is not a constructor"); }
+        let kind = self.kind(f);
+        if (kind == O_BOUND) {
+            var all = self.boundArgs(f);
+            for (x in args) { all.push(x); }
+            return self.construct(self.word(f, D0), all, if (target == f) { self.word(f, D0) } else { target });
+        }
+        if (kind != O_NATIVE and kind != O_FUNCTION) {
+            let inner = self.proxyTarget(f, "construct");
+            let trap = self.getMethod(self.word(f, D1), self.key("construct"));
+            if (trap == UNDEF) { return self.construct(inner, args, if (target == f) { inner } else { target }); }
+            let r = self.call(trap, self.word(f, D1), [inner, self.arrayOf(args), target]);
+            if (!isObj(r)) { return self.throwType("proxy [[Construct]] must return an object"); }
+            return r;
+        }
+        let base = self.sp;
+        let n = args.length();
+        self.room(base + n + 8);
+        self.st[base] = f;
+        self.st[base + 1] = UNDEF;
+        for (var i = 0; i < n; i = i + 1) { self.st[base + 2 + i] = args[i]; }
+        let m = self;
+        safe { m.sp = base + 2 + n; }
+        try {
+            let r = self.constructAt(base, n, target);
+            safe { m.sp = base; }
+            return r;
+        } catch (JsThrow as e) {
+            safe { m.sp = base; }
+            throw e;
+        }
+    }
+
+    func constructAt(base: int, n: int, target: int): int {
+        let f = self.st[base];
+        if (self.kind(f) == O_NATIVE) { return self.callNative(base, n, target); }
+        let c = self.codes[self.word(f, D0)];
+        if (c.special == SPECIAL_DERIVED) {
+            let parent = self.protoOf(f);
+            if (!self.isCtor(parent)) { return self.throwType("Super constructor is not a constructor"); }
+            var args: list[int] = [];
+            for (var i = 0; i < n; i = i + 1) { args.push(self.st[base + 2 + i]); }
+            let r = self.construct(parent, args, target);
+            self.runFields(f, r);
+            return r;
+        }
+        self.prepareThis(base, target);
+        if (c.special == SPECIAL_BASE) { return self.st[base + 1]; }
+        return self.runFrame(base, n, FLAG_NEW, target);
+    }
+
+    ## For `new` on a script's function: makes `this`, unless the class is derived, and its fields.
+    pub func prepareThis(base: int, target: int): void {
+        let f = self.st[base];
+        if ((self.info[self.word(f, D0) * 4 + 3] & FN_DERIVED) != 0) {
+            self.st[base + 1] = HOLE;
+            return;
+        }
+        self.st[base + 1] = self.newObjectOf(self.protoFor(target, I_OBJECT));
+        if (self.word(f, D4) != UNDEF) { self.runFields(f, self.st[base + 1]); }
+    }
+
+    ## GetPrototypeFromConstructor
+    pub func protoFor(target: int, which: int): int {
+        if (!isObj(target)) { return self.intrinsic(which); }
+        let p = self.get(target, self.kPrototype);
+        if (isObj(p)) { return p; }
+        return self.intrinsics[self.realmOf(target) * INTRINSICS + which];
+    }
+
+    pub func realmOf(f: int): int {
+        let k = self.kind(f);
+        if (k == O_FUNCTION) { return self.word(f, D3); }
+        if (k == O_NATIVE) { return self.word(f, D1); }
+        if (k == O_BOUND or self.word(f, D0) != NULL and isObj(self.word(f, D0))) { return self.realmOf(self.word(f, D0)); }
+        return self.realm;
+    }
+
+    ## Runs the field initialisers of a class on a new object.
+    pub func runFields(f: int, o: int): void {
+        if (self.kind(f) != O_FUNCTION or self.word(f, D4) == UNDEF) { return; }
+        let fields = self.word(self.word(f, D4), C_FIELDS);
+        if (fields == UNDEF) { return; }
+        let n = self.word(fields, LEN);
+        for (var i = 0; i < n; i = i + 3) {
+            if (self.get(fields, ofInt(i + 2)) != ofInt(0)) { self.addPrivate(o, self.get(fields, ofInt(i)), self.get(fields, ofInt(i + 1)), intOf(self.get(fields, ofInt(i + 2)))); }
+        }
+        for (var i = 0; i < n; i = i + 3) {
+            if (self.get(fields, ofInt(i + 2)) == ofInt(0)) { self.defineField(o, self.get(fields, ofInt(i)), self.get(fields, ofInt(i + 1))); }
+        }
+    }
+
+    pub func defineField(o: int, key: int, f: int): void {
+        let v = if (f == UNDEF) { UNDEF } else { self.call(f, o, []) };
+        if (key == UNDEF) { return; }
+        if (isObj(v) and self.isCallable(v) and self.has_(v, F_LAZY) and self.kind(v) == O_FUNCTION and self.codes[self.word(v, D0)].name == self.emptyStr) {
+            self.nameFunction(v, key, "");
+        }
+        if (self.isPrivateKey(key)) {
+            if (self.ownValue(o, key) != HOLE) { self.throwType("Cannot initialize " + self.keyText(key) + " twice on the same object"); }
+            self.define(o, key, v, A_WRITE);
+        } else {
+            self.createOrThrow(o, key, v);
+        }
+    }
+
+    pub func isPrivateKey(key: int): bool { return isSym(key) and self.isPrivate(key); }
+
+    ## kind: 1 method, 2 getter, 3 setter.
+    pub func addPrivate(o: int, key: int, f: int, kind: int): void {
+        if (kind == 1) {
+            if (self.ownValue(o, key) != HOLE) { self.throwType("Cannot initialize private methods twice on the same object"); }
+            self.define(o, key, f, 0);
+        } else {
+            self.defineAccessor(o, key, if (kind == 2) { f } else { UNDEF }, if (kind == 3) { f } else { UNDEF }, 0);
+        }
+    }
+
+    pub func functionName(f: int): string {
+        if (!isObj(f)) { return ""; }
+        let v = self.ownValue(f, self.kName);
+        return if (isStr(v)) { self.text(v) } else { "" };
+    }
+
+    # ---- Errors ----
+
+    pub override func newError(which: int, message: string): int {
+        let o = self.newKind(O_ERROR, 6, self.rootShape(self.intrinsic(which)));
+        self.setWord(o, D0, UNDEF);
+        self.define(o, self.kMessage, self.str(message), A_HIDDEN);
+        self.captureStack(o);
+        return o;
+    }
+
+    ## Notes the frames there are in an error; the text is made when `stack` is read.
+    pub func captureStack(o: int): void {
+        var places: list[int] = [];
+        var t = self.top;
+        while (t >= 0 and places.length() < 40) {
+            places.push(self.fr[t + FR_CODE]);
+            places.push(self.fr[t + FR_PC]);
+            t = t - FR_SIZE;
+        }
+        let d = self.data(places.length(), 0);
+        for (var i = 0; i < places.length(); i = i + 1) { self.mem[d + 1 + i] = places[i]; }
+        self.setWord(o, D0, d + CELL_BASE);
+    }
+
+    ## (name of the unit, line, column) of a place in the code of a function.
+    pub func position(codeAt: int, pc: int): (string, int, int) {
+        let c = self.codes[codeAt];
+        let u = self.units[c.unit];
+        let at = pc - c.start;
+        var offset = u.ast.fnSourceStart[c.fn_];
+        for (var i = 0; i < c.places.length(); i = i + 2) {
+            if (c.places[i] > at) { break; }
+            offset = c.places[i + 1];
+        }
+        return (u.name, u.ast.lineOf(offset) + u.firstLine - 1, u.ast.columnOf(offset));
+    }
+
+    ## The `stack` of an error, in the form that V8 made common.
+    pub func stackText(o: int): string {
+        var out = self.errorText(o);
+        let d = self.word(o, D0);
+        if (!isCell(d)) { return out; }
+        let a = d & ADDR;
+        for (var i = 1; i + 1 < self.sizeOf(a); i = i + 2) {
+            let (name, line, column) = self.position(self.mem[a + i], self.mem[a + i + 1]);
+            let c = self.codes[self.mem[a + i]];
+            let who = if (c.name == UNDEF or c.fn_ == 0) { "" } else { self.keyText(c.name) };
+            let at = name + ":" + line.to_string() + ":" + column.to_string();
+            out = out + "\n    at " + (if (who == "") { at } else { who + " (" + at + ")" });
+        }
+        return out;
+    }
+
+    ## "TypeError: message", without running a script.
+    pub func errorText(o: int): string {
+        if (!isObj(o)) { return "Uncaught " + self.show(o); }
+        let name = self.plainText(o, self.kName, "Error");
+        let message = self.plainText(o, self.kMessage, "");
+        if (message == "") { return name; }
+        return if (name == "") { message } else { name + ": " + message };
+    }
+
+    # A string property that is plain data, through the prototypes.
+    func plainText(o: int, key: int, missing: string): string {
+        var p = o;
+        for (var i = 0; i < 20 and isObj(p); i = i + 1) {
+            if (self.kind(p) == O_PROXY) { return missing; }
+            let v = self.ownValue(p, key);
+            if (v != HOLE) { return if (isStr(v)) { self.text(v) } else { missing }; }
+            p = self.protoOf(p);
+        }
+        return missing;
+    }
+
+    pub func throwProblem(p: ParseProblem, name: string, firstLine: int): int {
+        let line = p.line + firstLine - 1;
+        let e = self.newError(I_SYNTAX_ERROR, p.message + " (" + name + ":" + line.to_string() + ":" + p.column.to_string() + ")");
+        let m = self;
+        safe {
+            m.problem = e;
+            m.problemPlace = (name, line, p.column);
+        }
+        return self.throwValue(e);
+    }
+
+    ## Where an error was made: source, line, column; line 0 when that is not known.
+    pub func placeOfError(o: int): (string, int, int) {
+        if (o == self.problem) { return self.problemPlace; }
+        if (!self.isKind(o, O_ERROR) or !isCell(self.word(o, D0))) { return ("", 0, 0); }
+        let a = self.word(o, D0) & ADDR;
+        return if (self.sizeOf(a) > 2) { self.position(self.mem[a + 1], self.mem[a + 2]) } else { ("", 0, 0) };
+    }
+
+    # ---- Coroutines ----
+
+    pub func newCoroutine(kind: int, proto: int): int {
+        let o = self.newKind(O_GENERATOR, 11, self.rootShape(proto));
+        self.setWord(o, D0, CO_RUNNING);
+        self.setWord(o, D3, kind);
+        self.setWord(o, D4, UNDEF);
+        return o;
+    }
+
+    ## Puts the running frame away; it goes on at pc, and what it is sent goes to register d.
+    pub func park(co: int, pc: int, d: int, state: int): void {
+        let fp = self.fr[self.top + FR_FP];
+        let n = self.fr[self.top + FR_SP] - fp + 2;
+        var s = self.word(co, D1);
+        if (!isCell(s)) {
+            s = self.data(n + 2, 0) + CELL_BASE;
+            self.setWord(co, D1, s);
+        }
+        let b = (s & ADDR) + 1;
+        for (var i = 0; i < n; i = i + 1) { self.mem[b + i] = self.st[fp - 2 + i]; }
+        self.mem[b + n] = self.fr[self.top + FR_TARGET];
+        self.mem[b + n + 1] = self.fr[self.top + FR_ARGC];
+        self.setWord(co, D2, pc);
+        self.setWord(co, D5, d + 1);
+        self.setWord(co, D0, state);
+    }
+
+    ## Goes on with a coroutine until it returns, yields, awaits or throws; `event` says which. The value is that of the event.
+    pub func resume(co: int, mode: int, v: int): int {
+        let m = self;
+        let saved = self.word(co, D1) & ADDR;
+        let n = self.sizeOf(saved) - 3;
+        let base = self.sp;
+        let realm = self.realm;
+        self.room(base + n);
+        if (self.depth >= self.maxDepth) { return self.throwRange("Maximum call stack size exceeded"); }
+        for (var i = 0; i < n; i = i + 1) { self.st[base + i] = self.mem[saved + 1 + i]; }
+        let f = self.st[base] & ADDR;
+        self.pushFrame(self.word(co, D2), base + 2, self.mem[f + D0], 0, self.mem[saved + 2 + n], FLAG_ENTRY | FLAG_RESUMED, self.mem[saved + 1 + n], base + n);
+        self.fr[self.top + FR_CO] = co;
+        let d = self.word(co, D5) - 1;
+        if (d >= 0) { self.st[base + 2 + d] = v; }
+        self.setWord(co, D0, CO_RUNNING);
+        safe {
+            m.realm = m.mem[f + D3];
+            m.depth = m.depth + 1;
+            if (mode == SEND_THROW) {
+                m.thrown = v;
+                m.throwOnEntry = true;
+            }
+        }
+        try {
+            let r = self.run();
+            safe {
+                m.depth = m.depth - 1;
+                m.sp = base;
+                m.realm = realm;
+            }
+            if (isPtr(r)) { self.temps.push(r & ADDR); }
+            return r;
+        } catch (JsThrow as e) {
+            safe {
+                m.depth = m.depth - 1;
+                m.sp = base;
+                m.realm = realm;
+            }
+            if (isPtr(self.thrown)) { self.temps.push(self.thrown & ADDR); }
+            throw e;
+        }
+    }
+
+    ## `next`, `throw` and `return` of a generator: the value, with `event` for whether it is done.
+    pub func sendGenerator(co: int, mode: int, v: int): int {
+        let m = self;
+        if (!self.isKind(co, O_GENERATOR) or self.word(co, D3) != CO_GENERATOR) { return self.throwType("next method called on incompatible receiver " + self.show(co)); }
+        let state = self.word(co, D0);
+        if (state == CO_RUNNING) { return self.throwType("Generator is already running"); }
+        if (state == CO_DONE or (state == CO_START and mode != SEND_NEXT)) {
+            self.setWord(co, D0, CO_DONE);
+            safe { m.event = EVENT_RETURN; }
+            if (mode == SEND_THROW) { return self.throwValue(v); }
+            return if (mode == SEND_RETURN) { v } else { UNDEF };
+        }
+        # A `return` goes on at the instruction after the yield, the rest at its jump.
+        return self.resume(co, if (state == CO_YIELD) { self.aim(co, mode) } else { mode }, v);
+    }
+
+    # Sets where a coroutine goes on after a yield. The place kept is that of the instruction: YIELD d s to; YIELDSTAR received mode s.
+    # Answers how to go on there: what a delegate is to be told is no exception here.
+    func aim(co: int, mode: int): int {
+        let pc = self.word(co, D2);
+        if (self.code[pc] == X_YIELDSTAR) {
+            let saved = self.word(co, D1) & ADDR;
+            # Every way of sending goes on after it: `mode` tells the delegate which.
+            self.mem[saved + 3 + self.code[pc + 2]] = mode;
+            self.setWord(co, D2, pc + 4);
+            return SEND_NEXT;
+        }
+        if (mode == SEND_NEXT) { self.setWord(co, D2, pc + self.code[pc + 3]); } else if (mode == SEND_RETURN) { self.setWord(co, D2, pc + 4); }
+        return mode;
+    }
+
+    # ---- Async functions and generators ----
+
+    ## Lets a coroutine wait for a value.
+    pub func awaitValue(co: int, v: int): void {
+        let p = self.promiseResolve(v);
+        self.addReaction(p, self.reaction(REACT_AWAIT, co, UNDEF, UNDEF, UNDEF, UNDEF));
+    }
+
+    func continueAsync(co: int, ok: bool, v: int): void {
+        let m = self;
+        let kind = self.word(co, D3);
+        # The place kept is that of the instruction, whose region an exception must find.
+        if (ok) { self.setWord(co, D2, self.word(co, D2) + 3); }
+        if (kind == CO_ASYNC_GENERATOR) {
+            self.runAsyncGenerator(co, if (ok) { SEND_NEXT } else { SEND_THROW }, v);
+            self.drainAsyncGenerator(co);
+            return;
+        }
+        try {
+            self.resume(co, if (ok) { SEND_NEXT } else { SEND_THROW }, v);
+        } catch (JsThrow as e) {
+            # The loop has rejected the promise of an async function before it lets this out.
+            safe { m.thrown = UNDEF; }
+        }
+    }
+
+    ## Starts a request at an async generator; the promise for its answer.
+    pub func sendAsyncGenerator(co: int, mode: int, v: int): int {
+        let p = self.newPromise();
+        if (!self.isKind(co, O_GENERATOR) or self.word(co, D3) != CO_ASYNC_GENERATOR) {
+            self.rejectPromise(p, self.newError(I_TYPE_ERROR, "next method called on incompatible receiver " + self.show(co)));
+            return p;
+        }
+        if (self.word(co, D4) == UNDEF) { self.setWord(co, D4, self.newArray(4)); }
+        let q = self.word(co, D4);
+        self.push(q, ofInt(mode));
+        self.push(q, v);
+        self.push(q, p);
+        let state = self.word(co, D0);
+        if (state != CO_RUNNING and state != CO_AWAITING_RETURN) { self.drainAsyncGenerator(co); }
+        return p;
+    }
+
+    func answerAsync(co: int, ok: bool, v: int, done: bool): void {
+        let q = self.word(co, D4);
+        let p = self.get(q, ofInt(2));
+        let n = self.word(q, LEN);
+        for (var i = 3; i < n; i = i + 1) { self.writeOwn(q, ofInt(i - 3), self.get(q, ofInt(i))); }
+        self.setLength(q, n - 3);
+        if (ok) { self.resolvePromise(p, self.iterResult(v, done)); } else { self.rejectPromise(p, v); }
+    }
+
+    func runAsyncGenerator(co: int, mode: int, v: int): void {
+        let m = self;
+        var r = UNDEF;
+        try {
+            r = self.resume(co, mode, v);
+        } catch (JsThrow as e) {
+            let x = self.thrown;
+            safe { m.thrown = UNDEF; }
+            self.setWord(co, D0, CO_DONE);
+            self.answerAsync(co, false, x, true);
+            return;
+        }
+        if (self.event == EVENT_AWAIT) { return; }
+        self.answerAsync(co, true, r, self.event == EVENT_RETURN);
+    }
+
+    func drainAsyncGenerator(co: int): void {
+        while (true) {
+            let q = self.word(co, D4);
+            var state = self.word(co, D0);
+            if (q == UNDEF or self.word(q, LEN) == 0 or state == CO_RUNNING or state == CO_AWAITING_RETURN) { return; }
+            let mode = intOf(self.get(q, ofInt(0)));
+            let v = self.get(q, ofInt(1));
+            if (state == CO_START and mode != SEND_NEXT) {
+                self.setWord(co, D0, CO_DONE);
+                state = CO_DONE;
+            }
+            if (state == CO_DONE) {
+                if (mode == SEND_NEXT) {
+                    self.answerAsync(co, true, UNDEF, true);
+                } else if (mode == SEND_THROW) {
+                    self.answerAsync(co, false, v, true);
+                } else {
+                    self.setWord(co, D0, CO_AWAITING_RETURN);
+                    let p = self.promiseOrRejected(v);
+                    self.addReaction(p, self.reaction(REACT_ASYNC_RETURN, co, UNDEF, UNDEF, UNDEF, UNDEF));
+                    return;
+                }
+                continue;
+            }
+            self.runAsyncGenerator(co, if (state == CO_YIELD) { self.aim(co, mode) } else { mode }, v);
+        }
+    }
+
+    # PromiseResolve, with what it throws as a rejected promise.
+    func promiseOrRejected(v: int): int {
+        let m = self;
+        try {
+            return self.promiseResolve(v);
+        } catch (JsThrow as e) {
+            let p = self.newPromise();
+            self.rejectPromise(p, self.thrown);
+            safe { m.thrown = UNDEF; }
+            return p;
+        }
+    }
+
+    # ---- Promises ----
+
+    pub func newPromise(): int { return self.newPromiseOf(self.intrinsic(I_PROMISE)); }
+
+    pub func newPromiseOf(proto: int): int {
+        let o = self.newKind(O_PROMISE, 9, self.rootShape(proto));
+        self.setWord(o, D1, UNDEF);
+        self.setWord(o, D2, UNDEF);
+        return o;
+    }
+
+    ## PromiseResolve(%Promise%, v)
+    pub func promiseResolve(v: int): int {
+        if (self.isKind(v, O_PROMISE) and self.get(v, self.kConstructor) == self.intrinsic(I_PROMISE_CTOR)) { return v; }
+        let p = self.newPromise();
+        self.resolvePromise(p, v);
+        return p;
+    }
+
+    ## What the resolve function of a promise does.
+    pub func resolvePromise(p: int, v: int): void {
+        let m = self;
+        if (!isObj(v)) {
+            self.settle(p, FULFILLED, v);
+            return;
+        }
+        if (v == p) {
+            self.rejectPromise(p, self.newError(I_TYPE_ERROR, "Chaining cycle detected for promise #<Promise>"));
+            return;
+        }
+        var then = UNDEF;
+        try {
+            then = self.get(v, self.kThen);
+        } catch (JsThrow as e) {
+            let x = self.thrown;
+            safe { m.thrown = UNDEF; }
+            self.rejectPromise(p, x);
+            return;
+        }
+        if (!self.isCallable(then)) {
+            self.settle(p, FULFILLED, v);
+            return;
+        }
+        self.addJob(JOB_THENABLE, p, v, then);
+    }
+
+    pub func rejectPromise(p: int, reason: int): void { self.settle(p, REJECTED, reason); }
+
+    func settle(p: int, state: int, v: int): void {
+        if (self.word(p, D0) != PENDING) { return; }
+        let reactions = self.word(p, D2);
+        self.setWord(p, D0, state);
+        self.setWord(p, D1, v);
+        self.setWord(p, D2, UNDEF);
+        if (state == REJECTED and self.word(p, D3) != 1) { self.promiseRejection(p, false); }
+        if (reactions == UNDEF) { return; }
+        for (var i = 0; i < self.word(reactions, LEN); i = i + 1) {
+            self.addJob(JOB_REACTION, self.mem[(self.word(reactions, 3) & ADDR) + 1 + i], v, state);
+        }
+    }
+
+    pub func reaction(sort_: int, promise: int, resolve: int, reject: int, onFulfilled: int, onRejected: int): int {
+        let r = self.alloc(K_DATA, 7);
+        self.mem[r + 1] = sort_;
+        self.mem[r + 2] = promise;
+        self.mem[r + 3] = resolve;
+        self.mem[r + 4] = reject;
+        self.mem[r + 5] = onFulfilled;
+        self.mem[r + 6] = onRejected;
+        return r + CELL_BASE;
+    }
+
+    pub func addReaction(p: int, reaction: int): void {
+        let state = self.word(p, D0);
+        if (state == PENDING) {
+            if (self.word(p, D2) == UNDEF) { self.setWord(p, D2, self.newArray(2)); }
+            self.push(self.word(p, D2), reaction);
+        } else {
+            if (state == REJECTED and self.word(p, D3) != 1) { self.promiseRejection(p, true); }
+            self.addJob(JOB_REACTION, reaction, self.word(p, D1), state);
+        }
+        self.setWord(p, D3, 1);
+    }
+
+    ## Calls Loup code when a promise is settled: `f(fulfilled, value)`.
+    pub func whenSettled(p: int, f: fn(bool, int): void): void {
+        self.hostCallbacks.push(Some(f));
+        self.addReaction(p, self.reaction(REACT_HOST, UNDEF, self.hostCallbacks.length() - 1, UNDEF, UNDEF, UNDEF));
+    }
+
+    func addJob(sort_: int, a: int, b: int, c: int): void {
+        self.jobs.push(sort_);
+        self.jobs.push(a);
+        self.jobs.push(b);
+        self.jobs.push(c);
+    }
+
+    ## Puts a call into the queue (`queueMicrotask`).
+    pub func addCallJob(f: int, arg: int): void { self.addJob(JOB_CALL, f, arg, 0); }
+
+    pub func hasJobs(): bool { return self.jobHead < self.jobs.length(); }
+
+    ## Runs one job. A script's exception from a JOB_CALL comes out.
+    pub func runJob(): void {
+        let m = self;
+        let i = self.jobHead;
+        let sort_ = self.jobs[i];
+        let a = self.jobs[i + 1];
+        let b = self.jobs[i + 2];
+        let c = self.jobs[i + 3];
+        for (v in [a, b, c]) {
+            if (isPtr(v)) { self.temps.push(v & ADDR); }
+        }
+        safe {
+            m.jobHead = i + 4;
+            if (m.jobHead == m.jobs.length()) {
+                m.jobs = [];
+                m.jobHead = 0;
+            } else if (m.jobHead > 4000 and m.jobHead * 2 > m.jobs.length()) {
+                m.jobs = m.jobs.slice(m.jobHead, m.jobs.length());
+                m.jobHead = 0;
+            }
+        }
+        if (sort_ == JOB_CALL) {
+            self.call(a, UNDEF, if (b == HOLE) { [] } else { [b] });
+        } else if (sort_ == JOB_THENABLE) {
+            let (resolve, reject) = self.resolvingFunctions(a);
+            try {
+                self.call(c, b, [resolve, reject]);
+            } catch (JsThrow as e) {
+                let x = self.thrown;
+                safe { m.thrown = UNDEF; }
+                self.call(reject, UNDEF, [x]);
+            }
+        } else {
+            self.react(a & ADDR, b, c == FULFILLED);
+        }
+    }
+
+    func react(r: int, v: int, ok: bool): void {
+        let m = self;
+        let sort_ = self.mem[r + 1];
+        let promise = self.mem[r + 2];
+        if (sort_ == REACT_AWAIT) {
+            self.continueAsync(promise, ok, v);
+            return;
+        }
+        if (sort_ == REACT_ASYNC_RETURN) {
+            self.setWord(promise, D0, CO_DONE);
+            self.answerAsync(promise, ok, v, true);
+            self.drainAsyncGenerator(promise);
+            return;
+        }
+        if (sort_ == REACT_HOST) {
+            let i = self.mem[r + 3];
+            match self.hostCallbacks[i] {
+                Some(f) => {
+                    self.hostCallbacks[i] = None;
+                    f(ok, v);
+                }
+                None => { }
+            }
+            return;
+        }
+        let handler = self.mem[r + (if (ok) { 5 } else { 6 })];
+        var result = v;
+        var good = ok;
+        if (handler != UNDEF) {
+            try {
+                result = self.call(handler, UNDEF, [v]);
+                good = true;
+            } catch (JsThrow as e) {
+                result = self.thrown;
+                safe { m.thrown = UNDEF; }
+                good = false;
+            }
+        }
+        if (promise == UNDEF) { return; }
+        if (self.mem[r + 3] == UNDEF) {
+            if (good) { self.resolvePromise(promise, result); } else { self.rejectPromise(promise, result); }
+        } else {
+            self.call(self.mem[r + (if (good) { 3 } else { 4 })], UNDEF, [result]);
+        }
+    }
+
+    ## The numbers of the resolving functions among the native ones.
+    pub var nativeResolve: int = -1;
+    pub var nativeReject: int = -1;
+
+    ## CreateResolvingFunctions
+    pub func resolvingFunctions(p: int): (int, int) {
+        let once = self.data(1, FALSE) + CELL_BASE;
+        let a = self.nativeOf(self.nativeResolve);
+        let b = self.nativeOf(self.nativeReject);
+        self.setWord(a, D2, p);
+        self.setWord(b, D2, p);
+        self.setWord(a, D3, once);
+        self.setWord(b, D3, once);
+        return (a, b);
+    }
+}
+

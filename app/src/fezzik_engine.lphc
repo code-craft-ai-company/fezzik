@@ -1,0 +1,442 @@
+@mode(host.native)
+
+# The browser's engine: `fezzik.engine` behind the window's `BrowserEngine`.
+
+from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, Choice, DownloadOffer, MenuPlace, PageOptions,
+    PERMISSION_CAMERA, PERMISSION_CLIPBOARD_READ, PERMISSION_GEOLOCATION, PERMISSION_MICROPHONE, PERMISSION_NOTIFICATIONS,
+    PERMISSION_POINTER_LOCK, Question);
+from fezzik.engine.engine import (Engine);
+from fezzik.engine.host_embedder import (HostEmbedder);
+from fezzik.engine.js_world import (JsLanguage);
+from fezzik.engine.page import (Page);
+from fezzik.engine.zone import (TimeZone);
+from fezzik.font.disk import (FontDisk);
+from fezzik.files.fault import (FAULT_IN_USE);
+from fezzik.files.files import (DiskLook, Files, openStore, saveDownload);
+from fezzik.profile.defaults import (browserSettings);
+from fezzik.profile.filename import (downloadName, safeFileName);
+from fezzik.profile.permissions import (FOR_EVER, SITE_ALLOWED, SITE_DENIED);
+from fezzik.profile.profile import (Profile, ProfileOptions);
+from fezzik.profile.settings import (NoUpgrade);
+from fezzik.shell.dialogs import (DIALOG_ALERT, DIALOG_CONFIRM, DIALOG_PROMPT, MenuItem, menuLine);
+from fezzik.shell.view import (PageView);
+from fezzik.shell.window import (Shell);
+from fezzik.storage.backend import (MemoryBackend, StorageBackend);
+from fezzik.tls.host import (Entropy);
+from .engine_port import (BrowserEngine, BrowserPage, PageClient, plainAddress);
+
+const MENU_BACK: int = 1;
+const MENU_FORWARD: int = 2;
+const MENU_RELOAD: int = 3;
+const MENU_COPY: int = 4;
+const MENU_PASTE: int = 5;
+const MENU_ALL: int = 6;
+const MENU_OPEN_LINK: int = 7;
+const MENU_COPY_LINK: int = 8;
+const MENU_OPEN_IMAGE: int = 9;
+# How often the profile is written, ms.
+const KEEP_EVERY: float = 3000.0;
+# Later than any visit, ms since 1970.
+const END_OF_TIME: int = 9000000000000000;
+
+class PageTab {
+    pub let page: Page;
+    pub let client: PageClient;
+    pub func constructor(page: Page, client: PageClient) {
+        self.page = page;
+        self.client = client;
+    }
+}
+
+## What the browser gets from the system it runs on.
+pub class Machine {
+    pub let random: Entropy;
+    ## Where its fonts are.
+    pub let disk: FontDisk;
+    pub let zone: TimeZone;
+    pub let network: bool;
+    ## Keeps the profile and what sites store.
+    pub let backend: StorageBackend;
+    ## None: nothing is downloaded.
+    pub let files: Files?;
+    ## The folder for downloads.
+    pub let downloads: string;
+
+    pub func constructor(random: Entropy, disk: FontDisk, zone: TimeZone, network: bool, backend: StorageBackend, files: Files?, downloads: string) {
+        self.random = random;
+        self.disk = disk;
+        self.zone = zone;
+        self.network = network;
+        self.backend = backend;
+        self.files = files;
+        self.downloads = downloads;
+    }
+}
+
+## The machine with the user's own profile. Err: another browser has it open, and this one must not run. When the system refuses the folder
+## for another reason, everything stays in memory and `println` says why.
+pub safe func openMachine(random: Entropy, disk: FontDisk, zone: TimeZone, files: Files, name: string): Result[Machine, string] {
+    match (files.places(name)) {
+        Ok(p) => {
+            let data = p.data;
+            let downloads = p.downloads;
+            match (openStore(files, data)) {
+                Ok(store) => { return Ok(Machine(random, disk, zone, true, store, Some(files), downloads)); }
+                Err(e) => {
+                    if (e.kind == FAULT_IN_USE) { return Err("It is running already: another process has the profile in " + data + " open."); }
+                    println(name + ": nothing will be kept: " + e.text());
+                    return Ok(Machine(random, disk, zone, true, MemoryBackend(), Some(files), downloads));
+                }
+            }
+        }
+        Err(e) => {
+            println(name + ": nothing will be kept: " + e.text());
+            return Ok(Machine(random, disk, zone, true, MemoryBackend(), None, ""));
+        }
+    }
+}
+
+class WindowEmbedder : HostEmbedder {
+    pub let tabs: dict[int, PageTab];
+    pub let profile: Profile;
+    let backend: StorageBackend;
+    let files: Files?;
+    let downloads: string;
+    # Records of downloads that are being written, by path.
+    let downloading: dict[string, int];
+    var keepAt: float;
+    # Whose loop goes on while a script waits for an answer.
+    pub var shell: Shell?;
+
+    pub func constructor(m: Machine) {
+        super(m.random, m.disk, m.zone, m.network);
+        self.tabs = {};
+        self.backend = m.backend;
+        self.files = m.files;
+        self.downloads = m.downloads;
+        self.downloading = {};
+        self.keepAt = 0.0;
+        self.shell = None;
+        safe { self.profile = Profile(m.backend, ProfileOptions(settings = browserSettings()), NoUpgrade(), false); }
+    }
+
+    pub override func storage(partition: string): StorageBackend? { return Some(self.backend); }
+
+    func changed(page: int): void {
+        match (self.tabs.get(page)) {
+            Some(t) => { t.client.changed(); }
+            None => {}
+        }
+    }
+    pub override safe func onTitle(page: int, title: string): void {
+        match (self.tabs.get(page)) {
+            Some(t) => { self.profile.history.setTitle(t.page.url(), title); }
+            None => {}
+        }
+        self.changed(page);
+    }
+    pub override safe func onUrl(page: int, url: string): void {
+        let known = self.profile.history.visit(url, self.now() as int, false);
+        self.changed(page);
+    }
+    pub override safe modifier func onLoading(page: int, loading: bool): void {
+        if (!loading) { self.keep(false); }
+        self.changed(page);
+    }
+    pub override func onClosed(page: int): void { self.tabs.remove(page); }
+
+    ## A window that a page wants is a tab. The page that asked gets no hold on it.
+    pub override func onNewWindow(opener: int, url: string, features: string): PageOptions? {
+        match (self.tabs.get(opener)) {
+            Some(t) => { t.client.openTab(url); }
+            None => {}
+        }
+        return None;
+    }
+
+    pub override safe func onAsk(question: Question): bool {
+        match (self.tabs.get(question.page)) {
+            Some(t) => {
+                let page = t.page;
+                let id = question.id;
+                let text = if (question.origin == "" or question.origin == "null") { question.text } else { question.origin + "\n" + question.text };
+                if (question.kind == ASK_PERMISSION) {
+                    let me = self;
+                    t.client.dialog(DIALOG_CONFIRM, question.origin + " wants to " + permissionText(question.permission) + ". Allow it?", "", false,
+                        func(yes: bool, typed: string, stop: bool): void {
+                            safe {
+                                me.decided(question, yes);
+                                page.answer(id, if (yes) { [""] } else { [] });
+                            }
+                        });
+                } else if (question.kind == ASK_FILES) {
+                    t.client.chooseFiles(question.several, func(paths: list[string]): void { safe { page.answer(id, paths); } });
+                } else {
+                    let kind = if (question.kind == ASK_ALERT) { DIALOG_ALERT } else if (question.kind == ASK_CONFIRM) { DIALOG_CONFIRM } else { DIALOG_PROMPT };
+                    t.client.dialog(kind, text, question.initial, question.repeated, func(yes: bool, typed: string, stop: bool): void {
+                        safe {
+                            if (stop) { page.stopDialogs(); }
+                            page.answer(id, if (yes) { [typed] } else { [] });
+                        }
+                    });
+                }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    pub override safe func onAskOver(page: int, id: int): void {
+        match (self.tabs.get(page)) {
+            Some(t) => { t.client.dropDialog(); }
+            None => {}
+        }
+    }
+    pub override func canWait(): bool {
+        return match self.shell {
+            Some(s) => s.canWait(),
+            None => false,
+        };
+    }
+    pub override safe func waitFor(done: fn(): bool): void {
+        match (self.shell) {
+            Some(s) => { s.waitFor(done); }
+            None => {}
+        }
+    }
+
+    pub override safe func onSelectMenu(page: int, node: int, choices: list[Choice], place: MenuPlace): bool {
+        match (self.tabs.get(page)) {
+            Some(t) => {
+                var items: list[MenuItem] = [];
+                var group = "";
+                for ((i, c) in choices.enumerate()) {
+                    if (c.group != group) {
+                        group = c.group;
+                        if (i > 0) { items.push(menuLine()); }
+                        if (group != "") { items.push(MenuItem(id = 0, label = group, enabled = false)); }
+                    }
+                    items.push(MenuItem(id = i + 1, label = c.text, shortcut = if (c.selected) { "•" } else { "" }, enabled = c.enabled));
+                }
+                let p = t.page;
+                let k = p.pixelRatio();
+                t.client.menu(items, (place.x * k) as int, (place.y * k) as int, func(id: int): void { safe { if (id > 0) { p.pickOption(node, id - 1); } } });
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    pub override safe func onContextMenu(page: int, place: MenuPlace): void {
+        match (self.tabs.get(page)) {
+            Some(t) => {
+                let p = t.page;
+                let client = t.client;
+                var items: list[MenuItem] = [];
+                if (place.linkUrl != "") {
+                    items.push(MenuItem(id = MENU_OPEN_LINK, label = "Open link in new tab"));
+                    items.push(MenuItem(id = MENU_COPY_LINK, label = "Copy link address"));
+                    items.push(menuLine());
+                }
+                if (place.imageUrl != "") {
+                    items.push(MenuItem(id = MENU_OPEN_IMAGE, label = "Open image in new tab"));
+                    items.push(menuLine());
+                }
+                if (place.selectedText != "") { items.push(MenuItem(id = MENU_COPY, label = "Copy", shortcut = "Ctrl+C")); }
+                if (place.editable) { items.push(MenuItem(id = MENU_PASTE, label = "Paste", shortcut = "Ctrl+V")); }
+                items.push(MenuItem(id = MENU_ALL, label = "Select all", shortcut = "Ctrl+A"));
+                items.push(menuLine());
+                items.push(MenuItem(id = MENU_BACK, label = "Back", enabled = p.canGoBack()));
+                items.push(MenuItem(id = MENU_FORWARD, label = "Forward", enabled = p.canGoForward()));
+                items.push(MenuItem(id = MENU_RELOAD, label = "Reload"));
+                let k = p.pixelRatio();
+                client.menu(items, (place.x * k) as int, (place.y * k) as int, func(id: int): void {
+                    safe {
+                        match (id) {
+                            MENU_BACK => { p.back(); }
+                            MENU_FORWARD => { p.forward(); }
+                            MENU_RELOAD => { p.reload(); }
+                            MENU_COPY => { client.copyText(place.selectedText); }
+                            MENU_PASTE => { client.pasteText(func(s: string): void { safe { p.paste(s); } }); }
+                            MENU_ALL => { p.selectAll(); }
+                            MENU_OPEN_LINK => { client.openTab(place.linkUrl); }
+                            MENU_COPY_LINK => { client.copyText(place.linkUrl); }
+                            MENU_OPEN_IMAGE => { client.openTab(place.imageUrl); }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            None => {}
+        }
+    }
+
+    pub override func onCopy(page: int, text: string, html: string): void {
+        match (self.tabs.get(page)) {
+            Some(t) => { t.client.copyText(text); }
+            None => {}
+        }
+    }
+    pub override safe func onPaste(page: int): bool {
+        match (self.tabs.get(page)) {
+            Some(t) => {
+                let p = t.page;
+                t.client.pasteText(func(s: string): void { safe { p.paste(s); } });
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Downloads go to the user's folder for them, under a name that is free.
+    pub override safe func onDownload(page: int, file: DownloadOffer): string? {
+        if (self.files == None or self.downloads == "") { return None; }
+        let name = if (file.name != "") { safeFileName(file.name) } else { downloadName(file.disposition, file.url, file.mime) };
+        let list_ = self.profile.downloads;
+        match (list_.freePath(self.downloads, name, DiskLook(self.files!))) {
+            Some(path) => {
+                let from_ = match self.tabs.get(page) {
+                    Some(t) => t.page.url(),
+                    None => "",
+                };
+                self.downloading[path] = list_.start(file.url, from_, path, file.mime, file.length, self.now() as int);
+                return Some(path);
+            }
+            None => { return None; }
+        }
+    }
+    pub override safe func saveFile(path: string, data: bytes): bool {
+        if (self.files == None) { return false; }
+        let good = saveDownload(self.files!, path, data).is_ok();
+        match (self.downloading.get(path)) {
+            Some(id) => {
+                self.downloading.remove(path);
+                let list_ = self.profile.downloads;
+                let now = self.now() as int;
+                let known = if (good) { list_.finish(id, data.length(), now) } else { list_.fail(id, "The file could not be written.", now) };
+            }
+            None => {}
+        }
+        return good;
+    }
+
+    pub override func onPermission(page: int, origin: string, permission: int): bool? {
+        match (permissionName(permission)) {
+            Some(name) => {
+                return match self.profile.permissions.state(origin, name, self.now() as int) {
+                    SITE_ALLOWED => Some(true),
+                    SITE_DENIED => Some(false),
+                    _ => None,
+                };
+            }
+            None => { return Some(false); }
+        }
+    }
+    safe func decided(question: Question, yes: bool): void {
+        match (permissionName(question.permission)) {
+            Some(name) => {
+                let state = if (yes) { SITE_ALLOWED } else { SITE_DENIED };
+                let kept = self.profile.permissions.answer(question.origin, name, state, self.now() as int, FOR_EVER);
+            }
+            None => {}
+        }
+    }
+
+    ## Writes the profile, at most every few seconds unless `now`.
+    pub safe modifier func keep(now: bool): void {
+        let t = self.monotonic();
+        if (now or t >= self.keepAt) {
+            self.keepAt = t + KEEP_EVERY;
+            let good = self.profile.save();
+        }
+    }
+}
+
+# As the profile has them; they never change.
+func permissionName(permission: int): string? {
+    return match permission {
+        PERMISSION_NOTIFICATIONS => Some("notifications"),
+        PERMISSION_CLIPBOARD_READ => Some("clipboard-read"),
+        PERMISSION_GEOLOCATION => Some("geolocation"),
+        PERMISSION_CAMERA => Some("camera"),
+        PERMISSION_MICROPHONE => Some("microphone"),
+        PERMISSION_POINTER_LOCK => Some("pointer-lock"),
+        _ => None,
+    };
+}
+
+func permissionText(permission: int): string {
+    return match permission {
+        PERMISSION_NOTIFICATIONS => "show notifications",
+        PERMISSION_CLIPBOARD_READ => "read what you have copied",
+        PERMISSION_GEOLOCATION => "know where you are",
+        PERMISSION_CAMERA => "use the camera",
+        PERMISSION_MICROPHONE => "use the microphone",
+        _ => "hold the pointer",
+    };
+}
+
+class EnginePage implements BrowserPage {
+    let page: Page;
+    let engine: Engine;
+    let embedder: WindowEmbedder;
+    pub func constructor(page: Page, engine: Engine, embedder: WindowEmbedder) {
+        self.page = page;
+        self.engine = engine;
+        self.embedder = embedder;
+    }
+    pub func view(): PageView { return self.page; }
+    ## The load begins with the first `tick`, when the window is open.
+    pub safe modifier func load(url: string): void {
+        if (!self.page.navigate(url)) { self.page.loadHtml("<!DOCTYPE html><title>No address</title><p style=\"font:16px sans-serif;margin:3em\">This is not an address.", ""); }
+    }
+    pub safe modifier func back(): void { self.page.back(); }
+    pub safe modifier func forward(): void { self.page.forward(); }
+    pub safe modifier func reload(): void { self.page.reload(); }
+    pub safe modifier func stop(): void { self.page.stop(); }
+    pub func url(): string { return self.page.url(); }
+    pub func title(): string { return self.page.title(); }
+    pub func loading(): bool { return self.page.isLoading(); }
+    pub func canGoBack(): bool { return self.page.canGoBack(); }
+    pub func canGoForward(): bool { return self.page.canGoForward(); }
+    pub safe modifier func close(): void {
+        self.engine.closePage(self.page);
+        self.embedder.keep(true);
+    }
+}
+
+pub class FezzikEngine implements BrowserEngine {
+    let embedder: WindowEmbedder;
+    pub let engine: Engine;
+
+    pub func constructor(m: Machine) {
+        self.embedder = WindowEmbedder(m);
+        self.engine = Engine(self.embedder);
+        safe { self.engine.addLanguage(JsLanguage(self.embedder.fonts())); }
+    }
+
+    ## The shell that shows the pages: `confirm` and `prompt` need its loop.
+    pub safe func setShell(shell: Shell): void {
+        let e = self.embedder;
+        e.shell = Some(shell);
+    }
+
+    pub safe func newPage(client: PageClient): BrowserPage {
+        let p = self.engine.newPage(PageOptions());
+        self.embedder.tabs[p.number()] = PageTab(p, client);
+        return EnginePage(p, self.engine, self.embedder);
+    }
+
+    pub func addressOf(typed: string): string { return plainAddress(typed); }
+
+    pub func profile(): Profile { return self.embedder.profile; }
+
+    ## Forgets everything but bookmarks and settings: what sites stored, visits, records of downloads and answers to sites.
+    pub safe func clearData(): void {
+        self.engine.clearPartition("");
+        let p = self.embedder.profile;
+        let times = p.clearTime(0, END_OF_TIME);
+        let sites = p.permissions.clearSite("");
+        self.embedder.keep(true);
+    }
+}

@@ -1,0 +1,427 @@
+@mode(host.native)
+# Ported from Ladybird (Libraries/LibWasm/Module/src/parser.rs), Copyright (c) 2026-present, the Ladybird developers.
+# BSD-2-Clause; see LICENSES/ladybird.txt.
+
+# The binary format: sections one after another. A function's body is checked and compiled as soon as it is read, for everything it can
+# refer to stands before it.
+
+from fezzik.wasm.reader import (Reader, WasmInvalid, readValueType);
+from fezzik.wasm.ops import (T_NONE, T_I32, T_I64, T_F32, T_F64, T_V128, T_FUNCREF, T_EXTERNREF, T_EXNREF, isRef, K_FUNC, K_TABLE, K_MEMORY, K_GLOBAL, K_TAG,
+    MAX_PAGES);
+from fezzik.wasm.module import (WasmModule, WasmImport, WasmExport, CustomSection, ExternType, MAX_MODULE_SIZE, MAX_ITEMS, MAX_SEGMENTS, MAX_TABLES,
+    MAX_TABLE_ENTRIES, MAX_PARAMS, SEG_PASSIVE, SEG_ACTIVE, SEG_DECLARED);
+from fezzik.wasm.compile import (Compiler);
+
+pub struct WasmProblem {
+    pub let message: string;
+    ## In the module's bytes.
+    pub let offset: int;
+}
+
+## Decodes, checks and compiles a module.
+pub func compileModule(data: bytes): Result[WasmModule, WasmProblem] {
+    try {
+        let p = Parser(data);
+        safe { return Ok(p.parse()); }
+    } catch (WasmInvalid as e) {
+        return Err(WasmProblem(message = e.message, offset = e.offset));
+    }
+}
+
+# The places of the sections 1 to 13 in a module.
+const ORDER: list[int] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6];
+
+class Parser {
+    let r: Reader;
+    let m: WasmModule;
+    var functions: int = 0;
+    var bodies: int = 0;
+    # For `ref.func`: the functions that something outside of the bodies names.
+    var declared: dict[int, bool] = {};
+
+    func constructor(data: bytes) {
+        self.r = Reader(data);
+        self.m = WasmModule(data);
+    }
+
+    safe modifier func parse(): WasmModule {
+        let r = self.r;
+        let m = self.m;
+        if (r.data.len() > MAX_MODULE_SIZE) { r.fail("module too large"); }
+        if (r.end < 4 or r.fixed32() != 0x6D736100) { r.fail("magic header not detected"); }
+        if (r.end < 8 or r.fixed32() != 1) { r.fail("unknown binary version"); }
+        let all = r.end;
+        var last = 0;
+        while (r.pos < all) {
+            let id = r.byte();
+            let size = r.u32();
+            if (size > all - r.pos) { r.fail("unexpected end of section or function"); }
+            let end = r.pos + size;
+            r.end = end;
+            if (id != 0) {
+                if (id > 13) { r.fail("malformed section id"); }
+                if (ORDER[id] <= last) { r.fail("unexpected content after last section"); }
+                last = ORDER[id];
+            }
+            if (id == 0) {
+                let name = r.name();
+                m.customSections.push(CustomSection(name = name, start = r.pos, end = end));
+                r.pos = end;
+            } else {
+                self.section(id);
+            }
+            if (r.pos != end) { r.fail("section size mismatch"); }
+            r.end = all;
+        }
+        if (self.functions != self.bodies) { r.fail("function and code section have inconsistent lengths"); }
+        if (m.dataCount > 0 and m.dataModes.len() == 0) { r.fail("data count and data section have inconsistent lengths"); }
+        return m;
+    }
+
+    safe modifier func section(id: int): void {
+        let r = self.r;
+        let m = self.m;
+        if (id == 1) {
+            let n = r.count(MAX_ITEMS, "types");
+            for (i in 0..n) { self.functionType(); }
+            m.typeCount = n;
+            m.sigParams.push([]);
+            m.sigResults.push([]);
+            for (t in [T_I32, T_I64, T_F32, T_F64, T_V128, T_FUNCREF, T_EXTERNREF, T_EXNREF]) {
+                m.sigParams.push([]);
+                m.sigResults.push([t]);
+            }
+        } else if (id == 2) {
+            let n = r.count(MAX_ITEMS, "imports");
+            for (i in 0..n) { self.import_(); }
+        } else if (id == 3) {
+            let n = r.count(MAX_ITEMS, "functions");
+            for (i in 0..n) { m.funcTypes.push(self.typeIndex()); }
+            self.functions = n;
+        } else if (id == 4) {
+            let n = r.count(MAX_TABLES - m.tableTypes.len(), "tables");
+            for (i in 0..n) {
+                var init = -1;
+                if (r.peek() == 0x40) {
+                    r.skip(1);
+                    if (r.byte() != 0) { r.fail("malformed table"); }
+                    init = 0;
+                }
+                self.table();
+                if (init == 0) { init = self.constant(m.tableTypes[m.tableTypes.len() - 1]); }
+                m.tableInits.push(init);
+            }
+        } else if (id == 5) {
+            let n = r.count(100, "memories");
+            for (i in 0..n) { self.memory(); }
+        } else if (id == 6) {
+            let n = r.count(MAX_ITEMS, "globals");
+            for (i in 0..n) {
+                let t = self.valueType();
+                let mutable = self.mutability();
+                let init = self.constant(t);
+                m.globalTypes.push(t);
+                m.globalMutable.push(mutable);
+                m.globalInits.push(init);
+            }
+        } else if (id == 7) {
+            self.exports();
+        } else if (id == 8) {
+            let f = self.functionIndex();
+            let t = m.funcTypes[f];
+            if (m.sigParams[t].len() != 0 or m.sigResults[t].len() != 0) { r.fail("start function"); }
+            m.startFunc = f;
+        } else if (id == 9) {
+            let n = r.count(MAX_SEGMENTS * 10, "element segments");
+            for (i in 0..n) { self.element(); }
+        } else if (id == 10) {
+            let n = r.count(MAX_ITEMS, "functions");
+            if (n != self.functions) { r.fail("function and code section have inconsistent lengths"); }
+            let c = Compiler(m, r, self.declared);
+            for (i in 0..n) {
+                let size = r.u32();
+                let end = r.end;
+                if (size > end - r.pos) { r.fail("unexpected end of section or function"); }
+                r.end = r.pos + size;
+                c.function(m.importedFuncs + i);
+                if (r.pos != r.end) { r.fail("operators remaining after end of function"); }
+                r.end = end;
+            }
+            self.bodies = n;
+        } else if (id == 11) {
+            let n = r.count(MAX_SEGMENTS, "data segments");
+            if (m.dataCount >= 0 and m.dataCount != n) { r.fail("data count and data section have inconsistent lengths"); }
+            for (i in 0..n) {
+                let flags = r.u32();
+                if (flags > 2) { r.fail("malformed data segment kind"); }
+                if (flags == 2 and r.u32() != 0) { r.fail("unknown memory"); }
+                if (flags != 1 and m.memories == 0) { r.fail("unknown memory"); }
+                m.dataModes.push(if (flags == 1) { SEG_PASSIVE } else { SEG_ACTIVE });
+                m.dataOffsets.push(if (flags == 1) { -1 } else { self.constant(T_I32) });
+                let length = r.u32();
+                m.dataStarts.push(r.pos);
+                r.skip(length);
+                m.dataEnds.push(r.pos);
+            }
+        } else if (id == 12) {
+            m.dataCount = r.u32();
+        } else if (id == 13) {
+            let n = r.count(MAX_ITEMS, "tags");
+            for (i in 0..n) { self.tag(); }
+        }
+    }
+
+    safe modifier func functionType(): void {
+        let r = self.r;
+        let form = r.byte();
+        if (form == 0x4E or form == 0x50 or form == 0x4F or form == 0x5F or form == 0x5E) { r.fail("types of the garbage collection proposal are not supported"); }
+        if (form != 0x60) { r.fail("malformed type"); }
+        let np = r.count(MAX_PARAMS, "parameters");
+        var ps: list[int] = [];
+        for (i in 0..np) { ps.push(self.valueType()); }
+        let nr = r.count(MAX_PARAMS, "results");
+        var rs: list[int] = [];
+        for (i in 0..nr) { rs.push(self.valueType()); }
+        self.m.sigParams.push(ps);
+        self.m.sigResults.push(rs);
+    }
+
+    safe modifier func valueType(): int {
+        let t = readValueType(edits: self.r);
+        if (t == T_NONE) { self.r.fail("malformed value type"); }
+        return t;
+    }
+
+    safe modifier func mutability(): bool {
+        let b = self.r.byte();
+        if (b > 1) { self.r.fail("malformed mutability"); }
+        return b == 1;
+    }
+
+    safe modifier func typeIndex(): int {
+        let t = self.r.u32();
+        if (t >= self.m.typeCount) { self.r.fail("unknown type"); }
+        return t;
+    }
+
+    safe modifier func functionIndex(): int {
+        let f = self.r.u32();
+        if (f >= self.m.funcTypes.len()) { self.r.fail("unknown function"); }
+        return f;
+    }
+
+    safe modifier func table(): void {
+        let r = self.r;
+        let m = self.m;
+        let t = self.valueType();
+        if (!isRef(t)) { r.fail("malformed reference type"); }
+        let flags = r.byte();
+        if (flags > 1) { r.fail(if (flags == 4 or flags == 5) { "64-bit tables are not supported" } else { "malformed table limits flags" }); }
+        let min = r.u32();
+        let max = if (flags == 1) { r.u32() } else { -1 };
+        if (max >= 0 and min > max) { r.fail("size minimum must not be greater than maximum"); }
+        if (m.tableTypes.len() >= MAX_TABLES) { r.fail("too many tables"); }
+        m.tableTypes.push(t);
+        m.tableMins.push(min);
+        m.tableMaxs.push(max);
+    }
+
+    safe modifier func memory(): void {
+        let r = self.r;
+        let m = self.m;
+        let flags = r.byte();
+        if (flags == 2 or flags == 3) { r.fail("shared memories are not supported"); }
+        if (flags >= 4 and flags <= 7) { r.fail("64-bit memories are not supported"); }
+        if (flags > 7) { r.fail("malformed memory limits flags"); }
+        let min = r.u32();
+        let max = if (flags == 1) { r.u32() } else { -1 };
+        if (min > MAX_PAGES or max > MAX_PAGES) { r.fail("memory size must be at most 65536 pages (4GiB)"); }
+        if (max >= 0 and min > max) { r.fail("size minimum must not be greater than maximum"); }
+        if (m.memories > 0) { r.fail("multiple memories are not supported"); }
+        m.memories = 1;
+        m.memoryMin = min;
+        m.memoryMax = max;
+    }
+
+    safe modifier func tag(): void {
+        if (self.r.byte() != 0) { self.r.fail("malformed tag attribute"); }
+        let t = self.typeIndex();
+        if (self.m.sigResults[t].len() != 0) { self.r.fail("non-empty tag result type"); }
+        self.m.tagTypes.push(t);
+    }
+
+    safe modifier func import_(): void {
+        let r = self.r;
+        let m = self.m;
+        let module_ = r.name();
+        let name = r.name();
+        let kind = r.byte();
+        var d = ExternType(kind = kind);
+        if (kind == K_FUNC) {
+            m.funcTypes.push(self.typeIndex());
+            d = m.funcExtern(m.importedFuncs);
+            m.importedFuncs = m.importedFuncs + 1;
+        } else if (kind == K_TABLE) {
+            self.table();
+            d = m.tableExtern(m.importedTables);
+            m.tableInits.push(-1);
+            m.importedTables = m.importedTables + 1;
+        } else if (kind == K_MEMORY) {
+            self.memory();
+            d = m.memoryExtern();
+            m.importedMemories = 1;
+        } else if (kind == K_GLOBAL) {
+            m.globalTypes.push(self.valueType());
+            m.globalMutable.push(self.mutability());
+            m.globalInits.push(-1);
+            d = m.globalExtern(m.importedGlobals);
+            m.importedGlobals = m.importedGlobals + 1;
+        } else if (kind == K_TAG) {
+            self.tag();
+            d = m.tagExtern(m.importedTags);
+            m.importedTags = m.importedTags + 1;
+        } else {
+            r.fail("malformed import kind");
+        }
+        m.imports.push(WasmImport(module = module_, name = name, descriptor = d));
+    }
+
+    safe modifier func exports(): void {
+        let r = self.r;
+        let m = self.m;
+        let n = r.count(MAX_ITEMS, "exports");
+        var names: dict[string, bool] = {};
+        for (i in 0..n) {
+            let name = r.name();
+            if (names.containsKey(name)) { r.fail("duplicate export name"); }
+            names[name] = true;
+            let kind = r.byte();
+            let index = r.u32();
+            var d = ExternType(kind = kind);
+            if (kind == K_FUNC) {
+                if (index >= m.funcTypes.len()) { r.fail("unknown function"); }
+                self.declared[index] = true;
+                d = m.funcExtern(index);
+            } else if (kind == K_TABLE) {
+                if (index >= m.tableTypes.len()) { r.fail("unknown table"); }
+                d = m.tableExtern(index);
+            } else if (kind == K_MEMORY) {
+                if (index >= m.memories) { r.fail("unknown memory"); }
+                d = m.memoryExtern();
+            } else if (kind == K_GLOBAL) {
+                if (index >= m.globalTypes.len()) { r.fail("unknown global"); }
+                d = m.globalExtern(index);
+            } else if (kind == K_TAG) {
+                if (index >= m.tagTypes.len()) { r.fail("unknown tag"); }
+                d = m.tagExtern(index);
+            } else {
+                r.fail("malformed export kind");
+            }
+            m.exports.push(WasmExport(name = name, kind = kind, index = index, descriptor = d));
+        }
+    }
+
+    safe modifier func element(): void {
+        let r = self.r;
+        let m = self.m;
+        let flags = r.u32();
+        if (flags > 7) { r.fail("malformed elements segment kind"); }
+        let active = (flags & 1) == 0;
+        var table = 0;
+        var offset = -1;
+        if (active) {
+            if ((flags & 2) != 0) { table = r.u32(); }
+            if (table >= m.tableTypes.len()) { r.fail("unknown table"); }
+            offset = self.constant(T_I32);
+        }
+        var t = T_FUNCREF;
+        if ((flags & 3) != 0) {
+            if ((flags & 4) != 0) {
+                t = self.valueType();
+                if (!isRef(t)) { r.fail("malformed reference type"); }
+            } else if (r.byte() != 0) {
+                r.fail("malformed element kind");
+            }
+        }
+        if (active and m.tableTypes[table] != t) { r.fail("type mismatch"); }
+        let n = r.count(MAX_TABLE_ENTRIES, "table initialization entries");
+        var items: list[int] = [];
+        for (i in 0..n) {
+            if ((flags & 4) != 0) {
+                items.push(self.constant(t));
+            } else {
+                let f = self.functionIndex();
+                self.declared[f] = true;
+                items.push(m.consts.len());
+                m.consts.push(0xD2);
+                m.consts.push(f);
+                m.consts.push(0);
+                m.consts.push(0);
+            }
+        }
+        m.elemTypes.push(t);
+        m.elemModes.push(if (active) { SEG_ACTIVE } else if ((flags & 2) != 0) { SEG_DECLARED } else { SEG_PASSIVE });
+        m.elemTables.push(table);
+        m.elemOffsets.push(offset);
+        m.elemItems.push(items);
+    }
+
+    # Checks a constant expression of type `want` and answers its place in `consts`.
+    safe modifier func constant(want: int): int {
+        let r = self.r;
+        let m = self.m;
+        let at = m.consts.len();
+        var stack: list[int] = [];
+        while (true) {
+            let op = r.byte();
+            var v = 0;
+            if (op == 0x0B) {
+                if (stack.len() != 1 or stack[0] != want) { r.fail("type mismatch"); }
+                m.consts.push(0);
+                m.consts.push(0);
+                return at;
+            } else if (op == 0x41) {
+                v = r.signed(32);
+                stack.push(T_I32);
+            } else if (op == 0x42) {
+                v = r.signed(64);
+                stack.push(T_I64);
+            } else if (op == 0x43) {
+                v = r.fixed32();
+                stack.push(T_F32);
+            } else if (op == 0x44) {
+                v = r.fixed64();
+                stack.push(T_F64);
+            } else if (op == 0xFD) {
+                if (r.u32() != 12) { r.fail("constant expression required"); }
+                m.consts.push(op);
+                m.consts.push(r.fixed64());
+                v = r.fixed64();
+                stack.push(T_V128);
+            } else if (op == 0xD0) {
+                let t = self.valueType();
+                if (!isRef(t)) { r.fail("malformed reference type"); }
+                stack.push(t);
+            } else if (op == 0xD2) {
+                v = self.functionIndex();
+                self.declared[v] = true;
+                stack.push(T_FUNCREF);
+            } else if (op == 0x23) {
+                v = r.u32();
+                if (v >= m.globalTypes.len()) { r.fail("unknown global"); }
+                if (m.globalMutable[v]) { r.fail("constant expression required"); }
+                stack.push(m.globalTypes[v]);
+            } else if ((op >= 0x6A and op <= 0x6C) or (op >= 0x7C and op <= 0x7E)) {
+                let t = if (op < 0x70) { T_I32 } else { T_I64 };
+                let n = stack.len();
+                if (n < 2 or stack[n - 1] != t or stack[n - 2] != t) { r.fail("type mismatch"); }
+                stack.pop();
+            } else {
+                r.fail("constant expression required");
+            }
+            m.consts.push(op);
+            m.consts.push(v);
+        }
+        return at;
+    }
+}

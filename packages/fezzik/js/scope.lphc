@@ -1,0 +1,1123 @@
+@mode(host.native)
+
+# Which binding each name of a tree means, and where that binding lives.
+#
+# How to use it. `analyze(ast)` gives a `Scopes`. Three things have numbers: scopes, bindings and (from the Ast) functions.
+#
+# SCOPES. `scopeOf[node]` is the scope that a node opens, or -1:
+#   N_SCRIPT, N_MODULE   SCOPE_PROGRAM, always scope 0
+#   N_FUNCTION           SCOPE_FUNCTION: parameters and, unless there is a SCOPE_BODY, everything at the top of the body
+#   N_FUNCTION_BODY      SCOPE_BODY, only when the parameters have expressions: the body's own `var`s and top-level names. A `var`
+#                        with the name of a parameter (or `arguments`) starts with that one's value.
+#   N_BLOCK, N_SWITCH    SCOPE_BLOCK, only when something is declared in it. A switch's value is evaluated outside of it.
+#   N_FOR                SCOPE_LOOP for a `let` or `const` head. When it has an environment, copy it before each update.
+#   N_FOR_IN, N_FOR_OF   SCOPE_LOOP for a `let` or `const` head. The object is evaluated INSIDE this scope, with the names not
+#                        yet initialised; then each turn has a new environment.
+#   N_CATCH              SCOPE_CATCH, when something is declared: its parameter and what its block declares. That N_BLOCK opens none.
+#   N_CLASS              SCOPE_CLASS: the inner name and the private names. `extends` and computed keys are inside.
+#   N_WITH               SCOPE_WITH: its environment is the object. The object expression is outside.
+# `scopeHasEnv[s]` says whether entering s makes an environment object: when a binding is captured by an inner function, or
+# names must be found at run time. `scopeEnvSize[s]` is its number of slots. A SCOPE_WITH always has one (of its own sort).
+# `functionsOf(s)` are the N_FUNCTION_DECLARATIONs to instantiate, in order, when s is entered.
+#
+# BINDINGS. `bindingsOf(s)` are those of a scope, in order of declaration. `bindKind`, `bindName` (a text of the Ast) and:
+#   `bindCaptured[b]` false: it lives in the local (register) `bindSlot[b]` of its function; locals are numbered from 0, bindings
+#                     of blocks that are not open together share numbers, and `fnLocals[f]` is how many f needs;
+#   true:             it lives in slot `bindSlot[b]` of the environment of its scope.
+# On entry a let, const or class is uninitialised, a var undefined. In a SCRIPT the bindings of scope 0 have no slot: they are the
+# names to declare in the global scope (B_VAR and B_FUNCTION on the global object, the others as global lexical names).
+# A sloppy eval's B_VAR and B_FUNCTION of scope 0 are likewise to be declared in the variable scope of its caller. A module's are all
+# captured, so that other modules can read them; a B_IMPORT's slot stands for another module's binding.
+# The kinds B_THIS, B_NEW_TARGET, B_HOME_OBJECT, B_CALLEE and B_ARGUMENTS exist only where something uses them, in the innermost
+# function that is no arrow. The function's entry fills them; B_THIS of a derived constructor is uninitialised until `super(…)`.
+# B_FUNCTION_NAME is a function expression's own name: the entry sets it to the callee; assigning it does nothing in sloppy
+# code and throws a TypeError in strict code. `fnThis[f]`, `fnArguments[f]`, … are these bindings, or -1.
+# Assigning a B_CONST, a B_CLASS_NAME or a B_IMPORT throws a TypeError. B_PRIVATE are the private names of a class.
+#
+# REFERENCES. For N_IDENTIFIER, N_BINDING, N_PRIVATE_NAME, N_THIS, N_NEW_TARGET, N_HOME_OBJECT and N_CALLEE nodes `refBinding[n]` is
+#   a binding b ≥ 0:  `refHops[n]` is how many environments to go out from the current one, when b is captured;
+#   REF_GLOBAL:       look the name up in the global scope. N_THIS there is the global `this` (undefined in a module);
+#   REF_DYNAMIC:      look the name (or "this", "new.target", "%home", "%callee") up at run time from the current environment
+#                     outwards, by `bindName` of the captured bindings of each environment's scope, in `with` objects and in the variables
+#                     that an eval added; at the end global;
+#   REF_NONE:         only N_FUNCTION_DECLARATION's c: there is no such `var`, assign nothing. (REF_DYNAMIC on a c, in a sloppy eval: the
+#                     variable of eval's caller, not the block's own binding of that name.)
+# `refCheck[n]` says that the binding may still be uninitialised there: test it and throw a ReferenceError.
+
+from fezzik.js.ast import (Ast, DECLARE_CONST, DECLARE_VAR, ELEMENT_GET, ELEMENT_SET, EXPORT_LOCAL, FN_ARROW, FN_DERIVED,
+    FN_GENERATOR, FN_METHOD, FN_ASYNC, FN_EXPRESSION_BODY, FN_PARAMETER_EXPRESSIONS, FN_STRICT, N_ARRAY, N_ARRAY_PATTERN, N_ASSIGN, N_AWAIT, N_BINARY, N_BINDING,
+    N_BLOCK, N_CALL, N_CALLEE, N_CASE, N_CATCH, N_CLASS, N_CLASS_DECLARATION, N_COMPOUND_ASSIGN, N_CONDITIONAL, N_DEFAULT,
+    N_DO_WHILE, N_EXPORT_DECLARATION, N_EXPORT_DEFAULT, N_EXPRESSION_STATEMENT, N_FOR, N_FOR_IN, N_FOR_OF, N_FUNCTION,
+    N_FUNCTION_DECLARATION, N_HOME_OBJECT, N_IDENTIFIER, N_IF, N_IMPORT, N_IMPORT_CALL, N_INDEX, N_LABELLED, N_LOGICAL, N_MEMBER,
+    N_MODULE, N_NEW, N_NEW_TARGET, N_OBJECT, N_OBJECT_PATTERN, N_OPTIONAL, N_OPTIONAL_CHAIN, N_PATTERN_PROPERTY, N_PRIVATE_IN,
+    N_PRIVATE_MEMBER, N_PRIVATE_NAME, N_PROPERTY, N_REST, N_RETURN, N_SEQUENCE, N_SPREAD, N_SUPER_CALL, N_SUPER_MEMBER, N_SWITCH,
+    N_TAGGED_TEMPLATE, N_TEMPLATE, N_THIS, N_THROW, N_TRY, N_UNARY, N_UPDATE, N_VARIABLES, N_WHILE, N_WITH, N_YIELD);
+from fezzik.js.lexer import (W_ARGUMENTS, W_CALLEE, W_HOME_OBJECT, W_NEW_TARGET, W_THIS);
+from fezzik.js.parser import (ParseProblem);
+
+pub const SCOPE_PROGRAM: int = 0;
+pub const SCOPE_FUNCTION: int = 1;
+pub const SCOPE_BODY: int = 2;
+pub const SCOPE_BLOCK: int = 3;
+pub const SCOPE_LOOP: int = 4;
+pub const SCOPE_CATCH: int = 5;
+pub const SCOPE_CLASS: int = 6;
+pub const SCOPE_WITH: int = 7;
+
+pub const B_VAR: int = 0;
+pub const B_LET: int = 1;
+pub const B_CONST: int = 2;
+pub const B_CLASS: int = 3;
+## Also a function in a block.
+pub const B_FUNCTION: int = 4;
+pub const B_PARAMETER: int = 5;
+## The plain name of a `catch`. The names of a pattern there are B_LET.
+pub const B_CATCH: int = 6;
+pub const B_IMPORT: int = 7;
+pub const B_CLASS_NAME: int = 8;
+pub const B_FUNCTION_NAME: int = 9;
+pub const B_ARGUMENTS: int = 10;
+pub const B_THIS: int = 11;
+pub const B_NEW_TARGET: int = 12;
+pub const B_HOME_OBJECT: int = 13;
+pub const B_CALLEE: int = 14;
+pub const B_PRIVATE: int = 15;
+
+pub const REF_GLOBAL: int = -1;
+pub const REF_DYNAMIC: int = -2;
+pub const REF_NONE: int = -3;
+
+# What sort of program it is.
+const SCRIPT: int = 0;
+const MODULE: int = 1;
+const SLOPPY_EVAL: int = 2;
+const STRICT_EVAL: int = 3;
+
+# The events of the walk: a node that is a reference, or a scope that is entered or left, times four.
+const REFERENCE: int = 0;
+const ENTER: int = 1;
+const LEAVE: int = 2;
+
+pub class Scopes {
+    # By node.
+    pub var scopeOf: list[int];
+    pub var refBinding: list[int];
+    pub var refHops: list[int];
+    pub var refCheck: list[bool];
+
+    # By scope.
+    pub var scopeKind: list[int];
+    pub var scopeParent: list[int];
+    pub var scopeFn: list[int];
+    pub var scopeHasEnv: list[bool];
+    pub var scopeEnvSize: list[int];
+    var scopeFirst: list[int];
+    var scopeLast: list[int];
+    var declFirst: list[int];
+    var declLast: list[int];
+    var scopeNode: list[int];
+    # An eval in it may add variables.
+    var scopeGrows: list[bool];
+    # An eval in it or further in can see its names.
+    var scopeSeen: list[bool];
+
+    # By binding.
+    pub var bindName: list[int];
+    pub var bindKind: list[int];
+    pub var bindScope: list[int];
+    pub var bindCaptured: list[bool];
+    pub var bindSlot: list[int];
+    var bindNext: list[int];
+    # The offset after which, in the same function, it is initialised.
+    var bindReady: list[int];
+
+    # By function.
+    pub var fnLocals: list[int];
+    pub var fnParent: list[int];
+    ## Its SCOPE_FUNCTION.
+    pub var fnScope: list[int];
+    ## It has a direct call of `eval` in it, not counting functions in it.
+    pub var fnCallsEval: list[bool];
+    pub var fnThis: list[int];
+    pub var fnNewTarget: list[int];
+    pub var fnHomeObject: list[int];
+    pub var fnCallee: list[int];
+    pub var fnArguments: list[int];
+    pub var fnSelfName: list[int];
+
+    var declNode: list[int];
+    var declNext: list[int];
+
+    pub func constructor(nodes: int, functions: int) {
+        self.scopeOf = [];
+        self.refBinding = [];
+        self.refHops = [];
+        self.refCheck = [];
+        for (var i = 0; i < nodes; i = i + 1) {
+            self.scopeOf.push(-1);
+            self.refBinding.push(REF_NONE);
+            self.refHops.push(0);
+            self.refCheck.push(false);
+        }
+        self.scopeKind = [];
+        self.scopeParent = [];
+        self.scopeFn = [];
+        self.scopeHasEnv = [];
+        self.scopeEnvSize = [];
+        self.scopeFirst = [];
+        self.scopeLast = [];
+        self.declFirst = [];
+        self.declLast = [];
+        self.scopeNode = [];
+        self.scopeGrows = [];
+        self.scopeSeen = [];
+        self.bindName = [];
+        self.bindKind = [];
+        self.bindScope = [];
+        self.bindCaptured = [];
+        self.bindSlot = [];
+        self.bindNext = [];
+        self.bindReady = [];
+        self.fnLocals = [];
+        self.fnParent = [];
+        self.fnScope = [];
+        self.fnCallsEval = [];
+        self.fnThis = [];
+        self.fnNewTarget = [];
+        self.fnHomeObject = [];
+        self.fnCallee = [];
+        self.fnArguments = [];
+        self.fnSelfName = [];
+        for (var i = 0; i < functions; i = i + 1) {
+            self.fnLocals.push(0);
+            self.fnParent.push(-1);
+            self.fnScope.push(-1);
+            self.fnCallsEval.push(false);
+            self.fnThis.push(-1);
+            self.fnNewTarget.push(-1);
+            self.fnHomeObject.push(-1);
+            self.fnCallee.push(-1);
+            self.fnArguments.push(-1);
+            self.fnSelfName.push(-1);
+        }
+        self.declNode = [];
+        self.declNext = [];
+    }
+
+    pub func bindingsOf(s: int): list[int] {
+        var out: list[int] = [];
+        var b = self.scopeFirst[s];
+        while (b >= 0) {
+            out.push(b);
+            b = self.bindNext[b];
+        }
+        return out;
+    }
+
+    ## The N_FUNCTION_DECLARATIONs of a scope, in order. The last of a name wins.
+    pub func functionsOf(s: int): list[int] {
+        var out: list[int] = [];
+        var i = self.declFirst[s];
+        while (i >= 0) {
+            out.push(self.declNode[i]);
+            i = self.declNext[i];
+        }
+        return out;
+    }
+
+    pub safe modifier func newScope(kind: int, parent: int, fn_: int, node: int): int {
+        let s = self.scopeKind.length();
+        self.scopeKind.push(kind);
+        self.scopeParent.push(parent);
+        self.scopeFn.push(fn_);
+        self.scopeHasEnv.push(false);
+        self.scopeEnvSize.push(0);
+        self.scopeFirst.push(-1);
+        self.scopeLast.push(-1);
+        self.declFirst.push(-1);
+        self.declLast.push(-1);
+        self.scopeGrows.push(false);
+        self.scopeSeen.push(false);
+        self.scopeOf[node] = s;
+        return s;
+    }
+
+    pub safe modifier func newBinding(s: int, name: int, kind: int, ready: int): int {
+        let b = self.bindName.length();
+        self.bindName.push(name);
+        self.bindKind.push(kind);
+        self.bindScope.push(s);
+        self.bindCaptured.push(false);
+        self.bindSlot.push(-1);
+        self.bindNext.push(-1);
+        self.bindReady.push(ready);
+        if (self.scopeLast[s] < 0) { self.scopeFirst[s] = b; } else { self.bindNext[self.scopeLast[s]] = b; }
+        self.scopeLast[s] = b;
+        return b;
+    }
+
+    pub safe modifier func setBindKind(b: int, kind: int): void { self.bindKind[b] = kind; }
+    pub safe modifier func setBindReady(b: int, ready: int): void { self.bindReady[b] = ready; }
+
+    pub safe modifier func addFunction(s: int, node: int): void {
+        let i = self.declNode.length();
+        self.declNode.push(node);
+        self.declNext.push(-1);
+        if (self.declLast[s] < 0) { self.declFirst[s] = i; } else { self.declNext[self.declLast[s]] = i; }
+        self.declLast[s] = i;
+    }
+
+    pub safe modifier func setFunction(f: int, parent: int, scope: int): void {
+        self.fnParent[f] = parent;
+        self.fnScope[f] = scope;
+    }
+
+    pub safe modifier func setSpecial(f: int, kind: int, b: int): void {
+        if (kind == B_THIS) {
+            self.fnThis[f] = b;
+        } else if (kind == B_NEW_TARGET) {
+            self.fnNewTarget[f] = b;
+        } else if (kind == B_HOME_OBJECT) {
+            self.fnHomeObject[f] = b;
+        } else if (kind == B_CALLEE) {
+            self.fnCallee[f] = b;
+        } else if (kind == B_ARGUMENTS) {
+            self.fnArguments[f] = b;
+        } else {
+            self.fnSelfName[f] = b;
+        }
+    }
+
+    pub func special(f: int, kind: int): int {
+        if (kind == B_THIS) { return self.fnThis[f]; }
+        if (kind == B_NEW_TARGET) { return self.fnNewTarget[f]; }
+        if (kind == B_HOME_OBJECT) { return self.fnHomeObject[f]; }
+        if (kind == B_CALLEE) { return self.fnCallee[f]; }
+        return self.fnArguments[f];
+    }
+
+    ## A direct eval in scope `s`: it sees every name from there outwards, and a sloppy one can add variables to `variables`.
+    pub safe modifier func seeEval(s: int, f: int, variables: int, sloppy: bool): void {
+        self.fnCallsEval[f] = true;
+        var at = s;
+        while (at >= 0) {
+            if (self.scopeSeen[at]) { break; }
+            self.scopeSeen[at] = true;
+            at = self.scopeParent[at];
+        }
+        if (sloppy) { self.scopeGrows[variables] = true; }
+    }
+
+    pub safe modifier func setReference(n: int, b: int): void { self.refBinding[n] = b; }
+
+    # Goes through the walk again, now that all declarations are known, and says of each reference what it means. `names`: the
+    # texts of the Ast. Answers the first private name that no class has, as its node, or -1.
+    pub safe modifier func resolve(ast: Ast, events: list[int], sort_: int, privateNames: list[string]): int {
+        let scopes = self.scopeKind.length();
+        # How many scopes, up to this one, have names that only the run knows.
+        var unknown: list[int] = [];
+        for (var s = 0; s < scopes; s = s + 1) {
+            let outer = if (self.scopeParent[s] < 0) { 0 } else { unknown[self.scopeParent[s]] };
+            unknown.push(outer + (if (self.scopeGrows[s] or self.scopeKind[s] == SCOPE_WITH) { 1 } else { 0 }));
+        }
+        if (sort_ == SCRIPT) { unknown = shifted(unknown); }
+        for (var b = 0; b < self.bindName.length(); b = b + 1) {
+            let s = self.bindScope[b];
+            if (self.scopeSeen[s] or (sort_ == MODULE and s == 0)) { self.bindCaptured[b] = true; }
+        }
+        # What each name means where the walk stands, and what it meant before.
+        var now: list[int] = [];
+        for (var i = 0; i < ast.texts.length(); i = i + 1) { now.push(-1); }
+        var before: list[int] = [];
+        var scopeAt: list[int] = [];
+        var here = -1;
+        for (e in events) {
+            let what = e % 4;
+            let n = e / 4;
+            if (what == ENTER) {
+                scopeAt.push(here);
+                here = n;
+                var b = self.scopeFirst[n];
+                while (b >= 0) {
+                    before.push(now[self.bindName[b]]);
+                    now[self.bindName[b]] = b;
+                    b = self.bindNext[b];
+                }
+                continue;
+            }
+            if (what == LEAVE) {
+                var count = 0;
+                var b = self.scopeFirst[n];
+                while (b >= 0) {
+                    count = count + 1;
+                    b = self.bindNext[b];
+                }
+                b = self.scopeFirst[n];
+                var i = before.length() - count;
+                while (b >= 0) {
+                    now[self.bindName[b]] = before[i];
+                    i = i + 1;
+                    b = self.bindNext[b];
+                }
+                for (var k = 0; k < count; k = k + 1) { before.pop(); }
+                here = scopeAt.pop();
+                continue;
+            }
+            let k = ast.kind[n];
+            let plain = k == N_IDENTIFIER or k == N_BINDING;
+            let name = if (plain or k == N_PRIVATE_NAME) { ast.a[n] } else { nameOfNode(k) };
+            let b = now[name];
+            self.refHops[n] = here;
+            if (b < 0) {
+                if (k == N_PRIVATE_NAME) {
+                    if (!privateNames.contains(ast.texts[name])) { return n; }
+                    self.refBinding[n] = REF_DYNAMIC;
+                } else if (sort_ >= SLOPPY_EVAL or (plain and unknown[here] > 0)) {
+                    self.refBinding[n] = REF_DYNAMIC;
+                } else {
+                    self.refBinding[n] = REF_GLOBAL;
+                }
+                continue;
+            }
+            let s = self.bindScope[b];
+            if (plain and unknown[here] != unknown[s]) {
+                self.refBinding[n] = REF_DYNAMIC;
+                self.bindCaptured[b] = true;
+                continue;
+            }
+            let kind = self.bindKind[b];
+            if (s == 0 and sort_ == SCRIPT) {
+                self.refBinding[n] = REF_GLOBAL;
+                continue;
+            }
+            if (s == 0 and sort_ == SLOPPY_EVAL and (kind == B_VAR or kind == B_FUNCTION)) {
+                self.refBinding[n] = REF_DYNAMIC;
+                continue;
+            }
+            self.refBinding[n] = b;
+            let away = self.scopeFn[here] != self.scopeFn[s];
+            if (away) { self.bindCaptured[b] = true; }
+            if (k == N_BINDING) { continue; }
+            if (kind == B_LET or kind == B_CONST or kind == B_CLASS or kind == B_CLASS_NAME) {
+                self.refCheck[n] = away or ast.start[n] < self.bindReady[b] or ast.kind[self.nodeOf(s)] == N_SWITCH;
+            } else if (kind == B_PARAMETER) {
+                self.refCheck[n] = ast.start[n] < self.bindReady[b];
+            } else if (kind == B_THIS) {
+                self.refCheck[n] = (ast.fnFlags[self.scopeFn[s]] & FN_DERIVED) != 0;
+            } else if (kind == B_IMPORT) {
+                self.refCheck[n] = true;
+            }
+        }
+        return -1;
+    }
+
+    func nodeOf(s: int): int { return self.scopeNode[s]; }
+    pub safe modifier func setNodes(nodes: list[int]): void { self.scopeNode = nodes; }
+
+    # Gives every binding its slot, and every reference its number of hops.
+    pub safe modifier func place(sort_: int): void {
+        let scopes = self.scopeKind.length();
+        var free: list[int] = [];
+        var depth: list[int] = [];
+        for (var s = 0; s < scopes; s = s + 1) {
+            let kind = self.scopeKind[s];
+            let parent = self.scopeParent[s];
+            let f = self.scopeFn[s];
+            var local_ = if (parent < 0 or kind == SCOPE_FUNCTION) { 0 } else { free[parent] };
+            var slot = 0;
+            var b = if (s == 0 and sort_ == SCRIPT) { -1 } else { self.scopeFirst[s] };
+            while (b >= 0) {
+                let outside = s == 0 and sort_ == SLOPPY_EVAL and (self.bindKind[b] == B_VAR or self.bindKind[b] == B_FUNCTION);
+                if (outside) {
+                    self.bindSlot[b] = -1;
+                } else if (self.bindCaptured[b]) {
+                    self.bindSlot[b] = slot;
+                    slot = slot + 1;
+                } else {
+                    self.bindSlot[b] = local_;
+                    local_ = local_ + 1;
+                }
+                b = self.bindNext[b];
+            }
+            free.push(local_);
+            if (local_ > self.fnLocals[f]) { self.fnLocals[f] = local_; }
+            self.scopeEnvSize[s] = slot;
+            let has = slot > 0 or (self.scopeGrows[s] and !(s == 0)) or kind == SCOPE_WITH or (s == 0 and sort_ == MODULE);
+            self.scopeHasEnv[s] = has;
+            depth.push((if (parent < 0) { 0 } else { depth[parent] }) + (if (has) { 1 } else { 0 }));
+        }
+        for (var n = 0; n < self.refBinding.length(); n = n + 1) {
+            let b = self.refBinding[n];
+            if (b >= 0) {
+                self.refHops[n] = depth[self.refHops[n]] - depth[self.bindScope[b]];
+            } else {
+                self.refHops[n] = 0;
+            }
+        }
+    }
+
+    pub safe modifier func setReferenceFrom(n: int, b: int, s: int): void {
+        self.refBinding[n] = b;
+        self.refHops[n] = s;
+    }
+}
+
+# In a script the outermost scope is the global one, where an eval's variables are found anyway.
+func shifted(unknown: list[int]): list[int] {
+    if (unknown[0] == 0) { return unknown; }
+    var out: list[int] = [];
+    for (u in unknown) { out.push(u - 1); }
+    return out;
+}
+
+func nameOfNode(kind: int): int {
+    if (kind == N_THIS) { return W_THIS; }
+    if (kind == N_NEW_TARGET) { return W_NEW_TARGET; }
+    if (kind == N_HOME_OBJECT) { return W_HOME_OBJECT; }
+    return W_CALLEE;
+}
+
+# Walks the tree once: makes the scopes, notes what is declared in them, and writes down the references in the order of the
+# scopes around them.
+class Walker {
+    let ast: Ast;
+    let out: Scopes;
+    let sort_: int;
+    pub var events: list[int];
+    var nodes: list[int];
+    var scope: int;
+    # Where a `var` goes.
+    var variables: int;
+    var fn_: int;
+    # The function whose `this` counts here.
+    var owner: int;
+    var strict: bool;
+    # Bindings by scope and name.
+    var known: dict[int, int];
+    # `var`s that passed through a block on their way out, by scope and name.
+    var passed: dict[int, bool];
+    # Private names: 1 getter, 2 setter, 4 others, 8 static.
+    var privates: dict[int, int];
+    # Functions in sloppy blocks: the node of the declaration, and its scope.
+    var hoists: list[int];
+    var hoistScopes: list[int];
+    var hoistVariables: list[int];
+
+    pub var problem: string;
+    pub var problemAt: int;
+
+    pub func constructor(ast: Ast, out: Scopes, sort_: int) {
+        self.ast = ast;
+        self.out = out;
+        self.sort_ = sort_;
+        self.events = [];
+        self.nodes = [];
+        self.scope = -1;
+        self.variables = 0;
+        self.fn_ = 0;
+        self.owner = 0;
+        self.strict = (ast.fnFlags[0] & FN_STRICT) != 0;
+        self.known = {};
+        let none: dict[int, bool] = {};
+        self.passed = none;
+        self.privates = {};
+        self.hoists = [];
+        self.hoistScopes = [];
+        self.hoistVariables = [];
+        self.problem = "";
+        self.problemAt = 0;
+    }
+
+    pub func scopeNodes(): list[int] { return self.nodes; }
+
+    safe modifier func fail(message: string, at: int): void {
+        if (self.problem == "") {
+            self.problem = message;
+            self.problemAt = at;
+        }
+    }
+
+    safe modifier func twice(name: int, at: int): void {
+        self.fail("Identifier '" + self.ast.texts[name] + "' has already been declared", at);
+    }
+
+    func key(s: int, name: int): int { return s * 0x80000000 + name; }
+
+    func find(s: int, name: int): int { return self.known.get(self.key(s, name)) ?? -1; }
+
+    safe modifier func enter(kind: int, node: int): int {
+        let s = self.out.newScope(kind, self.scope, self.fn_, node);
+        self.nodes.push(node);
+        self.events.push(s * 4 + ENTER);
+        self.scope = s;
+        return s;
+    }
+
+    safe modifier func leave(): void {
+        self.events.push(self.scope * 4 + LEAVE);
+        self.scope = self.out.scopeParent[self.scope];
+    }
+
+    safe modifier func refer(n: int): void { self.events.push(n * 4 + REFERENCE); }
+
+    safe modifier func bind(s: int, name: int, kind: int, ready: int): int {
+        let b = self.out.newBinding(s, name, kind, ready);
+        self.known[self.key(s, name)] = b;
+        return b;
+    }
+
+    # ---- Declarations ----
+
+    # A let, const, class, or a function in a block or a module.
+    safe modifier func declareLexical(name: int, kind: int, at: int, ready: int): void {
+        let s = self.scope;
+        let old = self.find(s, name);
+        if (old >= 0) {
+            # Sloppy blocks may have a function twice.
+            if (!(kind == B_FUNCTION and self.out.bindKind[old] == B_FUNCTION and !self.strict and self.sort_ != MODULE)) {
+                self.twice(name, at);
+            }
+            return;
+        }
+        if (self.passed.containsKey(self.key(s, name))) {
+            self.twice(name, at);
+            return;
+        }
+        # The body's names against the parameters.
+        if (self.out.scopeKind[s] == SCOPE_BODY) {
+            let outer = self.find(self.out.scopeParent[s], name);
+            if (outer >= 0) {
+                if (self.out.bindKind[outer] == B_PARAMETER) { self.twice(name, at); }
+            }
+        }
+        self.bind(s, name, kind, ready);
+    }
+
+    # A `var`, or a function at the top of a function or script.
+    safe modifier func declareVariable(name: int, kind: int, at: int): void {
+        var s = self.scope;
+        while (s != self.variables) {
+            let b = self.find(s, name);
+            if (b >= 0) {
+                if (self.out.bindKind[b] != B_CATCH) {
+                    self.twice(name, at);
+                    return;
+                }
+            } else {
+                self.passed[self.key(s, name)] = true;
+            }
+            s = self.out.scopeParent[s];
+        }
+        let old = self.find(s, name);
+        if (old < 0) {
+            self.bind(s, name, kind, 0);
+            return;
+        }
+        let was = self.out.bindKind[old];
+        if (was == B_PARAMETER) { return; }
+        if (was != B_VAR and was != B_FUNCTION) {
+            self.twice(name, at);
+            return;
+        }
+        if (self.sort_ == MODULE and s == 0 and (was == B_FUNCTION or kind == B_FUNCTION)) {
+            self.twice(name, at);
+            return;
+        }
+        if (kind == B_FUNCTION) { self.out.setBindKind(old, B_FUNCTION); }
+    }
+
+    # Declares all names of a target.
+    safe modifier func declareTarget(n: int, kind: int, ready: int): void {
+        let k = self.ast.kind[n];
+        if (k == N_BINDING) {
+            if (kind == B_VAR) {
+                self.declareVariable(self.ast.a[n], B_VAR, self.ast.start[n]);
+            } else if (kind == B_PARAMETER) {
+                if (self.find(self.scope, self.ast.a[n]) < 0) { self.bind(self.scope, self.ast.a[n], kind, ready); }
+            } else {
+                self.declareLexical(self.ast.a[n], kind, self.ast.start[n], ready);
+            }
+        } else if (k == N_DEFAULT or k == N_REST) {
+            self.declareTarget(self.ast.a[n], kind, ready);
+        } else if (k == N_PATTERN_PROPERTY) {
+            self.declareTarget(self.ast.b[n], kind, ready);
+        } else if (k == N_ARRAY_PATTERN or k == N_OBJECT_PATTERN) {
+            let first = self.ast.a[n];
+            for (var i = 0; i < self.ast.b[n]; i = i + 1) { self.declareTarget(self.ast.kids[first + i], kind, ready); }
+        }
+    }
+
+    # Whether a statement of a block declares something in the block.
+    func declares(given: int): bool {
+        var n = given;
+        while (self.ast.kind[n] == N_LABELLED) { n = self.ast.b[n]; }
+        let k = self.ast.kind[n];
+        return k == N_FUNCTION_DECLARATION or k == N_CLASS_DECLARATION or (k == N_VARIABLES and self.ast.c[n] != DECLARE_VAR);
+    }
+
+    func anyDeclares(first: int, count: int): bool {
+        for (var i = 0; i < count; i = i + 1) {
+            if (self.declares(self.ast.kids[first + i])) { return true; }
+        }
+        return false;
+    }
+
+    # `this` and its like, of the function that owns them here.
+    safe modifier func special(kind: int, name: int): void {
+        let f = self.owner;
+        if (f == 0) { return; }
+        if (self.out.special(f, kind) >= 0) { return; }
+        self.out.setSpecial(f, kind, self.bind(self.out.fnScope[f], name, kind, 0));
+    }
+
+    # Whether the function's `arguments` is asked for: the binding is made at the function's end.
+    safe modifier func wantArguments(): void {
+        if (self.owner == 0) { return; }
+        if (self.out.fnArguments[self.owner] < 0) { self.out.setSpecial(self.owner, B_ARGUMENTS, 0); }
+    }
+
+    # ---- The walk ----
+
+    safe modifier func list_(first: int, count: int): void {
+        for (var i = 0; i < count; i = i + 1) { self.visit(self.ast.kids[first + i]); }
+    }
+
+    safe modifier func maybe(n: int): void {
+        if (n >= 0) { self.visit(n); }
+    }
+
+    pub safe modifier func program(): void {
+        self.enter(SCOPE_PROGRAM, self.ast.root);
+        self.out.setFunction(0, -1, 0);
+        self.list_(self.ast.a[self.ast.root], self.ast.b[self.ast.root]);
+        self.leave();
+        self.hoist();
+        if (self.sort_ == MODULE) {
+            for (e in self.ast.exportEntries) {
+                if (e.kind != EXPORT_LOCAL) { continue; }
+                if (self.find(0, self.ast.findText(e.name)) < 0) {
+                    self.fail("Export '" + e.name + "' is not defined in module", 0);
+                }
+            }
+        }
+    }
+
+    # Goes through a node. It loops along what can be long, so that only what the parser bounds is nested.
+    safe modifier func visit(given: int): void {
+        var n = given;
+        while (n >= 0) {
+            let k = self.ast.kind[n];
+            if (k == N_IDENTIFIER) {
+                if (self.ast.a[n] == W_ARGUMENTS) { self.wantArguments(); }
+                self.refer(n);
+                return;
+            }
+            if (k == N_BINDING or k == N_PRIVATE_NAME) {
+                self.refer(n);
+                return;
+            }
+            if (k == N_MEMBER or k == N_OPTIONAL or k == N_OPTIONAL_CHAIN or k == N_SPREAD or k == N_REST or k == N_AWAIT or k == N_YIELD
+                or k == N_RETURN or k == N_THROW or k == N_EXPRESSION_STATEMENT or k == N_EXPORT_DECLARATION) {
+                n = self.ast.a[n];
+                continue;
+            }
+            if (k == N_CALL or k == N_NEW) {
+                self.list_(self.ast.b[n], self.ast.c[n]);
+                if (k == N_CALL and self.ast.d[n] == 1) { self.eval_(); }
+                n = self.ast.a[n];
+                continue;
+            }
+            if (k == N_INDEX or k == N_PRIVATE_MEMBER or k == N_TAGGED_TEMPLATE or k == N_ASSIGN or k == N_DEFAULT
+                or k == N_IMPORT_CALL or k == N_PRIVATE_IN or k == N_WHILE or k == N_DO_WHILE) {
+                self.maybe(self.ast.b[n]);
+                n = self.ast.a[n];
+                continue;
+            }
+            if (k == N_BINARY or k == N_LOGICAL or k == N_COMPOUND_ASSIGN) {
+                self.visit(self.ast.c[n]);
+                n = self.ast.b[n];
+                continue;
+            }
+            if (k == N_UNARY or k == N_UPDATE or k == N_LABELLED) {
+                n = self.ast.b[n];
+                continue;
+            }
+            if (k == N_IF or k == N_CONDITIONAL) {
+                self.visit(self.ast.a[n]);
+                self.visit(self.ast.b[n]);
+                n = self.ast.c[n];
+                continue;
+            }
+            if (k == N_PROPERTY or k == N_PATTERN_PROPERTY) {
+                if (self.ast.d[n] == 1) { self.visit(self.ast.a[n]); }
+                n = self.ast.b[n];
+                continue;
+            }
+            if (k == N_ARRAY or k == N_OBJECT or k == N_SEQUENCE or k == N_TEMPLATE or k == N_ARRAY_PATTERN or k == N_OBJECT_PATTERN) {
+                self.list_(self.ast.a[n], self.ast.b[n]);
+                return;
+            }
+            if (k == N_FUNCTION) {
+                self.function_(n);
+                return;
+            }
+            if (k == N_BLOCK) {
+                self.block(n);
+                return;
+            }
+            if (k == N_THIS or k == N_NEW_TARGET or k == N_SUPER_MEMBER or k == N_SUPER_CALL) {
+                self.functionValues(n, k);
+                return;
+            }
+            self.others(n, k);
+            return;
+        }
+    }
+
+    safe modifier func functionValues(n: int, k: int): void {
+        if (k == N_THIS) {
+            self.special(B_THIS, W_THIS);
+            self.refer(n);
+        } else if (k == N_NEW_TARGET) {
+            self.special(B_NEW_TARGET, W_NEW_TARGET);
+            self.refer(n);
+        } else if (k == N_SUPER_MEMBER) {
+            self.special(B_HOME_OBJECT, W_HOME_OBJECT);
+            self.refer(self.ast.a[n]);
+            self.functionValues(self.ast.b[n], N_THIS);
+            if (self.ast.d[n] == 1) { self.visit(self.ast.c[n]); }
+        } else {
+            self.list_(self.ast.a[n], self.ast.b[n]);
+            let c = self.ast.c[n];
+            self.functionValues(c, N_THIS);
+            self.functionValues(c + 1, N_NEW_TARGET);
+            self.special(B_CALLEE, W_CALLEE);
+            self.refer(c + 2);
+        }
+    }
+
+    safe modifier func eval_(): void {
+        self.out.seeEval(self.scope, self.fn_, self.variables, !self.strict);
+        if (self.owner == 0) { return; }
+        self.special(B_THIS, W_THIS);
+        self.special(B_NEW_TARGET, W_NEW_TARGET);
+        self.wantArguments();
+        let flags = self.ast.fnFlags[self.owner];
+        if ((flags & FN_METHOD) != 0) { self.special(B_HOME_OBJECT, W_HOME_OBJECT); }
+        if ((flags & FN_DERIVED) != 0) { self.special(B_CALLEE, W_CALLEE); }
+    }
+
+    safe modifier func block(n: int): void {
+        let opens = self.anyDeclares(self.ast.a[n], self.ast.b[n]);
+        if (opens) { self.enter(SCOPE_BLOCK, n); }
+        self.list_(self.ast.a[n], self.ast.b[n]);
+        if (opens) { self.leave(); }
+    }
+
+    safe modifier func others(n: int, k: int): void {
+        if (k == N_VARIABLES) {
+            self.declarations(n);
+        } else if (k == N_FUNCTION_DECLARATION) {
+            self.functionDeclaration(n);
+        } else if (k == N_CLASS_DECLARATION) {
+            let binding = self.ast.a[n];
+            self.declareLexical(self.ast.a[binding], B_CLASS, self.ast.start[binding], self.ast.end[n]);
+            self.refer(binding);
+            self.class_(self.ast.b[n]);
+        } else if (k == N_CLASS) {
+            self.class_(n);
+        } else if (k == N_FOR or k == N_FOR_IN or k == N_FOR_OF) {
+            self.loop_(n, k);
+        } else if (k == N_SWITCH) {
+            self.switch_(n);
+        } else if (k == N_TRY) {
+            self.visit(self.ast.a[n]);
+            self.maybe(self.ast.b[n]);
+            self.maybe(self.ast.c[n]);
+        } else if (k == N_CATCH) {
+            self.catch_(n);
+        } else if (k == N_WITH) {
+            self.visit(self.ast.a[n]);
+            self.enter(SCOPE_WITH, n);
+            self.visit(self.ast.b[n]);
+            self.leave();
+        } else if (k == N_EXPORT_DEFAULT) {
+            let binding = self.ast.b[n];
+            self.declareLexical(self.ast.a[binding], B_LET, self.ast.start[n], self.ast.end[n]);
+            self.refer(binding);
+            self.visit(self.ast.a[n]);
+        } else if (k == N_IMPORT) {
+            let first = self.ast.b[n];
+            for (var i = 0; i < self.ast.c[n]; i = i + 1) {
+                let binding = self.ast.b[self.ast.kids[first + i]];
+                self.declareLexical(self.ast.a[binding], B_IMPORT, self.ast.start[binding], 0);
+                self.refer(binding);
+            }
+        }
+    }
+
+    safe modifier func declarations(n: int): void {
+        let sort_ = self.ast.c[n];
+        let kind = if (sort_ == DECLARE_VAR) { B_VAR } else if (sort_ == DECLARE_CONST) { B_CONST } else { B_LET };
+        let first = self.ast.a[n];
+        for (var i = 0; i < self.ast.b[n]; i = i + 1) {
+            let d = self.ast.kids[first + i];
+            let target = self.ast.a[d];
+            self.declareTarget(target, kind, self.ast.end[d]);
+            self.visit(target);
+            self.maybe(self.ast.b[d]);
+        }
+    }
+
+    safe modifier func functionDeclaration(n: int): void {
+        let binding = self.ast.a[n];
+        let name = self.ast.a[binding];
+        if (self.scope == self.variables and !(self.sort_ == MODULE and self.scope == 0)) {
+            self.declareVariable(name, B_FUNCTION, self.ast.start[binding]);
+        } else {
+            let old = self.find(self.scope, name);
+            let flags = self.ast.fnFlags[self.ast.d[self.ast.b[n]]];
+            if (old >= 0 and (flags & (FN_ASYNC | FN_GENERATOR)) != 0) {
+                self.twice(name, self.ast.start[binding]);
+                return;
+            }
+            self.declareLexical(name, B_FUNCTION, self.ast.start[binding], 0);
+            if (self.ast.c[n] >= 0) {
+                self.hoists.push(n);
+                self.hoistScopes.push(self.scope);
+                self.hoistVariables.push(self.variables);
+            }
+        }
+        self.out.addFunction(self.scope, n);
+        self.refer(binding);
+        self.function_(self.ast.b[n]);
+    }
+
+    # Annex B.3.3: a function in a sloppy block is also a `var`, where that `var` would be no error.
+    safe modifier func hoist(): void {
+        for (var i = 0; i < self.hoists.length(); i = i + 1) {
+            let n = self.hoists[i];
+            let from_ = self.hoistScopes[i];
+            let to = self.hoistVariables[i];
+            let name = self.ast.a[self.ast.a[n]];
+            let c = self.ast.c[n];
+            var free = true;
+            var s = self.out.scopeParent[from_];
+            while (s != to and free) {
+                let b = self.find(s, name);
+                if (b >= 0) {
+                    if (self.out.bindKind[b] != B_CATCH) { free = false; }
+                }
+                s = self.out.scopeParent[s];
+            }
+            if (!free) { continue; }
+            var b = self.find(to, name);
+            if (b >= 0) {
+                let kind = self.out.bindKind[b];
+                if (kind != B_VAR and kind != B_FUNCTION and kind != B_ARGUMENTS and kind != B_FUNCTION_NAME) { continue; }
+                if (kind == B_FUNCTION_NAME) {
+                    self.out.setBindKind(b, B_VAR);
+                    self.out.setSpecial(self.out.scopeFn[to], B_FUNCTION_NAME, -1);
+                }
+            } else {
+                if (self.out.scopeKind[to] == SCOPE_BODY) {
+                    let outer = self.find(self.out.scopeParent[to], name);
+                    if (outer >= 0) {
+                        if (self.out.bindKind[outer] == B_PARAMETER) { continue; }
+                    }
+                }
+                b = self.bind(to, name, B_VAR, 0);
+            }
+            if (to == 0 and self.sort_ == SCRIPT) {
+                self.out.setReferenceFrom(c, REF_GLOBAL, from_);
+            } else if (to == 0 and self.sort_ == SLOPPY_EVAL) {
+                self.out.setReferenceFrom(c, REF_DYNAMIC, from_);
+            } else {
+                self.out.setReferenceFrom(c, b, from_);
+            }
+        }
+    }
+
+    safe modifier func function_(n: int): void {
+        let f = self.ast.d[n];
+        let flags = self.ast.fnFlags[f];
+        let outerFn = self.fn_;
+        let owner = self.owner;
+        let variables = self.variables;
+        let strict = self.strict;
+        self.fn_ = f;
+        self.strict = (flags & FN_STRICT) != 0;
+        let s = self.enter(SCOPE_FUNCTION, n);
+        self.out.setFunction(f, outerFn, s);
+        self.variables = s;
+        if ((flags & FN_ARROW) == 0) { self.owner = f; }
+        let first = self.ast.a[n];
+        let count = self.ast.b[n];
+        let expressions = (flags & FN_PARAMETER_EXPRESSIONS) != 0;
+        for (var i = 0; i < count; i = i + 1) {
+            let p = self.ast.kids[first + i];
+            self.declareTarget(p, B_PARAMETER, if (expressions) { self.ast.end[p] } else { 0 });
+        }
+        self.list_(first, count);
+        let body = self.ast.c[n];
+        if ((flags & FN_EXPRESSION_BODY) != 0) {
+            self.visit(body);
+        } else {
+            if (expressions) { self.variables = self.enter(SCOPE_BODY, body); }
+            self.list_(self.ast.a[body], self.ast.b[body]);
+            if (expressions) { self.leave(); }
+        }
+        self.functionNames(f, s);
+        self.leave();
+        self.fn_ = outerFn;
+        self.owner = owner;
+        self.variables = variables;
+        self.strict = strict;
+    }
+
+    # `arguments` and the function's own name, unless something else has the name.
+    safe modifier func functionNames(f: int, s: int): void {
+        if (self.out.fnArguments[f] == 0) {
+            let b = self.find(s, W_ARGUMENTS);
+            var made = -1;
+            if (b < 0) {
+                made = self.bind(s, W_ARGUMENTS, B_ARGUMENTS, 0);
+            } else if (self.out.bindKind[b] == B_VAR) {
+                self.out.setBindKind(b, B_ARGUMENTS);
+                made = b;
+            }
+            self.out.setSpecial(f, B_ARGUMENTS, made);
+        }
+        let own = self.ast.fnSelf[f];
+        if (own >= 0) {
+            let name = self.ast.a[own];
+            if (self.find(s, name) < 0) { self.out.setSpecial(f, B_FUNCTION_NAME, self.bind(s, name, B_FUNCTION_NAME, 0)); }
+        }
+    }
+
+    safe modifier func class_(n: int): void {
+        let strict = self.strict;
+        self.strict = true;
+        self.enter(SCOPE_CLASS, n);
+        let binding = self.ast.a[n];
+        if (binding >= 0) {
+            self.bind(self.scope, self.ast.a[binding], B_CLASS_NAME, self.ast.end[n]);
+            self.refer(binding);
+        }
+        let k = self.ast.c[n];
+        let first = self.ast.classFirst[k];
+        let count = self.ast.classCount[k];
+        for (var i = 0; i < count; i = i + 1) {
+            let e = self.ast.kids[first + i];
+            let name = self.ast.a[e];
+            if (name < 0) { continue; }
+            if (self.ast.kind[name] == N_PRIVATE_NAME) { self.privateName(name, self.ast.c[e], self.ast.d[e] & 1); }
+        }
+        self.maybe(self.ast.b[n]);
+        self.maybe(self.ast.classConstructor[k]);
+        for (var i = 0; i < count; i = i + 1) {
+            let e = self.ast.kids[first + i];
+            let name = self.ast.a[e];
+            if (name >= 0) {
+                if ((self.ast.d[e] & 2) != 0 or self.ast.kind[name] == N_PRIVATE_NAME) { self.visit(name); }
+            }
+            self.maybe(self.ast.b[e]);
+        }
+        self.leave();
+        self.strict = strict;
+    }
+
+    safe modifier func privateName(n: int, sort_: int, isStatic: int): void {
+        let name = self.ast.a[n];
+        let mask = (if (sort_ == ELEMENT_GET) { 1 } else if (sort_ == ELEMENT_SET) { 2 } else { 4 }) + isStatic * 8;
+        let old = self.find(self.scope, name);
+        if (old < 0) {
+            self.privates[self.bind(self.scope, name, B_PRIVATE, 0)] = mask;
+            return;
+        }
+        let was = self.privates.get(old) ?? 4;
+        # A getter and a setter, both static or both not.
+        if ((was & 3) + (mask & 3) != 3 or was % 4 == 0 or mask % 4 == 0 or (was & 8) != (mask & 8)) {
+            self.twice(name, self.ast.start[n]);
+            return;
+        }
+        self.privates[old] = was | mask;
+    }
+
+    safe modifier func loop_(n: int, k: int): void {
+        let head = self.ast.a[n];
+        var opens = false;
+        if (head >= 0) { opens = self.ast.kind[head] == N_VARIABLES and self.ast.c[head] != DECLARE_VAR; }
+        if (opens) { self.enter(SCOPE_LOOP, n); }
+        self.maybe(head);
+        if (opens and k != N_FOR) {
+            # The object is evaluated while the names have no value yet.
+            for (b in self.out.bindingsOf(self.scope)) { self.out.setBindReady(b, self.ast.end[self.ast.b[n]]); }
+        }
+        self.maybe(self.ast.b[n]);
+        self.maybe(self.ast.c[n]);
+        if (k == N_FOR) { self.maybe(self.ast.d[n]); }
+        if (opens) { self.leave(); }
+    }
+
+    safe modifier func switch_(n: int): void {
+        self.visit(self.ast.a[n]);
+        let first = self.ast.b[n];
+        let count = self.ast.c[n];
+        var opens = false;
+        for (var i = 0; i < count; i = i + 1) {
+            let c = self.ast.kids[first + i];
+            if (self.anyDeclares(self.ast.b[c], self.ast.c[c])) { opens = true; }
+        }
+        if (opens) { self.enter(SCOPE_BLOCK, n); }
+        for (var i = 0; i < count; i = i + 1) {
+            let c = self.ast.kids[first + i];
+            self.maybe(self.ast.a[c]);
+            self.list_(self.ast.b[c], self.ast.c[c]);
+        }
+        if (opens) { self.leave(); }
+    }
+
+    safe modifier func catch_(n: int): void {
+        let target = self.ast.a[n];
+        let body = self.ast.b[n];
+        let opens = target >= 0 or self.anyDeclares(self.ast.a[body], self.ast.b[body]);
+        if (opens) { self.enter(SCOPE_CATCH, n); }
+        if (target >= 0) {
+            self.declareTarget(target, if (self.ast.kind[target] == N_BINDING) { B_CATCH } else { B_LET }, self.ast.end[target]);
+            self.visit(target);
+        }
+        self.list_(self.ast.a[body], self.ast.b[body]);
+        if (opens) { self.leave(); }
+    }
+}
+
+safe func run(ast: Ast, sort_: int, privateNames: list[string]): Result[Scopes, ParseProblem] {
+    let out = Scopes(ast.kind.length(), ast.fnNode.length());
+    let w = Walker(ast, out, sort_);
+    w.program();
+    var message = w.problem;
+    var at = w.problemAt;
+    if (message == "") {
+        out.setNodes(w.scopeNodes());
+        let wrong = out.resolve(ast, w.events, sort_, privateNames);
+        if (wrong >= 0) {
+            message = "Private field '" + ast.texts[ast.a[wrong]] + "' must be declared in an enclosing class";
+            at = ast.start[wrong];
+        }
+    }
+    if (message != "") { return Err(ParseProblem(message = message, line = ast.lineOf(at), column = ast.columnOf(at))); }
+    out.place(sort_);
+    return Ok(out);
+}
+
+## Resolves the names of a script, a module or a function of `parseFunctionBody`.
+pub safe func analyze(ast: Ast): Result[Scopes, ParseProblem] {
+    return run(ast, if (ast.kind[ast.root] == N_MODULE) { MODULE } else { SCRIPT }, []);
+}
+
+## Resolves the names of the code of an eval. What it does not declare itself is REF_DYNAMIC. strict: its own strictness, `fnFlags[0]`
+## tells it. privateNames: those of the classes around the call, with their `#`.
+pub safe func analyzeEval(ast: Ast, strict: bool, privateNames: list[string]): Result[Scopes, ParseProblem] {
+    return run(ast, if (strict or (ast.fnFlags[0] & FN_STRICT) != 0) { STRICT_EVAL } else { SLOPPY_EVAL }, privateNames);
+}

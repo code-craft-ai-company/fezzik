@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes ../unicode_data.loup from the Unicode Character Database.
+"""Writes ../unicode_data.lphc from the Unicode Character Database.
 
 Usage: gen_unicode.py UCD_DIR, a directory with these files of https://www.unicode.org/Public/17.0.0/ucd/ (flat):
 UnicodeData, LineBreak, Scripts, BidiBrackets, EastAsianWidth, ArabicShaping, BidiMirroring, IndicSyllabicCategory,
@@ -12,7 +12,7 @@ Numbers are base 64, the digit d as the character 48 + d.
 import os, sys
 
 SRC = sys.argv[1]
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "unicode_data.loup")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "unicode_data.lphc")
 N = 0x110000
 
 GC = "Cn Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp Cc Cf Cs Co".split()
@@ -224,7 +224,7 @@ pairs = sorted((d[0], d[1], c) for c, d in decomposed.items()
 rows("unicodeCompositions", "".join(digits(a, 3) + digits(b, 3) + digits(c, 3) for a, b, c in pairs), 128 * 9,
      "128 canonical compositions, 3 + 3 + 3 digits, sorted by the first two.")
 
-head = ["@mode(host.dual)", "",
+head = ["@mode(host.native)", "",
         "# Written by tools/gen_unicode.py from the Unicode Character Database 17.0.0 (Unicode License v3): do not edit.",
         "# Numbers are base 64, the digit d as the character 48 + d.", "",
         f"pub const UNICODE_DECOMPOSITIONS: int = {len(decomposed)};",

@@ -1,0 +1,588 @@
+@mode(host.native)
+
+# DEFLATE (RFC 1951) and its two wrappers, zlib (RFC 1950) and gzip (RFC 1952).
+#
+# The decoder works in units: a block's header, one code length, one literal, one length with its distance. A unit has at
+# most 48 bits and the accumulator is filled to more than that before each, so only a unit at the end of the input can run
+# short; it is then undone, and tried again when more input came.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.compress.held import (Held);
+from fezzik.compress.checksum import (Crc32);
+from fezzik.compress.huffman import (HuffmanTable);
+
+pub const INFLATE_RAW: int = 0;
+pub const INFLATE_ZLIB: int = 1;
+pub const INFLATE_GZIP: int = 2;
+
+class InflateError : Exception {}
+
+const S_HEAD: int = 0;
+const S_BLOCK: int = 1;
+const S_STORED: int = 2;
+const S_LENGTHS: int = 3;
+const S_CODES: int = 4;
+const S_TAIL: int = 5;
+const S_BETWEEN: int = 6;
+const S_DONE: int = 7;
+
+const WINDOW: int = 32768;
+# Output that was taken stays until there is this much of it: then all but the window goes.
+const KEEP: int = 1048576;
+const HEADER_MAX: int = 262144;
+
+pub final class InflateStream {
+    let kind: int;
+    let limit: int;
+    var state: int = 0;
+    var src: bytes;
+    var at: int = 0;
+    var acc: int = 0;
+    var n: int = 0;
+    ## The output. What stands before `taken` was read already; the start may have been dropped.
+    pub var out: list[int] = [];
+    pub var taken: int = 0;
+    var dropped: int = 0;
+    # Where the current gzip member starts in the output, counted from the stream's start, and how much is in the checksum.
+    var memberAt: int = 0;
+    var summed: int = 0;
+    var last: bool = false;
+    var stored: int = 0;
+    var hlit: int = 0;
+    var hdist: int = 0;
+    var gotLengths: int = 0;
+    var lens: list[int];
+    let lit: HuffmanTable;
+    let dist: HuffmanTable;
+    let cl: HuffmanTable;
+    let lenBase: list[int];
+    let lenBits: list[int];
+    let distBase: list[int];
+    let distBits: list[int];
+    let order: list[int];
+    let crc: Crc32;
+    var adlerA: int = 1;
+    var adlerB: int = 0;
+    var failure: string = "";
+    ## Whether the checksum at the end must be right.
+    pub var verify: bool = true;
+
+    ## A stream of one of the three kinds whose output may have `limit` bytes.
+    pub func constructor(kind: int, limit: int) {
+        self.kind = kind;
+        self.limit = limit;
+        self.state = if (kind == INFLATE_RAW) { S_BLOCK } else { S_HEAD };
+        self.src = bytesFromInts([]);
+        self.lens = [0 for i in 0..320];
+        self.lit = HuffmanTable();
+        self.dist = HuffmanTable();
+        self.cl = HuffmanTable();
+        self.lenBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+        self.lenBits = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+        self.distBase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+            8193, 12289, 16385, 24577];
+        self.distBits = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+        self.order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        self.crc = Crc32();
+    }
+
+    ## Whether the stream has ended. For gzip another member may still follow.
+    pub func finished(): bool { return self.state == S_DONE or self.state == S_BETWEEN; }
+
+    ## Takes the next piece of the input and answers the output that it completes, maybe none.
+    pub safe modifier func feed(data: bytes): Result[Held, string] {
+        self.give(data);
+        match self.pump(-1) {
+            Err(e) => {
+                return Err(e);
+            },
+            Ok(_) => {},
+        }
+        var fresh: list[int] = [];
+        for (var i = self.taken; i < self.out.len(); i = i + 1) {
+            fresh.push(self.out[i]);
+        }
+        let piece = Held(bytesFromInts(fresh));
+        self.taken = self.out.len();
+        self.compact();
+        return Ok(piece);
+    }
+
+    ## Adds input without decoding it.
+    pub safe modifier func give(data: bytes): void {
+        if (self.at >= self.src.len() and self.n < 8) {
+            self.src = data;
+        } else {
+            # The whole bytes in the accumulator go back too: the gzip wrapper reads its header from `src`.
+            var rest: list[int] = [];
+            var whole = self.acc >> (self.n % 8);
+            while (self.n >= 8) {
+                rest.push(whole & 255);
+                whole = whole >> 8;
+                self.n = self.n - 8;
+            }
+            self.acc = self.acc & ((1 << self.n) - 1);
+            while (self.at < self.src.len()) {
+                rest.push(self.src[self.at] as int);
+                self.at = self.at + 1;
+            }
+            for (b in data) {
+                rest.push(b as int);
+            }
+            self.src = bytesFromInts(rest);
+        }
+        self.at = 0;
+    }
+
+    ## Drops output that was taken, when that is worth it.
+    pub safe modifier func compact(): void {
+        if (self.taken < KEEP) { return; }
+        self.sum();
+        let gone = self.taken - WINDOW;
+        self.out = self.out[gone:];
+        self.dropped = self.dropped + gone;
+        self.taken = WINDOW;
+    }
+
+    ## Decodes until `out` has `enough` elements (-1: without end), the input is used up or the stream ends.
+    pub safe modifier func pump(enough: int): Result[int, string] {
+        if (self.failure != "") { return Err(self.failure); }
+        try {
+            self.run(enough);
+        } catch (InflateError as e) {
+            self.failure = e.message;
+            return Err(e.message);
+        }
+        return Ok(self.out.len());
+    }
+
+    safe modifier func refill(): void {
+        while (self.n <= 48 and self.at < self.src.len()) {
+            self.acc = self.acc | ((self.src[self.at] as int) << self.n);
+            self.at = self.at + 1;
+            self.n = self.n + 8;
+        }
+    }
+
+    # Only inside a unit: n falls below 0 when the bits were not there.
+    safe modifier func take(k: int): int {
+        let v = self.acc & ((1 << k) - 1);
+        self.acc = self.acc >> k;
+        self.n = self.n - k;
+        return v;
+    }
+
+    safe modifier func run(enough: int): void {
+        while (self.state != S_DONE) {
+            if (self.state == S_CODES) {
+                if (!self.codes(enough)) { return; }
+                continue;
+            }
+            if (enough >= 0 and self.out.len() >= enough) { return; }
+            if (self.state == S_STORED) {
+                if (!self.copyStored(enough)) { return; }
+                continue;
+            }
+            self.refill();
+            let acc = self.acc;
+            let n = self.n;
+            let state = self.state;
+            var more = false;
+            if (state == S_HEAD) {
+                more = self.head();
+            } else if (state == S_BLOCK) {
+                more = self.block();
+            } else if (state == S_LENGTHS) {
+                more = self.lengths();
+            } else if (state == S_TAIL) {
+                more = self.tail();
+            } else {
+                more = self.between();
+            }
+            if (self.n < 0) {
+                self.acc = acc;
+                self.n = n;
+                self.state = state;
+                return;
+            }
+            if (!more) { return; }
+        }
+    }
+
+    safe modifier func head(): bool {
+        if (self.kind == INFLATE_ZLIB) {
+            let h = self.take(16);
+            if (self.n < 0) { return false; }
+            if ((h & 15) != 8 or ((h & 255) >> 4) > 7) { throw InflateError("zlib: not a zlib stream"); }
+            if ((((h & 255) << 8) | (h >> 8)) % 31 != 0) { throw InflateError("zlib: damaged header"); }
+            if ((h & 0x2000) != 0) { throw InflateError("zlib: needs a dictionary"); }
+            self.state = S_BLOCK;
+            return true;
+        }
+        # The header is read from the bytes: the accumulator gives its whole bytes back.
+        let start = self.at - self.n / 8;
+        let end = self.src.len();
+        if (start < 0) { throw InflateError("gzip: damaged header"); }
+        if (end - start < 10) {
+            if (end > start and self.src[start] != 0x1F) { throw InflateError("gzip: not a gzip stream"); }
+            return self.wait(start);
+        }
+        if (self.src[start] != 0x1F or self.src[start + 1] != 0x8B or self.src[start + 2] != 8) {
+            throw InflateError("gzip: not a gzip stream");
+        }
+        let flags = self.src[start + 3] as int;
+        var p = start + 10;
+        if ((flags & 4) != 0) {
+            if (p + 2 > end) { return self.wait(start); }
+            p = p + 2 + (self.src[p] as int) + ((self.src[p + 1] as int) << 8);
+        }
+        var strings = ((flags >> 3) & 1) + ((flags >> 4) & 1);
+        while (strings > 0) {
+            while (p < end and self.src[p] != 0) {
+                p = p + 1;
+            }
+            p = p + 1;
+            strings = strings - 1;
+        }
+        if ((flags & 2) != 0) { p = p + 2; }
+        if (p > end) { return self.wait(start); }
+        self.at = p;
+        self.acc = 0;
+        self.n = 0;
+        self.state = S_BLOCK;
+        return true;
+    }
+
+    # The gzip header is not complete: puts everything back and waits.
+    safe modifier func wait(start: int): bool {
+        if (self.src.len() - start > HEADER_MAX) { throw InflateError("gzip: header too long"); }
+        self.at = start;
+        self.acc = 0;
+        self.n = 0;
+        return false;
+    }
+
+    safe modifier func block(): bool {
+        let last = self.take(1) == 1;
+        let kind = self.take(2);
+        if (kind == 0) {
+            # Up to the next whole byte.
+            self.take(((self.n % 8) + 8) % 8);
+            let v = self.take(32);
+            if (self.n < 0) { return false; }
+            if ((v & 0xFFFF) != ((v >> 16) ^ 0xFFFF)) { throw InflateError("deflate: damaged stored block"); }
+            self.stored = v & 0xFFFF;
+            self.state = S_STORED;
+        } else if (kind == 1) {
+            if (self.n < 0) { return false; }
+            self.fixed();
+            self.state = S_CODES;
+        } else if (kind == 2) {
+            self.hlit = self.take(5) + 257;
+            self.hdist = self.take(5) + 1;
+            let hclen = self.take(4) + 4;
+            if (self.n < 0) { return false; }
+            if (self.hlit > 286 or self.hdist > 30) { throw InflateError("deflate: too many codes"); }
+            # 17 + 57 bits may not fit the accumulator, so the lengths of the lengths come after a second fill.
+            let saveAt = self.at;
+            var l: list[int] = [0 for i in 0..19];
+            for (i in 0..hclen) {
+                if (self.n < 3) { self.refill(); }
+                l[self.order[i]] = self.take(3);
+                if (self.n < 0) {
+                    self.at = saveAt;
+                    return false;
+                }
+            }
+            if (self.cl.build(l, 0, 19, 7) != 0) { throw InflateError("deflate: damaged code lengths"); }
+            self.gotLengths = 0;
+            self.state = S_LENGTHS;
+        } else {
+            if (self.n < 0) { return false; }
+            throw InflateError("deflate: unknown block type");
+        }
+        self.last = last;
+        return true;
+    }
+
+    safe modifier func fixed(): void {
+        for (i in 0..288) {
+            self.lens[i] = if (i < 144) { 8 } else if (i < 256) { 9 } else if (i < 280) { 7 } else { 8 };
+        }
+        self.lit.build(self.lens, 0, 288, 9);
+        for (i in 0..30) {
+            self.lens[i] = 5;
+        }
+        self.dist.build(self.lens, 0, 30, 5);
+    }
+
+    # One code length, or one run of them.
+    safe modifier func lengths(): bool {
+        let total = self.hlit + self.hdist;
+        let e = self.cl.find(self.acc);
+        if ((e & 31) > 15) {
+            if (self.n < 7) {
+                self.n = -1;
+                return false;
+            }
+            throw InflateError("deflate: damaged code lengths");
+        }
+        self.take(e & 31);
+        let s = e >> 5;
+        var value = 0;
+        var count = 1;
+        if (s < 16) {
+            value = s;
+        } else if (s == 16) {
+            count = 3 + self.take(2);
+            if (self.gotLengths == 0) {
+                if (self.n < 0) { return false; }
+                throw InflateError("deflate: damaged code lengths");
+            }
+            value = self.lens[self.gotLengths - 1];
+        } else if (s == 17) {
+            count = 3 + self.take(3);
+        } else {
+            count = 11 + self.take(7);
+        }
+        if (self.n < 0) { return false; }
+        if (self.gotLengths + count > total) { throw InflateError("deflate: damaged code lengths"); }
+        while (count > 0) {
+            self.lens[self.gotLengths] = value;
+            self.gotLengths = self.gotLengths + 1;
+            count = count - 1;
+        }
+        if (self.gotLengths == total) {
+            if (self.lens[256] == 0) { throw InflateError("deflate: no end code"); }
+            let left = self.lit.build(self.lens, 0, self.hlit, 10);
+            if (left < 0 or (left > 0 and left != 16384)) { throw InflateError("deflate: damaged literal code"); }
+            let leftDist = self.dist.build(self.lens, self.hlit, self.hdist, 8);
+            if (leftDist < 0 or (leftDist > 0 and leftDist < 16384)) { throw InflateError("deflate: damaged distance code"); }
+            self.state = S_CODES;
+        }
+        return true;
+    }
+
+    safe modifier func copyStored(enough: int): bool {
+        while (self.stored > 0) {
+            if (enough >= 0 and self.out.len() >= enough) { return false; }
+            if (self.dropped + self.out.len() >= self.limit) { throw InflateError("too much output"); }
+            if (self.n >= 8) {
+                self.out.push(self.take(8));
+            } else if (self.at < self.src.len()) {
+                self.out.push(self.src[self.at] as int);
+                self.at = self.at + 1;
+            } else {
+                return false;
+            }
+            self.stored = self.stored - 1;
+        }
+        self.endBlock();
+        return true;
+    }
+
+    safe modifier func endBlock(): void {
+        if (!self.last) {
+            self.state = S_BLOCK;
+        } else if (self.kind == INFLATE_RAW) {
+            self.state = S_DONE;
+        } else {
+            self.state = S_TAIL;
+        }
+    }
+
+    # Literals and matches: the main loop. Answers false when it must stop for input or for `enough`.
+    safe modifier func codes(enough: int): bool {
+        let most = self.limit - self.dropped;
+        let size = self.src.len();
+        var made = self.out.len();
+        while (true) {
+            if (enough >= 0 and made >= enough) { return false; }
+            while (self.n <= 48 and self.at < size) {
+                self.acc = self.acc | ((self.src[self.at] as int) << self.n);
+                self.at = self.at + 1;
+                self.n = self.n + 8;
+            }
+            var acc = self.acc;
+            var n = self.n;
+            let e = self.lit.find(acc);
+            let l = e & 31;
+            if (l > n or l > 15) {
+                if (n < 15 and self.at >= size) { return false; }
+                throw InflateError("deflate: damaged data");
+            }
+            acc = acc >> l;
+            n = n - l;
+            let s = e >> 5;
+            if (s < 256) {
+                if (made >= most) { throw InflateError("too much output"); }
+                self.out.push(s);
+                made = made + 1;
+                self.acc = acc;
+                self.n = n;
+                continue;
+            }
+            if (s == 256) {
+                self.acc = acc;
+                self.n = n;
+                self.endBlock();
+                return true;
+            }
+            if (s > 285) { throw InflateError("deflate: damaged data"); }
+            let lb = self.lenBits[s - 257];
+            let length = self.lenBase[s - 257] + (acc & ((1 << lb) - 1));
+            acc = acc >> lb;
+            n = n - lb;
+            let d = self.dist.find(acc);
+            let dl = d & 31;
+            if (dl > n or dl > 15) {
+                if (n < 15 and self.at >= size) { return false; }
+                throw InflateError("deflate: damaged data");
+            }
+            acc = acc >> dl;
+            n = n - dl;
+            let ds = d >> 5;
+            if (ds > 29) { throw InflateError("deflate: damaged data"); }
+            let db = self.distBits[ds];
+            let distance = self.distBase[ds] + (acc & ((1 << db) - 1));
+            n = n - db;
+            if (n < 0) { return false; }
+            self.acc = acc >> db;
+            self.n = n;
+            var from1 = made - distance;
+            if (from1 < 0 or self.dropped + from1 < self.memberAt) { throw InflateError("deflate: distance too far back"); }
+            if (made + length > most) { throw InflateError("too much output"); }
+            let end = from1 + length;
+            while (from1 < end) {
+                self.out.push(self.out[from1]);
+                from1 = from1 + 1;
+            }
+            made = made + length;
+        }
+        return true;
+    }
+
+    # Brings the checksum up to the end of the output.
+    safe modifier func sum(): void {
+        if (!self.verify) { return; }
+        var i = self.summed - self.dropped;
+        let end = self.out.len();
+        if (self.kind == INFLATE_GZIP) {
+            while (i < end) {
+                self.crc.update(self.out[i]);
+                i = i + 1;
+            }
+        } else if (self.kind == INFLATE_ZLIB) {
+            var a = self.adlerA;
+            var b = self.adlerB;
+            while (i < end) {
+                let stop = if (i + 4096 < end) { i + 4096 } else { end };
+                while (i < stop) {
+                    a = a + self.out[i];
+                    b = b + a;
+                    i = i + 1;
+                }
+                a = a % 65521;
+                b = b % 65521;
+            }
+            self.adlerA = a;
+            self.adlerB = b;
+        }
+        self.summed = self.dropped + end;
+    }
+
+    safe modifier func tail(): bool {
+        self.take(((self.n % 8) + 8) % 8);
+        if (self.kind == INFLATE_ZLIB) {
+            let v = self.take(32);
+            if (self.n < 0) { return false; }
+            self.sum();
+            let want = ((v & 255) << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | (v >> 24);
+            if (self.verify and want != ((self.adlerB << 16) | self.adlerA)) { throw InflateError("zlib: wrong checksum"); }
+            self.state = S_DONE;
+            return true;
+        }
+        # 64 bits: more than the accumulator is sure to hold.
+        let start = self.at - self.n / 8;
+        if (self.src.len() - start < 8) {
+            self.n = -1;
+            return false;
+        }
+        var v = 0;
+        for (i in 0..4) {
+            v = v | ((self.src[start + i] as int) << (8 * i));
+        }
+        var size = 0;
+        for (i in 0..4) {
+            size = size | ((self.src[start + 4 + i] as int) << (8 * i));
+        }
+        self.sum();
+        let made = self.dropped + self.out.len() - self.memberAt;
+        if (self.verify and (v != self.crc.value() or size != (made & 0xFFFFFFFF))) { throw InflateError("gzip: wrong checksum"); }
+        self.at = start + 8;
+        self.acc = 0;
+        self.n = 0;
+        self.state = S_BETWEEN;
+        return true;
+    }
+
+    # After a gzip member: another one, or something that is not gzip, which is ignored.
+    safe modifier func between(): bool {
+        if (self.n < 16) { return false; }
+        if ((self.acc & 0xFFFF) != 0x8B1F) {
+            self.state = S_DONE;
+            return true;
+        }
+        self.memberAt = self.dropped + self.out.len();
+        self.crc.reset();
+        self.state = S_HEAD;
+        return true;
+    }
+}
+
+func whole(kind: int, data: bytes, limit: int): Result[Held, string] {
+    let z = InflateStream(kind, limit);
+    safe {
+        z.give(data);
+        match z.pump(-1) {
+            Err(e) => {
+                return Err(e);
+            },
+            Ok(_) => {},
+        }
+        if (!z.finished()) { return Err("the data ends too early"); }
+        return Ok(Held(copiedBytes(z.out)));
+    }
+}
+
+# Each comes twice: with a `Held`, which costs nothing to hand on, and as plain bytes.
+
+func plain(r: Result[Held, string]): Result[bytes, string] {
+    match r {
+        Ok(h) => {
+            return Ok(h.data);
+        },
+        Err(e) => {
+            return Err(e);
+        },
+    }
+}
+
+## Raw DEFLATE data.
+pub func inflateRawHeld(data: bytes, limit: int): Result[Held, string] { return whole(INFLATE_RAW, data, limit); }
+pub func inflateRaw(data: bytes, limit: int): Result[bytes, string] { return plain(whole(INFLATE_RAW, data, limit)); }
+
+## A zlib stream.
+pub func unzlibHeld(data: bytes, limit: int): Result[Held, string] { return whole(INFLATE_ZLIB, data, limit); }
+pub func unzlib(data: bytes, limit: int): Result[bytes, string] { return plain(whole(INFLATE_ZLIB, data, limit)); }
+
+## A gzip file; the contents of several members follow each other.
+pub func gunzipHeld(data: bytes, limit: int): Result[Held, string] { return whole(INFLATE_GZIP, data, limit); }
+pub func gunzip(data: bytes, limit: int): Result[bytes, string] { return plain(whole(INFLATE_GZIP, data, limit)); }
+
+## HTTP's `Content-Encoding: deflate`, which should be zlib; some servers send raw DEFLATE.
+pub func inflateDetectHeld(data: bytes, limit: int): Result[Held, string] {
+    let zlib = data.len() >= 2 and (data[0] & 15) == 8 and ((data[0] as int) * 256 + (data[1] as int)) % 31 == 0;
+    return whole(if (zlib) { INFLATE_ZLIB } else { INFLATE_RAW }, data, limit);
+}
+pub func inflateDetect(data: bytes, limit: int): Result[bytes, string] { return plain(inflateDetectHeld(data, limit)); }

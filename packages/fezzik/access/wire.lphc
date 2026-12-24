@@ -1,0 +1,495 @@
+@mode(host.native)
+
+# D-Bus messages, after https://dbus.freedesktop.org/doc/dbus-specification.html. What comes from the bus is anybody's: every length is held against
+# what is there, every text must be UTF-8, every signature sound, and nesting has an end.
+
+## The longest message that we take; the specification allows 128 MiB, but nothing here needs more.
+pub const MOST_MESSAGE: int = 16777216;
+const MOST_NESTING: int = 32;
+
+pub const MSG_CALL: int = 1;
+pub const MSG_RETURN: int = 2;
+pub const MSG_ERROR: int = 3;
+pub const MSG_SIGNAL: int = 4;
+
+pub const FLAG_NO_REPLY: int = 1;
+pub const FLAG_NO_START: int = 2;
+
+pub class Message {
+    ## MSG_*.
+    pub var kind: int = 0;
+    pub var flags: int = 0;
+    pub var serial: int = 0;
+    pub var replyTo: int = 0;
+    pub var path: string = "";
+    pub var face: string = "";
+    pub var member: string = "";
+    pub var error: string = "";
+    pub var to: string = "";
+    ## The bus fills it in, and it can be believed.
+    pub var from_: string = "";
+    pub var signature: string = "";
+    ## Marshalled after `signature`, from a border of 8.
+    pub var body: list[int] = [];
+    pub var isBig: bool = false;
+
+    pub func constructor(kind: int) { self.kind = kind; }
+
+    pub func reader(): Reader { return Reader(self.body, self.isBig); }
+}
+
+# ---------------------------------------------------------------- writing
+
+## Little endian. Each `put` pads as its type wants.
+pub class Writer {
+    pub var out: list[int];
+
+    pub func constructor() { self.out = []; }
+
+    pub safe modifier func pad(to: int): void { while (self.out.length() % to != 0) { self.out.push(0); } }
+    pub safe modifier func byte(v: int): void { self.out.push(v & 255); }
+
+    safe modifier func little(v: int, n: int): void {
+        self.pad(n);
+        for (i in 0..n) { self.out.push((v >> (8 * i)) & 255); }
+    }
+
+    pub safe modifier func int16(v: int): void { self.little(v, 2); }
+    ## Signed or not.
+    pub safe modifier func int32(v: int): void { self.little(v, 4); }
+    pub safe modifier func int64(v: int): void { self.little(v, 8); }
+    pub safe modifier func bool(v: bool): void { self.little(if (v) { 1 } else { 0 }, 4); }
+    pub safe modifier func double(v: float): void { self.little(bitsOf(v), 8); }
+
+    safe modifier func raw(s: string): void {
+        for (i in 0..s.byteLength()) { self.out.push(s.byteAt(i) as int); }
+        self.out.push(0);
+    }
+
+    ## A string or an object path. A NUL in it would make the bus hang up on us.
+    pub safe modifier func text(s: string): void {
+        let clean = if (s.contains("\0")) { s.replace("\0", " ") } else { s };
+        self.int32(clean.byteLength());
+        self.raw(clean);
+    }
+
+    pub safe modifier func signature(s: string): void {
+        self.byte(s.byteLength());
+        self.raw(s);
+    }
+
+    ## Begins an array whose elements stand at borders of `align`. What comes back goes to `close`.
+    pub safe modifier func open(align: int): (int, int) {
+        self.int32(0);
+        let at = self.out.length() - 4;
+        self.pad(align);
+        return (at, self.out.length());
+    }
+
+    pub safe modifier func close(array: (int, int)): void {
+        let (at, start) = array;
+        let n = self.out.length() - start;
+        for (i in 0..4) { self.out[at + i] = (n >> (8 * i)) & 255; }
+    }
+
+    ## A struct, or an entry of a dict.
+    pub safe modifier func struct_(): void { self.pad(8); }
+
+    pub safe modifier func textVariant(s: string): void {
+        self.signature("s");
+        self.text(s);
+    }
+
+    pub safe modifier func intVariant(v: int): void {
+        self.signature("i");
+        self.int32(v);
+    }
+
+    ## `a{ss}`.
+    pub safe modifier func pairs(of_: list[(string, string)]): void {
+        let a = self.open(8);
+        for ((k, v) in of_) {
+            self.struct_();
+            self.text(k);
+            self.text(v);
+        }
+        self.close(a);
+    }
+}
+
+func field(edits w: Writer, code: int, sig: string, s: string): void {
+    if (s == "") { return; }
+    safe {
+        w.struct_();
+        w.byte(code);
+        w.signature(sig);
+        if (sig == "g") { w.signature(s); } else { w.text(s); }
+    }
+}
+
+pub safe func encode(m: Message): list[int] {
+    let w = Writer();
+    w.byte(108);
+    w.byte(m.kind);
+    w.byte(m.flags);
+    w.byte(1);
+    w.int32(m.body.length());
+    w.int32(m.serial);
+    let a = w.open(8);
+    field(edits: w, 1, "o", m.path);
+    field(edits: w, 2, "s", m.face);
+    field(edits: w, 3, "s", m.member);
+    field(edits: w, 4, "s", m.error);
+    if (m.replyTo != 0) {
+        w.struct_();
+        w.byte(5);
+        w.signature("u");
+        w.int32(m.replyTo);
+    }
+    field(edits: w, 6, "s", m.to);
+    field(edits: w, 8, "g", m.signature);
+    w.close(a);
+    w.pad(8);
+    var out = w.out;
+    for (b in m.body) { out.push(b); }
+    return out;
+}
+
+# ---------------------------------------------------------------- reading
+
+## Reads what a signature says is there. After the first thing that is wrong `bad` is on, and all else reads as 0 or "".
+pub class Reader {
+    let data: list[int];
+    let isBig: bool;
+    pub var at: int = 0;
+    pub var bad: bool = false;
+
+    pub func constructor(data: list[int], isBig: bool) {
+        self.data = data;
+        self.isBig = isBig;
+    }
+
+    pub func left(): int { return self.data.length() - self.at; }
+
+    pub safe modifier func pad(to: int): void {
+        while (self.at % to != 0 and !self.bad) {
+            if (self.at >= self.data.length()) { self.bad = true; }
+            else if (self.data[self.at] != 0) { self.bad = true; }
+            self.at = self.at + 1;
+        }
+    }
+
+    pub safe modifier func byte(): int {
+        if (self.bad or self.at >= self.data.length()) {
+            self.bad = true;
+            return 0;
+        }
+        let v = self.data[self.at];
+        self.at = self.at + 1;
+        return v;
+    }
+
+    safe modifier func number(n: int): int {
+        self.pad(n);
+        if (self.bad or self.left() < n) {
+            self.bad = true;
+            return 0;
+        }
+        var v = 0;
+        for (i in 0..n) { v = v | (self.data[self.at + i] << (if (self.isBig) { 8 * (n - 1 - i) } else { 8 * i })); }
+        self.at = self.at + n;
+        return v;
+    }
+
+    pub safe modifier func uint32(): int { return self.number(4); }
+    pub safe modifier func int32(): int {
+        let v = self.number(4);
+        return if (v >= 2147483648) { v - 4294967296 } else { v };
+    }
+    pub safe modifier func bool(): bool {
+        let v = self.number(4);
+        if (v > 1) { self.bad = true; }
+        return v == 1;
+    }
+    pub safe modifier func double(): float { return floatOf(self.number(8)); }
+
+    safe modifier func raw(n: int): string {
+        if (self.bad or n < 0 or self.left() < n + 1) {
+            self.bad = true;
+            return "";
+        }
+        let cut = self.data.slice(self.at, self.at + n);
+        if (!isUtf8(cut) or self.data[self.at + n] != 0) {
+            self.bad = true;
+            return "";
+        }
+        self.at = self.at + n + 1;
+        let made = bytesFromInts(cut);
+        return made.toString();
+    }
+
+    pub safe modifier func text(): string {
+        let n = self.uint32();
+        return self.raw(n);
+    }
+
+    pub safe modifier func path(): string {
+        let s = self.text();
+        if (!self.bad and !isPath(s)) { self.bad = true; }
+        return if (self.bad) { "" } else { s };
+    }
+
+    pub safe modifier func signature(): string {
+        let n = self.byte();
+        let s = self.raw(n);
+        if (!self.bad and !isSignature(s)) { self.bad = true; }
+        return if (self.bad) { "" } else { s };
+    }
+
+    ## The end of an array that begins here, whose elements stand at borders of `align`: read on while `more(end)`.
+    pub safe modifier func array(align: int): int {
+        let n = self.uint32();
+        self.pad(align);
+        if (n > self.left()) { self.bad = true; }
+        return self.at + n;
+    }
+
+    pub func more(end: int): bool { return !self.bad and self.at < end; }
+
+    ## Passes over a value of one complete form.
+    pub safe modifier func skip(form: string, depth: int): void {
+        if (depth > MOST_NESTING or form == "") {
+            self.bad = true;
+            return;
+        }
+        match (form.byteAt(0) as int) {
+            121 => { self.byte(); }
+            110 => { self.number(2); }
+            113 => { self.number(2); }
+            98 => { self.bool(); }
+            105 => { self.number(4); }
+            117 => { self.number(4); }
+            104 => { self.number(4); }
+            120 => { self.number(8); }
+            116 => { self.number(8); }
+            100 => { self.number(8); }
+            115 => { self.text(); }
+            111 => { self.path(); }
+            103 => { self.signature(); }
+            118 => {
+                let s = self.signature();
+                if (typesOf(s).length() != 1) { self.bad = true; }
+                if (!self.bad) { self.skip(s, depth + 1); }
+            }
+            97 => {
+                let of_ = form.substring(1, form.length());
+                let end = self.array(alignOf(of_));
+                while (self.more(end)) { self.skip(of_, depth + 1); }
+                if (self.at != end) { self.bad = true; }
+            }
+            _ => {
+                self.pad(8);
+                for (t in typesOf(form.substring(1, form.length() - 1))) { if (!self.bad) { self.skip(t, depth + 1); } }
+            }
+        }
+    }
+}
+
+func alignOf(form: string): int {
+    match (form.byteAt(0) as int) {
+        121 => { return 1; }
+        103 => { return 1; }
+        118 => { return 1; }
+        110 => { return 2; }
+        113 => { return 2; }
+        120 => { return 8; }
+        116 => { return 8; }
+        100 => { return 8; }
+        40 => { return 8; }
+        123 => { return 8; }
+        _ => { return 4; }
+    }
+}
+
+# The end of the complete type that begins at `at`, or -1. `inArray`: an entry of a dict may stand there.
+func typeEnd(s: string, at: int, depth: int, inArray: bool): int {
+    if (at >= s.byteLength() or depth > MOST_NESTING) { return -1; }
+    let c = s.byteAt(at) as int;
+    if ("ybnqiuxtdsogvh".contains(s.substring(at, at + 1))) { return at + 1; }
+    if (c == 97) { return typeEnd(s, at + 1, depth + 1, true); }
+    if (c == 40) {
+        var k = at + 1;
+        var n = 0;
+        while (k < s.byteLength()) {
+            if (s.byteAt(k) == 41) { return if (n == 0) { -1 } else { k + 1 }; }
+            k = typeEnd(s, k, depth + 1, false);
+            if (k < 0) { return -1; }
+            n = n + 1;
+        }
+        return -1;
+    }
+    if (c == 123 and inArray) {
+        # A key, which is a plain type, and a value.
+        if (at + 1 >= s.byteLength()) { return -1; }
+        if (!"ybnqiuxtdsogh".contains(s.substring(at + 1, at + 2))) { return -1; }
+        let k = typeEnd(s, at + 2, depth + 1, false);
+        if (k < 0 or k >= s.byteLength()) { return -1; }
+        return if (s.byteAt(k) == 125) { k + 1 } else { -1 };
+    }
+    return -1;
+}
+
+## The complete types that a signature lists; none for one that is wrong.
+pub func typesOf(s: string): list[string] {
+    var out: list[string] = [];
+    # With other characters than ASCII a byte is no character.
+    if (s.length() != s.byteLength()) { return out; }
+    var at = 0;
+    while (at < s.byteLength()) {
+        let end = typeEnd(s, at, 0, false);
+        if (end < 0) { return []; }
+        out.push(s.substring(at, end));
+        at = end;
+    }
+    return out;
+}
+
+pub func isSignature(s: string): bool { return s == "" or (s.byteLength() < 256 and typesOf(s).length() > 0); }
+
+pub func isPath(s: string): bool {
+    if (!s.startsWith("/")) { return false; }
+    if (s == "/") { return true; }
+    var before = 0;
+    for (i in 0..s.byteLength()) {
+        let c = s.byteAt(i) as int;
+        if (c == 47) { if (before == 47) { return false; } }
+        else if (!((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95)) { return false; }
+        before = c;
+    }
+    return before != 47;
+}
+
+pub func isUtf8(b: list[int]): bool {
+    let n = b.length();
+    var i = 0;
+    while (i < n) {
+        let c = b[i];
+        if (c == 0) { return false; }
+        if (c < 128) {
+            i = i + 1;
+            continue;
+        }
+        let long = if (c >= 0xC2 and c < 0xE0) { 2 } else if (c >= 0xE0 and c < 0xF0) { 3 } else if (c >= 0xF0 and c < 0xF5) { 4 } else { 0 };
+        if (long == 0 or i + long > n) { return false; }
+        for (k in 1..long) { if ((b[i + k] & 0xC0) != 0x80) { return false; } }
+        if ((c == 0xE0 and b[i + 1] < 0xA0) or (c == 0xED and b[i + 1] > 0x9F) or (c == 0xF0 and b[i + 1] < 0x90) or (c == 0xF4 and b[i + 1] > 0x8F)) { return false; }
+        i = i + long;
+    }
+    return true;
+}
+
+## Cuts what comes in into messages.
+pub class Framer {
+    var data: list[int];
+    var at: int;
+    ## What came is no D-Bus: hang up.
+    pub var bad: bool;
+
+    pub func constructor() {
+        self.data = [];
+        self.at = 0;
+        self.bad = false;
+    }
+
+    pub safe modifier func add(more: list[int]): void {
+        if (self.at > 0 and self.at >= self.data.length()) {
+            self.data = [];
+            self.at = 0;
+        } else if (self.at > 65536 and self.at * 2 > self.data.length()) {
+            self.data = self.data.slice(self.at, self.data.length());
+            self.at = 0;
+        }
+        for (b in more) { self.data.push(b); }
+    }
+
+    func word(i: int, isBig: bool): int {
+        let k = self.at + i;
+        let d = self.data;
+        return if (isBig) { d[k] * 16777216 + d[k + 1] * 65536 + d[k + 2] * 256 + d[k + 3] } else { d[k + 3] * 16777216 + d[k + 2] * 65536 + d[k + 1] * 256 + d[k] };
+    }
+
+    pub safe modifier func next(): Message? {
+        if (self.bad or self.data.length() - self.at < 16) { return None; }
+        let order = self.data[self.at];
+        let isBig = order == 66;
+        if (!(isBig or order == 108) or self.data[self.at + 3] != 1) {
+            self.bad = true;
+            return None;
+        }
+        let fields = self.word(12, isBig);
+        let body = self.word(4, isBig);
+        let head = (16 + fields + 7) // 8 * 8;
+        if (fields > MOST_MESSAGE or body > MOST_MESSAGE or head + body > MOST_MESSAGE) {
+            self.bad = true;
+            return None;
+        }
+        if (self.data.length() - self.at < head + body) { return None; }
+        let m = self.read(isBig, head, body);
+        self.at = self.at + head + body;
+        if (self.bad) { return None; }
+        return Some(m);
+    }
+
+    safe modifier func read(isBig: bool, head: int, body: int): Message {
+        let m = Message(self.data[self.at + 1]);
+        m.isBig = isBig;
+        m.flags = self.data[self.at + 2];
+        let r = Reader(self.data.slice(self.at, self.at + head), isBig);
+        r.at = 8;
+        m.serial = r.uint32();
+        let end = r.array(8);
+        while (r.more(end)) {
+            r.pad(8);
+            let code = r.byte();
+            let s = r.signature();
+            match (code * 1000 + (if (s.length() == 1) { s.byteAt(0) as int } else { 0 })) {
+                1111 => { m.path = r.path(); }
+                2115 => { m.face = r.text(); }
+                3115 => { m.member = r.text(); }
+                4115 => { m.error = r.text(); }
+                5117 => { m.replyTo = r.uint32(); }
+                6115 => { m.to = r.text(); }
+                7115 => { m.from_ = r.text(); }
+                8103 => { m.signature = r.signature(); }
+                _ => {
+                    if (code >= 1 and code <= 8 or typesOf(s).length() != 1) { r.bad = true; }
+                    else { r.skip(s, 0); }
+                }
+            }
+        }
+        if (r.at != end or m.serial == 0) { r.bad = true; }
+        let missing = match (m.kind) {
+            MSG_CALL => m.path == "" or m.member == "",
+            MSG_RETURN => m.replyTo == 0,
+            MSG_ERROR => m.replyTo == 0 or m.error == "",
+            MSG_SIGNAL => m.path == "" or m.face == "" or m.member == "",
+            _ => false,
+        };
+        if (missing or (m.signature == "" and body > 0)) { r.bad = true; }
+        m.body = self.data.slice(self.at + head, self.at + head + body);
+        # Once over the body, so that whoever reads it later needs only its signature.
+        let b = m.reader();
+        for (t in typesOf(m.signature)) { if (!b.bad) { b.skip(t, 0); } }
+        if (b.bad or b.left() != 0) { r.bad = true; }
+        if (r.bad) { self.bad = true; }
+        return m;
+    }
+}
+
+# ---------------------------------------------------------------- IEEE 754
+
+## The bits of a number as a signed one.
+@unsafe("the bits of a number, any of which make one")
+pub func bitsOf(v: float): int { return reinterpret[float, int](v); }
+@unsafe("the bits of a number, any of which make one")
+pub func floatOf(bits: int): float { return reinterpret[int, float](bits); }

@@ -1,0 +1,988 @@
+@mode(host.native)
+
+# From the DOM tree to the box tree: which boxes there are, generated content, counters and markers, and the boxes that
+# CSS adds around loose table parts and loose text.
+#
+# Ported in part from Ladybird (Libraries/LibWeb/Rust/src/layout/tree_builder.rs, counters.rs), Copyright (c) 2018-present,
+# the Ladybird developers. BSD-2-Clause; see LICENSES/ladybird.txt.
+
+from fezzik.base.style import (ComputedStyle, ContentPart, DISPLAY_BLOCK, DISPLAY_CONTENTS, DISPLAY_FLEX,
+    DISPLAY_FLOW_ROOT, DISPLAY_GRID, DISPLAY_INLINE, DISPLAY_INLINE_BLOCK, DISPLAY_INLINE_FLEX, DISPLAY_INLINE_GRID,
+    DISPLAY_INLINE_TABLE, DISPLAY_LIST_ITEM, DISPLAY_NONE, DISPLAY_TABLE, DISPLAY_TABLE_CAPTION, DISPLAY_TABLE_CELL,
+    DISPLAY_TABLE_COLUMN, DISPLAY_TABLE_COLUMN_GROUP, DISPLAY_TABLE_FOOTER_GROUP, DISPLAY_TABLE_HEADER_GROUP,
+    DISPLAY_TABLE_ROW, DISPLAY_TABLE_ROW_GROUP, LEN_AUTO, LIST_ARABIC_INDIC, LIST_BENGALI, LIST_CIRCLE,
+    LIST_CJK_DECIMAL, LIST_DECIMAL_LEADING_ZERO, LIST_DEVANAGARI, LIST_DISC, LIST_DISCLOSURE_CLOSED,
+    LIST_DISCLOSURE_OPEN, LIST_GEORGIAN, LIST_HEBREW, LIST_HIRAGANA, LIST_KATAKANA, LIST_LOWER_ALPHA,
+    LIST_LOWER_ARMENIAN, LIST_LOWER_GREEK, LIST_LOWER_ROMAN, LIST_NONE, LIST_PERSIAN, LIST_SQUARE, LIST_STRING,
+    LIST_THAI, LIST_UPPER_ALPHA, LIST_UPPER_ARMENIAN, LIST_UPPER_ROMAN, POSITION_ABSOLUTE, POSITION_FIXED,
+    POSITION_STATIC, WHITE_SPACE_NORMAL, WHITE_SPACE_NOWRAP, WHITE_SPACE_PRE_LINE);
+from fezzik.layout.box import (BoxTree, K_BREAK, K_CAPTION, K_CELL, K_COLUMN, K_COLUMN_GROUP, K_FLEX, K_FLOW, K_GRID,
+    K_GROUP, K_INLINE, K_MARKER, K_REPLACED, K_ROW, K_TABLE, K_TEXT, firstLineStyle, inheritedStyle);
+from fezzik.font.unicode import (isMark, isPunctuation);
+from fezzik.layout.input import (ReplacedSize);
+from fezzik.layout.turn import (TURN_LEFT, TURN_NONE, TURN_RIGHT, contentStyle, turnFor, turnedStyle);
+from loup.html.tree import (HtmlTree, HTML_ELEMENT, HTML_TEXT, NS_HTML);
+
+## Boxes stand no deeper in each other; what is deeper hangs on the last one that still counts.
+pub const DEEPEST: int = 200;
+# What a level counts whose layout takes several nested calls: flex, grid, tables, inline-block.
+const HEAVY: int = 3;
+
+func weightOf(kind: int, s: ComputedStyle): int {
+    if (kind == K_FLEX or kind == K_GRID or kind == K_TABLE or s.display == DISPLAY_INLINE_BLOCK) { return HEAVY; }
+    return 1;
+}
+
+# The digits of the kinds that count by tens, from 0.
+func zeroOf(kind: int): int {
+    match (kind) {
+        LIST_ARABIC_INDIC => { return 0x660; }
+        LIST_PERSIAN => { return 0x6F0; }
+        LIST_DEVANAGARI => { return 0x966; }
+        LIST_BENGALI => { return 0x9E6; }
+        LIST_THAI => { return 0xE50; }
+        _ => { return 48; }
+    }
+}
+
+func digits(value: int, zero: list[string]): string {
+    var out = "";
+    var v = if (value < 0) { -value } else { value };
+    while (v > 0 or out == "") {
+        out = zero[v % 10] + out;
+        v = v // 10;
+    }
+    return if (value < 0) { "-" + out } else { out };
+}
+
+# The value in letters, the first one after the last.
+func letters(value: int, all: list[string]): string {
+    var v = value;
+    var out = "";
+    while (v > 0) {
+        v = v - 1;
+        out = all[v % all.length()] + out;
+        v = v // all.length();
+    }
+    return out;
+}
+
+func range(from_: int, count: int): list[string] {
+    var out: list[string] = [];
+    for (i in 0..count) { out.push(letter(from_ + i)); }
+    return out;
+}
+
+# A number as a sum of signs, the greatest first.
+func added(value: int, values: list[int], names: list[string]): string {
+    var v = value;
+    var out = "";
+    for (i in 0..values.length()) {
+        while (v >= values[i]) {
+            out = out + names[i];
+            v = v - values[i];
+        }
+    }
+    return out;
+}
+
+const HIRAGANA: string = "あ い う え お か き く け こ さ し す せ そ た ち つ て と な に ぬ ね の は ひ ふ へ ほ ま み む め も や ゆ よ ら り る れ ろ わ ゐ ゑ を ん";
+const GEORGIAN: string = "ჵ ჰ ჯ ჴ ხ ჭ წ ძ ც ჩ შ ყ ღ ქ ფ ჳ ტ ს რ ჟ პ ო ჲ ნ მ ლ კ ი თ ჱ ზ ვ ე დ გ ბ ა";
+const HEBREW: string = "ת ש ר ק צ פ ע ס נ מ ל כ יט יח יז טז טו י ט ח ז ו ה ד ג ב א";
+
+func hebrew(value: int): string {
+    let thousands = value // 1000;
+    let values = [400, 300, 200, 100, 90, 80, 70, 60, 50, 40, 30, 20, 19, 18, 17, 16, 15, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let rest = added(value % 1000, values, HEBREW.split(" "));
+    return if (thousands > 0) { added(thousands, values, HEBREW.split(" ")) + "׳" + rest } else { rest };
+}
+
+func armenian(value: int, first: int): string {
+    var out = "";
+    var v = value;
+    var row = 0;
+    while (v > 0) {
+        if (v % 10 > 0) { out = letter(first + row * 9 + v % 10 - 1) + out; }
+        v = v // 10;
+        row = row + 1;
+    }
+    return out;
+}
+
+## A counter's value as `kind` (LIST_*) writes it; what a kind has no sign for is decimal.
+pub func counterText(value: int, kind: int): string {
+    match (kind) {
+        LIST_NONE => { return ""; }
+        LIST_DISC => { return "•"; }
+        LIST_CIRCLE => { return "◦"; }
+        LIST_SQUARE => { return "▪"; }
+        LIST_DISCLOSURE_CLOSED => { return "▸"; }
+        LIST_DISCLOSURE_OPEN => { return "▾"; }
+        LIST_CJK_DECIMAL => { return digits(value, "〇 一 二 三 四 五 六 七 八 九".split(" ")); }
+        _ => {}
+    }
+    let zero = zeroOf(kind);
+    if (zero != 48) { return digits(value, range(zero, 10)); }
+    if (kind == LIST_DECIMAL_LEADING_ZERO and value > -10 and value < 10) {
+        return if (value < 0) { "-0" + (-value).to_string() } else { "0" + value.to_string() };
+    }
+    if (value <= 0) { return value.to_string(); }
+    match (kind) {
+        LIST_LOWER_ALPHA => { return letters(value, range(97, 26)); }
+        LIST_UPPER_ALPHA => { return letters(value, range(65, 26)); }
+        LIST_LOWER_GREEK => {
+            let first = range(0x3B1, 17);
+            let rest = range(0x3C3, 7);
+            return letters(value, [*first, *rest]);
+        }
+        LIST_HIRAGANA => { return letters(value, HIRAGANA.split(" ")); }
+        LIST_KATAKANA => {
+            var all: list[string] = [];
+            for (c in HIRAGANA.split(" ")) { all.push(letter(c.scalars()[0].toInt() + 96)); }
+            return letters(value, all);
+        }
+        LIST_LOWER_ROMAN => { if (value < 4000) { return roman(value); } }
+        LIST_UPPER_ROMAN => { if (value < 4000) { return roman(value).to_uppercase(); } }
+        LIST_HEBREW => { if (value < 11000) { return hebrew(value); } }
+        LIST_UPPER_ARMENIAN => { if (value < 10000) { return armenian(value, 0x531); } }
+        LIST_LOWER_ARMENIAN => { if (value < 10000) { return armenian(value, 0x561); } }
+        LIST_GEORGIAN => {
+            if (value < 20000) {
+                var values = [10000];
+                for (by in [1000, 100, 10, 1]) { for (i in 1..10) { values.push((10 - i) * by); } }
+                return added(value, values, GEORGIAN.split(" "));
+            }
+        }
+        _ => {}
+    }
+    return value.to_string();
+}
+
+func roman(value: int): string {
+    return added(value, [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1], "m cm d cd c xc l xl x ix v iv i".split(" "));
+}
+
+func letter(c: int): string { return char.of(c)!.toString(); }
+
+## Whether spaces and line ends in it collapse, so that a text of only them makes no box between blocks.
+func collapses(s: ComputedStyle): bool {
+    return s.whiteSpace == WHITE_SPACE_NORMAL or s.whiteSpace == WHITE_SPACE_NOWRAP or s.whiteSpace == WHITE_SPACE_PRE_LINE;
+}
+
+func blank(s: string): bool {
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c != 32 and c != 10 and c != 9 and c != 13 and c != 12) { return false; }
+    }
+    return true;
+}
+
+func kindOf(display: int): int {
+    if (display == DISPLAY_INLINE) { return K_INLINE; }
+    if (display == DISPLAY_FLEX or display == DISPLAY_INLINE_FLEX) { return K_FLEX; }
+    if (display == DISPLAY_GRID or display == DISPLAY_INLINE_GRID) { return K_GRID; }
+    if (display == DISPLAY_TABLE or display == DISPLAY_INLINE_TABLE) { return K_TABLE; }
+    if (display == DISPLAY_TABLE_ROW_GROUP or display == DISPLAY_TABLE_HEADER_GROUP
+            or display == DISPLAY_TABLE_FOOTER_GROUP) { return K_GROUP; }
+    if (display == DISPLAY_TABLE_ROW) { return K_ROW; }
+    if (display == DISPLAY_TABLE_CELL) { return K_CELL; }
+    if (display == DISPLAY_TABLE_COLUMN) { return K_COLUMN; }
+    if (display == DISPLAY_TABLE_COLUMN_GROUP) { return K_COLUMN_GROUP; }
+    if (display == DISPLAY_TABLE_CAPTION) { return K_CAPTION; }
+    return K_FLOW;
+}
+
+func isTablePart(kind: int): bool { return kind >= K_GROUP and kind <= K_CAPTION; }
+
+func isInlineDisplay(d: int): bool {
+    return d == DISPLAY_INLINE or d == DISPLAY_INLINE_BLOCK or d == DISPLAY_INLINE_FLEX or d == DISPLAY_INLINE_GRID
+        or d == DISPLAY_INLINE_TABLE;
+}
+
+func attributeNumber(t: HtmlTree, node: int, name: string, otherwise: int): int {
+    let a = t.attributeAt(node, name);
+    if (a < 0) { return otherwise; }
+    let s = t.attrValue[a].trim();
+    var v = 0;
+    var i = if (s.startsWith("-")) { 1 } else { 0 };
+    let first = i;
+    while (i < s.byteLength() and i < first + 9) {
+        let d = (s.byteAt(i) as int) - 48;
+        if (d < 0 or d > 9) { break; }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if (i == first) { return otherwise; }
+    return if (first == 1) { -v } else { v };
+}
+
+pub class BoxBuilder {
+    let c: BoxTree;
+    let t: HtmlTree;
+    # For each box, how deep it stands.
+    let deepest: int;
+    var depth: list[int];
+    # For each box, how its children are turned: TURN_*.
+    var turns: list[int];
+
+    # The counters in scope: name, value, and the depth of the element whose end ends them.
+    var counterName: list[string];
+    var counterValue: list[int];
+    var counterScope: list[int];
+
+    pub func constructor(c: BoxTree, deepest: int) {
+        self.deepest = deepest;
+        self.c = c;
+        self.t = c.tree;
+        self.depth = [];
+        self.turns = [];
+        self.counterName = [];
+        self.counterValue = [];
+        self.counterScope = [];
+    }
+
+    safe modifier func add(node: int, kind: int, style: ComputedStyle, parent: int): int {
+        let n = self.c.add(node, kind, style, parent);
+        self.depth.push(if (parent < 0) { 0 } else { self.depth[parent] + weightOf(kind, style) });
+        self.turns.push(if (parent < 0) { TURN_NONE } else { self.turns[parent] });
+        let b = self.c.boxes[n];
+        if (parent >= 0) { b.language = self.c.boxes[parent].language; }
+        if (node > 0) {
+            if (self.t.kind[node] == HTML_ELEMENT) {
+                let a = self.t.attributeAt(node, "lang");
+                if (a >= 0) { b.language = self.t.attrValue[a]; }
+            }
+        }
+        return n;
+    }
+
+    pub safe modifier func build(): void {
+        let t = self.t;
+        var top = t.first[0];
+        while (top >= 0 and t.kind[top] != HTML_ELEMENT) { top = t.next[top]; }
+        if (top < 0) { return; }
+        # The open elements: the node, the box that its children go into, its own box or -1, its style.
+        var nodes: list[int] = [];
+        var into: list[int] = [];
+        var own: list[int] = [];
+        var looks: list[ComputedStyle] = [];
+        var at = top;
+        while (at >= 0) {
+            var entered = false;
+            let parent = if (into.length() > 0) { into[into.length() - 1] } else { -1 };
+            if (t.kind[at] == HTML_ELEMENT) {
+                let s = self.c.styles.of(at);
+                if (s.display != DISPLAY_NONE) {
+                    let level = nodes.length();
+                    self.count(at, s, level);
+                    var made = -1;
+                    var inside = parent;
+                    var closed = false;
+                    if (parent < 0 or (s.display != DISPLAY_CONTENTS and self.depth[parent] < self.deepest)) {
+                        made = self.element(at, s, parent);
+                        inside = if (self.c.boxes[made].turnedKid >= 0) { self.c.boxes[made].turnedKid } else { made };
+                        let k = self.c.boxes[made].kind;
+                        closed = k == K_REPLACED or k == K_BREAK;
+                    }
+                    if (not closed) {
+                        if (s.display == DISPLAY_LIST_ITEM and made >= 0) { self.marker(at, s, made); }
+                        self.pseudo(self.c.styles.before(at), at, inside, level + 1);
+                        nodes.push(at);
+                        into.push(inside);
+                        own.push(made);
+                        looks.push(s);
+                        entered = true;
+                    }
+                }
+            } else if (t.kind[at] == HTML_TEXT and parent >= 0) {
+                let text = t.textOf(at);
+                if (text.byteLength() > 0) {
+                    let b = self.add(at, K_TEXT, self.lookIn(looks[looks.length() - 1], parent), parent);
+                    let bx = self.c.boxes[b];
+                    bx.text = text;
+                    bx.inlineLevel = true;
+                }
+            }
+            if (entered and t.first[at] >= 0) {
+                at = t.first[at];
+                continue;
+            }
+            # Up, until something follows.
+            if (not entered) {
+                if (at == top) { break; }
+                if (t.next[at] >= 0) {
+                    at = t.next[at];
+                    continue;
+                }
+            }
+            at = -1;
+            while (nodes.length() > 0) {
+                let n = nodes.pop();
+                let inside = into.pop();
+                let made = own.pop();
+                looks.pop();
+                self.pseudo(self.c.styles.after(n), n, inside, nodes.length() + 1);
+                self.endCounters(nodes.length());
+                if (inside != made and made >= 0) { self.finish(inside); }
+                if (made >= 0) { self.finish(made); }
+                if (n != top and t.next[n] >= 0) {
+                    at = t.next[n];
+                    break;
+                }
+            }
+        }
+        if (self.c.boxes.length() == 0) { return; }
+        self.c.setTop(0);
+        self.overflowToViewport(top);
+        self.firsts();
+        self.link();
+    }
+
+    # `::first-letter` and `::first-line`.
+    safe modifier func firsts(): void {
+        let count = self.c.boxes.length();
+        for (n in 0..count) {
+            let b = self.c.boxes[n];
+            if (b.node < 0 or b.generated or b.kind == K_TEXT or b.kind == K_INLINE or b.kind == K_BREAK or b.kind == K_REPLACED) { continue; }
+            match (self.c.styles.firstLetter(b.node)) {
+                Some(s) => { self.takeLetter(n, s); }
+                None => {}
+            }
+            match (self.c.styles.firstLine(b.node)) {
+                Some(s) => {
+                    # It goes to the block with the lines. The box's own one was there first when a child has one too.
+                    var at = n;
+                    while (at >= 0 and not self.c.boxes[at].hasLines) {
+                        var next = -1;
+                        for (kid in self.c.boxes[at].kids) {
+                            let k = self.c.boxes[kid];
+                            if (k.outOfFlow() or k.floating != 0 or k.kind == K_MARKER) { continue; }
+                            if (k.kind == K_FLOW and not k.inlineLevel and not k.root) { next = kid; }
+                            break;
+                        }
+                        at = next;
+                    }
+                    if (at >= 0) { self.c.boxes[at].firstStyle = Some(firstLineStyle(s, s, s)); }
+                }
+                None => {}
+            }
+        }
+    }
+
+    # Puts the first letter in `n`, with the punctuation around it, into a box of its own. True when the search is over.
+    safe modifier func takeLetter(n: int, s: ComputedStyle): bool {
+        let b = self.c.boxes[n];
+        let kids = b.kids;
+        for ((at, kid) in kids.enumerate()) {
+            let k = self.c.boxes[kid];
+            if (k.kind == K_MARKER or k.outOfFlow() or k.floating != 0) { continue; }
+            if (k.kind == K_INLINE) {
+                if (self.takeLetter(kid, s)) { return true; }
+                continue;
+            }
+            if (k.kind == K_FLOW and not k.inlineLevel) {
+                self.takeLetter(kid, s);
+                return true;
+            }
+            if (k.kind != K_TEXT) { return true; }
+            let cs = k.text.scalars();
+            let count = cs.length();
+            var from_ = 0;
+            while (from_ < count and (cs[from_].toInt() == 32 or (cs[from_].toInt() >= 9 and cs[from_].toInt() <= 13))) { from_ = from_ + 1; }
+            if (from_ == count) { continue; }
+            var to = from_;
+            while (to < count and isPunctuation(cs[to].toInt())) { to = to + 1; }
+            if (to == count or cs[to].toInt() <= 32) { return true; }
+            to = to + 1;
+            while (to < count and (isMark(cs[to].toInt()) or isPunctuation(cs[to].toInt()))) { to = to + 1; }
+            var parts: list[string] = [];
+            for (i in from_..to) { parts.push(letter(cs[i].toInt())); }
+            var rest: list[string] = [];
+            for (i in to..count) { rest.push(letter(cs[i].toInt())); }
+            let made = self.add(-1, K_INLINE, s, n);
+            let m = self.c.boxes[made];
+            m.generated = true;
+            self.shape(made, s, n);
+            let text = self.add(k.node, K_TEXT, s, made);
+            let t = self.c.boxes[text];
+            t.generated = k.generated;
+            t.inlineLevel = true;
+            t.text = parts.join("");
+            t.textFrom = k.textFrom + from_;
+            t.letterOf = kid;
+            k.letter = text;
+            k.text = rest.join("");
+            k.textFrom = k.textFrom + to;
+            self.finish(made);
+            var all: list[int] = [];
+            for (i in 0..kids.length()) {
+                if (i == at) { all.push(made); }
+                all.push(kids[i]);
+            }
+            b.kids = all;
+            return true;
+        }
+        return false;
+    }
+
+    # The style of a text in a box: the box's own when it is a copy.
+    func lookIn(s: ComputedStyle, parent: int): ComputedStyle {
+        return if (self.turns[parent] != TURN_NONE) { self.c.boxes[parent].style } else { s };
+    }
+
+    # The box of an element.
+    safe modifier func element(node: int, asked: ComputedStyle, parent: int): int {
+        let t = self.t;
+        let turn = if (parent < 0) { TURN_NONE } else { self.turns[parent] };
+        let s = turnedStyle(asked, turn);
+        if (t.ns[node] == NS_HTML and t.name[node] == "br" and parent >= 0) {
+            let n = self.add(node, K_BREAK, s, parent);
+            self.c.boxes[n].inlineLevel = true;
+            return n;
+        }
+        let n = self.add(node, kindOf(s.display), s, parent);
+        let b = self.c.boxes[n];
+        self.shape(n, s, parent);
+        match (self.c.replaced.sizeOf(node)) {
+            Some(r) => {
+                b.kind = K_REPLACED;
+                b.natural = Some(if (turn == TURN_NONE) { r } else { r with (width = r.height, height = r.width,
+                    ratio = if (r.ratio > 0.0) { 1.0 / r.ratio } else { 0.0 }) });
+                b.upright = turn;
+                b.root = true;
+            }
+            None => {}
+        }
+        if (t.ns[node] == NS_HTML and t.name[node] == "wbr") {
+            let w = self.add(-1, K_TEXT, s, n);
+            self.c.boxes[w].text = "\u{200B}";
+            self.c.boxes[w].inlineLevel = true;
+        }
+        if (b.kind == K_CELL) {
+            b.columnSpan = minSpan(attributeNumber(t, node, "colspan", 1), 1, 1000);
+            b.rowSpan = minSpan(attributeNumber(t, node, "rowspan", 1), 0, 65534);
+        }
+        if (b.kind == K_COLUMN or b.kind == K_COLUMN_GROUP) {
+            b.columnSpan = minSpan(attributeNumber(t, node, "span", 1), 1, 1000);
+        }
+        if (turnFor(asked.writingMode) != turn) { self.turnInside(n, asked, turn); }
+        return n;
+    }
+
+    # The content of box n runs in another direction than what is around it: it goes into a turned box of its own.
+    safe modifier func turnInside(n: int, s: ComputedStyle, turn: int): void {
+        let b = self.c.boxes[n];
+        let want = turnFor(s.writingMode);
+        # The page's own direction is not turned, nor are parts of tables but cells.
+        if (b.parent < 0 or b.kind == K_REPLACED or (isTablePart(b.kind) and b.kind != K_CELL and b.kind != K_CAPTION)) { return; }
+        let kind = if (b.kind == K_FLEX or b.kind == K_GRID or b.kind == K_TABLE) { b.kind } else { K_FLOW };
+        if (b.kind == K_INLINE) { b.inlineLevel = true; }
+        if (b.kind != K_CELL and b.kind != K_CAPTION) { b.kind = K_FLOW; }
+        b.root = true;
+        let inner = self.add(-1, kind, contentStyle(turnedStyle(s, want)), n);
+        let k = self.c.boxes[inner];
+        k.root = true;
+        # From one turn to the other it would be half a turn: that stays as it is.
+        k.quarter = if (turn == TURN_NONE) { want } else if (want == TURN_NONE) { TURN_RIGHT + TURN_LEFT - turn } else { TURN_NONE };
+        b.turnedKid = inner;
+        self.turns[inner] = want;
+    }
+
+    # What position, float and the parent make of a box: its level, and whether it is a block after all.
+    safe func shape(n: int, s: ComputedStyle, parent: int): void {
+        let b = self.c.boxes[n];
+        b.position = s.position;
+        b.inlineLevel = isInlineDisplay(s.display);
+        let out = b.outOfFlow();
+        var item = false;
+        if (parent >= 0) {
+            let k = self.c.boxes[parent].kind;
+            item = k == K_FLEX or k == K_GRID;
+        }
+        if (not out and not item and not isTablePart(b.kind)) { b.floating = s.float_; }
+        if (out or item or b.floating != 0 or parent < 0) {
+            b.inlineLevel = false;
+            if (b.kind == K_INLINE or isTablePart(b.kind)) { b.kind = K_FLOW; }
+            b.root = true;
+        }
+        if (b.kind == K_FLOW) {
+            if (s.display == DISPLAY_INLINE_BLOCK or s.display == DISPLAY_FLOW_ROOT or b.scrolls() or s.columnCount > 0
+                    or s.columnWidth.kind != LEN_AUTO) { b.root = true; }
+        } else if (b.kind != K_INLINE) {
+            b.root = true;
+        }
+    }
+
+    # ::before and ::after.
+    safe modifier func pseudo(style: ComputedStyle?, node: int, parent: int, level: int): void {
+        match (style) {
+            None => { return; }
+            Some(s) => {
+                if (not s.hasContent or s.display == DISPLAY_NONE) { return; }
+                self.count(-1, s, level);
+                let own = turnedStyle(s, self.turns[parent]);
+                let n = self.add(node, kindOf(s.display), own, parent);
+                let b = self.c.boxes[n];
+                b.generated = true;
+                self.shape(n, own, parent);
+                self.contentOf(s, node, n);
+                self.finish(n);
+                self.endCounters(level);
+            }
+        }
+    }
+
+    # The boxes of a `content`.
+    safe modifier func contentOf(s: ComputedStyle, node: int, parent: int): void {
+        var text = "";
+        for (part in s.content) {
+            match (part) {
+                ContentPart.Text(x) => { text = text + x; }
+                ContentPart.Attribute(name) => {
+                    let a = self.t.attributeAt(node, name);
+                    if (a >= 0) { text = text + self.t.attrValue[a]; }
+                }
+                ContentPart.Counter(name, separator, kind) => { text = text + self.counter(name, separator, kind); }
+                ContentPart.ImagePart(url) => {
+                    self.generatedText(text, s, node, parent);
+                    text = "";
+                    self.imageBox(url, s, node, parent);
+                }
+            }
+        }
+        self.generatedText(text, s, node, parent);
+    }
+
+    safe modifier func imageBox(url: string, s: ComputedStyle, node: int, parent: int): void {
+        match (self.c.replaced.background(url)) {
+            Some(picture) => {
+                let n = self.add(node, K_REPLACED, inheritedStyle(s, DISPLAY_INLINE), parent);
+                let b = self.c.boxes[n];
+                b.generated = true;
+                b.inlineLevel = true;
+                b.root = true;
+                b.picture = Some(picture);
+                let h = if (picture.height > 0) { picture.height } else { 1 };
+                b.natural = Some(ReplacedSize(width = picture.width * 64, height = picture.height * 64,
+                    ratio = (picture.width as float) / (h as float)));
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func generatedText(text: string, s: ComputedStyle, node: int, parent: int): void {
+        if (text.byteLength() == 0) { return; }
+        let n = self.add(node, K_TEXT, s, parent);
+        let b = self.c.boxes[n];
+        b.generated = true;
+        b.inlineLevel = true;
+        b.text = text;
+    }
+
+    # A list item's marker.
+    safe modifier func marker(node: int, s: ComputedStyle, item: int): void {
+        let given = self.c.styles.marker(node);
+        let look = given ?? inheritedStyle(s, DISPLAY_INLINE);
+        var text = "";
+        let picture = if (s.listImage != "") { self.c.replaced.background(s.listImage) } else { None };
+        if (look.hasContent) {
+            if (look.content.length() == 0) { return; }
+        } else if (picture == None) {
+            let kind = s.listStyle;
+            text = if (kind == LIST_STRING) { s.listText } else { counterText(self.valueOf("list-item"), kind) };
+            if (text == "") { return; }
+            if (kind <= LIST_SQUARE or kind == LIST_DISCLOSURE_CLOSED or kind == LIST_DISCLOSURE_OPEN) {
+                text = text + " ";
+            } else if (kind == LIST_HIRAGANA or kind == LIST_KATAKANA or kind == LIST_CJK_DECIMAL) {
+                text = text + "、";
+            } else if (kind != LIST_STRING) { text = text + ". "; }
+            # A space at the end of a line would vanish; the gap after a bullet is made by the layout.
+            if (kind > LIST_SQUARE and kind != LIST_DISCLOSURE_CLOSED and kind != LIST_DISCLOSURE_OPEN and text.endsWith(" ")) {
+                text = text.trimEnd() + "\u{A0}";
+            }
+        }
+        let parent = if (s.listInside) { self.add(node, K_INLINE, look, item) } else { self.add(node, K_MARKER, look, item) };
+        let b = self.c.boxes[parent];
+        b.generated = true;
+        b.inlineLevel = s.listInside;
+        b.root = not s.listInside;
+        if (not look.hasContent and picture == None and s.listStyle >= LIST_DISC and s.listStyle <= LIST_SQUARE) { b.bullet = s.listStyle; }
+        if (look.hasContent) {
+            self.contentOf(look, node, parent);
+        } else if (picture != None) {
+            self.imageBox(s.listImage, look, node, parent);
+            self.generatedText(" ", look, node, parent);
+        } else {
+            self.generatedText(text, look, node, parent);
+        }
+        if (not s.listInside) { b.hasLines = true; }
+    }
+
+    # Counters.
+
+    safe modifier func count(node: int, s: ComputedStyle, level: int): void {
+        let t = self.t;
+        let name = if (node >= 0 and t.ns[node] == NS_HTML) { t.name[node] } else { "" };
+        for ((n, v) in s.counterReset) { self.resetCounter(n, v, level - 1); }
+        if (name == "ol" or name == "ul" or name == "menu" or name == "dir") {
+            var start = attributeNumber(t, node, "start", 1) - 1;
+            if (name == "ol" and t.attributeAt(node, "reversed") >= 0) {
+                if (t.attributeAt(node, "start") < 0) {
+                    start = 1;
+                    var k = t.first[node];
+                    while (k >= 0) {
+                        if (t.kind[k] == HTML_ELEMENT and t.name[k] == "li") { start = start + 1; }
+                        k = t.next[k];
+                    }
+                } else {
+                    start = start + 2;
+                }
+            }
+            self.resetCounter("list-item", start, level - 1);
+        }
+        var stepped = false;
+        for ((n, v) in s.counterIncrement) {
+            self.stepCounter(n, v, level - 1);
+            if (n == "list-item") { stepped = true; }
+        }
+        if (s.display == DISPLAY_LIST_ITEM and not stepped) {
+            var by = 1;
+            if (node >= 0) {
+                let p = t.parent[node];
+                if (p >= 0 and t.name[p] == "ol" and t.attributeAt(p, "reversed") >= 0) { by = -1; }
+            }
+            self.stepCounter("list-item", by, level - 1);
+            if (name == "li" and t.attributeAt(node, "value") >= 0) {
+                let v = attributeNumber(t, node, "value", self.valueOf("list-item"));
+                self.setCounter("list-item", v);
+            }
+        }
+        for ((n, v) in s.counterSet) { if (self.findCounter(n) < 0) { self.resetCounter(n, v, level - 1); } else { self.setCounter(n, v); } }
+    }
+
+    func findCounter(name: string): int {
+        var i = self.counterName.length() - 1;
+        while (i >= 0 and self.counterName[i] != name) { i = i - 1; }
+        return i;
+    }
+
+    func valueOf(name: string): int {
+        let i = self.findCounter(name);
+        return if (i < 0) { 0 } else { self.counterValue[i] };
+    }
+
+    safe modifier func setCounter(name: string, v: int): void {
+        let i = self.findCounter(name);
+        if (i >= 0) { self.counterValue[i] = v; }
+    }
+
+    safe modifier func resetCounter(name: string, v: int, scope: int): void {
+        let i = self.findCounter(name);
+        if (i >= 0) {
+            if (self.counterScope[i] == scope) {
+                self.counterValue[i] = v;
+                return;
+            }
+        }
+        self.counterName.push(name);
+        self.counterValue.push(v);
+        self.counterScope.push(scope);
+    }
+
+    safe modifier func stepCounter(name: string, by: int, scope: int): void {
+        let i = self.findCounter(name);
+        if (i < 0) {
+            self.resetCounter(name, by, scope);
+        } else {
+            let v = self.counterValue[i] + by;
+            if (v < 2147483647 and v > -2147483647) { self.counterValue[i] = v; }
+        }
+    }
+
+    # Ends what the children of an element at `level` have reset.
+    safe modifier func endCounters(level: int): void {
+        while (self.counterScope.length() > 0) {
+            if (self.counterScope[self.counterScope.length() - 1] < level) { return; }
+            self.counterName.pop();
+            self.counterValue.pop();
+            self.counterScope.pop();
+        }
+    }
+
+    func counter(name: string, separator: string, kind: int): string {
+        if (separator == "") { return counterText(self.valueOf(name), kind); }
+        var parts: list[string] = [];
+        for (var i = 0; i < self.counterName.length(); i = i + 1) {
+            if (self.counterName[i] == name) { parts.push(counterText(self.counterValue[i], kind)); }
+        }
+        if (parts.length() == 0) { return counterText(0, kind); }
+        return parts.join(separator);
+    }
+
+    # Putting the children in order.
+
+    func isBlankText(n: int): bool {
+        let b = self.c.boxes[n];
+        return b.kind == K_TEXT and collapses(b.style) and blank(b.text);
+    }
+
+    safe modifier func finish(n: int): void {
+        let b = self.c.boxes[n];
+        let k = b.kind;
+        if (k == K_TABLE) {
+            self.wrap(n, 0, K_ROW);
+            self.captions(n);
+            return;
+        }
+        if (k == K_GROUP) {
+            self.wrap(n, 1, K_ROW);
+            return;
+        }
+        if (k == K_ROW) {
+            self.wrap(n, 2, K_CELL);
+            return;
+        }
+        if (k == K_COLUMN_GROUP or k == K_COLUMN) {
+            var columns: list[int] = [];
+            for (kid in b.kids) { if (self.c.boxes[kid].kind == K_COLUMN) { columns.push(kid); } }
+            b.kids = columns;
+            return;
+        }
+        if (k == K_REPLACED or k == K_BREAK) { return; }
+        var loose = false;
+        for (kid in b.kids) { if (isTablePart(self.c.boxes[kid].kind)) { loose = true; } }
+        if (loose) { self.wrap(n, 3, K_TABLE); }
+        if (k == K_FLEX or k == K_GRID) {
+            self.wrap(n, 4, K_FLOW);
+            return;
+        }
+        if (k == K_INLINE) { return; }
+        if (b.node >= 0 and not b.generated and self.t.isHtml(b.node, "fieldset")) {
+            for (kid in b.kids) {
+                let x = self.c.boxes[kid];
+                if (x.node < 0 or x.generated or x.outOfFlow() or x.floating != 0 or x.kind == K_TEXT) { continue; }
+                if (not self.t.isHtml(x.node, "legend")) { continue; }
+                b.legend = kid;
+                b.root = true;
+                x.root = true;
+                break;
+            }
+        }
+        var lines = false;
+        var blanks = false;
+        for (kid in b.kids) {
+            let x = self.c.boxes[kid];
+            if (x.kind == K_MARKER) { continue; }
+            if (x.inlineLevel and not x.outOfFlow() and x.floating == 0) {
+                if (self.isBlankText(kid)) { blanks = true; } else { lines = true; }
+            }
+        }
+        if (lines) {
+            b.hasLines = true;
+        } else if (blanks) {
+            var kept: list[int] = [];
+            for (kid in b.kids) { if (not self.isBlankText(kid)) { kept.push(kid); } }
+            b.kids = kept;
+        }
+    }
+
+    # Whether a child may stand as it is under rule `rule`: 0 in a table, 1 in a row group, 2 in a row, 3 anywhere but a table
+    # (only table parts are wrapped), 4 in a flex or grid container (only text is).
+    func fits(n: int, rule: int): bool {
+        let b = self.c.boxes[n];
+        let k = b.kind;
+        if (rule == 3) { return not isTablePart(k); }
+        if (b.outOfFlow() or k == K_MARKER) { return true; }
+        if (rule == 0) { return k == K_GROUP or k == K_ROW or k == K_COLUMN or k == K_COLUMN_GROUP or k == K_CAPTION; }
+        if (rule == 1) { return k == K_ROW; }
+        if (rule == 2) { return k == K_CELL; }
+        return k != K_TEXT and k != K_BREAK;
+    }
+
+    # Puts each run of children that do not fit into a new box of the kind.
+    safe modifier func wrap(n: int, rule: int, kind: int): void {
+        let b = self.c.boxes[n];
+        var all = true;
+        for (kid in b.kids) { if (not self.fits(kid, rule)) { all = false; } }
+        if (all) { return; }
+        let old = b.kids;
+        b.kids = [];
+        var run: list[int] = [];
+        for (kid in old) {
+            let gap = self.isBlankText(kid);
+            if (rule == 3) {
+                # Blank text between table parts goes with them; elsewhere it stays.
+                if (not self.fits(kid, rule) or (gap and run.length() > 0)) {
+                    run.push(kid);
+                    continue;
+                }
+            } else if (not self.fits(kid, rule)) {
+                run.push(kid);
+                continue;
+            }
+            self.wrapRun(n, run, kind);
+            run = [];
+            b.kids.push(kid);
+        }
+        self.wrapRun(n, run, kind);
+    }
+
+    safe modifier func wrapRun(n: int, run: list[int], kind: int): void {
+        var solid = false;
+        for (kid in run) { if (not self.isBlankText(kid)) { solid = true; } }
+        if (not solid) { return; }
+        let p = self.c.boxes[n];
+        let display = if (kind == K_TABLE and p.kind == K_INLINE) { DISPLAY_INLINE_TABLE } else if (kind == K_TABLE) {
+            DISPLAY_TABLE } else { DISPLAY_BLOCK };
+        let made = self.add(-1, kind, inheritedStyle(p.style, display), n);
+        let b = self.c.boxes[made];
+        b.root = true;
+        b.inlineLevel = display == DISPLAY_INLINE_TABLE;
+        b.kids = run;
+        for (kid in run) { self.c.boxes[kid].parent = made; }
+        self.finish(made);
+    }
+
+    # A table with captions gets a box around it and them, which takes its margins and its place.
+    safe modifier func captions(n: int): void {
+        let b = self.c.boxes[n];
+        var above: list[int] = [];
+        var below: list[int] = [];
+        var rest: list[int] = [];
+        for (kid in b.kids) {
+            let x = self.c.boxes[kid];
+            if (x.kind != K_CAPTION) {
+                rest.push(kid);
+                continue;
+            }
+            x.kind = K_FLOW;
+            x.root = true;
+            if (x.style.captionBottom) { below.push(kid); } else { above.push(kid); }
+        }
+        if (above.length() + below.length() == 0) { return; }
+        let s = b.style;
+        let o = inheritedStyle(s, s.display);
+        o.marginTop = s.marginTop;
+        o.marginRight = s.marginRight;
+        o.marginBottom = s.marginBottom;
+        o.marginLeft = s.marginLeft;
+        o.top = s.top;
+        o.right = s.right;
+        o.bottom = s.bottom;
+        o.left = s.left;
+        o.position = s.position;
+        o.float_ = s.float_;
+        o.clear = s.clear;
+        o.zIndex = s.zIndex;
+        o.zIndexAuto = s.zIndexAuto;
+        o.order = s.order;
+        o.alignSelf = s.alignSelf;
+        o.justifySelf = s.justifySelf;
+        o.flexGrow = s.flexGrow;
+        o.flexShrink = s.flexShrink;
+        o.gridColumnStart = s.gridColumnStart;
+        o.gridColumnEnd = s.gridColumnEnd;
+        o.gridRowStart = s.gridRowStart;
+        o.gridRowEnd = s.gridRowEnd;
+        o.verticalAlign = s.verticalAlign;
+        o.verticalAlignLength = s.verticalAlignLength;
+        if (s.width.percent != 0.0) { o.width = s.width; }
+        let p = b.parent;
+        let w = self.add(-1, K_FLOW, o, -1);
+        let x = self.c.boxes[w];
+        x.parent = p;
+        x.root = true;
+        x.wrapper = true;
+        x.position = b.position;
+        x.floating = b.floating;
+        x.inlineLevel = b.inlineLevel;
+        x.kids = above;
+        x.kids.push(n);
+        for (kid in below) { x.kids.push(kid); }
+        for (kid in x.kids) { self.c.boxes[kid].parent = w; }
+        b.kids = rest;
+        b.bare = true;
+        b.position = POSITION_STATIC;
+        b.floating = 0;
+        b.inlineLevel = false;
+        if (p >= 0) {
+            let q = self.c.boxes[p];
+            for (var i = q.kids.length() - 1; i >= 0; i = i - 1) {
+                if (q.kids[i] == n) {
+                    q.kids[i] = w;
+                    break;
+                }
+            }
+        }
+    }
+
+    # The root element's `overflow`, or the body's, is the viewport's.
+    safe func overflowToViewport(node: int): void {
+        let top = self.c.boxes[0];
+        if (top.clips()) {
+            top.unclipped = true;
+            return;
+        }
+        top.unclipped = true;
+        for (kid in top.kids) {
+            let b = self.c.boxes[kid];
+            if (b.node >= 0 and not b.generated) {
+                if (self.t.name[b.node] == "body") { b.unclipped = true; }
+            }
+        }
+    }
+
+    # The order of all boxes, and for each its frame and its containing block.
+    safe modifier func link(): void {
+        let boxes = self.c.boxes;
+        var carrier: list[int] = [];
+        var holder: list[int] = [];
+        var pinned: list[int] = [];
+        for (b in boxes) {
+            carrier.push(-1);
+            holder.push(-1);
+            pinned.push(-1);
+        }
+        var order: list[int] = [];
+        # The root box may have a wrapper around it when the page is one table.
+        var top = 0;
+        while (boxes[top].parent >= 0) { top = boxes[top].parent; }
+        self.c.setTop(top);
+        var todo: list[int] = [top];
+        while (todo.length() > 0) {
+            let n = todo.pop();
+            order.push(n);
+            let b = boxes[n];
+            let p = b.parent;
+            var h = -1;
+            var f = -1;
+            if (p >= 0) {
+                b.staticFrame = carrier[p];
+                h = holder[p];
+                f = pinned[p];
+            }
+            if (b.position == POSITION_ABSOLUTE) {
+                b.holder = h;
+            } else if (b.position == POSITION_FIXED) {
+                b.holder = f;
+            }
+            if (b.outOfFlow()) {
+                b.frame = if (b.holder < 0) { -1 } else { carrier[b.holder] };
+            } else {
+                b.frame = b.staticFrame;
+            }
+            let flat = b.kind == K_INLINE or b.kind == K_TEXT or b.kind == K_BREAK;
+            carrier[n] = if (flat and p >= 0) { carrier[p] } else { n };
+            let turned = not flat and (b.quarter != TURN_NONE or b.style.transform.length() > 0 or b.style.filter.length() > 0 or b.style.backdropFilter.length() > 0);
+            holder[n] = if (turned or (b.position != POSITION_STATIC and b.kind != K_TEXT)) { n } else { h };
+            pinned[n] = if (turned) { n } else { f };
+            for (var i = b.kids.length() - 1; i >= 0; i = i - 1) { todo.push(b.kids[i]); }
+        }
+        self.c.setOrder(order);
+    }
+}
+
+func minSpan(v: int, low: int, high: int): int {
+    if (v < low) { return low; }
+    return if (v > high) { high } else { v };
+}

@@ -1,0 +1,661 @@
+@mode(host.native)
+
+# Strings of UTF-16 code units, and numbers as text. A flat string keeps four units in a word, the unused ones zero, so that equality
+# and hashing go by words. A concatenation of some length is a rope, flattened when its units are first asked for. Property keys are
+# interned: equal keys are one cell. A key that is an array index is an int value instead (`keyOf`).
+
+from fezzik.js.value import (UNDEF, STR_BASE, ADDR, NAN, ZERO, POS_INF, NEG_INF, isStr, isInt, isDouble, intOf, ofInt, ofFloat,
+    floatOf, numOf);
+from fezzik.js.heap import (Heap, K_STRING, K_ROPE, KIND_SHIFT, MARK);
+
+## In the header of a string: it is the one interned cell of its text.
+pub const F_ATOM: int = 0x10000000000;
+pub const MAX_STRING: int = 536870888;
+
+pub abstract class Strings : Heap {
+    var atoms: list[int] = [];
+    var atomCount: int = 0;
+    ## The strings of one unit below 256, interned.
+    pub var chars: list[int] = [];
+    pub var emptyStr: int = 0;
+
+    pub abstract func throwType(message: string): int;
+    pub abstract func throwRange(message: string): int;
+
+    pub func initStrings(): void {
+        let m = self;
+        safe {
+            m.atoms = [];
+            for (var i = 0; i < 2048; i = i + 1) { m.atoms.push(0); }
+            m.atomCount = 0;
+            m.emptyStr = m.intern(m.newFlat(0) + STR_BASE);
+            for (var i = 0; i < 256; i = i + 1) {
+                let a = m.newFlat(1);
+                m.mem[a + 3] = i;
+                m.chars.push(m.intern(a + STR_BASE));
+            }
+        }
+    }
+
+    pub func newFlat(n: int): int {
+        if (n > MAX_STRING) { self.throwRange("Invalid string length"); }
+        let a = self.alloc(K_STRING, 3 + (n + 3) / 4);
+        self.mem[a + 1] = n;
+        return a;
+    }
+
+    pub func strLen(v: int): int { return self.mem[(v & ADDR) + 1]; }
+
+    ## The address of the flat cell of a string.
+    pub func flat(v: int): int {
+        let a = v & ADDR;
+        if (((self.mem[a] >> KIND_SHIFT) & 0xFF) == K_STRING) { return a; }
+        if (self.mem[a + 3] == UNDEF) { return self.mem[a + 2] & ADDR; }
+        return self.flatten(a);
+    }
+
+    func flatten(rope: int): int {
+        let n = self.mem[rope + 1];
+        let f = self.newFlat(n);
+        var end = n;
+        var todo: list[int] = [rope];
+        while (todo.length() > 0) {
+            let a = todo.pop();
+            if (((self.mem[a] >> KIND_SHIFT) & 0xFF) == K_STRING) {
+                let k = self.mem[a + 1];
+                end = end - k;
+                self.copyUnits(f, end, a, 0, k);
+            } else {
+                todo.push(self.mem[a + 2] & ADDR);
+                if (self.mem[a + 3] != UNDEF) { todo.push(self.mem[a + 3] & ADDR); }
+            }
+        }
+        self.mem[rope + 2] = f + STR_BASE;
+        self.mem[rope + 3] = UNDEF;
+        return f;
+    }
+
+    ## A code unit of a flat cell.
+    pub func unit(a: int, i: int): int { return (self.mem[a + 3 + (i >> 2)] >> ((i & 3) << 4)) & 0xFFFF; }
+
+    # Into a unit that is still zero.
+    func setUnit(a: int, i: int, u: int): void {
+        let p = a + 3 + (i >> 2);
+        self.mem[p] = self.mem[p] | (u << ((i & 3) << 4));
+    }
+
+    func copyUnits(dst: int, dstAt: int, src: int, srcAt: int, count: int): void {
+        var d = dstAt;
+        var s = srcAt;
+        var n = count;
+        while (n > 0 and (d & 3) != 0) {
+            self.setUnit(dst, d, self.unit(src, s));
+            d = d + 1;
+            s = s + 1;
+            n = n - 1;
+        }
+        let shift = (s & 3) << 4;
+        while (n >= 4) {
+            let p = src + 3 + (s >> 2);
+            if (shift == 0) {
+                self.mem[dst + 3 + (d >> 2)] = self.mem[p];
+            } else {
+                let low = (self.mem[p] >> shift) & ((1 << (64 - shift)) - 1);
+                self.mem[dst + 3 + (d >> 2)] = low | (self.mem[p + 1] << (64 - shift));
+            }
+            d = d + 4;
+            s = s + 4;
+            n = n - 4;
+        }
+        while (n > 0) {
+            self.setUnit(dst, d, self.unit(src, s));
+            d = d + 1;
+            s = s + 1;
+            n = n - 1;
+        }
+    }
+
+    pub func charStr(u: int): int {
+        if (u < 256) { return self.chars[u]; }
+        let a = self.newFlat(1);
+        self.mem[a + 3] = u;
+        return a + STR_BASE;
+    }
+
+    pub func codePointStr(c: int): int {
+        if (c < 0x10000) { return self.charStr(c); }
+        let a = self.newFlat(2);
+        self.mem[a + 3] = (0xD800 + ((c - 0x10000) >> 10)) | ((0xDC00 + ((c - 0x10000) & 0x3FF)) << 16);
+        return a + STR_BASE;
+    }
+
+    pub func strOfUnits(units: list[int]): int {
+        let n = units.length();
+        if (n == 0) { return self.emptyStr; }
+        if (n == 1) { return self.charStr(units[0]); }
+        let a = self.newFlat(n);
+        for (var i = 0; i < n; i = i + 1) { self.setUnit(a, i, units[i]); }
+        return a + STR_BASE;
+    }
+
+    ## A Loup string as a value.
+    pub func str(s: string): int {
+        let n = s.byteLength();
+        if (n == 0) { return self.emptyStr; }
+        if (n == 1) { return self.chars[s.byteAt(0) as int]; }
+        var ascii = true;
+        for (var i = 0; i < n; i = i + 1) {
+            if ((s.byteAt(i) as int) >= 128) {
+                ascii = false;
+                break;
+            }
+        }
+        if (!ascii) { return self.strOfUnits(unitsOfText(s)); }
+        let a = self.newFlat(n);
+        var i = 0;
+        var p = a + 3;
+        while (i + 4 <= n) {
+            self.mem[p] = (s.byteAt(i) as int) | ((s.byteAt(i + 1) as int) << 16) | ((s.byteAt(i + 2) as int) << 32)
+                | ((s.byteAt(i + 3) as int) << 48);
+            p = p + 1;
+            i = i + 4;
+        }
+        while (i < n) {
+            self.setUnit(a, i, s.byteAt(i) as int);
+            i = i + 1;
+        }
+        return a + STR_BASE;
+    }
+
+    ## A string value as a Loup string; a lone surrogate becomes U+FFFD.
+    pub func text(v: int): string {
+        let a = self.flat(v);
+        let n = self.mem[a + 1];
+        var out: list[int] = [];
+        var i = 0;
+        while (i < n) {
+            var c = self.unit(a, i);
+            i = i + 1;
+            if (c < 128) {
+                out.push(c);
+                continue;
+            }
+            if (c >= 0xD800 and c < 0xE000) {
+                if (c < 0xDC00 and i < n) {
+                    let d = self.unit(a, i);
+                    if (d >= 0xDC00 and d < 0xE000) {
+                        c = 0x10000 + ((c - 0xD800) << 10) + d - 0xDC00;
+                        i = i + 1;
+                    } else {
+                        c = 0xFFFD;
+                    }
+                } else {
+                    c = 0xFFFD;
+                }
+            }
+            pushUtf8(edits: out, c);
+        }
+        return bytesFromInts(out).toString();
+    }
+
+    pub func unitsOf(v: int): list[int] {
+        let a = self.flat(v);
+        let n = self.mem[a + 1];
+        var out: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { out.push(self.unit(a, i)); }
+        return out;
+    }
+
+    pub func concat(x: int, y: int): int {
+        let a = x & ADDR;
+        let b = y & ADDR;
+        let n = self.mem[a + 1];
+        let k = self.mem[b + 1];
+        if (n == 0) { return y; }
+        if (k == 0) { return x; }
+        if (n + k > MAX_STRING) { return self.throwRange("Invalid string length"); }
+        if (n + k <= 24) {
+            let fa = self.flat(x);
+            let fb = self.flat(y);
+            let f = self.newFlat(n + k);
+            self.copyUnits(f, 0, fa, 0, n);
+            self.copyUnits(f, n, fb, 0, k);
+            return f + STR_BASE;
+        }
+        let r = self.alloc(K_ROPE, 4);
+        self.mem[r + 1] = n + k;
+        self.mem[r + 2] = x;
+        self.mem[r + 3] = y;
+        return r + STR_BASE;
+    }
+
+    pub func substring(v: int, start: int, end: int): int {
+        let a = self.flat(v);
+        let n = end - start;
+        if (n <= 0) { return self.emptyStr; }
+        if (n == self.mem[a + 1]) { return v; }
+        if (n == 1) { return self.charStr(self.unit(a, start)); }
+        let f = self.newFlat(n);
+        self.copyUnits(f, 0, a, start, n);
+        return f + STR_BASE;
+    }
+
+    pub func strEq(x: int, y: int): bool {
+        if (x == y) { return true; }
+        if (self.mem[(x & ADDR) + 1] != self.mem[(y & ADDR) + 1]) { return false; }
+        let a = self.flat(x);
+        let b = self.flat(y);
+        if ((self.mem[a] & self.mem[b] & F_ATOM) != 0) { return a == b; }
+        return self.sameUnits(a, b);
+    }
+
+    func sameUnits(a: int, b: int): bool {
+        let n = self.mem[a + 1];
+        if (n != self.mem[b + 1]) { return false; }
+        let words = (n + 3) / 4;
+        for (var i = 3; i < 3 + words; i = i + 1) {
+            if (self.mem[a + i] != self.mem[b + i]) { return false; }
+        }
+        return true;
+    }
+
+    ## Negative, 0 or positive, by code units.
+    pub func strCompare(x: int, y: int): int {
+        let a = self.flat(x);
+        let b = self.flat(y);
+        let n = self.mem[a + 1];
+        let k = self.mem[b + 1];
+        let least = if (n < k) { n } else { k };
+        var i = 0;
+        while (i + 4 <= least and self.mem[a + 3 + (i >> 2)] == self.mem[b + 3 + (i >> 2)]) { i = i + 4; }
+        while (i < least) {
+            let d = self.unit(a, i) - self.unit(b, i);
+            if (d != 0) { return d; }
+            i = i + 1;
+        }
+        return n - k;
+    }
+
+    ## Where `needle` first stands in `hay` at `start` or later, or -1.
+    pub func strFind(hay: int, needle: int, start: int): int {
+        let a = self.flat(hay);
+        let b = self.flat(needle);
+        let n = self.mem[a + 1];
+        let k = self.mem[b + 1];
+        if (k == 0) { return if (start <= n) { start } else { n }; }
+        let first = self.unit(b, 0);
+        for (var i = start; i + k <= n; i = i + 1) {
+            if (self.unit(a, i) == first and self.unitsMatch(a, i, b, k)) { return i; }
+        }
+        return -1;
+    }
+
+    pub func strFindLast(hay: int, needle: int, start: int): int {
+        let a = self.flat(hay);
+        let b = self.flat(needle);
+        let k = self.mem[b + 1];
+        var i = self.mem[a + 1] - k;
+        if (i > start) { i = start; }
+        while (i >= 0) {
+            if (self.unitsMatch(a, i, b, k)) { return i; }
+            i = i - 1;
+        }
+        return -1;
+    }
+
+    ## Whether the k units of the flat cell b stand in a at i.
+    pub func unitsMatch(a: int, i: int, b: int, k: int): bool {
+        for (var j = 0; j < k; j = j + 1) {
+            if (self.unit(a, i + j) != self.unit(b, j)) { return false; }
+        }
+        return true;
+    }
+
+    # ---- Property keys ----
+
+    func hashUnits(a: int): int {
+        let n = self.mem[a + 1];
+        var h = n;
+        let end = a + 3 + (n + 3) / 4;
+        for (var p = a + 3; p < end; p = p + 1) {
+            let w = self.mem[p];
+            h = (h ^ (w & 0xFFFFFFFF)) * 1540483477;
+            h = (h ^ (h >> 29)) & 0xFFFFFFFF;
+            h = (h ^ ((w >> 32) & 0xFFFFFFFF)) * 1540483477;
+            h = (h ^ (h >> 31)) & 0xFFFFFFFF;
+        }
+        return h | 0x100000000;
+    }
+
+    ## The one string value with this text.
+    pub func intern(v: int): int {
+        let a = self.flat(v);
+        if ((self.mem[a] & F_ATOM) != 0) { return a + STR_BASE; }
+        var h = self.mem[a + 2];
+        if (h == 0) {
+            h = self.hashUnits(a);
+            self.mem[a + 2] = h;
+        }
+        let mask = self.atoms.length() - 1;
+        var i = h & mask;
+        while (true) {
+            let b = self.atoms[i];
+            if (b == 0) { break; }
+            if (self.mem[b + 2] == h and self.sameUnits(a, b)) { return b + STR_BASE; }
+            i = (i + 1) & mask;
+        }
+        self.atoms[i] = a;
+        self.mem[a] = self.mem[a] | F_ATOM;
+        let m = self;
+        safe { m.atomCount = m.atomCount + 1; }
+        if (self.atomCount * 2 > mask) { self.rehashAtoms((mask + 1) * 2, false); }
+        return a + STR_BASE;
+    }
+
+    func rehashAtoms(size: int, onlyMarked: bool): void {
+        let m = self;
+        let old = self.atoms;
+        var next: list[int] = [];
+        for (var i = 0; i < size; i = i + 1) { next.push(0); }
+        var n = 0;
+        for (a in old) {
+            if (a == 0 or (onlyMarked and (self.mem[a] & MARK) == 0)) { continue; }
+            var i = self.mem[a + 2] & (size - 1);
+            while (next[i] != 0) { i = (i + 1) & (size - 1); }
+            next[i] = a;
+            n = n + 1;
+        }
+        safe {
+            m.atoms = next;
+            m.atomCount = n;
+        }
+    }
+
+    pub func dropAtoms(): void { self.rehashAtoms(self.atoms.length(), true); }
+
+    ## The interned string of a Loup text that is no array index.
+    pub func atom(s: string): int { return self.intern(self.str(s)); }
+
+    ## The property key of a string value: an int value for an array index below 2^31, or the interned string.
+    pub func keyOfStr(v: int): int {
+        let a = self.flat(v);
+        if ((self.mem[a] & F_ATOM) == 0 or ((self.unit0(a) - 48) & 0xFFFF) < 10) {
+            let i = self.indexOfFlat(a);
+            if (i >= 0) { return ofInt(i); }
+        }
+        return self.intern(a + STR_BASE);
+    }
+
+    func unit0(a: int): int { return if (self.mem[a + 1] == 0) { 0 } else { self.mem[a + 3] & 0xFFFF }; }
+
+    # The array index below 2^31 - 1 that a text is, or -1.
+    func indexOfFlat(a: int): int {
+        let n = self.mem[a + 1];
+        if (n == 0 or n > 10) { return -1; }
+        let c = self.mem[a + 3] & 0xFFFF;
+        if (c < 48 or c > 57) { return -1; }
+        if (c == 48) { return if (n == 1) { 0 } else { -1 }; }
+        var r = 0;
+        for (var i = 0; i < n; i = i + 1) {
+            let d = self.unit(a, i) - 48;
+            if (d < 0 or d > 9) { return -1; }
+            r = r * 10 + d;
+        }
+        return if (r < 2147483647) { r } else { -1 };
+    }
+
+    # ---- Numbers ----
+
+    pub func numStr(v: int): int {
+        if (isInt(v)) {
+            let n = intOf(v);
+            if (n >= 0 and n < 10) { return self.chars[48 + n]; }
+        }
+        return self.str(numText(v));
+    }
+
+    ## StringToNumber.
+    pub func strToNum(v: int): int {
+        let a = self.flat(v);
+        var i = 0;
+        var end = self.mem[a + 1];
+        while (i < end and isSpaceUnit(self.unit(a, i))) { i = i + 1; }
+        while (end > i and isSpaceUnit(self.unit(a, end - 1))) { end = end - 1; }
+        if (i == end) { return ZERO; }
+        if (end - i > 2 and self.unit(a, i) == 48) {
+            let r = self.unit(a, i + 1) | 32;
+            let radix = if (r == 120) { 16 } else if (r == 111) { 8 } else if (r == 98) { 2 } else { 0 };
+            if (radix != 0) {
+                for (var k = i + 2; k < end; k = k + 1) {
+                    if (digitOf(self.unit(a, k)) >= radix) { return NAN; }
+                }
+                return ofFloat(self.digitsValue(a, i + 2, end, radix));
+            }
+        }
+        let stop = self.decimalEnd(a, i, end, true);
+        if (stop != end) { return NAN; }
+        return ofFloat(self.decimalValue(a, i, end));
+    }
+
+    ## The end of the longest decimal literal at i, or i when there is none.
+    pub func decimalEnd(a: int, start: int, end: int, infinity: bool): int {
+        var i = start;
+        if (i < end and (self.unit(a, i) == 43 or self.unit(a, i) == 45)) { i = i + 1; }
+        if (infinity and end - i >= 8 and self.unit(a, i) == 73) {
+            let word = "Infinity";
+            for (var k = 0; k < 8; k = k + 1) {
+                if (self.unit(a, i + k) != (word.byteAt(k) as int)) { return start; }
+            }
+            return i + 8;
+        }
+        var digits = 0;
+        while (i < end and self.isDigitAt(a, i)) {
+            i = i + 1;
+            digits = digits + 1;
+        }
+        if (i < end and self.unit(a, i) == 46) {
+            var k = i + 1;
+            while (k < end and self.isDigitAt(a, k)) {
+                k = k + 1;
+                digits = digits + 1;
+            }
+            if (digits == 0) { return start; }
+            i = k;
+        }
+        if (digits == 0) { return start; }
+        if (i < end and (self.unit(a, i) | 32) == 101) {
+            var k = i + 1;
+            if (k < end and (self.unit(a, k) == 43 or self.unit(a, k) == 45)) { k = k + 1; }
+            if (k < end and self.isDigitAt(a, k)) {
+                while (k < end and self.isDigitAt(a, k)) { k = k + 1; }
+                i = k;
+            }
+        }
+        return i;
+    }
+
+    func isDigitAt(a: int, i: int): bool {
+        let u = self.unit(a, i);
+        return u >= 48 and u <= 57;
+    }
+
+    ## The value of the decimal literal between two places, which `decimalEnd` has checked.
+    pub func decimalValue(a: int, start: int, end: int): float {
+        var i = start;
+        var negative = false;
+        let c = self.unit(a, i);
+        if (c == 43 or c == 45) {
+            negative = c == 45;
+            i = i + 1;
+        }
+        if (self.unit(a, i) == 73) { return if (negative) { floatOf(NEG_INF) } else { floatOf(POS_INF) }; }
+        if (end - i <= 15) {
+            var n = 0;
+            var k = i;
+            while (k < end and self.isDigitAt(a, k)) {
+                n = n * 10 + self.unit(a, k) - 48;
+                k = k + 1;
+            }
+            if (k == end) { return if (negative) { -(n as float) } else { n as float }; }
+        }
+        # As Loup reads it: a digit on both sides of the point.
+        var out: list[int] = [48];
+        var exponent = false;
+        while (i < end) {
+            let u = self.unit(a, i);
+            if (u == 46) {
+                out.push(46);
+                out.push(48);
+                i = i + 1;
+                # "1." and "1.e5" end in ".0", ".5" becomes ".05": so take the zero off when digits follow.
+                if (i < end and self.isDigitAt(a, i)) { out.pop(); }
+                continue;
+            }
+            if ((u | 32) == 101) { exponent = true; }
+            out.push(u);
+            i = i + 1;
+        }
+        let f = parseFloatText(bytesFromInts(out).toString());
+        return if (negative) { -f } else { f };
+    }
+
+    ## Digits of a radix as a number, rounded right for a power of two.
+    pub func digitsValue(a: int, start: int, end: int, radix: int): float {
+        var i = start;
+        while (i < end and self.unit(a, i) == 48) { i = i + 1; }
+        if (radix == 10) { return if (i < end) { self.decimalValue(a, i, end) } else { 0.0 }; }
+        var n = 0;
+        while (i < end and n < 0x10000000000000) {
+            let next = n * radix + digitOf(self.unit(a, i));
+            if (next > 0x1FFFFFFFFFFFFF * 16) { break; }
+            n = next;
+            i = i + 1;
+        }
+        var bits = 0;
+        var f = 1.0;
+        var sticky = false;
+        while (i < end) {
+            if (self.unit(a, i) != 48) { sticky = true; }
+            f = f * (radix as float);
+            i = i + 1;
+            bits = bits + 1;
+        }
+        if (sticky) { n = n | 1; }
+        return (n as float) * f;
+    }
+}
+
+pub func digitOf(u: int): int {
+    if (u >= 48 and u <= 57) { return u - 48; }
+    let l = u | 32;
+    if (l >= 97 and l <= 122) { return l - 87; }
+    return 99;
+}
+
+## White space and line ends, as `trim` takes them.
+pub func isSpaceUnit(u: int): bool {
+    if (u == 32 or (u >= 9 and u <= 13)) { return true; }
+    if (u < 0xA0) { return false; }
+    return u == 0xA0 or u == 0x1680 or (u >= 0x2000 and u <= 0x200A) or u == 0x2028 or u == 0x2029 or u == 0x202F or u == 0x205F
+        or u == 0x3000 or u == 0xFEFF;
+}
+
+func parseFloatText(s: string): float {
+    try {
+        return float.parse(s);
+    } catch (Exception as e) {
+        return 0.0 / 0.0;
+    }
+}
+
+pub func pushUtf8(edits out: list[int], c: int): void {
+    if (c < 0x80) {
+        out.push(c);
+    } else if (c < 0x800) {
+        out.push(0xC0 | (c >> 6));
+        out.push(0x80 | (c & 63));
+    } else if (c < 0x10000) {
+        out.push(0xE0 | (c >> 12));
+        out.push(0x80 | ((c >> 6) & 63));
+        out.push(0x80 | (c & 63));
+    } else {
+        out.push(0xF0 | (c >> 18));
+        out.push(0x80 | ((c >> 12) & 63));
+        out.push(0x80 | ((c >> 6) & 63));
+        out.push(0x80 | (c & 63));
+    }
+}
+
+## The UTF-16 code units of a Loup string.
+pub func unitsOfText(s: string): list[int] {
+    var out: list[int] = [];
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n) {
+        let b = s.byteAt(i) as int;
+        if (b < 0x80) {
+            out.push(b);
+            i = i + 1;
+        } else if (b < 0xE0) {
+            out.push(((b & 31) << 6) | ((s.byteAt(i + 1) as int) & 63));
+            i = i + 2;
+        } else if (b < 0xF0) {
+            out.push(((b & 15) << 12) | (((s.byteAt(i + 1) as int) & 63) << 6) | ((s.byteAt(i + 2) as int) & 63));
+            i = i + 3;
+        } else {
+            let c = ((b & 7) << 18) | (((s.byteAt(i + 1) as int) & 63) << 12) | (((s.byteAt(i + 2) as int) & 63) << 6)
+                | ((s.byteAt(i + 3) as int) & 63);
+            out.push(0xD800 + ((c - 0x10000) >> 10));
+            out.push(0xDC00 + ((c - 0x10000) & 0x3FF));
+            i = i + 4;
+        }
+    }
+    return out;
+}
+
+## The shortest digits that read back as f > 0, and the exponent e such that f is 0.digits * 10^e.
+pub func shortestDigits(f: float): (string, int) {
+    let s = f.to_string();
+    var digits: list[int] = [];
+    var point = -1;
+    var extra = 0;
+    let n = s.byteLength();
+    var i = 0;
+    while (i < n) {
+        let c = s.byteAt(i) as int;
+        if (c == 46) {
+            point = digits.length();
+        } else if (c == 101 or c == 69) {
+            extra = s.slice(i + 1).replace("+", "").toInt();
+            break;
+        } else if (c >= 48 and c <= 57) {
+            digits.push(c);
+        }
+        i = i + 1;
+    }
+    if (point < 0) { point = digits.length(); }
+    var first = 0;
+    while (first < digits.length() - 1 and digits[first] == 48) { first = first + 1; }
+    var last = digits.length();
+    while (last > first + 1 and digits[last - 1] == 48) { last = last - 1; }
+    return (bytesFromInts(digits.slice(first, last)).toString(), point - first + extra);
+}
+
+## Number::toString in base 10.
+pub func numText(v: int): string {
+    if (isInt(v)) { return intOf(v).to_string(); }
+    let f = numOf(v);
+    if (f != f) { return "NaN"; }
+    if (f == 0.0) { return "0"; }
+    if (f < 0.0) { return "-" + numText(ofFloat(-f)); }
+    if (v == POS_INF) { return "Infinity"; }
+    let (digits, e) = shortestDigits(f);
+    let k = digits.byteLength();
+    if (k <= e and e <= 21) { return digits + "0".repeat(e - k); }
+    if (0 < e and e <= 21) { return digits.slice(0, e) + "." + digits.slice(e); }
+    if (-6 < e and e <= 0) { return "0." + "0".repeat(-e) + digits; }
+    let x = e - 1;
+    let power = if (x < 0) { "e-" + (-x).to_string() } else { "e+" + x.to_string() };
+    if (k == 1) { return digits + power; }
+    return digits.slice(0, 1) + "." + digits.slice(1) + power;
+}

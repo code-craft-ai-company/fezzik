@@ -1,0 +1,230 @@
+@mode(host.native)
+
+# The pictures of a document: decoded images and SVG, by their address.
+
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.base.display import (DisplayItem);
+from fezzik.base.glyphs import (FontSource);
+from fezzik.codec.image import (decodeImage);
+from fezzik.paint.painter import (Painter);
+from fezzik.paint.surface import (Surface);
+from fezzik.svg.image import (SvgImage, parseSvgImage);
+from fezzik.url.data import (parseDataUrl);
+from fezzik.url.url import (parseUrl);
+
+pub const PICTURE_WAITING: int = 0;
+pub const PICTURE_READY: int = 1;
+pub const PICTURE_FAILED: int = 2;
+
+# Pixels of one image with its frames, of all of a document, and of an SVG drawn as a bitmap.
+const MOST_PIXELS: int = 67108864;
+const MOST_SIDE: int = 8192;
+
+pub class Picture {
+    pub let url: string;
+    pub var state: int;
+    ## CSS px, 0.0 for a side that it does not have.
+    pub var width: float;
+    pub var height: float;
+    pub var ratio: float;
+    ## Its pixels are another origin's, and scripts must not read them.
+    pub var foreign: bool;
+    pub var frames: list[Bitmap];
+    pub var delays: list[int];
+    var loops: int;
+    var total: int;
+    ## When its first frame was shown, ms; -1 before.
+    var since: int;
+    var vector: SvgImage?;
+    # The SVG as last drawn: "width height scale".
+    var drawnFor: string;
+    var drawn: Bitmap?;
+
+    pub func constructor(url: string) {
+        self.url = url;
+        self.state = PICTURE_WAITING;
+        self.width = 0.0;
+        self.height = 0.0;
+        self.ratio = 0.0;
+        self.foreign = false;
+        self.frames = [];
+        self.delays = [];
+        self.loops = 0;
+        self.total = 0;
+        self.since = -1;
+        self.vector = None;
+        self.drawnFor = "";
+        self.drawn = None;
+    }
+
+    pub safe modifier func fail(): void { self.state = PICTURE_FAILED; }
+
+    ## Takes the bytes of the answer. False when no image is in them.
+    pub safe modifier func read(data: bytes, mime: string, foreign: bool): bool {
+        self.foreign = foreign;
+        self.state = PICTURE_FAILED;
+        if (mime.startsWith("image/svg")) { return self.readVector(data); }
+        match (decodeImage(data, MOST_PIXELS)) {
+            Ok(d) => {
+                if (d.frames.length() == 0) { return false; }
+                self.frames = d.frames;
+                self.loops = d.loops;
+                for (ms in d.delays) {
+                    # As other browsers have it, a frame that wants less than 20 ms gets 100.
+                    let time = if (ms < 20) { 100 } else { ms };
+                    self.delays.push(time);
+                    self.total = self.total + time;
+                }
+                self.width = d.frames[0].width as float;
+                self.height = d.frames[0].height as float;
+                self.ratio = self.width / self.height;
+                self.state = PICTURE_READY;
+                return true;
+            }
+            Err(why) => { return mime == "" and self.readVector(data); }
+        }
+    }
+
+    safe modifier func readVector(data: bytes): bool {
+        match (parseSvgImage(data)) {
+            Ok(v) => {
+                for (link in v.dataUrls()) {
+                    match (parseUrl(link, None)) {
+                        Some(u) => {
+                            match (parseDataUrl(u)) {
+                                Some(d) => {
+                                    match (decodeImage(d.body, MOST_PIXELS)) {
+                                        Ok(i) => { if (i.frames.length() > 0) { v.setPicture(link, i.frames[0]); } }
+                                        Err(e) => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                self.vector = Some(v);
+                self.width = v.width;
+                self.height = v.height;
+                self.ratio = v.ratio;
+                self.state = PICTURE_READY;
+                return true;
+            }
+            Err(e) => { return false; }
+        }
+    }
+
+    pub func isVector(): bool { return self.vector != None; }
+
+    func frameAt(now: int): int {
+        if (self.frames.length() < 2 or self.since < 0 or self.total <= 0) { return 0; }
+        let gone = now - self.since;
+        if (self.loops > 0 and gone >= self.total * self.loops) { return self.frames.length() - 1; }
+        var left = gone % self.total;
+        for ((i, d) in self.delays.enumerate()) {
+            if (left < d) { return i; }
+            left = left - d;
+        }
+        return self.frames.length() - 1;
+    }
+
+    ## When another frame is to be shown, or -1.
+    pub func nextChange(now: int): int {
+        if (self.frames.length() < 2 or self.since < 0 or self.total <= 0) { return -1; }
+        let gone = now - self.since;
+        if (self.loops > 0 and gone >= self.total * self.loops) { return -1; }
+        var left = gone % self.total;
+        for (d in self.delays) {
+            if (left < d) { return now + d - left; }
+            left = left - d;
+        }
+        return now + 10;
+    }
+
+    ## The picture now, None while there is none. An SVG is drawn for this size in CSS px (0.0: its own) at this scale.
+    pub safe modifier func bitmap(now: int, width: float, height: float, scale: float, fonts: FontSource): Bitmap? {
+        if (self.state != PICTURE_READY) { return None; }
+        match (self.vector) {
+            Some(v) => {
+                var w = if (width > 0.0) { width } else if (self.width > 0.0) { self.width } else { 300.0 };
+                var h = if (height > 0.0) { height } else if (self.height > 0.0) { self.height } else if (self.ratio > 0.0) { w / self.ratio } else { 150.0 };
+                let key = w.to_string() + " " + h.to_string() + " " + scale.to_string();
+                if (key == self.drawnFor) { return self.drawn; }
+                self.drawnFor = key;
+                self.drawn = Some(drawItems(v.items(w, h, scale, fonts), w, h, scale, fonts));
+                return self.drawn;
+            }
+            None => {}
+        }
+        if (self.since < 0) { self.since = now; }
+        return Some(self.frames[self.frameAt(now)]);
+    }
+}
+
+## A display list as a bitmap of `width` x `height` CSS px.
+pub safe func drawItems(items: list[DisplayItem], width: float, height: float, scale: float, fonts: FontSource): Bitmap {
+    let s = Surface(sidePx(width, scale), sidePx(height, scale));
+    s.clear(0);
+    Painter(fonts).paint(items, edits: s, scale, 0, 0);
+    return s.bitmap;
+}
+
+func sidePx(v: float, scale: float): int {
+    let px = v * scale + 0.5;
+    if (px >= (MOST_SIDE as float)) { return MOST_SIDE; }
+    return if (px < 1.0) { 1 } else { px as int };
+}
+
+## By absolute address. The frame that owns it loads what is in `waiting`.
+pub class Pictures {
+    var all: dict[string, Picture];
+    pub var waiting: list[Picture];
+    var lastLook: int;
+
+    pub func constructor() {
+        self.all = {};
+        self.waiting = [];
+        self.lastLook = 0;
+    }
+
+    pub func find(url: string): Picture? { return self.all.get(url); }
+
+    pub safe modifier func want(url: string): Picture {
+        match (self.all.get(url)) {
+            Some(p) => { return p; }
+            None => {}
+        }
+        let p = Picture(url);
+        self.all[url] = p;
+        self.waiting.push(p);
+        return p;
+    }
+
+    pub safe modifier func takeNext(): Picture? {
+        if (self.waiting.length() == 0) { return None; }
+        let p = self.waiting[0];
+        self.waiting = self.waiting.slice(1);
+        return Some(p);
+    }
+
+    ## Whether a moving picture shows another frame than at the last call.
+    pub safe modifier func takeChange(now: int): bool {
+        var any = false;
+        for (p in self.all.values()) {
+            let t = p.nextChange(self.lastLook);
+            if (t >= 0 and t <= now) { any = true; }
+        }
+        self.lastLook = now;
+        return any;
+    }
+
+    pub func nextChange(now: int): int {
+        var best = -1;
+        for (p in self.all.values()) {
+            let t = p.nextChange(now);
+            if (t >= 0 and (best < 0 or t < best)) { best = t; }
+        }
+        return best;
+    }
+}

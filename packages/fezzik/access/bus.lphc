@@ -1,0 +1,168 @@
+@mode(host.native)
+
+# A program's end of a D-Bus connection: says who it is, gets its name, numbers what it sends and cuts up what it gets. How bytes travel is the
+# caller's.
+
+from .wire import (encode, Framer, Message, Writer, FLAG_NO_REPLY, MSG_CALL, MSG_ERROR, MSG_RETURN);
+
+pub interface Pipe {
+    ## Takes all of it, or answers false: the other end is gone.
+    func write(data: list[int]): bool;
+    ## What has come; empty for nothing now, None when the other end is gone. Does not wait.
+    func read(): list[int]?;
+}
+
+pub const BUS_GREETING: int = 0;
+pub const BUS_NAMING: int = 1;
+pub const BUS_READY: int = 2;
+pub const BUS_CLOSED: int = 3;
+
+const MOST_LINE: int = 4096;
+# So many messages are taken in one go.
+const MOST_AT_ONCE: int = 1000;
+
+pub class Bus {
+    let pipe: Pipe;
+    let framer: Framer;
+    ## BUS_*.
+    pub var state: int;
+    ## ":1.42": ours, once the bus is ready.
+    pub var name: string;
+    var line: list[int];
+    var serial: int;
+    var hello: int;
+
+    pub func constructor(pipe: Pipe) {
+        self.pipe = pipe;
+        self.framer = Framer();
+        self.state = BUS_GREETING;
+        self.name = "";
+        self.line = [];
+        self.serial = 0;
+        self.hello = 0;
+    }
+
+    ## Begins: `uid` is the number of the user that the program runs as, which the bus checks with the kernel.
+    pub safe modifier func greet(uid: int): void {
+        var out = [0];
+        ascii(edits: out, "AUTH EXTERNAL ");
+        let digits = i"{$ uid $}";
+        for (i in 0..digits.byteLength()) { ascii(edits: out, i"3{$ digits.substring(i, i + 1) $}"); }
+        ascii(edits: out, "\r\n");
+        self.push(out);
+    }
+
+    safe modifier func push(data: list[int]): void { if (self.state != BUS_CLOSED) { if (!self.pipe.write(data)) { self.state = BUS_CLOSED; } } }
+
+    ## Answers its number.
+    pub safe modifier func send(edits m: Message): int {
+        self.serial = if (self.serial >= 4294967295) { 1 } else { self.serial + 1 };
+        m.serial = self.serial;
+        self.push(encode(m));
+        return self.serial;
+    }
+
+    ## Answers the number that the reply will name.
+    pub safe modifier func call(to: string, path: string, face: string, member: string, signature: string, body: list[int]): int {
+        let m = Message(MSG_CALL);
+        m.to = to;
+        m.path = path;
+        m.face = face;
+        m.member = member;
+        m.signature = signature;
+        m.body = body;
+        return self.send(edits: m);
+    }
+
+    ## All messages that are there.
+    pub safe modifier func take(): list[Message] {
+        var out: list[Message] = [];
+        if (self.state == BUS_CLOSED) { return out; }
+        match (self.pipe.read()) {
+            Some(data) => {
+                if (self.state == BUS_GREETING) { self.converse(data); } else { self.framer.add(data); }
+            }
+            None => {
+                self.state = BUS_CLOSED;
+                return out;
+            }
+        }
+        while ((self.state == BUS_NAMING or self.state == BUS_READY) and out.length() < MOST_AT_ONCE) {
+            match (self.framer.next()) {
+                Some(m) => {
+                    if (self.state == BUS_NAMING) { self.named(m); } else { out.push(m); }
+                }
+                None => { break; }
+            }
+        }
+        if (self.framer.bad) { self.state = BUS_CLOSED; }
+        return out;
+    }
+
+    # Lines of text, until the bus says that it knows us.
+    safe modifier func converse(data: list[int]): void {
+        for ((i, b) in data.enumerate()) {
+            if (b != 10) {
+                self.line.push(b);
+                if (self.line.length() > MOST_LINE) {
+                    self.state = BUS_CLOSED;
+                    return;
+                }
+                continue;
+            }
+            let isOk = self.line.length() >= 2 and self.line[0] == 79 and self.line[1] == 75;
+            self.line = [];
+            if (!isOk) {
+                self.state = BUS_CLOSED;
+                return;
+            }
+            var out: list[int] = [];
+            ascii(edits: out, "BEGIN\r\n");
+            self.push(out);
+            if (self.state == BUS_CLOSED) { return; }
+            self.state = BUS_NAMING;
+            self.hello = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", []);
+            self.framer.add(data.slice(i + 1, data.length()));
+            return;
+        }
+    }
+
+    safe modifier func named(m: Message): void {
+        if (m.replyTo != self.hello) { return; }
+        if (m.kind != MSG_RETURN or m.signature != "s") {
+            self.state = BUS_CLOSED;
+            return;
+        }
+        let r = m.reader();
+        self.name = r.text();
+        self.state = BUS_READY;
+    }
+
+    pub safe modifier func close(): void { self.state = BUS_CLOSED; }
+}
+
+safe func ascii(edits out: list[int], s: string): void { for (i in 0..s.byteLength()) { out.push(s.byteAt(i) as int); } }
+
+## The answer to a call, to be filled in.
+pub safe func answerTo(call: Message, signature: string, body: list[int]): Message {
+    let m = Message(MSG_RETURN);
+    m.flags = FLAG_NO_REPLY;
+    m.replyTo = call.serial;
+    m.to = call.from_;
+    m.signature = signature;
+    m.body = body;
+    return m;
+}
+
+pub safe func refusalOf(call: Message, error: string, why: string): Message {
+    let m = Message(MSG_ERROR);
+    m.flags = FLAG_NO_REPLY;
+    m.replyTo = call.serial;
+    m.to = call.from_;
+    m.error = error;
+    m.signature = "s";
+    let w = Writer();
+    w.text(why);
+    m.body = w.out;
+    return m;
+}

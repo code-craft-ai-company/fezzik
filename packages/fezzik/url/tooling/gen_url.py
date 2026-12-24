@@ -10,7 +10,7 @@ import sys
 
 SOURCE = pathlib.Path(sys.argv[1])
 OUT = pathlib.Path(__file__).resolve().parent.parent
-HEAD = "@mode(host.dual)\n\n# Written by tooling/gen_url.py: do not edit. "
+HEAD = "@mode(host.native)\n\n# Written by tooling/gen_url.py: do not edit. "
 LIMIT = 0x110000
 
 
@@ -103,7 +103,7 @@ text = HEAD + ("From Unicode's IdnaMappingTable.txt (UTS 46).\n# Copyright Unico
 text += table("mappingTable", "The start of a range from U+0080 on and what becomes of it (fezzik.url.idna tells the kinds).",
               [n for r in merged for n in r], 128)
 text += table("mappingTargets", "What characters become that become several.", pool, 128)
-(OUT / "idna_data.loup").write_text(text)
+(OUT / "idna_data.lphc").write_text(text)
 
 # ---- normalisation and the validity rules
 category, ccc, decomposition = {}, {}, {}
@@ -160,7 +160,7 @@ text += table("propertyTable", "The start of a range, and: the combining class; 
               "joining type\n## (U L R D T C); from bit 12 the bidirectional class (L R AL EN ES CS ET AN ON BN NSM).", records, 128)
 text += table("decompositionTable", "A character and the two it is made of (the second may be 0); bit 23 of the second: "
               "they do not make it again.", pairs, 126)
-(OUT / "unicode_data.loup").write_text(text)
+(OUT / "unicode_data.lphc").write_text(text)
 
 # ---- public suffixes
 rules = set()
@@ -177,5 +177,5 @@ for rule in sorted(rules):
     if len(row) > 1200:
         text += f'        "{row}",\n'
         row = " "
-(OUT / "suffix_data.loup").write_text(text + f'        "{row}",\n    ];\n}}\n')
+(OUT / "suffix_data.lphc").write_text(text + f'        "{row}",\n    ];\n}}\n')
 print(len(merged), len(pool), len(records) // 2, len(pairs) // 3, len(rules))

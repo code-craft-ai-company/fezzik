@@ -1,0 +1,543 @@
+@mode(host.native)
+
+# Runs the programs of `fezzik.js.regexp_compile` over UTF-16 code units: a matcher that goes back over its choices with a stack of
+# its own, so that no pattern can overflow the native one, and with a limit of steps, so that none can hang.
+
+from fezzik.js.regexp_unicode import (CaseTable);
+from fezzik.js.regexp_compile import (REGEXP_BACK, RegExpProgram, X_ALL, X_ALL_POINT, X_ANY, X_ANY_POINT, X_CHAR, X_CHAR2, X_CLEAR,
+    X_COUNT, X_END, X_JUMP, X_LINE_END, X_LINE_START, X_LOOK, X_LOOK_END, X_LOOK_NOT, X_LOOK_NOT_END, X_LOOP, X_MATCH, X_NOT_EMPTY,
+    X_NOT_WORD, X_REFERENCE, X_REPEAT, X_SAVE, X_SET, X_SET_POINT, X_SPLIT, X_SPLIT_LAZY, X_START, X_WORD, X_ZERO);
+
+pub const REGEXP_NO_MATCH: int = 0;
+pub const REGEXP_MATCH: int = 1;
+## The limit of steps, or of memory, was reached: nothing is known.
+pub const REGEXP_LIMIT: int = 2;
+
+pub struct RegExpResult {
+    ## REGEXP_*.
+    pub let status: int;
+    ## With a match: start and end of the whole and of each group, or -1, -1.
+    pub let groups: list[int];
+}
+
+# What the stack holds, four numbers each: the sort first.
+# pc, place: go on there.
+const CHOICE: int = 0;
+# register, old value
+const UNDO: int = 1;
+# pc of an X_REPEAT, the place after the fewest turns, the place after the last one tried
+const GREEDY: int = 2;
+# pc of an X_REPEAT, place, turns
+const LAZY: int = 3;
+
+const MAX_STACK: int = 32000000;
+
+func isLead(u: int): bool { return u >= 0xD800 and u <= 0xDBFF; }
+func isTrail(u: int): bool { return u >= 0xDC00 and u <= 0xDFFF; }
+func isLineEnd(u: int): bool { return u == 10 or u == 13 or u == 0x2028 or u == 0x2029; }
+
+func inSet(p: RegExpProgram, s: int, c: int): bool {
+    if (c < 128) { return ((p.setBits[s * 4 + c / 32] >> (c % 32)) & 1) == 1; }
+    var low = p.setStart[s] / 2;
+    var high = p.setStart[s + 1] / 2;
+    while (low < high) {
+        let mid = (low + high) / 2;
+        if (c > p.setData[mid * 2 + 1]) {
+            low = mid + 1;
+        } else if (c < p.setData[mid * 2]) {
+            high = mid;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+func pointAt(units: list[int], i: int): int {
+    let u = units[i];
+    if (isLead(u) and i + 1 < units.length()) {
+        let low = units[i + 1];
+        if (isTrail(low)) { return 0x10000 + (u - 0xD800) * 1024 + low - 0xDC00; }
+    }
+    return u;
+}
+
+func pointBefore(units: list[int], i: int): int {
+    let u = units[i - 1];
+    if (isTrail(u) and i >= 2) {
+        let high = units[i - 2];
+        if (isLead(high)) { return 0x10000 + (high - 0xD800) * 1024 + u - 0xDC00; }
+    }
+    return u;
+}
+
+# One operation that reads a character, at `pc`: the place after it, or -1.
+func step(p: RegExpProgram, units: list[int], pc: int, pos: int): int {
+    var op = p.code[pc];
+    let back = op >= REGEXP_BACK;
+    if (back) { op = op - REGEXP_BACK; }
+    if (back) {
+        if (pos == 0) { return -1; }
+    } else if (pos >= units.length()) {
+        return -1;
+    }
+    var width = 1;
+    var c = 0;
+    if (op >= X_ANY_POINT) {
+        c = if (back) { pointBefore(units, pos) } else { pointAt(units, pos) };
+        if (c >= 0x10000) { width = 2; }
+        op = op - 3;
+    } else {
+        c = units[if (back) { pos - 1 } else { pos }];
+    }
+    let fine = if (op == X_CHAR) {
+        c == p.code[pc + 1]
+    } else if (op == X_SET) {
+        inSet(p, p.code[pc + 1], c)
+    } else if (op == X_CHAR2) {
+        c == p.code[pc + 1] or c == p.code[pc + 2]
+    } else {
+        op == X_ALL or !isLineEnd(c)
+    };
+    if (!fine) { return -1; }
+    return if (back) { pos - width } else { pos + width };
+}
+
+# How far units go that all match the operation at `pc`, up to `stop`. For forward operations on units.
+func runOf(p: RegExpProgram, units: list[int], pc: int, from_: int, stop: int): int {
+    let op = p.code[pc];
+    var i = from_;
+    if (op == X_ALL) { return stop; }
+    if (op == X_ANY) {
+        while (i < stop) {
+            if (isLineEnd(units[i])) { return i; }
+            i = i + 1;
+        }
+    } else if (op == X_SET) {
+        let s = p.code[pc + 1];
+        while (i < stop) {
+            if (!inSet(p, s, units[i])) { return i; }
+            i = i + 1;
+        }
+    } else {
+        let c = p.code[pc + 1];
+        let d = if (op == X_CHAR2) { p.code[pc + 2] } else { c };
+        while (i < stop) {
+            if (units[i] != c and units[i] != d) { return i; }
+            i = i + 1;
+        }
+    }
+    return i;
+}
+
+# Whether the text of a group stands at the place: the place after it, or -1.
+func reference(p: RegExpProgram, units: list[int], from_: int, to: int, pos: int, ignoreCase: bool, back: bool): int {
+    let size = to - from_;
+    let at = if (back) { pos - size } else { pos };
+    if (at < 0 or at + size > units.length()) { return -1; }
+    if (!ignoreCase) {
+        for (var i = 0; i < size; i = i + 1) {
+            if (units[from_ + i] != units[at + i]) { return -1; }
+        }
+    } else {
+        match (p.cases) {
+            Some(t) => {
+                var i = 0;
+                while (i < size) {
+                    var x = units[from_ + i];
+                    var y = units[at + i];
+                    if (p.unicode and i + 1 < size) {
+                        x = pointAt(units, from_ + i);
+                        y = pointAt(units, at + i);
+                    }
+                    if (x != y) {
+                        if (t.canonical(x) != t.canonical(y)) { return -1; }
+                    }
+                    i = i + (if (x >= 0x10000) { 2 } else { 1 });
+                }
+            }
+            None => { return -1; }
+        }
+    }
+    return if (back) { at } else { at + size };
+}
+
+func push(edits stack: list[int], sp: int, sort_: int, x: int, y: int, z: int): void {
+    if (sp + 4 <= stack.length()) {
+        stack[sp] = sort_;
+        stack[sp + 1] = x;
+        stack[sp + 2] = y;
+        stack[sp + 3] = z;
+        return;
+    }
+    stack.push(sort_);
+    stack.push(x);
+    stack.push(y);
+    stack.push(z);
+}
+
+# Tries to match at one place. The register after the last holds the steps that are left.
+func runAt(p: RegExpProgram, code: list[int], units: list[int], start: int, edits regs: list[int], edits stack: list[int]): int {
+    let size = units.length();
+    let stepsAt = p.registers;
+    var steps = regs[stepsAt];
+    var sp = 0;
+    var pc = 0;
+    var pos = start;
+    var failed = false;
+    while (true) {
+        steps = steps - 1;
+        if (steps < 0 or sp > MAX_STACK) {
+            regs[stepsAt] = 0;
+            return REGEXP_LIMIT;
+        }
+        if (failed) {
+            # Back to the last choice.
+            failed = false;
+            var found = false;
+            while (sp > 0) {
+                sp = sp - 4;
+                let sort_ = stack[sp];
+                if (sort_ == UNDO) {
+                    regs[stack[sp + 1]] = stack[sp + 2];
+                    continue;
+                }
+                if (sort_ == CHOICE) {
+                    pc = stack[sp + 1];
+                    pos = stack[sp + 2];
+                    found = true;
+                    break;
+                }
+                let head = stack[sp + 1];
+                let after = head + 5 + code[head + 4];
+                if (sort_ == LAZY) {
+                    let turns = stack[sp + 3];
+                    let most = code[head + 2];
+                    if (most >= 0 and turns >= most) { continue; }
+                    pos = step(p, units, head + 5, stack[sp + 2]);
+                    if (pos < 0) { continue; }
+                    stack[sp + 2] = pos;
+                    stack[sp + 3] = turns + 1;
+                    sp = sp + 4;
+                } else {
+                    let least = stack[sp + 2];
+                    pos = stack[sp + 3];
+                    let op = code[head + 5];
+                    # Shorter runs do not come to the end.
+                    if (code[after] == X_END and op < REGEXP_BACK) { continue; }
+                    if (op < REGEXP_BACK) {
+                        pos = pos - 1;
+                        if (op >= X_ANY_POINT) {
+                            if (pos > least and isTrail(units[pos]) and isLead(units[pos - 1])) { pos = pos - 1; }
+                        } else if (code[after] == X_CHAR) {
+                            # Only places where the next character is right are worth trying.
+                            let c = code[after + 1];
+                            let before = pos;
+                            while (pos > least and (pos >= size or units[pos] != c)) { pos = pos - 1; }
+                            steps = steps - (before - pos) / 8;
+                        }
+                        if (pos > least) {
+                            stack[sp + 3] = pos;
+                            sp = sp + 4;
+                        }
+                    } else {
+                        pos = pos + 1;
+                        if (op >= REGEXP_BACK + X_ANY_POINT) {
+                            if (pos < least and isLead(units[pos - 1]) and isTrail(units[pos])) { pos = pos + 1; }
+                        }
+                        if (pos < least) {
+                            stack[sp + 3] = pos;
+                            sp = sp + 4;
+                        }
+                    }
+                }
+                pc = after;
+                found = true;
+                break;
+            }
+            if (!found) {
+                regs[stepsAt] = steps;
+                return REGEXP_NO_MATCH;
+            }
+        }
+        let op = code[pc];
+        if (op == X_CHAR) {
+            if (pos < size) {
+                if (units[pos] == code[pc + 1]) {
+                    pos = pos + 1;
+                    pc = pc + 2;
+                    continue;
+                }
+            }
+            failed = true;
+        } else if (op == X_SET) {
+            if (pos < size) {
+                if (inSet(p, code[pc + 1], units[pos])) {
+                    pos = pos + 1;
+                    pc = pc + 2;
+                    continue;
+                }
+            }
+            failed = true;
+        } else if (op < X_MATCH) {
+            pos = step(p, units, pc, pos);
+            if (pos < 0) {
+                failed = true;
+                continue;
+            }
+            let plain = op % REGEXP_BACK;
+            pc = pc + (if (plain == X_CHAR2) { 3 } else if (plain == X_CHAR or plain == X_SET or plain == X_SET_POINT) { 2 } else { 1 });
+        } else if (op == X_SPLIT) {
+            push(edits: stack, sp, CHOICE, code[pc + 1], pos, 0);
+            sp = sp + 4;
+            pc = pc + 2;
+        } else if (op == X_SAVE) {
+            let r = code[pc + 1];
+            if (sp > 0) {
+                push(edits: stack, sp, UNDO, r, regs[r], 0);
+                sp = sp + 4;
+            }
+            regs[r] = pos;
+            pc = pc + 2;
+        } else if (op == X_JUMP) {
+            pc = code[pc + 1];
+        } else if (op == X_REPEAT) {
+            let least = code[pc + 1];
+            let most = code[pc + 2];
+            let inner = code[pc + 5];
+            let after = pc + 5 + code[pc + 4];
+            var turns = 0;
+            while (turns < least) {
+                pos = step(p, units, pc + 5, pos);
+                if (pos < 0) { break; }
+                turns = turns + 1;
+            }
+            steps = steps - turns / 8;
+            if (pos < 0) {
+                failed = true;
+                continue;
+            }
+            if (code[pc + 3] == 1) {
+                push(edits: stack, sp, LAZY, pc, pos, turns);
+                sp = sp + 4;
+                pc = after;
+                continue;
+            }
+            let first = pos;
+            if (inner < X_ANY_POINT) {
+                var stop = size;
+                if (most >= 0 and most - least < size - pos) { stop = pos + most - least; }
+                pos = runOf(p, units, pc + 5, pos, stop);
+                steps = steps - (pos - first) / 8;
+            } else {
+                while (most < 0 or turns < most) {
+                    let next = step(p, units, pc + 5, pos);
+                    if (next < 0) { break; }
+                    pos = next;
+                    turns = turns + 1;
+                }
+                steps = steps - (turns - least) / 8;
+            }
+            if (pos != first) {
+                push(edits: stack, sp, GREEDY, pc, first, pos);
+                sp = sp + 4;
+            }
+            pc = after;
+        } else if (op == X_CLEAR) {
+            for (var r = code[pc + 1]; r <= code[pc + 2]; r = r + 1) {
+                if (regs[r] >= 0) {
+                    if (sp > 0) {
+                        push(edits: stack, sp, UNDO, r, regs[r], 0);
+                        sp = sp + 4;
+                    }
+                    regs[r] = -1;
+                }
+            }
+            steps = steps - (code[pc + 2] - code[pc + 1]) / 8;
+            pc = pc + 3;
+        } else if (op == X_LOOP) {
+            let turns = regs[code[pc + 1]];
+            let most = code[pc + 3];
+            if (turns < code[pc + 2]) {
+                pc = pc + 6;
+            } else if (most >= 0 and turns >= most) {
+                pc = code[pc + 5];
+            } else if (code[pc + 4] == 0) {
+                push(edits: stack, sp, CHOICE, code[pc + 5], pos, 0);
+                sp = sp + 4;
+                pc = pc + 6;
+            } else {
+                push(edits: stack, sp, CHOICE, pc + 6, pos, 0);
+                sp = sp + 4;
+                pc = code[pc + 5];
+            }
+        } else if (op == X_COUNT or op == X_ZERO) {
+            let r = code[pc + 1];
+            if (sp > 0) {
+                push(edits: stack, sp, UNDO, r, regs[r], 0);
+                sp = sp + 4;
+            }
+            regs[r] = if (op == X_ZERO) { 0 } else { regs[r] + 1 };
+            pc = pc + 2;
+        } else if (op == X_NOT_EMPTY) {
+            if (regs[code[pc + 1]] == pos) {
+                let count = code[pc + 2];
+                if (count < 0) {
+                    failed = true;
+                } else if (regs[count] > code[pc + 3]) {
+                    failed = true;
+                }
+            }
+            pc = pc + 4;
+        } else if (op == X_MATCH) {
+            regs[1] = pos;
+            regs[stepsAt] = steps;
+            return REGEXP_MATCH;
+        } else if (op == X_SPLIT_LAZY) {
+            push(edits: stack, sp, CHOICE, pc + 2, pos, 0);
+            sp = sp + 4;
+            pc = code[pc + 1];
+        } else if (op == X_START) {
+            failed = pos != 0;
+            pc = pc + 1;
+        } else if (op == X_END) {
+            failed = pos != size;
+            pc = pc + 1;
+        } else if (op == X_LINE_START) {
+            if (pos != 0) { failed = !isLineEnd(units[pos - 1]); }
+            pc = pc + 1;
+        } else if (op == X_LINE_END) {
+            if (pos != size) { failed = !isLineEnd(units[pos]); }
+            pc = pc + 1;
+        } else if (op == X_WORD or op == X_NOT_WORD) {
+            let s = code[pc + 1];
+            var before = false;
+            var behind = false;
+            if (pos > 0) { before = inSet(p, s, units[pos - 1]); }
+            if (pos < size) { behind = inSet(p, s, units[pos]); }
+            failed = (before != behind) != (op == X_WORD);
+            pc = pc + 2;
+        } else if (op == X_LOOK) {
+            regs[code[pc + 1]] = sp;
+            regs[code[pc + 1] + 1] = pos;
+            pc = pc + 2;
+        } else if (op == X_LOOK_END) {
+            # What was found stays, but no other way to find it: only the old values of registers are kept.
+            var to = regs[code[pc + 1]];
+            pos = regs[code[pc + 1] + 1];
+            for (var i = to; i < sp; i = i + 4) {
+                if (stack[i] == UNDO) {
+                    stack[to] = UNDO;
+                    stack[to + 1] = stack[i + 1];
+                    stack[to + 2] = stack[i + 2];
+                    to = to + 4;
+                }
+            }
+            sp = to;
+            pc = pc + 2;
+        } else if (op == X_LOOK_NOT) {
+            regs[code[pc + 1]] = sp;
+            push(edits: stack, sp, CHOICE, code[pc + 2], pos, 0);
+            sp = sp + 4;
+            pc = pc + 3;
+        } else if (op == X_LOOK_NOT_END) {
+            let to = regs[code[pc + 1]];
+            while (sp > to) {
+                sp = sp - 4;
+                if (stack[sp] == UNDO) { regs[stack[sp + 1]] = stack[sp + 2]; }
+            }
+            failed = true;
+        } else if (op == X_REFERENCE) {
+            let count = code[pc + 3];
+            for (var i = 0; i < count; i = i + 1) {
+                let g = code[pc + 4 + i] * 2;
+                if (regs[g] >= 0 and regs[g + 1] >= 0) {
+                    steps = steps - (regs[g + 1] - regs[g]) / 8;
+                    pos = reference(p, units, regs[g], regs[g + 1], pos, code[pc + 1] == 1, code[pc + 2] == 1);
+                    break;
+                }
+            }
+            if (pos < 0) { failed = true; }
+            pc = pc + 4 + count;
+        } else {
+            failed = true;
+        }
+    }
+}
+
+## Looks for a match from the unit `start` on; with the flag `y` only there. No more than about `stepLimit` steps are done.
+pub func runRegExp(p: RegExpProgram, units: list[int], start: int, stepLimit: int): RegExpResult {
+    let size = units.length();
+    let nothing = RegExpResult(status = REGEXP_NO_MATCH, groups = []);
+    var regs: list[int] = [];
+    for (var i = 0; i < p.registers; i = i + 1) { regs.push(-1); }
+    regs.push(stepLimit);
+    var stack: list[int] = [];
+    let prefixSize = p.prefix.length();
+    let filters = p.firstBits.length() > 0;
+    var skipped = 0;
+    var at = start;
+    while (at <= size) {
+        if (p.anchored and at > 0) { return nothing; }
+        if (!p.sticky) {
+            let from_ = at;
+            if (prefixSize > 0) {
+                let c = p.prefix[0];
+                while (at < size) {
+                    if (units[at] == c) {
+                        var i = 1;
+                        while (i < prefixSize and at + i < size) {
+                            if (units[at + i] != p.prefix[i]) { break; }
+                            i = i + 1;
+                        }
+                        if (i == prefixSize) { break; }
+                    }
+                    at = at + 1;
+                }
+                if (at >= size) { return nothing; }
+            } else if (filters) {
+                while (at < size) {
+                    let u = units[at];
+                    if (u >= 128) {
+                        if (p.firstOther) { break; }
+                    } else if (((p.firstBits[u / 32] >> (u % 32)) & 1) == 1) {
+                        break;
+                    }
+                    at = at + 1;
+                }
+                if (at >= size) { return nothing; }
+            }
+            # Skipping is cheap, but not free.
+            skipped = skipped + at - from_;
+            if (skipped / 16 > stepLimit) { return RegExpResult(status = REGEXP_LIMIT, groups = []); }
+            # Not into the middle of a pair.
+            if (p.unicode and at > start and at < size) {
+                if (isTrail(units[at]) and isLead(units[at - 1])) {
+                    at = at + 1;
+                    continue;
+                }
+            }
+        }
+        for (var i = 0; i < p.registers; i = i + 1) { regs[i] = -1; }
+        regs[0] = at;
+        let status = runAt(p, p.code, units, at, edits: regs, edits: stack);
+        if (status == REGEXP_MATCH) {
+            var groups: list[int] = [];
+            for (var g = 0; g <= p.groupCount; g = g + 1) {
+                let whole = regs[g * 2] >= 0 and regs[g * 2 + 1] >= 0;
+                groups.push(if (whole) { regs[g * 2] } else { -1 });
+                groups.push(if (whole) { regs[g * 2 + 1] } else { -1 });
+            }
+            return RegExpResult(status = REGEXP_MATCH, groups = groups);
+        }
+        if (status == REGEXP_LIMIT) { return RegExpResult(status = REGEXP_LIMIT, groups = []); }
+        if (p.sticky) { return nothing; }
+        if (p.leadingRun and at < size) {
+            let run = runOf(p, units, 5, at, size);
+            skipped = skipped + run - at;
+            if (run > at + 1) { at = run - 1; }
+        }
+        at = at + 1;
+    }
+    return nothing;
+}

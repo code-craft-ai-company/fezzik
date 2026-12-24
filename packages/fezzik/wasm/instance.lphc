@@ -1,0 +1,173 @@
+@mode(host.native)
+
+# Instances: a module's own things in a store, and its exports.
+
+from fezzik.wasm.ops import (K_FUNC, K_TABLE, K_MEMORY, K_GLOBAL, K_TAG, T_I32, T_I64, T_V128, T_FUNCREF);
+from fezzik.wasm.module import (WasmModule, WasmExport, ExternType, SEG_ACTIVE, SEG_DECLARED);
+from fezzik.wasm.memory import (WasmMemory, WasmTrapped);
+from fezzik.wasm.numbers import (wrap, M32);
+from fezzik.wasm.values import (WasmValue, WasmTrap, WasmExtern, TRAP_LINK, TRAP_LIMIT);
+from fezzik.wasm.store import (WasmStore);
+
+pub class WasmInstance {
+    pub let store: WasmStore;
+    pub let module_: WasmModule;
+    # Addresses by index.
+    pub let funcs: list[int] = [];
+    pub let tables: list[int] = [];
+    pub let globals: list[int] = [];
+    pub let tags: list[int] = [];
+    ## The address of the memory; 0 for none.
+    pub var memory: int = 0;
+    pub let byName: dict[string, WasmExtern] = {};
+
+    func constructor(store: WasmStore, module_: WasmModule) {
+        self.store = store;
+        self.module_ = module_;
+    }
+
+    pub func export(name: string): Option[WasmExtern] { return self.byName.get(name); }
+
+    ## Calls an exported function.
+    pub func call(name: string, args: list[WasmValue]): Result[list[WasmValue], WasmTrap] {
+        match self.byName.get(name) {
+            Some(e) => {
+                if (e.kind == K_FUNC) { return self.store.invoke(e, args); }
+            }
+            None => {}
+        }
+        return Err(WasmTrap(kind = TRAP_LINK, message = i"no exported function '{$ name $}'"));
+    }
+
+    ## The memory that is exported under this name.
+    pub func exportedMemory(name: string): Option[WasmMemory] {
+        match self.byName.get(name) {
+            Some(e) => { return if (e.kind == K_MEMORY) { Some(self.store.memory(e.address)) } else { None }; }
+            None => { return None; }
+        }
+    }
+}
+
+func linkError(message: string): WasmTrap { return WasmTrap(kind = TRAP_LINK, message = message); }
+
+## Why an extern cannot be used for an import; "" when it can.
+pub func mismatch(have: ExternType, want: ExternType): string {
+    if (have.kind != want.kind) { return "is of another kind"; }
+    if (want.kind == K_FUNC or want.kind == K_TAG) { return if (have.params == want.params and have.results == want.results) { "" } else { "has another signature" }; }
+    if (want.kind == K_GLOBAL) { return if (have.valueType == want.valueType and have.mutable == want.mutable) { "" } else { "has another type" }; }
+    if (want.kind == K_TABLE and have.valueType != want.valueType) { return "has elements of another type"; }
+    if (have.min < want.min) { return "is too small"; }
+    if (want.max >= 0 and (have.max < 0 or have.max > want.max)) { return "may become too large"; }
+    return "";
+}
+
+## Makes an instance, its imports in the order of `module_.imports`, and runs its start function.
+pub safe func instantiate(store: WasmStore, module_: WasmModule, imports: list[WasmExtern]): Result[WasmInstance, WasmTrap] {
+    let m = module_;
+    let x = WasmInstance(store, m);
+    if (imports.len() != m.imports.len()) { return Err(linkError("wrong number of imports")); }
+    if (!store.hasRoomFor(m)) { return Err(WasmTrap(kind = TRAP_LIMIT, message = "too much code")); }
+    for (i in 0..imports.len()) {
+        let e = imports[i];
+        let want = m.imports[i];
+        let problem = mismatch(store.describe(e), want.descriptor);
+        if (problem != "") { return Err(linkError(i"import {$ i $} '{$ want.module $}' '{$ want.name $}' {$ problem $}")); }
+        if (e.kind == K_FUNC) {
+            x.funcs.push(e.address);
+        } else if (e.kind == K_TABLE) {
+            x.tables.push(e.address);
+        } else if (e.kind == K_MEMORY) {
+            x.memory = e.address;
+        } else if (e.kind == K_GLOBAL) {
+            x.globals.push(e.address);
+        } else {
+            x.tags.push(e.address);
+        }
+    }
+    var types: list[int] = [];
+    for (i in 0..m.typeCount) { types.push(store.typeId(m.sigParams[i], m.sigResults[i])); }
+    if (m.memories > m.importedMemories) { 
+        let made = store.newMemory(m.memoryMin, m.memoryMax)?;
+        x.memory = made.address;
+    }
+    for (i in m.importedTags..m.tagTypes.len()) { x.tags.push(store.newTag(m.sigParams[m.tagTypes[i]]).address); }
+    let base = store.addCode(m, x.tags);
+    for (i in 0..m.starts.len()) { x.funcs.push(store.addFunction(base + m.starts[i], types[m.funcTypes[m.importedFuncs + i]], x.memory)); }
+    for (i in m.importedGlobals..m.globalTypes.len()) {
+        let v = evaluate(x, m.globalInits[i]);
+        x.globals.push(store.addGlobal(m.globalTypes[i], m.globalMutable[i], v[0], v[1]).address);
+    }
+    for (i in m.importedTables..m.tableTypes.len()) {
+        let init = if (m.tableInits[i] >= 0) { evaluate(x, m.tableInits[i])[0] } else { 0 };
+        let made = store.newTable(m.tableTypes[i], m.tableMins[i], m.tableMaxs[i], init)?;
+        x.tables.push(made.address);
+    }
+    var elems: list[int] = [];
+    for (i in 0..m.elemItems.len()) {
+        var items: list[int] = [];
+        for (at in m.elemItems[i]) { items.push(evaluate(x, at)[0]); }
+        elems.push(store.addElements(items));
+    }
+    var datas: list[int] = [];
+    for (i in 0..m.dataStarts.len()) { datas.push(store.addData(m, i)); }
+    var globalSlots: list[int] = x.globals;
+    store.link(m, base, [x.funcs, globalSlots, x.tables, x.tags, types, datas, elems]);
+    for (e in m.exports) {
+        let a = if (e.kind == K_FUNC) { x.funcs[e.index] } else if (e.kind == K_TABLE) { x.tables[e.index] } else if (e.kind == K_MEMORY) { x.memory } else if (e.kind == K_GLOBAL) {
+            x.globals[e.index]
+        } else {
+            x.tags[e.index]
+        };
+        x.byName[e.name] = WasmExtern(kind = e.kind, address = a);
+    }
+    try {
+        for (i in 0..elems.len()) {
+            if (m.elemModes[i] == SEG_ACTIVE) {
+                store.initTable(x.tables[m.elemTables[i]], elems[i], evaluate(x, m.elemOffsets[i])[0] & M32, 0, m.elemItems[i].len());
+            }
+            if (m.elemModes[i] == SEG_ACTIVE or m.elemModes[i] == SEG_DECLARED) { store.dropElements(elems[i]); }
+        }
+        for (i in 0..datas.len()) {
+            if (m.dataModes[i] == SEG_ACTIVE) {
+                store.initMemory(x.memory, datas[i], evaluate(x, m.dataOffsets[i])[0] & M32, 0, m.dataEnds[i] - m.dataStarts[i]);
+                store.dropData(datas[i]);
+            }
+        }
+    } catch (WasmTrapped as e) {
+        return Err(WasmTrap(kind = e.code, message = e.message));
+    }
+    if (m.startFunc >= 0) { store.invoke(WasmExtern(kind = K_FUNC, address = x.funcs[m.startFunc]), [])?; }
+    return Ok(x);
+}
+
+# The two slots of a constant expression's value.
+@overflowWrapping
+func evaluate(x: WasmInstance, start: int): list[int] {
+    let consts = x.module_.consts;
+    var at = start;
+    var stack: list[int] = [];
+    var high = 0;
+    while (consts[at] != 0) {
+        let op = consts[at];
+        let v = consts[at + 1];
+        if (op == 0xFD) {
+            stack.push(v);
+            high = consts[at + 3];
+            at = at + 2;
+        } else if (op == 0xD2) {
+            stack.push(x.funcs[v] + 1);
+        } else if (op == 0x23) {
+            stack.push(x.store.globalSlot(x.globals[v]));
+            if (x.module_.globalTypes[v] == T_V128) { high = x.store.globalSlot(x.globals[v] + 1); }
+        } else if (op >= 0x6A and op <= 0x7E) {
+            let b = stack.pop();
+            let a = stack.pop();
+            let r = if (op == 0x6A or op == 0x7C) { a + b } else if (op == 0x6B or op == 0x7D) { a - b } else { a * b };
+            stack.push(if (op < 0x70) { wrap(r) } else { r });
+        } else {
+            stack.push(v);
+        }
+        at = at + 2;
+    }
+    return [stack[0], high];
+}
