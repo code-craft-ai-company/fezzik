@@ -1,0 +1,743 @@
+@mode(host.native)
+
+# One request and its answer over the network, without waiting if the caller wants that, and the connections that a session keeps for them.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.compress.held import (Held);
+from fezzik.compress.brotli import (unbrotliHeld);
+from fezzik.compress.inflate import (gunzipHeld, inflateDetectHeld);
+from fezzik.compress.zstd import (unzstdHeld);
+from fezzik.net.connect import (Channel, Connector, Opening, ProxySettings, proxyFor, proxyHeaders);
+from fezzik.net.http1 import (Http1Parser, writeHead);
+from fezzik.net.http2 import (Http2Client, Http2Stream);
+from fezzik.net.near import (AddressRule);
+from fezzik.net.policy import (plainAddress);
+from fezzik.net.sites import (originOf, siteOf);
+from fezzik.net.types import (Header, LoadObserver, Request, Response, SentBody, headerValues, networkError, splitList);
+from fezzik.tls.certs import (TrustStore);
+from fezzik.tls.client import (TlsSession);
+from fezzik.tls.host import (Clock, Entropy);
+from fezzik.url.url import (Url, hostOf);
+
+const MAX_BODY: int = 536870912;
+const MAX_IDLE_CONNECTIONS: int = 32;
+const IDLE_MILLIS: int = 60000;
+const MAX_REMEMBERED: int = 500;
+# As browsers do it: more wait until one is free. What is waited for with everything stopped goes past it.
+const MOST_TO_ONE_SERVER: int = 6;
+# A request that must not be sent twice takes an open line only when the server was heard on it this short a time ago, ms.
+const SURELY_OPEN: int = 5000;
+## The longest silence of a server that owes an answer, ms.
+const SILENCE: int = 120000;
+# How much is read in one step.
+const MOST_READS: int = 4;
+
+# An HTTP/1.1 connection that waits for its next request.
+class Idle {
+    pub let key: string;
+    pub let channel: Channel;
+    pub let since: int;
+
+    pub func constructor(key: string, channel: Channel, since: int) {
+        self.key = key;
+        self.channel = channel;
+        self.since = since;
+    }
+}
+
+# An HTTP/2 connection, which many requests use at a time.
+class SharedLine {
+    pub let key: string;
+    pub let channel: Channel;
+    pub let client: Http2Client;
+    pub var users: int;
+    ## When the server was heard last, and how often.
+    pub var heardAt: int;
+    pub var heard: int;
+
+    pub func constructor(key: string, channel: Channel, now: int) {
+        self.key = key;
+        self.channel = channel;
+        self.client = Http2Client();
+        self.users = 0;
+        self.heardAt = now;
+        self.heard = 0;
+    }
+
+    pub safe modifier func use(by: int): void { self.users = self.users + by; }
+
+    pub safe modifier func push(): void {
+        while (sendOutput(self.channel, self.client)) {}
+    }
+
+    ## Takes in what came. False when nothing did.
+    pub safe modifier func pump(mayWait: bool, now: int): bool {
+        self.push();
+        if (mayWait) {
+            self.take(self.channel.receive(), now);
+        } else {
+            match self.channel.receiveReady() {
+                Some(h) => { self.take(h, now); },
+                None => { return false; },
+            }
+        }
+        self.push();
+        return true;
+    }
+
+    safe modifier func take(came: Held, now: int): void {
+        let data = came.data;
+        if (data.length() == 0) {
+            self.client.endOfStream();
+            return;
+        }
+        self.heard = self.heard + 1;
+        self.heardAt = now;
+        self.client.feed(data);
+    }
+}
+
+## The rest of an answer whose head is there.
+pub class LiveBody {
+    let channel: Channel;
+    let parser: Http1Parser;
+    ## "" or why the rest does not come.
+    pub var error: string;
+
+    pub func constructor(channel: Channel, parser: Http1Parser) {
+        self.channel = channel;
+        self.parser = parser;
+        self.error = "";
+    }
+
+    ## What has come since the last call; never waits, but where the system cannot tell.
+    pub safe modifier func take(): Held {
+        if (not self.parser.done()) {
+            let came = if (self.channel.canTell()) { self.channel.receiveReady() } else { Some(self.channel.receive()) };
+            match came {
+                Some(h) => {
+                    let data = h.data;
+                    if (data.length() > 0) {
+                        self.parser.feedBytes(data);
+                    } else if (self.channel.error != "") {
+                        self.error = self.channel.error;
+                    } else {
+                        self.parser.endOfStream();
+                    }
+                },
+                None => {},
+            }
+        }
+        if (self.parser.error != "") {
+            self.error = self.parser.error;
+        }
+        let part = self.parser.takeBody();
+        return Held(copiedBytes(part));
+    }
+
+    pub func done(): bool {
+        return self.error != "" or self.parser.done();
+    }
+
+    pub safe func close(): void {
+        self.channel.close();
+    }
+}
+
+## The connections of a session.
+pub class Lines {
+    pub let connector: Connector;
+    pub let trust: TrustStore;
+    pub let clock: Clock;
+    pub let entropy: Entropy;
+    pub var proxy: ProxySettings;
+    pub var rule: Option[AddressRule];
+    var idle: list[Idle];
+    var common: list[SharedLine];
+    var tickets: dict[string, TlsSession];
+    # How many connections to a server are in use or being opened, and whether HTTP/2 was spoken on the last one.
+    var busy: dict[string, int];
+    var speaksH2: dict[string, bool];
+
+    pub func constructor(connector: Connector, trust: TrustStore, clock: Clock, entropy: Entropy) {
+        self.connector = connector;
+        self.trust = trust;
+        self.clock = clock;
+        self.entropy = entropy;
+        self.proxy = ProxySettings();
+        self.rule = None;
+        self.idle = [];
+        self.common = [];
+        self.tickets = {};
+        self.busy = {};
+        self.speaksH2 = {};
+    }
+
+    pub safe modifier func setProxy(settings: ProxySettings): void { self.proxy = settings; }
+    pub safe modifier func setRule(rule: AddressRule): void { self.rule = Some(rule); }
+
+    ## Closes the connections that no request uses; those in use serve no further one.
+    pub safe modifier func closeIdle(): void {
+        for (c in self.idle) { c.channel.close(); }
+        self.idle = [];
+        for (l in self.common) { if (l.users == 0) { l.channel.close(); } }
+        self.common = [];
+    }
+
+    func opening(key: string, url: Url, inParts: bool): Opening {
+        return Opening(self.connector, self.proxy, hostOf(url), url.effectivePort(), url.scheme == "https",
+            if (inParts) { ["http/1.1"] } else { ["h2", "http/1.1"] }, self.trust, self.clock, self.entropy, self.tickets.get(key), self.rule);
+    }
+
+    # A ticket is used once, so that nobody can link the connections.
+    safe modifier func forgetTicket(key: string): void { self.tickets.remove(key); }
+
+    safe modifier func keepTickets(key: string, channel: Channel): void {
+        for (s in channel.sessions()) {
+            if (self.tickets.len() >= MAX_REMEMBERED) { self.tickets = {}; }
+            self.tickets[key] = s;
+        }
+    }
+
+    safe modifier func count(key: string, by: int): void {
+        let n = (self.busy.get(key) ?? 0) + by;
+        if (n > 0) { self.busy[key] = n; } else { self.busy.remove(key); }
+    }
+
+    # Whether a new connection has to wait: for one that is free, or for one that is being opened and may turn out to be good for all.
+    func isFull(key: string, secure: bool): bool {
+        let n = self.busy.get(key) ?? 0;
+        return n >= (if (self.speaksH2.get(key) ?? secure) { 1 } else { MOST_TO_ONE_SERVER });
+    }
+
+    safe modifier func note(key: string, h2: bool): void {
+        if (self.speaksH2.len() >= MAX_REMEMBERED) { self.speaksH2 = {}; }
+        self.speaksH2[key] = h2;
+    }
+
+    safe modifier func line(key: string, repeatable: bool): Option[SharedLine] {
+        let now = self.clock.unixMillis();
+        var kept: list[SharedLine] = [];
+        var found: Option[SharedLine] = None;
+        for (l in self.common) {
+            if (not l.client.usable() or l.channel.error != "" or (l.users == 0 and now - l.heardAt > IDLE_MILLIS)) {
+                if (l.users == 0) { l.channel.close(); }
+                continue;
+            }
+            kept.push(l);
+            if (l.key == key and l.client.canOpen() and (repeatable or now - l.heardAt < SURELY_OPEN)) { found = Some(l); }
+        }
+        self.common = kept;
+        return found;
+    }
+
+    # The line over a new connection.
+    safe modifier func share(key: string, channel: Channel): SharedLine {
+        let l = SharedLine(key, channel, self.clock.unixMillis());
+        self.common.push(l);
+        if (self.common.length() > MAX_IDLE_CONNECTIONS) {
+            let oldest = self.common[0];
+            if (oldest.users == 0) { oldest.channel.close(); }
+            self.common = self.common.slice(1);
+        }
+        return l;
+    }
+
+    safe modifier func leave(line: SharedLine): void {
+        let l = line;
+        l.use(-1);
+        self.keepTickets(l.key, l.channel);
+        if (l.users > 0) { return; }
+        var known = false;
+        for (x in self.common) { if (x == l) { known = true; } }
+        if (not known or not l.client.usable()) { l.channel.close(); }
+    }
+
+    safe modifier func reuse(key: string): Option[Channel] {
+        let now = self.clock.unixMillis();
+        var kept: list[Idle] = [];
+        var found: Option[Channel] = None;
+        for (c in self.idle) {
+            if (now - c.since > IDLE_MILLIS) {
+                c.channel.close();
+            } else if (c.key == key and found == None) {
+                found = Some(c.channel);
+            } else {
+                kept.push(c);
+            }
+        }
+        self.idle = kept;
+        return found;
+    }
+
+    # Keeps the connection for the next request, or closes it.
+    safe modifier func release(key: string, given: Channel, good: bool): void {
+        let channel = given;
+        self.keepTickets(key, channel);
+        if (not good or channel.error != "") {
+            channel.close();
+            return;
+        }
+        self.idle.push(Idle(key, channel, self.clock.unixMillis()));
+        if (self.idle.length() > MAX_IDLE_CONNECTIONS) {
+            self.idle[0].channel.close();
+            self.idle = self.idle.slice(1);
+        }
+    }
+}
+
+const X_CHOOSE: int = 0;
+const X_OPEN: int = 1;
+const X_ONE: int = 2;
+const X_TWO: int = 3;
+const X_DONE: int = 4;
+
+# How much of a body is unpacked at a time.
+const PIECE: int = 32768;
+
+# A request over HTTP/1: the head goes with the first piece of the body, for two small packets would wait for each other.
+func sendAll(channel: Channel, head: list[int], body: SentBody): void {
+    var first = head;
+    body.pushTo(edits: first, 0, PIECE);
+    let n = body.size();
+    var good = sendPiece(channel, first);
+    # An error waits: the server may have answered before it read everything.
+    for (var at = PIECE; good and at < n; at = at + PIECE) { good = sendPart(channel, body, at); }
+}
+
+# Methods of the bytes' own: natively a loop does not give up those that its body names.
+func sendPiece(channel: Channel, piece: list[int]): bool {
+    let c = channel;
+    let data = Held(bytesFromInts(piece));
+    safe { return c.sendOver(data); }
+}
+
+func sendPart(channel: Channel, body: SentBody, at: int): bool {
+    let c = channel;
+    let piece = pieceOfBody(body, at);
+    let data = Held(bytesFromInts(piece));
+    safe { return c.sendOver(data); }
+}
+
+# Natively the bytes are freed only when the list of them comes from another function.
+func pieceOfBody(body: SentBody, at: int): list[int] {
+    var piece: list[int] = [];
+    body.pushTo(edits: piece, at, PIECE);
+    return piece;
+}
+
+func sendOutput(channel: Channel, h2: Http2Client): bool {
+    let c = channel;
+    let h = h2;
+    safe {
+        let data = h.takeOutput();
+        if (data.length() == 0) { return false; }
+        return c.sendOver(Held(data));
+    }
+}
+
+## A request on its way, and its answer with the content decoded.
+pub class Exchange {
+    let lines: Lines;
+    let wire: Request;
+    let body: SentBody;
+    let url: Url;
+    let key: string;
+    let observer: LoadObserver;
+    let repeatable: bool;
+    var phase: int;
+    var tries: int;
+    var opening: Option[Opening];
+    # Counted among the server's connections.
+    var counted: bool;
+    # The connection served before, so the server may have closed it meanwhile.
+    var old: bool;
+    var any: bool;
+    var channel: Option[Channel];
+    var parser: Option[Http1Parser];
+    var line: Option[SharedLine];
+    var stream: Option[Http2Stream];
+    var heardBefore: int;
+    var lastNews: int;
+    ## After a `step` that answered false: there is more to do at once.
+    pub var eager: bool;
+    pub var answer: Response;
+    ## The body of an answer in parts.
+    pub var live: Option[LiveBody];
+
+    pub func constructor(lines: Lines, wire: Request, body: SentBody, url: Url, withCookies: bool, observer: LoadObserver) {
+        self.lines = lines;
+        self.wire = wire;
+        self.body = body;
+        self.url = url;
+        self.observer = observer;
+        # Sites do not share connections, nor do requests with cookies and those without.
+        let top = if (wire.topLevelUrl == "") { wire.url } else { wire.topLevelUrl };
+        self.key = [siteOf(top), withCookies.to_string(), originOf(wire.url)].join(" ");
+        # An old connection may turn out to be closed. Only what may be sent twice goes over one.
+        self.repeatable = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].contains(wire.method);
+        self.phase = X_CHOOSE;
+        self.tries = 0;
+        self.opening = None;
+        self.counted = false;
+        self.old = false;
+        self.any = false;
+        self.channel = None;
+        self.parser = None;
+        self.line = None;
+        self.stream = None;
+        self.heardBefore = 0;
+        self.lastNews = 0;
+        self.eager = false;
+        self.answer = Response();
+        self.live = None;
+    }
+
+    ## Goes on. True when `answer` is there; false when it has to wait, which with `mayWait` it does itself.
+    pub safe modifier func step(mayWait: bool): bool {
+        self.eager = false;
+        while (self.phase != X_DONE) {
+            let went = if (self.phase == X_CHOOSE) { self.choose(mayWait) }
+                else if (self.phase == X_OPEN) { self.open(mayWait) }
+                else if (self.phase == X_ONE) { self.readOne(mayWait) }
+                else { self.readTwo(mayWait) };
+            if (not went) { return false; }
+        }
+        return true;
+    }
+
+    ## Nobody wants the answer any more.
+    pub safe modifier func drop(): void {
+        if (self.phase == X_DONE) { return; }
+        match self.opening {
+            Some(o) => { o.drop(); },
+            None => {},
+        }
+        self.give(networkError("The loading was cancelled."), false);
+    }
+
+    safe modifier func countOut(): void {
+        if (self.counted) { self.lines.count(self.key, -1); }
+        self.counted = false;
+    }
+
+    # Lets go of the connection; `good`: it can serve again.
+    safe modifier func letGo(good: bool): void {
+        self.countOut();
+        self.opening = None;
+        match self.channel {
+            Some(c) => { self.lines.release(self.key, c, good); },
+            None => {},
+        }
+        self.channel = None;
+        self.parser = None;
+        match self.line {
+            Some(l) => {
+                match self.stream {
+                    Some(s) => {
+                        if (not s.done) {
+                            l.client.cancel(s);
+                            l.push();
+                        }
+                    },
+                    None => {},
+                }
+                self.lines.leave(l);
+            },
+            None => {},
+        }
+        self.line = None;
+        self.stream = None;
+    }
+
+    # It is over with `answer`.
+    safe modifier func give(answer: Response, good: bool): void {
+        self.letGo(good);
+        self.phase = X_DONE;
+        self.answer = if (answer.kind == "error") { answer } else { decoded(self.wire, answer) };
+    }
+
+    # The old connection was closed: once more, on another.
+    safe modifier func again(why: string): void {
+        if (self.tries >= 3) {
+            self.give(networkError(why), false);
+            return;
+        }
+        self.letGo(false);
+        self.phase = X_CHOOSE;
+    }
+
+    safe modifier func choose(mayWait: bool): bool {
+        if (self.tries == 0 and not self.observer.progress(0, -1)) {
+            self.give(networkError("The loading was cancelled."), false);
+            return true;
+        }
+        let inParts = self.wire.inParts;
+        if (not inParts and self.tries < 2) {
+            let line = self.lines.line(self.key, self.repeatable);
+            match line {
+                Some(l) => {
+                    self.tries = self.tries + 1;
+                    self.old = true;
+                    self.askTwo(l);
+                    return true;
+                },
+                None => {},
+            }
+            let idle = if (self.repeatable) { self.lines.reuse(self.key) } else { None };
+            match idle {
+                Some(c) => {
+                    self.tries = self.tries + 1;
+                    self.old = true;
+                    self.askOne(c);
+                    return true;
+                },
+                None => {},
+            }
+        }
+        if (not inParts) {
+            if (not mayWait and self.lines.isFull(self.key, self.url.scheme == "https")) { return false; }
+            self.lines.count(self.key, 1);
+            self.counted = true;
+        }
+        self.tries = self.tries + 1;
+        self.old = false;
+        self.opening = Some(self.lines.opening(self.key, self.url, inParts));
+        self.lines.forgetTicket(self.key);
+        self.phase = X_OPEN;
+        return true;
+    }
+
+    safe modifier func open(mayWait: bool): bool {
+        let o = self.opening!;
+        if (not o.step(mayWait)) { return false; }
+        self.opening = None;
+        match o.channel {
+            Some(c) => {
+                if (not self.wire.inParts) { self.lines.note(self.key, c.protocol == "h2"); }
+                if (c.protocol == "h2") {
+                    self.countOut();
+                    self.askTwo(self.lines.share(self.key, c));
+                } else {
+                    self.askOne(c);
+                }
+            },
+            None => { self.give(networkError(o.error), false); },
+        }
+        return true;
+    }
+
+    safe modifier func askOne(given: Channel): void {
+        let channel = given;
+        self.channel = Some(channel);
+        self.any = false;
+        let wire = self.wire;
+        # One by one: `[…] + wire.headers` leaves elements that a native build frees (docs/loup-findings/loop_copy.lphc).
+        var headers: list[Header] = [Header(name = "Host", value = hostHeader(self.url))];
+        for (h in wire.headers) { headers.push(Header(name = h.name, value = h.value)); }
+        var target = pathOf(self.url);
+        if (channel.toProxy) {
+            target = plainAddress(self.url);
+            let more = proxyHeaders(proxyFor(self.lines.proxy, false, hostOf(self.url)));
+            for (h in more) { headers.push(Header(name = h.name, value = h.value)); }
+        }
+        let message = writeHead(wire.method, target, headers, self.body.size());
+        if (message.length() == 0) {
+            self.give(networkError("The request has a header that cannot be sent."), true);
+            return;
+        }
+        self.parser = Some(Http1Parser(wire.method, MAX_BODY));
+        # The server may have answered and closed before it read the whole request, so an error of sending waits.
+        sendAll(channel, message, self.body);
+        self.lastNews = self.lines.clock.unixMillis();
+        self.phase = X_ONE;
+    }
+
+    # Whether the server has been silent for too long. It then has ended the exchange.
+    safe modifier func isSilent(): bool {
+        if (self.lines.clock.unixMillis() - self.lastNews < SILENCE) { return false; }
+        self.give(networkError("The server has stopped answering."), false);
+        return true;
+    }
+
+    safe modifier func readOne(mayWait: bool): bool {
+        let channel = self.channel!;
+        let parser = self.parser!;
+        let waits = mayWait or not self.lines.connector.tells();
+        var parts = 0;
+        while (not parser.done()) {
+            if (not mayWait and parts >= MOST_READS) {
+                self.eager = true;
+                return false;
+            }
+            parts = parts + 1;
+            var size = 0;
+            if (waits) {
+                size = feedOne(parser, channel.receive());
+            } else {
+                match channel.receiveReady() {
+                    Some(h) => { size = feedOne(parser, h); },
+                    None => { return self.isSilent(); },
+                }
+            }
+            if (size == 0) {
+                if (self.old and not self.any) {
+                    self.again("The server closed the connection.");
+                    return true;
+                }
+                if (channel.error != "") {
+                    self.give(networkError(channel.error), false);
+                    return true;
+                }
+                parser.endOfStream();
+                continue;
+            }
+            self.any = true;
+            if (not waits) { self.lastNews = self.lines.clock.unixMillis(); }
+            if (parser.headDone() and not parser.done() and self.wire.inParts and not [301, 302, 303, 307, 308].contains(parser.status)) {
+                self.live = Some(LiveBody(channel, parser));
+                self.channel = None;
+                self.give(Response(status = parser.status, statusText = parser.statusText, headers = parser.headers, protocol = "http/1.1"), false);
+                return true;
+            }
+            if (parser.headDone() and not self.observer.progress(parser.body.length(), parser.length)) {
+                self.give(networkError("The loading was cancelled."), false);
+                return true;
+            }
+        }
+        if (parser.error != "") {
+            self.give(networkError(parser.error), false);
+            return true;
+        }
+        let body = copiedBytes(parser.body);
+        self.give(Response(status = parser.status, statusText = parser.statusText, headers = parser.headers, body = body, protocol = "http/1.1"),
+            parser.keepAlive());
+        return true;
+    }
+
+    safe modifier func askTwo(given: SharedLine): void {
+        let line = given;
+        let wire = self.wire;
+        line.use(1);
+        self.line = Some(line);
+        self.heardBefore = line.heard;
+        var headers: list[Header] = [Header(name = ":method", value = wire.method), Header(name = ":scheme", value = self.url.scheme),
+            Header(name = ":authority", value = hostHeader(self.url)), Header(name = ":path", value = pathOf(self.url))];
+        for (h in wire.headers) {
+            let name = h.name.toLowerCase();
+            if (not ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te"].contains(name)) {
+                headers.push(Header(name = name, value = h.value));
+            }
+        }
+        if (self.body.size() > 0 or wire.method == "POST" or wire.method == "PUT") {
+            headers.push(Header(name = "content-length", value = self.body.size().to_string()));
+        }
+        let opened = line.client.open(wire.method, headers, self.body, MAX_BODY);
+        match opened {
+            Some(s) => {
+                self.stream = Some(s);
+                line.push();
+                self.lastNews = self.lines.clock.unixMillis();
+                self.phase = X_TWO;
+            },
+            None => { self.give(networkError("The request has a header that cannot be sent."), true); },
+        }
+    }
+
+    safe modifier func readTwo(mayWait: bool): bool {
+        let line = self.line!;
+        let stream = self.stream!;
+        let waits = mayWait or not self.lines.connector.tells();
+        var parts = 0;
+        while (not stream.done) {
+            if (not mayWait and parts >= MOST_READS) {
+                self.eager = true;
+                return false;
+            }
+            parts = parts + 1;
+            let had = stream.body.length();
+            if (not line.pump(waits, self.lines.clock.unixMillis())) {
+                if (line.heardAt > self.lastNews) { self.lastNews = line.heardAt; }
+                return self.isSilent();
+            }
+            if (stream.headDone and not stream.done and stream.body.length() > had and not self.observer.progress(stream.body.length(), stream.length)) {
+                self.give(networkError("The loading was cancelled."), true);
+                return true;
+            }
+        }
+        if (stream.error != "") {
+            let why = if (line.channel.error != "") { line.channel.error } else { stream.error };
+            # Refused, the server has done nothing with it; and on an old line it may never have seen it.
+            if (stream.refused or (self.old and self.repeatable and line.heard == self.heardBefore)) { self.again(why); } else { self.give(networkError(why), false); }
+            return true;
+        }
+        let good = self.observer.progress(stream.body.length(), stream.length);
+        let body = copiedBytes(stream.body);
+        self.give(Response(status = stream.status, headers = stream.headers, body = body, protocol = "h2"), true);
+        return true;
+    }
+}
+
+## Gives the parser what came; nothing is the end. How many bytes that were.
+pub safe func feedOne(given: Http1Parser, came: Held): int {
+    let parser = given;
+    let data = came.data;
+    if (data.length() > 0) { parser.feedBytes(data); }
+    return data.length();
+}
+
+pub func hostHeader(url: Url): string {
+    return if (url.port >= 0) { hostOf(url) + ":" + url.port.to_string() } else { hostOf(url) };
+}
+
+pub func pathOf(url: Url): string {
+    let path = if (url.path == "") { "/" } else { url.path };
+    return match url.query {
+        Some(q) => path + "?" + q,
+        None => path,
+    };
+}
+
+func unpacked(coding: string, data: bytes): Result[Held, string] {
+    if (coding == "gzip" or coding == "x-gzip") { return gunzipHeld(data, MAX_BODY); }
+    if (coding == "deflate") { return inflateDetectHeld(data, MAX_BODY); }
+    if (coding == "br") { return unbrotliHeld(data, MAX_BODY); }
+    if (coding == "zstd") { return unzstdHeld(data, MAX_BODY); }
+    return Err("unknown");
+}
+
+# Undoes Content-Encoding.
+safe func decoded(request: Request, response: Response): Response {
+    if (request.method == "HEAD" or response.body.length() == 0) {
+        return response;
+    }
+    var codings: list[string] = [];
+    for (v in headerValues(response.headers, "content-encoding")) {
+        for (c in splitList(v.toLowerCase())) {
+            if (c != "identity") {
+                codings.push(c);
+            }
+        }
+    }
+    if (codings.length() > 5) {
+        return networkError("The answer is coded too many times.");
+    }
+    var body = response.body;
+    var i = codings.length() - 1;
+    while (i >= 0) {
+        let coding = codings[i];
+        i = i - 1;
+        # Matched at once: a Result kept from a match is never freed in a native build (docs/loup-findings.md).
+        match unpacked(coding, body) {
+            Ok(h) => {
+                body = h.data;
+            },
+            Err(why) => {
+                return networkError("The answer cannot be unpacked (" + coding + ": " + why + ").");
+            },
+        }
+    }
+    let out = response.copied();
+    out.body = body;
+    return out;
+}

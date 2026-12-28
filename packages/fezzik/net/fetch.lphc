@@ -1,40 +1,33 @@
 @mode(host.native)
 
-# The network side of the Fetch standard (https://fetch.spec.whatwg.org/): redirects, cookies, cache, CORS, connections. Every call waits
-# until the answer is there; an observer sees the progress and can cancel.
+# The network side of the Fetch standard (https://fetch.spec.whatwg.org/): redirects, cookies, cache, CORS. `begin` gives a job that goes on
+# step by step and never waits where the connector can do without; `fetch` waits for the answer. An observer sees the progress and can cancel.
 
 from fezzik.base.bytes import (copiedBytes);
 from fezzik.compress.held import (Held);
-from fezzik.compress.brotli import (unbrotliHeld);
-from fezzik.compress.inflate import (gunzipHeld, inflateDetectHeld);
-from fezzik.compress.zstd import (unzstdHeld);
-from fezzik.net.cache import (CacheAnswer, HttpCache, MemoryStorage);
-from fezzik.net.connect import (Channel, Connector, ProxySettings, openChannel, proxyFor, proxyHeaders);
+from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
+from fezzik.net.cache import (CacheAnswer, CacheEntry, HttpCache, MemoryStorage);
+from fezzik.net.connect import (Channel, Connector, Opening, ProxySettings);
 from fezzik.net.cookies import (CookieContext, CookieJar);
-from fezzik.net.cors import (corsCheck, needsPreflight, preflightAllows, preflightRequest, preflightSeconds, unsafeHeaders);
+from fezzik.net.cors import (answerInPlace, corsCheck, needsPreflight, preflightAllows, preflightRequest, preflightSeconds, unsafeHeaders);
+from fezzik.net.exchange import (Exchange, Lines, LiveBody, feedOne, hostHeader, pathOf);
 from fezzik.net.hosts import (HostList);
-from fezzik.net.near import (AddressRule);
 from fezzik.net.hsts import (HstsStore);
 from fezzik.net.http1 import (Http1Parser, writeRequest);
-from fezzik.net.http2 import (Http2Client, Http2Stream);
 from fezzik.net.policy import (blockedAnswer, plainAddress, isBlockedPort, isReferrerPolicy, mixedContent, refererFor);
 from fezzik.net.sha1 import (sha1);
-from fezzik.net.sites import (originOf, sameSite, siteOf);
+from fezzik.net.sites import (sameSite);
 from fezzik.net.socket import (WebSocketLine);
-from fezzik.net.types import (Header, InterceptAction, LoadObserver, Request, RequestInterceptor, Response, hasHeader, headerOf, headerValues, latinBytes,
-    networkError, splitList, withHeader, withoutHeader);
+from fezzik.net.types import (Header, InterceptAction, LoadObserver, Request, RequestInterceptor, Response, hasHeader, headerOf, headerValues, latinBytes, networkError, splitList,
+    withHeader, withoutHeader, SentBody);
 from fezzik.net.websocket import (openingProblem);
 from fezzik.tls.certs import (TrustStore);
-from fezzik.tls.client import (TlsSession);
 from fezzik.tls.host import (Clock, Entropy);
 from fezzik.url.base64 import (encodeBase64);
 from fezzik.url.percent import (percentDecode);
 from fezzik.url.url import (Url, hostOf, parseUrl);
 
 const MAX_REDIRECTS: int = 20;
-const MAX_BODY: int = 536870912;
-const MAX_IDLE_CONNECTIONS: int = 32;
-const IDLE_MILLIS: int = 60000;
 const MAX_REMEMBERED: int = 500;
 
 ## The interceptor around the hops of the network. The first `skip` hops were shown to it already.
@@ -47,6 +40,9 @@ pub final class Hooks {
         self.interceptor = interceptor;
         self.skip = [1];
     }
+
+    ## Nobody looks at the requests after a redirect.
+    pub func isIdle(): bool { return self.interceptor == None; }
 
     pub func before(request: Request): InterceptAction {
         if (self.skip[0] > 0) {
@@ -94,109 +90,30 @@ pub final class Hooks {
     }
 }
 
-# A connection that waits for its next request.
-class Idle {
-    pub let key: string;
-    pub let channel: Channel;
-    # Set when it speaks HTTP/2.
-    pub let h2: Option[Http2Client];
-    pub let since: int;
-
-    pub func constructor(key: string, channel: Channel, h2: Option[Http2Client], since: int) {
-        self.key = key;
-        self.channel = channel;
-        self.h2 = h2;
-        self.since = since;
-    }
-}
-
-# What one exchange over the network gave.
-final class Exchange {
-    pub let response: Response;
-    # The connection was an old one that the server had closed: ask again on a new one.
-    pub let stale: bool = false;
-}
-
-## The rest of an answer whose head is there.
-pub class LiveBody {
-    let channel: Channel;
-    let parser: Http1Parser;
-    ## "" or why the rest does not come.
-    pub var error: string;
-
-    pub func constructor(channel: Channel, parser: Http1Parser) {
-        self.channel = channel;
-        self.parser = parser;
-        self.error = "";
-    }
-
-    ## What has come since the last call; never waits, but where the system cannot tell.
-    pub safe modifier func take(): Held {
-        if (not self.parser.done()) {
-            let came = if (self.channel.canTell()) { self.channel.receiveReady() } else { Some(self.channel.receive()) };
-            match came {
-                Some(h) => {
-                    let data = h.data;
-                    if (data.length() > 0) {
-                        self.parser.feedBytes(data);
-                    } else if (self.channel.error != "") {
-                        self.error = self.channel.error;
-                    } else {
-                        self.parser.endOfStream();
-                    }
-                },
-                None => {},
-            }
-        }
-        if (self.parser.error != "") {
-            self.error = self.parser.error;
-        }
-        let part = self.parser.takeBody();
-        return Held(copiedBytes(part));
-    }
-
-    pub func done(): bool {
-        return self.error != "" or self.parser.done();
-    }
-
-    pub safe func close(): void {
-        self.channel.close();
-    }
-}
-
 pub class NetworkSession {
-    let connector: Connector;
-    let trust: TrustStore;
-    let clock: Clock;
-    let entropy: Entropy;
+    ## Its connections.
+    pub let lines: Lines;
     pub let cookies: CookieJar;
     pub let cache: HttpCache;
     pub let hsts: HstsStore;
-    var proxy: ProxySettings;
     var userAgent: string;
     var languages: string;
-    var idle: list[Idle];
-    var tickets: dict[string, TlsSession];
     # Until when a preflight's answer holds.
     var preflights: dict[string, int];
     var live: Option[LiveBody];
+    var lent: Packed?;
     var hosts: Option[HostList];
 
     pub func constructor(connector: Connector, trust: TrustStore, clock: Clock, entropy: Entropy) {
-        self.connector = connector;
-        self.trust = trust;
-        self.clock = clock;
-        self.entropy = entropy;
+        self.lines = Lines(connector, trust, clock, entropy);
         self.cookies = CookieJar();
         self.cache = HttpCache(MemoryStorage(67108864));
         self.hsts = HstsStore();
-        self.proxy = ProxySettings();
         self.userAgent = "Mozilla/5.0 (compatible) Fezzik/0.1";
         self.languages = "en-US,en;q=0.9";
-        self.idle = [];
-        self.tickets = {};
         self.preflights = {};
         self.live = None;
+        self.lent = None;
         self.hosts = None;
     }
 
@@ -204,18 +121,10 @@ pub class NetworkSession {
     pub safe modifier func setHosts(hosts: HostList): void {
         self.closeIdle();
         self.hosts = Some(hosts);
+        self.lines.setRule(hosts);
     }
 
-    func addressRule(): Option[AddressRule] {
-        match self.hosts {
-            Some(h) => {
-                return Some(h);
-            },
-            None => {
-                return None;
-            },
-        }
-    }
+    func now(): int { return self.lines.clock.unixMillis(); }
 
     # Why a host may not be asked, or "".
     func refused(url: Url): string {
@@ -231,7 +140,7 @@ pub class NetworkSession {
 
     pub safe modifier func setProxy(settings: ProxySettings): void {
         self.closeIdle();
-        self.proxy = settings;
+        self.lines.setProxy(settings);
     }
 
     pub safe modifier func setUserAgent(text: string): void {
@@ -245,12 +154,11 @@ pub class NetworkSession {
 
     ## Closes the connections that no request uses.
     pub safe modifier func closeIdle(): void {
-        for (c in self.idle) {
-            let channel = c.channel;
-            channel.close();
-        }
-        self.idle = [];
+        self.lines.closeIdle();
     }
+
+    ## Sleeps for some ms, where the connector can.
+    pub safe func rest(ms: int): void { self.lines.connector.rest(ms); }
 
     pub safe modifier func fetch(request: Request, observer: LoadObserver): Response {
         return self.fetchThrough(request, observer, Hooks(None));
@@ -258,79 +166,15 @@ pub class NetworkSession {
 
     ## `fetch`, with hooks around every hop.
     pub safe modifier func fetchThrough(first: Request, observer: LoadObserver, hooks: Hooks): Response {
-        var request = first;
-        var hops = 0;
-        # Once an answer came from elsewhere, the rest of the way counts as from elsewhere.
-        var crossed = false;
-        while (true) {
-            var ready: Option[Response] = None;
-            match hooks.before(request) {
-                InterceptAction.Proceed => {
-                    ready = None;
-                },
-                InterceptAction.Change(other) => {
-                    request = other;
-                },
-                InterceptAction.Answer(answer) => {
-                    ready = Some(answer);
-                },
-                InterceptAction.Refuse(reason) => {
-                    ready = Some(networkError(reason));
-                },
-            }
-            let parsed = parseUrl(request.url, None);
-            if (parsed == None) {
-                return hooks.after(request, networkError("The address is not valid."));
-            }
-            let url = parsed!;
-            if (url.scheme != "http" and url.scheme != "https" and ready == None) {
-                return hooks.after(request, networkError("Addresses with " + url.scheme + ": cannot be loaded here."));
-            }
-            crossed = crossed or (request.origin != "" and request.mode != "navigate" and request.mode != "websocket"
-                and url.origin() != request.origin);
-            let own = self.firstOr(ready, request, url, crossed, observer);
-            if (own.url == "") {
-                own.url = url.href();
-            }
-            own.redirected = hops > 0;
-            let answer = hooks.after(request, own);
-            if (answer.kind == "error" or not [301, 302, 303, 307, 308].contains(answer.status) or not hasHeader(answer.headers, "location")) {
-                return answer;
-            }
-            if (request.redirect == "error") {
-                return networkError("The server redirects, which this request does not allow.");
-            }
-            if (request.redirect == "manual") {
-                answer.kind = "opaqueredirect";
-                return answer;
-            }
-            hops = hops + 1;
-            if (hops > MAX_REDIRECTS) {
-                return networkError("The server redirects too many times.");
-            }
-            match self.follow(request, url, answer, crossed) {
-                Ok(next) => {
-                    request = next;
-                },
-                Err(why) => {
-                    return networkError(why);
-                },
-            }
-        }
-        return networkError("");
+        let job = FetchJob(self, first, observer, hooks);
+        let done = job.step(true);
+        self.live = job.live;
+        return job.answer;
     }
 
-    # What the hooks answered, or the answer of the network. Returned from the match: an answer that the arms put into a `var` outside is
-    # never freed in a native build (docs/loup-findings.md).
-    safe modifier func firstOr(ready: Option[Response], request: Request, url: Url, crossed: bool, observer: LoadObserver): Response {
-        match ready {
-            Some(given) => {
-                return given.copied();
-            },
-            None => {
-                return self.hop(request, url, crossed, observer);
-            },
-        }
+    ## The same bit by bit: whoever asked calls `step` until it is done. A session that cannot do that waits here.
+    pub safe modifier func begin(first: Request, observer: LoadObserver, hooks: Hooks): FetchJob {
+        return FetchJob(self, first, observer, hooks);
     }
 
     # The request that a redirect asks for.
@@ -366,6 +210,7 @@ pub class NetworkSession {
             or ((answer.status == 301 or answer.status == 302) and old.method == "POST")) {
             next.method = "GET";
             next.body = b"";
+            next.isLent = false;
             for (name in ["content-type", "content-length", "content-encoding", "content-language", "content-location"]) {
                 next.headers = withoutHeader(next.headers, name);
             }
@@ -384,66 +229,9 @@ pub class NetworkSession {
         return Ok(next);
     }
 
-    # One hop: the checks before, the cache or the network, the checks after.
-    safe modifier func hop(request: Request, asked: Url, crossed: bool, observer: LoadObserver): Response {
-        let now = self.clock.unixMillis();
-        let url = asked.copy();
-        let mixed = mixedContent(request, url);
-        if (mixed == "block") {
-            return networkError("The page is encrypted, but this address is not.");
-        }
-        if (url.scheme == "http" and (mixed == "upgrade" or self.hsts.covers(hostOf(url), now))) {
-            url.scheme = "https";
-            if (url.port == 80 or url.port == 443) {
-                url.port = -1;
-            }
-        }
-        if (url.port >= 0 and isBlockedPort(url.port)) {
-            return networkError("Port " + url.port.to_string() + " belongs to another kind of service.");
-        }
-        let refusal = self.refused(url);
-        if (refusal != "") {
-            return networkError(refusal);
-        }
-        if (crossed and request.mode == "same-origin") {
-            return networkError("This request may only go to the page's own server.");
-        }
-        let cors = crossed and request.mode == "cors";
-        if (cors and needsPreflight(request)) {
-            let why = self.preflight(request, url, now, observer);
-            if (why != "") {
-                return networkError(why);
-            }
-        }
-        let withCookies = request.credentials == "include" or (request.credentials == "same-origin" and not crossed);
-        var wire = request;
-        wire.url = url.href();
-        wire.headers = self.dress(request, url, crossed, withCookies, now);
-        var answer = self.cached(wire, url, withCookies, now, observer);
-        if (answer.kind == "error") {
-            return answer;
-        }
-        answer.url = url.href();
-        if (not answer.fromCache) {
-            self.learn(request, url, answer, withCookies);
-        }
-        if (cors) {
-            let why = corsCheck(request, answer, request.credentials == "include");
-            if (why != "") {
-                return networkError(why);
-            }
-        }
-        let why = blockedAnswer(request, answer, url);
-        if (why != "") {
-            return networkError(why);
-        }
-        answer.kind = if (cors) { "cors" } else if (crossed) { "opaque" } else { "basic" };
-        return answer;
-    }
-
     # Keeps the cookies and the promise of https that come with an answer.
     safe modifier func learn(request: Request, url: Url, answer: Response, withCookies: bool): void {
-        let now = self.clock.unixMillis();
+        let now = self.now();
         if (url.scheme == "https") {
             let promises = headerValues(answer.headers, "strict-transport-security");
             if (promises.length() > 0) {
@@ -515,64 +303,18 @@ pub class NetworkSession {
         return headers;
     }
 
-    safe modifier func preflight(request: Request, url: Url, now: int, observer: LoadObserver): string {
-        let credentials = request.credentials == "include";
-        let key = [request.origin, url.href(), request.method, unsafeHeaders(request).join(","), credentials.to_string()].join(" ");
-        if ((self.preflights.get(key) ?? 0) > now) {
-            return "";
+    func mayAsk(key: string, now: int): bool { return (self.preflights.get(key) ?? 0) > now; }
+
+    safe modifier func remember(key: string, until: int): void {
+        if (self.preflights.len() >= MAX_REMEMBERED) {
+            self.preflights = {};
         }
-        var ask = preflightRequest(request);
-        ask.url = url.href();
-        ask.headers = self.dress(ask, url, true, false, now);
-        let answer = self.exchange(ask, url, false, observer);
-        if (answer.kind == "error") {
-            return answer.error;
-        }
-        let why = preflightAllows(request, answer, credentials);
-        if (why == "") {
-            if (self.preflights.len() >= MAX_REMEMBERED) {
-                self.preflights = {};
-            }
-            self.preflights[key] = now + preflightSeconds(answer) * 1000;
-        }
-        return why;
+        self.preflights[key] = until;
     }
 
-    # `wire` through the cache.
-    safe modifier func cached(wire: Request, url: Url, withCookies: bool, now: int, observer: LoadObserver): Response {
-        match self.cache.look(wire, now) {
-            CacheAnswer.Fresh(response) => {
-                return response;
-            },
-            CacheAnswer.Check(entry, headers) => {
-                var ask = wire;
-                ask.headers = [];
-                for (h in wire.headers) { ask.headers.push(Header(name = h.name, value = h.value)); }
-                for (h in headers) { ask.headers.push(Header(name = h.name, value = h.value)); }
-                let answer = self.exchange(ask, url, withCookies, observer);
-                if (answer.kind == "error") {
-                    return answer;
-                }
-                if (answer.status == 304) {
-                    # The caller does not see this answer, so its cookies are taken here.
-                    self.learn(wire, url, answer, withCookies);
-                    return self.cache.refresh(wire, entry, answer, now, self.clock.unixMillis());
-                }
-                self.cache.store(wire, answer, now, self.clock.unixMillis());
-                return answer;
-            },
-            CacheAnswer.Miss => {
-                if (wire.cache == "only-if-cached") {
-                    return networkError("The page is not in the cache.");
-                }
-                let answer = self.exchange(wire, url, withCookies, observer);
-                if (answer.kind != "error") {
-                    self.cache.store(wire, answer, now, self.clock.unixMillis());
-                }
-                return answer;
-            },
-        }
-    }
+    ## The body of the next request that says `isLent`, for all of its hops, until another takes its place.
+    pub safe modifier func lendBody(body: Packed?): void { self.lent = body; }
+    func lentBody(): Packed? { return self.lent; }
 
     ## The body of the last answer to an observer that takes parts; None when all of it is in the answer, or there was an error.
     pub safe modifier func takeLive(): Option[LiveBody] {
@@ -583,302 +325,519 @@ pub class NetworkSession {
 
     ## Whether `openSocket` and requests `inParts` work without stopping everything else: not on every system.
     pub func offersStreams(): bool {
-        return self.connector.tells();
+        return self.lines.connector.tells();
     }
 
     ## Opens a WebSocket for `request` (of `openingRequest`, with an address of http or https): its line, or why there is none.
     pub safe modifier func openSocket(request: Request, protocols: list[string], key: list[int]): Result[WebSocketLine, string] {
-        let now = self.clock.unixMillis();
-        let parsed = parseUrl(request.url, None);
-        if (parsed == None) {
-            return Err("The address is not valid.");
+        let job = SocketJob(self, request, protocols, key);
+        let done = job.step(true);
+        return job.result();
+    }
+
+    ## The same bit by bit, as `begin`.
+    pub safe modifier func beginSocket(request: Request, protocols: list[string], key: list[int]): SocketJob {
+        return SocketJob(self, request, protocols, key);
+    }
+}
+
+## A WebSocket that is being opened.
+pub class SocketJob {
+    let session: NetworkSession;
+    let request: Request;
+    let protocols: list[string];
+    let key: list[int];
+    var url: Url;
+    var opening: Option[Opening];
+    var channel: Option[Channel];
+    var parser: Option[Http1Parser];
+    var line: Option[WebSocketLine];
+    var error: string;
+    pub var over: bool;
+
+    pub func constructor(session: NetworkSession, request: Request, protocols: list[string], key: list[int]) {
+        self.session = session;
+        self.request = request;
+        self.protocols = protocols;
+        self.key = key;
+        self.url = parseUrl("about:blank", None)!;
+        self.opening = None;
+        self.channel = None;
+        self.parser = None;
+        self.line = None;
+        self.error = "";
+        self.over = false;
+    }
+
+    pub func result(): Result[WebSocketLine, string] {
+        match self.line {
+            Some(l) => { return Ok(l); },
+            None => { return Err(self.error); },
         }
-        let url = parsed!;
-        if (url.scheme == "http" and self.hsts.covers(hostOf(url), now)) {
+    }
+
+    ## For a session that has the line already.
+    pub safe modifier func settle(line: Option[WebSocketLine], error: string): void {
+        self.line = line;
+        self.error = error;
+        self.over = true;
+    }
+
+    safe modifier func fail(why: string): void {
+        self.settle(None, why);
+        match self.channel {
+            Some(c) => { c.close(); },
+            None => {},
+        }
+        self.channel = None;
+    }
+
+    ## Nobody wants it any more.
+    pub safe modifier func drop(): void {
+        if (self.over) { return; }
+        match self.opening {
+            Some(o) => { o.drop(); },
+            None => {},
+        }
+        self.opening = None;
+        self.fail("The page is gone.");
+    }
+
+    ## Goes on. True when it is over; false when it has to wait, which with `mayWait` it does itself.
+    pub safe modifier func step(mayWait: bool): bool {
+        if (not self.over and self.opening == None and self.channel == None) { self.start(); }
+        if (self.over) { return true; }
+        match self.opening {
+            Some(o) => {
+                if (not o.step(mayWait)) { return false; }
+                self.opening = None;
+                match o.channel {
+                    Some(c) => { self.ask(c); },
+                    None => { self.fail(o.error); },
+                }
+            },
+            None => {},
+        }
+        if (self.over) { return true; }
+        let channel = self.channel!;
+        let parser = self.parser!;
+        while (not parser.done()) {
+            var size = 0;
+            if (mayWait) { size = feedOne(parser, channel.receive()); } else {
+                match channel.receiveReady() {
+                    Some(h) => { size = feedOne(parser, h); },
+                    None => { return false; },
+                }
+            }
+            if (size == 0) { parser.endOfStream(); }
+        }
+        self.answered(channel, parser);
+        return true;
+    }
+
+    safe modifier func start(): void {
+        let s = self.session;
+        let now = s.now();
+        let parsed = parseUrl(self.request.url, None);
+        if (parsed == None) {
+            self.fail("The address is not valid.");
+            return;
+        }
+        self.url = parsed!;
+        let url = self.url;
+        if (url.scheme == "http" and s.hsts.covers(hostOf(url), now)) {
             url.scheme = "https";
             if (url.port == 80) {
                 url.port = -1;
             }
         }
         if (url.port >= 0 and isBlockedPort(url.port)) {
-            return Err("Port " + url.port.to_string() + " belongs to another kind of service.");
-        }
-        let refusal = self.refused(url);
-        if (refusal != "") {
-            return Err(refusal);
-        }
-        # `dress` takes away what a script may not set; the opening's own headers come after it.
-        var plain = request;
-        plain.headers = [];
-        var headers = self.dress(plain, url, false, true, now);
-        headers = withoutHeader(headers, "accept");
-        for (h in request.headers) {
-            headers.push(Header(name = h.name, value = h.value));
-        }
-        match openChannel(self.connector, self.proxy, hostOf(url), url.effectivePort(), url.scheme == "https", ["http/1.1"], self.trust,
-                          self.clock, self.entropy, None, self.addressRule()) {
-            Ok(channel) => {
-                if (not channel.canTell()) {
-                    channel.close();
-                    return Err("WebSockets do not work on this system yet.");
-                }
-                var all: list[Header] = [Header(name = "Host", value = hostHeader(url))];
-                for (h in headers) {
-                    all.push(Header(name = h.name, value = h.value));
-                }
-                let target = if (channel.toProxy) { plainAddress(url) } else { pathOf(url) };
-                let message = writeRequest("GET", target, all, b"");
-                let sent = channel.send(bytesFromInts(message));
-                let parser = Http1Parser("GET", 65536);
-                while (not parser.done()) {
-                    let came = channel.receive();
-                    let data = came.data;
-                    if (data.length() == 0) {
-                        parser.endOfStream();
-                    } else {
-                        parser.feedBytes(data);
-                    }
-                }
-                if (channel.error != "" or parser.error != "") {
-                    channel.close();
-                    return Err(if (channel.error != "") { channel.error } else { parser.error });
-                }
-                let answer = Response(status = parser.status, statusText = parser.statusText, headers = parser.headers);
-                self.learn(request, url, answer, true);
-                let why = openingProblem(answer, key, protocols, sha1);
-                if (why != "") {
-                    channel.close();
-                    return Err(why);
-                }
-                let line = WebSocketLine(channel, self.entropy, headerOf(answer.headers, "sec-websocket-protocol") ?? "");
-                let rest = parser.rest();
-                line.take(copiedBytes(rest));
-                return Ok(line);
-            },
-            Err(why) => {
-                return Err(why);
-            },
-        }
-    }
-
-    # Over the network, with the content decoded.
-    safe modifier func exchange(wire: Request, url: Url, withCookies: bool, observer: LoadObserver): Response {
-        if (not observer.progress(0, -1)) {
-            return networkError("The loading was cancelled.");
-        }
-        let top = if (wire.topLevelUrl == "") { wire.url } else { wire.topLevelUrl };
-        # Sites do not share connections, nor do requests with cookies and those without.
-        let key = [siteOf(top), withCookies.to_string(), originOf(wire.url)].join(" ");
-        let repeatable = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].contains(wire.method);
-        var answer = Response();
-        var tries = 0;
-        # An old connection may turn out to be closed. Only what may be sent twice goes over one.
-        while (tries < 3) {
-            tries = tries + 1;
-            let parts = wire.inParts;
-            let old = if (repeatable and tries < 3 and not parts) { self.reuse(key) } else { None };
-            var current = old;
-            if (old == None) {
-                match openChannel(self.connector, self.proxy, hostOf(url), url.effectivePort(), url.scheme == "https",
-                                  if (parts) { ["http/1.1"] } else { ["h2", "http/1.1"] },
-                                  self.trust, self.clock, self.entropy, self.tickets.get(key), self.addressRule()) {
-                    Ok(channel) => {
-                        # A ticket is used once, so that nobody can link the connections.
-                        self.tickets.remove(key);
-                        let h2 = if (channel.protocol == "h2") { Some(Http2Client()) } else { None };
-                        current = Some(Idle(key, channel, h2, 0));
-                    },
-                    Err(why) => {
-                        self.tickets.remove(key);
-                        return networkError(why);
-                    },
-                }
-            }
-            let connection = current!;
-            let got = match connection.h2 {
-                Some(h2) => self.overHttp2(wire, url, connection, h2, old != None, observer),
-                None => self.overHttp1(wire, url, connection, old != None, observer),
-            };
-            answer = got.response;
-            if (not got.stale) {
-                break;
-            }
-        }
-        if (answer.kind == "error") {
-            return answer;
-        }
-        return decoded(wire, answer);
-    }
-
-    safe modifier func reuse(key: string): Option[Idle] {
-        let now = self.clock.unixMillis();
-        var kept: list[Idle] = [];
-        var found: Option[Idle] = None;
-        for (c in self.idle) {
-            if (now - c.since > IDLE_MILLIS) {
-                let channel = c.channel;
-                channel.close();
-            } else if (c.key == key and found == None) {
-                found = Some(c);
-            } else {
-                kept.push(c);
-            }
-        }
-        self.idle = kept;
-        return found;
-    }
-
-    # Keeps the connection for the next request, or closes it.
-    safe modifier func release(c: Idle, good: bool): void {
-        let channel = c.channel;
-        for (s in channel.sessions()) {
-            if (self.tickets.len() >= MAX_REMEMBERED) {
-                self.tickets = {};
-            }
-            self.tickets[c.key] = s;
-        }
-        if (not good or channel.error != "") {
-            channel.close();
+            self.fail("Port " + url.port.to_string() + " belongs to another kind of service.");
             return;
         }
-        self.idle.push(Idle(c.key, c.channel, c.h2, self.clock.unixMillis()));
-        if (self.idle.length() > MAX_IDLE_CONNECTIONS) {
-            let oldest = self.idle[0].channel;
-            oldest.close();
-            self.idle = self.idle.slice(1, self.idle.length());
+        let refusal = s.refused(url);
+        if (refusal != "") {
+            self.fail(refusal);
+            return;
         }
+        let l = s.lines;
+        self.opening = Some(Opening(l.connector, l.proxy, hostOf(url), url.effectivePort(), url.scheme == "https", ["http/1.1"], l.trust, l.clock,
+            l.entropy, None, l.rule));
     }
 
-    safe modifier func overHttp1(wire: Request, url: Url, c: Idle, old: bool, observer: LoadObserver): Exchange {
-        let channel = c.channel;
-        # One by one: `[…] + wire.headers` leaves elements that a native build frees (docs/loup-findings/loop_copy.lphc).
-        var headers: list[Header] = [Header(name = "Host", value = hostHeader(url))];
-        for (h in wire.headers) { headers.push(Header(name = h.name, value = h.value)); }
-        var target = pathOf(url);
-        if (channel.toProxy) {
-            target = plainAddress(url);
-            let more = proxyHeaders(proxyFor(self.proxy, false, hostOf(url)));
-            for (h in more) { headers.push(Header(name = h.name, value = h.value)); }
+    safe modifier func ask(given: Channel): void {
+        let channel = given;
+        let s = self.session;
+        let url = self.url;
+        self.channel = Some(channel);
+        if (not channel.canTell()) {
+            self.fail("WebSockets do not work on this system yet.");
+            return;
         }
-        let message = writeRequest(wire.method, target, headers, wire.body);
-        if (message.length() == 0) {
-            self.release(c, true);
-            return Exchange(response = networkError("The request has a header that cannot be sent."));
-        }
-        let parser = Http1Parser(wire.method, MAX_BODY);
-        channel.send(bytesFromInts(message));
-        var any = false;
-        # The server may have answered and closed before it read the whole request, so an error of sending waits.
-        while (not parser.done()) {
-            let came = channel.receive();
-            let data = came.data;
-            if (data.length() == 0) {
-                if (old and not any) {
-                    channel.close();
-                    return Exchange(response = networkError("The server closed the connection."), stale = true);
-                }
-                if (channel.error != "") {
-                    channel.close();
-                    return Exchange(response = networkError(channel.error));
-                }
-                parser.endOfStream();
-            } else {
-                any = true;
-                parser.feedBytes(data);
-                if (parser.headDone() and not parser.done() and wire.inParts and
-                    not [301, 302, 303, 307, 308].contains(parser.status)) {
-                    self.live = Some(LiveBody(channel, parser));
-                    return Exchange(response = Response(status = parser.status, statusText = parser.statusText, headers = parser.headers,
-                        protocol = "http/1.1"));
-                }
-                if (parser.headDone() and not observer.progress(parser.body.length(), parser.length)) {
-                    channel.close();
-                    return Exchange(response = networkError("The loading was cancelled."));
-                }
-            }
-        }
-        if (parser.error != "") {
-            channel.close();
-            return Exchange(response = networkError(parser.error));
-        }
-        self.release(c, parser.keepAlive());
-        let body = copiedBytes(parser.body);
-        return Exchange(response = Response(status = parser.status, statusText = parser.statusText, headers = parser.headers,
-            body = body, protocol = "http/1.1"));
+        # `dress` takes away what a script may not set; the opening's own headers come after it.
+        var plain = self.request;
+        plain.headers = [];
+        let headers = withoutHeader(s.dress(plain, url, false, true, s.now()), "accept");
+        var all: list[Header] = [Header(name = "Host", value = hostHeader(url))];
+        for (h in headers) { all.push(Header(name = h.name, value = h.value)); }
+        for (h in self.request.headers) { all.push(Header(name = h.name, value = h.value)); }
+        let target = if (channel.toProxy) { plainAddress(url) } else { pathOf(url) };
+        let sent = channel.sendOver(Held(bytesFromInts(writeRequest("GET", target, all))));
+        self.parser = Some(Http1Parser("GET", 65536));
     }
 
-    safe modifier func overHttp2(wire: Request, url: Url, c: Idle, client: Http2Client, old: bool, observer: LoadObserver): Exchange {
-        let channel = c.channel;
-        let h2 = client;
-        if (not h2.canOpen()) {
-            channel.close();
-            return Exchange(response = networkError("The server takes no more requests."), stale = old);
+    safe modifier func answered(channel: Channel, parser: Http1Parser): void {
+        if (channel.error != "" or parser.error != "") {
+            self.fail(if (channel.error != "") { channel.error } else { parser.error });
+            return;
         }
-        var headers: list[Header] = [Header(name = ":method", value = wire.method), Header(name = ":scheme", value = url.scheme),
-            Header(name = ":authority", value = hostHeader(url)), Header(name = ":path", value = pathOf(url))];
-        for (h in wire.headers) {
-            let name = h.name.toLowerCase();
-            if (not ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te"].contains(name)) {
-                headers.push(Header(name = name, value = h.value));
-            }
+        let answer = Response(status = parser.status, statusText = parser.statusText, headers = parser.headers);
+        self.session.learn(self.request, self.url, answer, true);
+        let why = openingProblem(answer, self.key, self.protocols, sha1);
+        if (why != "") {
+            self.fail(why);
+            return;
         }
-        if (wire.body.length() > 0 or wire.method == "POST" or wire.method == "PUT") {
-            headers.push(Header(name = "content-length", value = wire.body.length().to_string()));
-        }
-        let opened = h2.open(wire.method, headers, wire.body, MAX_BODY);
-        if (opened == None) {
-            self.release(c, true);
-            return Exchange(response = networkError("The request has a header that cannot be sent."));
-        }
-        let stream = opened!;
-        var any = false;
-        while (true) {
-            let out = h2.takeOutput();
-            if (out.length() > 0) {
-                channel.send(out);
-            }
-            if (stream.done) {
-                break;
-            }
-            let came = channel.receive();
-            let data = came.data;
-            if (data.length() == 0) {
-                if (old and not any) {
-                    channel.close();
-                    return Exchange(response = networkError("The server closed the connection."), stale = true);
-                }
-                h2.endOfStream();
-            } else {
-                any = true;
-                h2.feed(data);
-                if (stream.headDone and not stream.done and not observer.progress(stream.body.length(), stream.length)) {
-                    h2.cancel(stream);
-                    channel.send(h2.takeOutput());
-                    self.release(c, true);
-                    return Exchange(response = networkError("The loading was cancelled."));
-                }
-            }
-        }
-        self.release(c, h2.usable());
-        if (stream.error != "") {
-            return Exchange(response = networkError(if (channel.error != "") { channel.error } else { stream.error }), stale = stream.refused);
-        }
-        observer.progress(stream.body.length(), stream.length);
-        let body = copiedBytes(stream.body);
-        return Exchange(response = Response(status = stream.status, headers = stream.headers, body = body, protocol = "h2"));
+        let line = WebSocketLine(channel, self.session.lines.entropy, headerOf(answer.headers, "sec-websocket-protocol") ?? "");
+        let rest = parser.rest();
+        line.take(copiedBytes(rest));
+        self.settle(Some(line), "");
     }
 }
 
-func hostHeader(url: Url): string {
-    return if (url.port >= 0) { hostOf(url) + ":" + url.port.to_string() } else { hostOf(url) };
-}
+# A longer body is packed while its request is on its way: every copy of the request would hold it again.
+const LONG_BODY: int = 65536;
+const J_HOP: int = 0;
+const J_PREFLIGHT: int = 1;
+const J_ASK: int = 2;
+const J_DONE: int = 3;
 
-func pathOf(url: Url): string {
-    let path = if (url.path == "") { "/" } else { url.path };
-    return match url.query {
-        Some(q) => path + "?" + q,
-        None => path,
-    };
+## A request with all its hops, on its way.
+pub class FetchJob {
+    let session: NetworkSession;
+    let observer: LoadObserver;
+    let hooks: Hooks;
+    let lent: Packed?;
+    var phase: int;
+    var request: Request;
+    var hops: int;
+    # Once an answer came from elsewhere, the rest of the way counts as from elsewhere.
+    var crossed: bool;
+    # Of the hop: where the request goes and what goes over the wire.
+    var url: Url;
+    var wire: Request;
+    var cors: bool;
+    var withCookies: bool;
+    var asked: int;
+    # What the cache has, while the server is asked whether it still holds.
+    var entry: Option[CacheEntry];
+    var exchange: Option[Exchange];
+    pub var answer: Response;
+    ## The body of an answer in parts.
+    pub var live: Option[LiveBody];
+    ## After a `step` that answered false: there is more to do at once.
+    pub var eager: bool;
+
+    pub func constructor(session: NetworkSession, first: Request, observer: LoadObserver, hooks: Hooks) {
+        self.session = session;
+        self.observer = observer;
+        self.hooks = hooks;
+        var sent: Packed? = None;
+        var request = first;
+        if (first.isLent) {
+            sent = session.lentBody();
+        } else if (first.body.length() > LONG_BODY) {
+            sent = Some(packed(first.body));
+            request.body = b"";
+            request.isLent = true;
+        }
+        self.lent = sent;
+        self.phase = J_HOP;
+        self.request = request;
+        self.hops = 0;
+        self.crossed = false;
+        self.url = parseUrl("about:blank", None)!;
+        self.wire = request;
+        self.cors = false;
+        self.withCookies = false;
+        self.asked = 0;
+        self.entry = None;
+        self.exchange = None;
+        self.answer = Response();
+        self.live = None;
+        self.eager = false;
+    }
+
+    pub func done(): bool { return self.phase == J_DONE; }
+
+    # The request with its body in it, for one who may look at it or change it.
+    func whole(): Request {
+        var r = self.request;
+        match self.lent {
+            Some(p) => {
+                if (r.isLent) { r.body = bytesOfPacked(p); }
+                r.isLent = false;
+            },
+            None => {},
+        }
+        return r;
+    }
+
+    func body(r: Request): SentBody { return SentBody(r.body, if (r.isLent) { self.lent } else { None }); }
+
+    ## For a session that has the answer already.
+    pub safe modifier func settle(answer: Response, live: Option[LiveBody]): void {
+        self.live = live;
+        self.finish(answer);
+    }
+
+    ## Goes on. True when `answer` is there; false when it has to wait, which with `mayWait` it does itself.
+    pub safe modifier func step(mayWait: bool): bool {
+        self.eager = false;
+        while (self.phase != J_DONE) {
+            if (self.phase == J_HOP) {
+                self.hop();
+                continue;
+            }
+            let x = self.exchange!;
+            if (not x.step(mayWait)) {
+                self.eager = x.eager;
+                return false;
+            }
+            self.exchange = None;
+            if (self.phase == J_PREFLIGHT) { self.allowed(x.answer); } else {
+                self.live = x.live;
+                self.came(x.answer);
+            }
+        }
+        return true;
+    }
+
+    ## Nobody wants the answer any more.
+    pub safe modifier func drop(): void {
+        match self.exchange {
+            Some(x) => { x.drop(); },
+            None => {},
+        }
+        self.exchange = None;
+        match self.live {
+            Some(l) => { l.close(); },
+            None => {},
+        }
+        self.live = None;
+        if (self.phase != J_DONE) { self.finish(networkError("The loading was cancelled.")); }
+    }
+
+    safe modifier func finish(answer: Response): void {
+        self.answer = answer;
+        self.phase = J_DONE;
+    }
+
+    safe modifier func hop(): void {
+        var ready = false;
+        match self.hooks.before(if (self.hops > 0 and not self.hooks.isIdle()) { self.whole() } else { self.request }) {
+            InterceptAction.Proceed => {},
+            InterceptAction.Change(other) => { self.request = other; },
+            InterceptAction.Answer(answer) => {
+                self.answer = answerInPlace(self.request, answer, self.request.credentials == "include", self.crossed);
+                ready = true;
+            },
+            InterceptAction.Refuse(reason) => {
+                self.answer = networkError(reason);
+                ready = true;
+            },
+        }
+        let request = self.request;
+        let parsed = parseUrl(request.url, None);
+        if (parsed == None) {
+            self.finish(self.hooks.after(request, networkError("The address is not valid.")));
+            return;
+        }
+        self.url = parsed!;
+        let url = self.url;
+        if (url.scheme != "http" and url.scheme != "https" and not ready) {
+            self.finish(self.hooks.after(request, networkError("Addresses with " + url.scheme + ": cannot be loaded here.")));
+            return;
+        }
+        self.crossed = self.crossed or (request.origin != "" and request.mode != "navigate" and request.mode != "websocket"
+            and url.origin() != request.origin);
+        if (ready) {
+            self.arrive(self.answer);
+            return;
+        }
+        let why = self.checked();
+        if (why != "") { self.arrive(networkError(why)); }
+    }
+
+    # The checks before the network, then the first question to it. "" or why there is none.
+    safe modifier func checked(): string {
+        let request = self.request;
+        let s = self.session;
+        let now = s.now();
+        self.asked = now;
+        let url = self.url.copy();
+        let mixed = mixedContent(request, url);
+        if (mixed == "block") {
+            return "The page is encrypted, but this address is not.";
+        }
+        if (url.scheme == "http" and (mixed == "upgrade" or s.hsts.covers(hostOf(url), now))) {
+            url.scheme = "https";
+            if (url.port == 80 or url.port == 443) {
+                url.port = -1;
+            }
+        }
+        if (url.port >= 0 and isBlockedPort(url.port)) {
+            return "Port " + url.port.to_string() + " belongs to another kind of service.";
+        }
+        let refusal = s.refused(url);
+        if (refusal != "") {
+            return refusal;
+        }
+        if (self.crossed and request.mode == "same-origin") {
+            return "This request may only go to the page's own server.";
+        }
+        self.wire = request;
+        self.wire.url = url.href();
+        self.cors = self.crossed and request.mode == "cors";
+        self.withCookies = request.credentials == "include" or (request.credentials == "same-origin" and not self.crossed);
+        if (self.cors and needsPreflight(request) and not s.mayAsk(self.preflightKey(), now)) {
+            var ask = preflightRequest(request);
+            ask.url = url.href();
+            ask.headers = s.dress(ask, url, true, false, now);
+            self.exchange = Some(Exchange(s.lines, ask, SentBody(b"", None), url, false, self.observer));
+            self.phase = J_PREFLIGHT;
+            return "";
+        }
+        self.ask(url);
+        return "";
+    }
+
+    func preflightKey(): string {
+        let request = self.request;
+        return [request.origin, self.wire.url, request.method, unsafeHeaders(request).join(","), (request.credentials == "include").to_string()].join(" ");
+    }
+
+    safe modifier func allowed(answer: Response): void {
+        var why = answer.error;
+        if (answer.kind != "error") {
+            why = preflightAllows(self.request, answer, self.request.credentials == "include");
+        }
+        if (why != "") {
+            self.arrive(networkError(why));
+            return;
+        }
+        self.session.remember(self.preflightKey(), self.asked + preflightSeconds(answer) * 1000);
+        self.ask(parseUrl(self.wire.url, None)!);
+    }
+
+    # The cache, or the network.
+    safe modifier func ask(url: Url): void {
+        let s = self.session;
+        self.phase = J_ASK;
+        self.entry = None;
+        self.wire.headers = s.dress(self.request, url, self.crossed, self.withCookies, self.asked);
+        match s.cache.look(self.wire, self.asked) {
+            CacheAnswer.Fresh(response) => { self.checkedAfter(response, url); },
+            CacheAnswer.Check(entry, headers) => {
+                self.entry = Some(entry);
+                var ask = self.wire;
+                ask.headers = [];
+                for (h in self.wire.headers) { ask.headers.push(Header(name = h.name, value = h.value)); }
+                for (h in headers) { ask.headers.push(Header(name = h.name, value = h.value)); }
+                self.exchange = Some(Exchange(s.lines, ask, self.body(ask), url, self.withCookies, self.observer));
+            },
+            CacheAnswer.Miss => {
+                if (self.wire.cache == "only-if-cached") {
+                    self.arrive(networkError("The page is not in the cache."));
+                    return;
+                }
+                self.exchange = Some(Exchange(s.lines, self.wire, self.body(self.wire), url, self.withCookies, self.observer));
+            },
+        }
+    }
+
+    # The network has answered.
+    safe modifier func came(answer: Response): void {
+        if (answer.kind == "error") {
+            self.arrive(answer);
+            return;
+        }
+        let s = self.session;
+        let url = parseUrl(self.wire.url, None)!;
+        match self.entry {
+            Some(entry) => {
+                if (answer.status == 304) {
+                    # Nobody sees this answer, so its cookies are taken here.
+                    s.learn(self.request, url, answer, self.withCookies);
+                    self.checkedAfter(s.cache.refresh(self.wire, entry, answer, self.asked, s.now()), url);
+                    return;
+                }
+            },
+            None => {},
+        }
+        s.cache.store(self.wire, answer, self.asked, s.now());
+        self.checkedAfter(answer, url);
+    }
+
+    # The checks after the network.
+    safe modifier func checkedAfter(given: Response, url: Url): void {
+        let answer = given;
+        let request = self.request;
+        answer.url = url.href();
+        if (not answer.fromCache) {
+            self.session.learn(request, url, answer, self.withCookies);
+        }
+        if (self.cors) {
+            let why = corsCheck(request, answer, request.credentials == "include");
+            if (why != "") {
+                self.arrive(networkError(why));
+                return;
+            }
+        }
+        let why = blockedAnswer(request, answer, url);
+        if (why != "") {
+            self.arrive(networkError(why));
+            return;
+        }
+        answer.kind = if (self.cors) { "cors" } else if (self.crossed) { "opaque" } else { "basic" };
+        self.arrive(answer);
+    }
+
+    # The end of the hop: another one, or the end.
+    safe modifier func arrive(given: Response): void {
+        let own = given;
+        let request = self.request;
+        if (own.url == "") {
+            own.url = self.url.href();
+        }
+        own.redirected = self.hops > 0;
+        let answer = self.hooks.after(request, own);
+        if (answer.kind == "error" or not [301, 302, 303, 307, 308].contains(answer.status) or not hasHeader(answer.headers, "location")) {
+            self.finish(answer);
+            return;
+        }
+        if (request.redirect == "error") {
+            self.finish(networkError("The server redirects, which this request does not allow."));
+            return;
+        }
+        if (request.redirect == "manual") {
+            answer.kind = "opaqueredirect";
+            self.finish(answer);
+            return;
+        }
+        self.hops = self.hops + 1;
+        if (self.hops > MAX_REDIRECTS) {
+            self.finish(networkError("The server redirects too many times."));
+            return;
+        }
+        match self.session.follow(request, self.url, answer, self.crossed) {
+            Ok(next) => {
+                self.request = next;
+                self.phase = J_HOP;
+            },
+            Err(why) => { self.finish(networkError(why)); },
+        }
+    }
 }
 
 func contextOf(request: Request, url: Url): CookieContext {
@@ -887,48 +846,4 @@ func contextOf(request: Request, url: Url): CookieContext {
     let inTab = request.topNavigation or request.topLevelUrl == "" or sameSite(request.topLevelUrl, here);
     return CookieContext(sameSite = asker and inTab, topNavigation = request.topNavigation,
         safeMethod = ["GET", "HEAD", "OPTIONS", "TRACE"].contains(request.method));
-}
-
-func unpacked(coding: string, data: bytes): Result[Held, string] {
-    if (coding == "gzip" or coding == "x-gzip") { return gunzipHeld(data, MAX_BODY); }
-    if (coding == "deflate") { return inflateDetectHeld(data, MAX_BODY); }
-    if (coding == "br") { return unbrotliHeld(data, MAX_BODY); }
-    if (coding == "zstd") { return unzstdHeld(data, MAX_BODY); }
-    return Err("unknown");
-}
-
-# Undoes Content-Encoding.
-safe func decoded(request: Request, response: Response): Response {
-    if (request.method == "HEAD" or response.body.length() == 0) {
-        return response;
-    }
-    var codings: list[string] = [];
-    for (v in headerValues(response.headers, "content-encoding")) {
-        for (c in splitList(v.toLowerCase())) {
-            if (c != "identity") {
-                codings.push(c);
-            }
-        }
-    }
-    if (codings.length() > 5) {
-        return networkError("The answer is coded too many times.");
-    }
-    var body = response.body;
-    var i = codings.length() - 1;
-    while (i >= 0) {
-        let coding = codings[i];
-        i = i - 1;
-        # Matched at once: a Result kept from a match is never freed in a native build (docs/loup-findings.md).
-        match unpacked(coding, body) {
-            Ok(h) => {
-                body = h.data;
-            },
-            Err(why) => {
-                return networkError("The answer cannot be unpacked (" + coding + ": " + why + ").");
-            },
-        }
-    }
-    let out = response.copied();
-    out.body = body;
-    return out;
 }

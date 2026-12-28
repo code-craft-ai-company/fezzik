@@ -46,13 +46,14 @@ P-521), RSA-PSS and Ed25519; ALPN; tickets with (EC)DHE; KeyUpdate; stapled OCSP
 intermediates, validity, basicConstraints, path length, key usage, extended key usage, DNS and IP name constraints, unknown critical
 extensions, host names and IP addresses from subjectAltName only, revocation by stapled OCSP and by the caller's CRLs.
 
-ChaCha20-Poly1305 is offered first, because `loup.crypto`'s is the fastest of the three.
+Records go through this package's own ciphers (`ciphers`), some hundred times as fast as `loup.crypto`'s. ChaCha20-Poly1305 is offered first: it is the
+faster one here, and its time does not depend on the data.
 
 ## Not yet
 
 TLS 1.2. Client certificates (a request for one is answered with none). 0-RTT. Post-quantum key shares. Certificate Transparency. Fetching CRLs, OCSP
 answers or missing intermediates. RSA-PSS signatures on certificates.
-`loup.crypto` says that its curves and ciphers are not constant-time yet.
+`loup.crypto` says that its curves are not constant-time yet, and AES here goes by tables.
 
 ## Sources
 

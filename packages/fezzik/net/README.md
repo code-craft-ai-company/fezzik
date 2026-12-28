@@ -1,7 +1,8 @@
 # fezzik.net
 
 HTTP for the browser and for embedders. Everything works on bytes and plain data; only the modules named `host_*` touch the machine.
-A load waits until its answer is there; the observer sees the progress and can cancel.
+A load waits until its answer is there; the observer sees the progress and can cancel. Or it goes on step by step, any number of them side by side:
+`begin` answers a job whose `step(false)` never waits.
 
 ## The loader: `fezzik.net.loader`
 
@@ -11,6 +12,9 @@ A load waits until its answer is there; the observer sees the progress and can c
         setInterceptor(interceptor: RequestInterceptor)
         load(request: Request): Response                           http, https, data, about, and what was registered
         loadWith(request: Request, observer: LoadObserver): Response
+        begin(request: Request): LoadJob;  beginBy(request, observer, interceptor): LoadJob
+    class LoadJob { step(mayWait: bool): bool;  over: bool;  eager(): bool;  answer(): Response;  live(): Option[LiveBody];  drop() }
+                                                  `step` says whether it is over; `eager`: more is there already, step again soon
 
 ## Plain data: `fezzik.net.types`
 
@@ -36,7 +40,8 @@ A load waits until its answer is there; the observer sees the progress and can c
 ## The session: `fezzik.net.fetch`
 
     class NetworkSession(connector: Connector, trust: TrustStore, clock: Clock, entropy: Entropy)
-        fetch(request: Request, observer: LoadObserver): Response
+        fetch(request: Request, observer: LoadObserver): Response;  begin(request, observer, hooks): FetchJob
+        rest(ms: int)                            waits until one of the open connections has something, at most so long
         pub let cookies: CookieJar; cache: HttpCache; hsts: HstsStore
         setProxy(ProxySettings); setUserAgent(string); setLanguages(string); closeIdle()
         setHosts(HostList)                       only these hosts from now on (`fezzik.net.hosts`); without it, all
@@ -44,9 +49,10 @@ A load waits until its answer is there; the observer sees the progress and can c
                                                  `localhost` (`fezzik.net.near`)
         offersStreams(): bool                    whether the next two work on this system: Linux and macOS, native
         openSocket(request, protocols, key): Result[WebSocketLine, string]       `fezzik.net.socket`: send, close, poll (never waits), over
+        beginSocket(request, protocols, key): SocketJob                          the same step by step
         takeLive(): Option[LiveBody]             after a request with `inParts` and `cache` "no-store": the rest of its body, by `take()`
 
-    interface Connector { func connect(host: string, port: int): Connection; }       `fezzik.net.connect`; IoError on failure
+    interface Connector { connect(host, port): Connection; canDial(): bool; dial(host, port, rule): Dialing }      `fezzik.net.connect`; IoError on failure
     interface Connection { receive(): Held; send(data: bytes): void; close(): void; ready(): int; descriptor(): int }
 
 `systemSession(): NetworkSession`, with the machine's sockets, clock, entropy, root certificates and proxy variables, comes from
@@ -66,7 +72,9 @@ differs, the rest is `fezzik.net.host_machine`.
 - `policy`: referrers, blocked ports, mixed content, nosniff, Cross-Origin-Resource-Policy, `isForbiddenHeader` (for headers from scripts).
 - `sockets_posix`: `PosixConnector`, TCP by the system's calls. `sha1`: for WebSockets only.
 - `websocket`: `openingRequest`, `openingProblem` (its check), `writeFrame`, class `WebSocketParser`.
-- `connect`: `ProxySettings`, `openChannel` (socket, CONNECT tunnel, TLS), class `Channel`.
+- `connect`: `ProxySettings`, class `Opening` (socket, CONNECT tunnel, TLS, step by step), `openChannel` (the same, waiting), class `Channel`.
+- `exchange`: `Lines`, the open connections (six for each server, one with HTTP/2), and `Exchange`, one request on one of them.
+- `names_linux`: `LinuxNames`, names looked up beside the program; given to `PosixConnector` it lets connections open without waiting.
 - `host_sockets`: class `HostConnector`, for interpreted programs: it cannot see what a name leads to, and
   asks only names that are on the list of hosts themselves. `host_windows`:
   `WindowsConnector`, which checks both (UNVERIFIED). `host_trust`: `systemTrust(): Result[TrustStore, string]`.
@@ -76,7 +84,7 @@ the authority. Certificates and host names are always checked.
 
 ## Not yet
 
-- Several loads at once, cancelling before the first byte. Time limits, WebSockets and bodies in parts need `sockets_posix` (Linux, macOS): the
+- Jobs wait while a connection opens on macOS (names are looked up only in the way that waits) and for all of a load on Windows. WebSockets and bodies in parts need `sockets_posix` (Linux, macOS): the
   host's own sockets, which Windows and interpreted programs have, only wait. A body in parts goes over HTTP/1.1 and must not be compressed.
 - The root certificates of macOS and Windows (they need FFI), https:// and SOCKS proxies, server sent pushes, HTTP/3, DNS of its own.
 - Asking for a user name and password (401, 407): only those in the URL are sent. A public list of HSTS hosts.

@@ -9,7 +9,7 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
     page.setView(800, 600, 1.0);
     page.navigate("file:///home/me/a.html");            # or loadHtml(text, baseUrl)
     page.settle(10000.0);                               # or call tick(now) when it asks for it
-    page.paint(edits: surface, dirty);
+    page.paint(edits: surface, edits: work);            # PaintWork: what the surface lost, and then what was drawn
 
 - `embed` (`Embedder`, `PageOptions`, `Question`, …): what the embedder decides and is told: files, schemes of its own, requests, navigation,
   windows, downloads, permissions, menus, title, console, messages. What it does not override is refused.
@@ -22,6 +22,7 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
 - `scripting`: between a document and a language: `ScriptHost`, `ScriptWorld`, `ScriptLanguage`. `guest_world`: `LoupLanguage`, Loup as a page
   language (needs Loup's `source/runtime` and `source/runtime/compiler` on LOUPPATH). `js_*`: JavaScript.
 - `bridge`: only documents of `PageOptions.trustedOrigins` may `send` and `invoke` and hold `loupGrants`; asked anew for each document.
+- `modules`: the imports in sight in a script, loaded before it runs.
 - `clone`: structured clones as JSON text. `policy`: CSP, mixed content, referrer. `loading`: partitions, schemes, the gate for requests.
 - `media`: players of `fezzik.media` for `audio` and `video`, and the bar of `controls`. Sound goes to `Embedder.audio()`.
 - `access`: the page in a tree of `fezzik.access`, for screen readers: `page.setAccess(tree)`, `updateAccess(x, y)`. Without a tree it costs nothing.
@@ -39,7 +40,9 @@ native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `test
 
 ## Not yet
 
-- Loads block the page: one request at a time, and nothing paints during it. Layout and painting run whole, not for the part that changed.
+- A module that a script asks for unseen (`import(…)`, an import map) and a synchronous request make the page wait. Outside Linux connections do so
+  while they open.
+- Layout runs whole, not for the part that changed.
 - Shadow trees in style and layout; `history` entries of inner frames; a repeated POST on reload; `beforeunload`; `window.opener`.
 - Drag and drop, smooth scrolling, touch, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
 - On macOS and Windows `confirm` and `prompt` count as declined, since the window's loop cannot run inside of itself there.

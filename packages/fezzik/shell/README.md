@@ -3,7 +3,7 @@
 Windows that show pages: a program gives views, the shell gives them pixels to paint, input and the desktop. It knows nothing of the
 browser; the platform for desktop applications will stand on it too.
 
-- `view`: `interface PageView`: what a window shows: `resize`, `paint(target, dirty)` (answers what changed), `mouse`, `wheel`, `key` (true:
+- `view`: `interface PageView`: what a window shows: `resize`, `paint(target, work)` (which takes what changed), `mouse`, `wheel`, `key` (true:
   used up), `text`, `preedit`, `focus`, `tick(now)` (ms; answers when it wants to be called next, -1 never), `cursor` (a CSS keyword), `title`,
   `caret`. Its types: `PxRect`, `MouseInput`, `WheelInput`, `KeyInput`. All positions are device px of the view; a scale counts 64 to 1.
 - `window`: `Shell.openWindow(title, width, height)`: a `ShellWindow` or None where the platform has no more. A window shows panes,

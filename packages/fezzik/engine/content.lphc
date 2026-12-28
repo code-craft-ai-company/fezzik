@@ -23,8 +23,9 @@ from fezzik.engine.controls import (Controls, PictureAddress);
 from fezzik.engine.embed import (Embedder, LOG_ERROR, LOG_WARNING, PageOptions, SCRIPT_JAVASCRIPT);
 from fezzik.font.fontset import (FontSet);
 from fezzik.engine.layout_view import (LayoutView);
-from fezzik.engine.loading import (Partition);
+from fezzik.engine.loading import (Partition, originOfUrl);
 from fezzik.engine.media import (MEDIA_MUTE, MEDIA_NOTHING, MEDIA_PLAY, MEDIA_SEEK, MediaItem, mediaHit);
+from fezzik.engine.modules import (namedModules);
 from fezzik.engine.pictures import (Picture, PICTURE_FAILED, PICTURE_READY, PICTURE_WAITING);
 from fezzik.engine.policy import (DocumentPolicy);
 from fezzik.engine.rendering import (Rendering, SheetSource);
@@ -33,7 +34,8 @@ from fezzik.engine.streams import (OpenStream);
 from fezzik.engine.tasks import (Tasks);
 from fezzik.media.canplay import (canPlayType);
 from fezzik.media.player import (MediaClock);
-from fezzik.net.types import (LoadObserver, QuietObserver, Response, headerOf, isError);
+from fezzik.net.loader import (LoadJob);
+from fezzik.net.types import (Response, headerOf, isError);
 from fezzik.style.engine import (BrowserSheets);
 from fezzik.url.data import (parseDataUrl);
 from fezzik.url.mime import (MimeType, sniffMimeType);
@@ -72,6 +74,12 @@ pub interface ContentOwner {
     func loaded(): void;
 }
 
+# So many pictures are asked for at a time.
+const MOST_PICTURES: int = 12;
+const MOST_MODULES: int = 2000;
+# So many addresses of scripts of other origins are remembered; with more, every address but the document's own counts as one.
+const MOST_FAR_SCRIPTS: int = 500;
+
 class SheetJob {
     ## The `link`, or -1 for an @import.
     pub let node: int;
@@ -80,6 +88,7 @@ class SheetJob {
     pub let root: StyleSheet?;
     pub let url: Url;
     pub let depth: int;
+    pub var load: LoadJob?;
 
     pub func constructor(node: int, rule: CssRule?, root: StyleSheet?, url: Url, depth: int) {
         self.node = node;
@@ -87,6 +96,17 @@ class SheetJob {
         self.root = root;
         self.url = url;
         self.depth = depth;
+        self.load = None;
+    }
+
+    pub safe modifier func setLoad(load: LoadJob): void { self.load = Some(load); }
+}
+
+# Whether the answer is there; also when none was asked for.
+func isOver(load: LoadJob?): bool {
+    match (load) {
+        Some(l) => { return l.over; }
+        None => { return true; }
     }
 }
 
@@ -96,12 +116,15 @@ class ScriptJob {
     ## "" for an inline one.
     pub let url: string;
     pub let language: int;
+    ## None for an inline one.
+    pub let load: LoadJob?;
 
-    pub func constructor(node: int, isModule: bool, url: string, language: int) {
+    pub func constructor(node: int, isModule: bool, url: string, language: int, load: LoadJob?) {
         self.node = node;
         self.isModule = isModule;
         self.url = url;
         self.language = language;
+        self.load = load;
     }
 }
 
@@ -110,7 +133,10 @@ class FontJob {
     pub let weight: int;
     pub let slant: int;
     pub let ranges: list[(int, int)];
-    pub var urls: list[Url];
+    ## One after the other is tried, from `at` on.
+    pub let urls: list[Url];
+    pub var at: int;
+    pub var load: LoadJob?;
 
     pub func constructor(family: string, weight: int, slant: int, ranges: list[(int, int)], urls: list[Url]) {
         self.family = family;
@@ -118,6 +144,53 @@ class FontJob {
         self.slant = slant;
         self.ranges = ranges;
         self.urls = urls;
+        self.at = 0;
+        self.load = None;
+    }
+
+    pub safe modifier func setLoad(load: LoadJob): void { self.load = Some(load); }
+    pub safe modifier func next(): void {
+        self.at = self.at + 1;
+        self.load = None;
+    }
+}
+
+# A module that a script names, on its way before the script asks.
+class ModuleJob {
+    pub let load: LoadJob;
+    ## Its own imports have been looked for.
+    pub var isRead: bool;
+
+    pub func constructor(load: LoadJob) {
+        self.load = load;
+        self.isRead = false;
+    }
+
+    pub safe modifier func read(): void { self.isRead = true; }
+}
+
+# A picture that is being loaded, or sound or film.
+class PictureJob {
+    pub let picture: Picture;
+    pub let url: Url;
+    pub let load: LoadJob;
+
+    pub func constructor(picture: Picture, url: Url, load: LoadJob) {
+        self.picture = picture;
+        self.url = url;
+        self.load = load;
+    }
+}
+
+class MediaJob {
+    pub let media: MediaItem;
+    pub let url: Url;
+    pub let load: LoadJob;
+
+    pub func constructor(media: MediaItem, url: Url, load: LoadJob) {
+        self.media = media;
+        self.url = url;
+        self.load = load;
     }
 }
 
@@ -144,6 +217,10 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     pub let intersections: IntersectionObservers;
     pub let tasks: Tasks;
     var streams: list[OpenStream];
+    # What is on its way for the document itself, when there was news of it last, and whether more of it is there already.
+    var loads: list[LoadJob];
+    var newsAt: float;
+    var eager: bool;
     pub let fonts: FontSet;
     pub let rendering: Rendering;
     pub let mime: string;
@@ -197,8 +274,18 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     var depth: int;
     var settling: bool;
     var reporting: bool;
+    # The addresses of scripts of other origins, and whether one of them runs from its beginning.
+    var farScripts: dict[string, bool];
+    var runsFar: bool;
 
+    # By address; a script's engine takes them away.
+    var modules: dict[string, ModuleJob];
+    var givenModules: dict[string, bool];
+    # The scripts whose imports have been looked for, by node.
+    var readScripts: dict[int, bool];
     var fontJobs: list[FontJob];
+    var pictureJobs: list[PictureJob];
+    var mediaJobs: list[MediaJob];
     var knownFonts: dict[string, bool];
     var pictureUrls: dict[int, string];
     # Elements that wait for a load or error event of their picture.
@@ -271,7 +358,17 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.depth = 0;
         self.settling = false;
         self.reporting = false;
+        self.farScripts = {};
+        self.runsFar = false;
+        self.modules = {};
+        self.givenModules = {};
+        self.readScripts = {};
         self.fontJobs = [];
+        self.pictureJobs = [];
+        self.mediaJobs = [];
+        self.loads = [];
+        self.newsAt = 0.0;
+        self.eager = false;
         self.knownFonts = {};
         self.pictureUrls = {};
         self.waitingImages = [];
@@ -310,6 +407,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.closed = true;
         self.stopped = true;
         self.tasks.close();
+        self.dropLoads();
         for (s in self.streams) { s.drop(); }
         self.streams = [];
         for (w in self.worlds) {
@@ -365,7 +463,54 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
 
     pub safe modifier func load(url: Url, destination: string, crossOrigin: string?, nonce: string, byParser: bool): Response {
         let r = self.policy.request(url, destination, crossOrigin);
-        let answer = self.owner.partition().load(r, self.owner.page(), Some(self.policy), nonce, byParser, QuietObserver());
+        let job = self.owner.partition().begin(r, self.owner.page(), Some(self.policy), nonce, byParser);
+        let done = job.step(true);
+        return self.taken(url, job);
+    }
+
+    ## Asks for something that comes while the document goes on.
+    safe modifier func begin(url: Url, destination: string, crossOrigin: string?, nonce: string, byParser: bool): LoadJob {
+        let r = self.policy.request(url, destination, crossOrigin);
+        let job = self.owner.partition().begin(r, self.owner.page(), Some(self.policy), nonce, byParser);
+        self.loads.push(job);
+        self.newsAt = self.now();
+        self.eager = true;
+        return job;
+    }
+
+    # Lets what is on its way go on. True when something came.
+    safe modifier func moveLoads(): bool {
+        self.eager = false;
+        if (self.loads.length() == 0) { return false; }
+        var news = false;
+        var left: list[LoadJob] = [];
+        for (l in self.loads) {
+            if (l.step(false)) { news = true; } else {
+                left.push(l);
+                if (l.eager()) { self.eager = true; }
+            }
+        }
+        self.loads = left;
+        if (news or self.eager) { self.newsAt = self.now(); }
+        return news or self.eager;
+    }
+
+    safe modifier func dropLoads(): void {
+        for (l in self.loads) { l.drop(); }
+        self.loads = [];
+    }
+
+    ## The user wants no more of it.
+    pub safe modifier func stop(): void {
+        self.stopped = true;
+        self.dropLoads();
+    }
+
+    ## In how many ms something may have come from a server; -1.0 when nothing is awaited.
+    pub func nextLook(): float { return if (self.loads.length() == 0) { -1.0 } else if (self.eager) { 0.0 } else { lookAgain(self.now() - self.newsAt) }; }
+
+    safe modifier func taken(url: Url, job: LoadJob): Response {
+        let answer = job.answer();
         if (isError(answer)) { self.owner.embedder().onConsole(self.owner.page(), LOG_ERROR, "Not loaded: " + url.href() + ": " + answer.error, self.policy.url.href(), 0, 0); }
         return answer;
     }
@@ -530,6 +675,15 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
 
     # Loads the data of one player. False when none waits for any.
     safe modifier func loadMedia(): bool {
+        for (i in 0..self.mediaJobs.length()) {
+            let j = self.mediaJobs[i];
+            if (!j.load.over) { continue; }
+            self.mediaJobs = self.mediaJobs.slice(0, i) + self.mediaJobs.slice(i + 1);
+            let answer = self.taken(j.url, j.load);
+            let m = j.media;
+            if (isError(answer)) { m.player.failLoading("Nothing came from " + m.url + "."); } else { m.arrived(answer.body); }
+            return true;
+        }
         let all = self.newMedia;
         self.newMedia = [];
         for (n in all) {
@@ -541,9 +695,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             m.asked = true;
             match (parseUrl(m.url, None)) {
                 Some(u) => {
-                    let answer = self.load(u, self.doc.tree.name[m.node], self.doc.attribute(m.node, "crossorigin"), "", false);
-                    if (self.closed) { return true; }
-                    if (isError(answer)) { m.player.failLoading("Nothing came from " + m.url + "."); } else { m.arrived(answer.body); }
+                    self.mediaJobs.push(MediaJob(m, u, self.begin(u, self.doc.tree.name[m.node], self.doc.attribute(m.node, "crossorigin"), "", false)));
                 }
                 None => { m.player.failLoading("The address is not valid."); }
             }
@@ -789,7 +941,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             return false;
         }
         if (!hasUrl) {
-            let job = ScriptJob(n, isModule, "", language);
+            let job = ScriptJob(n, isModule, "", language, None);
             if (isModule) {
                 if (doc.hasAttribute(n, "async") or self.parser == None) { self.loose.push(job); } else { self.deferred.push(job); }
                 return false;
@@ -803,7 +955,9 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         }
         match (self.resolve(doc.attributeOr(n, "src", ""))) {
             Some(u) => {
-                let job = ScriptJob(n, isModule, u.href(), language);
+                var cross = doc.attribute(n, "crossorigin");
+                if (isModule and cross == None) { cross = Some("anonymous"); }
+                let job = ScriptJob(n, isModule, u.href(), language, Some(self.begin(u, "script", cross, nonce, byParser)));
                 if (doc.hasAttribute(n, "async") or !byParser) {
                     self.loose.push(job);
                 } else if (isModule or doc.hasAttribute(n, "defer")) {
@@ -819,6 +973,67 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         return false;
     }
 
+    # Whether the script and, as far as they can be seen, the modules that it imports are there.
+    safe modifier func isReady(job: ScriptJob): bool {
+        if (!isOver(job.load)) { return false; }
+        if (!job.isModule) { return true; }
+        if (!self.readScripts.containsKey(job.node)) {
+            self.readScripts[job.node] = true;
+            match (job.load) {
+                Some(l) => { self.wantModules(l.answer()); }
+                None => { self.wantNamed(self.doc.childText(job.node), self.baseUrl()); }
+            }
+        }
+        var ready = true;
+        for (k in self.modules.keys()) {
+            let m = self.modules[k];
+            if (!m.load.over) { ready = false; } else if (!m.isRead) {
+                m.read();
+                self.wantModules(m.load.answer());
+                ready = false;
+            }
+        }
+        return ready;
+    }
+
+    safe modifier func wantModules(answer: Response): void {
+        if (isError(answer) or answer.status > 299) { return; }
+        match (parseUrl(answer.url, None)) {
+            Some(u) => { self.wantNamed(decodeText(answer.body, "utf-8"), u); }
+            None => {}
+        }
+    }
+
+    safe modifier func wantNamed(text: string, base: Url): void {
+        for (name in namedModules(text)) {
+            # A bare name is for the import map.
+            if (!name.startsWith("./") and !name.startsWith("../") and !name.startsWith("/") and !name.startsWith("http")) { continue; }
+            if (self.modules.len() >= MOST_MODULES) { return; }
+            match (parseUrl(name, Some(base))) {
+                Some(u) => {
+                    let key = u.href();
+                    if (self.modules.containsKey(key) or self.givenModules.containsKey(key)) { continue; }
+                    self.modules[key] = ModuleJob(self.begin(u, "script", Some("anonymous"), "", false));
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## A module that a script imports; waits for it when it was not in sight before.
+    pub safe modifier func loadModule(url: Url): Response {
+        let key = url.href();
+        if (self.givenModules.len() < MOST_MODULES) { self.givenModules[key] = true; }
+        match (self.modules.get(key)) {
+            Some(m) => {
+                self.modules.remove(key);
+                let done = m.load.step(true);
+                return self.taken(url, m.load);
+            }
+            None => { return self.load(url, "script", Some("anonymous"), "", false); }
+        }
+    }
+
     safe modifier func runJob(job: ScriptJob): void {
         let n = job.node;
         if (job.url == "") {
@@ -826,11 +1041,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             if (job.isModule) { self.world(job.language).runModule(source); } else { self.world(job.language).runScript(source); }
             return;
         }
-        let url = parseUrl(job.url, None)!;
-        var cross = self.doc.attribute(n, "crossorigin");
-        if (job.isModule and cross == None) { cross = Some("anonymous"); }
-        let answer = self.load(url, "script", cross, self.doc.attributeOr(n, "nonce", ""), true);
-        if (self.closed) { return; }
+        let answer = self.taken(parseUrl(job.url, None)!, job.load!);
         if (isError(answer) or (answer.status != 0 and (answer.status < 200 or answer.status > 299))) {
             let done = self.events.fire(n, "error", false, false);
             return;
@@ -839,7 +1050,14 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         let label = labelOf(kind, self.doc.attributeOr(n, "charset", ""));
         let text = decodeText(answer.body, if (label == "") { if (job.isModule) { "utf-8" } else { self.policy.encoding } } else { label });
         let source = ScriptSource(text = text, url = answer.url, node = if (job.isModule) { -1 } else { n }, baseUrl = answer.url);
-        if (job.isModule) { self.world(job.language).runModule(source); } else { self.world(job.language).runScript(source); }
+        if (job.isModule) { self.world(job.language).runModule(source); } else {
+            let far = self.isFar(parseUrl(job.url, None)!, answer);
+            if (far and self.farScripts.len() < MOST_FAR_SCRIPTS) { self.farScripts[answer.url] = true; }
+            let was = self.runsFar;
+            self.runsFar = far;
+            self.world(job.language).runScript(source);
+            self.runsFar = was;
+        }
         if (!self.closed) { let done = self.events.fire(n, "load", false, false); }
     }
 
@@ -897,8 +1115,12 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             self.reporting = true;
             if (!e.inPromise) {
                 let name = "error";
+                # Of a script of another origin the page hears only that something went wrong; the console has it all.
+                let isOwn = e.url == self.policy.url.href();
+                let far = if (isOwn) { self.runsFar } else { self.farScripts.len() >= MOST_FAR_SCRIPTS or self.farScripts.containsKey(e.url) };
                 quiet = !self.events.fireWith(WINDOW, name, false, true, false,
-                    EventDetail.ErrorAt(message = e.message, url = e.url, line = e.line, column = e.column, token = e.token), -1);
+                    if (far) { EventDetail.ErrorAt(message = "Script error.", url = "", line = 0, column = 0, token = -2) } else {
+                        EventDetail.ErrorAt(message = e.message, url = e.url, line = e.line, column = e.column, token = e.token) }, -1);
             }
             self.reporting = false;
         }
@@ -984,7 +1206,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             None => {
                 let type_ = asciiLower(trimSpaces(self.doc.attributeOr(n, "type", "")));
                 let language = self.languageOf(type_);
-                if (language >= 0) { self.runJob(ScriptJob(n, false, "", language)); }
+                if (language >= 0) { self.runJob(ScriptJob(n, false, "", language, None)); }
             }
         }
         self.blocking = -1;
@@ -1007,19 +1229,41 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     pub safe modifier func step(): bool {
         if (self.closed or self.stopped) { return false; }
         self.flush();
+        let news = self.moveLoads();
+        return self.goOn() or news;
+    }
+
+    safe modifier func goOn(): bool {
         if (self.sheetsMissing()) {
-            let job = self.sheetJobs[0];
-            self.sheetJobs = self.sheetJobs.slice(1);
-            self.loadSheet(job);
-            return true;
+            for (i in 0..self.sheetJobs.length()) {
+                let job = self.sheetJobs[i];
+                if (job.load == None) {
+                    let n = job.node;
+                    let cross = if (n >= 0) { self.doc.attribute(n, "crossorigin") } else { None };
+                    job.setLoad(self.begin(job.url, "style", cross, if (n >= 0) { self.doc.attributeOr(n, "nonce", "") } else { "" }, true));
+                } else if (isOver(job.load)) {
+                    self.sheetJobs = self.sheetJobs.slice(0, i) + self.sheetJobs.slice(i + 1);
+                    self.takeSheet(job);
+                    return true;
+                }
+            }
         }
+        # Scripts may ask for what the sheets before them say.
+        let bare = self.sheetJobs.length() > 0;
         if (self.blocking >= 0) {
+            if (bare) { return false; }
+            match (self.blockingJob) {
+                Some(j) => { if (!isOver(j.load)) { return false; } }
+                None => {}
+            }
             self.runBlocking();
             return true;
         }
         if (self.parser != None) { return self.parse(SLICE); }
+        if (bare) { return false; }
         if (self.deferred.length() > 0) {
             let job = self.deferred[0];
+            if (!self.isReady(job)) { return false; }
             self.deferred = self.deferred.slice(1);
             self.runJob(job);
             return true;
@@ -1031,33 +1275,41 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             if (!self.closed and (self.policy.url.fragment ?? "") == "") { self.input.focusFirst(); }
             return true;
         }
-        if (self.loose.length() > 0) {
-            let job = self.loose[0];
-            self.loose = self.loose.slice(1);
+        for (i in 0..self.loose.length()) {
+            let job = self.loose[i];
+            if (!self.isReady(job)) { continue; }
+            self.loose = self.loose.slice(0, i) + self.loose.slice(i + 1);
             self.runJob(job);
             return true;
         }
         if (!self.surveyed) {
             # Only layout and the display list know which pictures and fonts are wanted.
             self.surveyed = true;
-            let items = self.rendering.displayList();
+            self.rendering.makeList();
             return true;
         }
-        if (self.fontJobs.length() > 0) {
-            let job = self.fontJobs[0];
-            self.fontJobs = self.fontJobs.slice(1);
-            self.loadFont(job);
-            return true;
-        }
-        if (self.waitingImages.length() > 0) { self.askImages(); }
-        match (self.rendering.controls.pictures.takeNext()) {
-            Some(p) => {
-                self.loadPicture(p);
+        for (i in 0..self.fontJobs.length()) {
+            let job = self.fontJobs[i];
+            if (job.load == None) { job.setLoad(self.begin(job.urls[job.at], "font", None, "", true)); } else if (isOver(job.load)) {
+                if (self.takeFont(job)) { self.fontJobs = self.fontJobs.slice(0, i) + self.fontJobs.slice(i + 1); }
                 return true;
             }
-            None => {}
         }
-        if (!self.complete and !self.owner.framesBusy()) {
+        if (self.waitingImages.length() > 0) { self.askImages(); }
+        while (self.pictureJobs.length() < MOST_PICTURES) {
+            match (self.rendering.controls.pictures.takeNext()) {
+                Some(p) => { self.beginPicture(p); }
+                None => { break; }
+            }
+        }
+        for (i in 0..self.pictureJobs.length()) {
+            let job = self.pictureJobs[i];
+            if (!job.load.over) { continue; }
+            self.pictureJobs = self.pictureJobs.slice(0, i) + self.pictureJobs.slice(i + 1);
+            self.takePicture(job);
+            return true;
+        }
+        if (!self.complete and self.loose.length() + self.fontJobs.length() + self.pictureJobs.length() == 0 and !self.owner.framesBusy()) {
             self.complete = true;
             self.setReady("complete");
             let done = self.events.fire(WINDOW, "load", false, false);
@@ -1076,6 +1328,12 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     }
 
     pub func isParsing(): bool { return self.parser != None; }
+
+    # Whether an answer to a request without CORS is another origin's: then the document may use it, and scripts may not look into it.
+    func isFar(asked: Url, answer: Response): bool {
+        if (asked.scheme == "data" or answer.kind == "cors") { return false; }
+        return answer.kind == "opaque" or originOfUrl(asked, self.owner.embedder()) != self.policy.origin;
+    }
 
     # ---------------------------------------------------------------- style sheets
 
@@ -1171,14 +1429,14 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         }
     }
 
-    safe modifier func loadSheet(job: SheetJob): void {
+    safe modifier func takeSheet(job: SheetJob): void {
         let n = job.node;
         if (n >= 0) { if ((self.linkUrl.get(n) ?? "") != job.url.href()) { return; } }
-        let cross = if (n >= 0) { self.doc.attribute(n, "crossorigin") } else { None };
-        let answer = self.load(job.url, "style", cross, if (n >= 0) { self.doc.attributeOr(n, "nonce", "") } else { "" }, true);
-        if (self.closed) { return; }
+        let answer = self.taken(job.url, job.load!);
         let kind = asciiLower(headerOf(answer.headers, "content-type") ?? "");
-        let quirks = self.doc.tree.quirks == QUIRKS;
+        let far = self.isFar(job.url, answer);
+        # Old pages give their own sheets any type.
+        let quirks = self.doc.tree.quirks == QUIRKS and !far;
         if (isError(answer) or answer.status >= 400 or !(kind.startsWith("text/css") or kind == "" or quirks)) {
             if (n >= 0) { let done = self.events.fire(n, "error", false, false); }
             return;
@@ -1186,6 +1444,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         let label = labelOf(kind, "");
         let text = decodeText(answer.body, if (label == "") { cssCharset(answer.body, self.policy.encoding) } else { label });
         let sheet = parseStyleSheet(text, answer.url, ORIGIN_AUTHOR);
+        sheet.cameFrom(job.url.href(), !far);
         match (job.rule) {
             Some(rule) => {
                 let r = rule;
@@ -1260,21 +1519,24 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         }
     }
 
-    safe modifier func loadFont(job: FontJob): void {
-        for (u in job.urls) {
-            let answer = self.load(u, "font", None, "", true);
-            if (self.closed) { return; }
-            if (isError(answer) or answer.status >= 400) { continue; }
+    # Whether the job is over: the font is there, or no address is left.
+    safe modifier func takeFont(given: FontJob): bool {
+        let job = given;
+        let url = job.urls[job.at];
+        let answer = self.taken(url, job.load!);
+        if (!isError(answer) and answer.status < 400) {
             match (self.fonts.add(answer.body, job.family, job.weight, job.slant, job.ranges)) {
                 Ok(done) => {
                     self.rendering.layoutChanged();
-                    return;
+                    return true;
                 }
                 Err(why) => {
-                    self.owner.embedder().onConsole(self.owner.page(), LOG_WARNING, "The font " + u.href() + " cannot be used: " + why, self.policy.url.href(), 0, 0);
+                    self.owner.embedder().onConsole(self.owner.page(), LOG_WARNING, "The font " + url.href() + " cannot be used: " + why, self.policy.url.href(), 0, 0);
                 }
             }
         }
+        job.next();
+        return job.at >= job.urls.length();
     }
 
     # ---------------------------------------------------------------- pictures
@@ -1368,23 +1630,32 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         }
     }
 
-    safe modifier func loadPicture(picture: Picture): void {
+    safe modifier func beginPicture(picture: Picture): void {
         let p = picture;
         match (parseUrl(p.url, None)) {
-            Some(u) => {
-                let answer = self.load(u, "image", None, "", true);
-                if (self.closed) { return; }
-                if (isError(answer)) {
-                    p.fail();
-                } else {
-                    let mime = sniffMimeType(answer.body, headerOf(answer.headers, "content-type"), false);
-                    let foreign = u.scheme != "data" and u.origin() != self.policy.origin;
-                    let room = self.rendering.controls.pictures.room(self.now() as int);
-                    let good = p.read(answer.body, mime.essence(), foreign, room);
-                }
+            Some(u) => { self.pictureJobs.push(PictureJob(p, u, self.begin(u, "image", None, "", true))); }
+            None => {
+                p.fail();
+                self.pictureCame();
             }
-            None => { p.fail(); }
         }
+    }
+
+    safe modifier func takePicture(job: PictureJob): void {
+        let p = job.picture;
+        let u = job.url;
+        let answer = self.taken(u, job.load);
+        if (isError(answer)) {
+            p.fail();
+        } else {
+            let mime = sniffMimeType(answer.body, headerOf(answer.headers, "content-type"), false);
+            let room = self.rendering.controls.pictures.room(self.now() as int);
+            let good = p.read(answer.body, mime.essence(), self.isFar(u, answer), room);
+        }
+        self.pictureCame();
+    }
+
+    safe modifier func pictureCame(): void {
         self.rendering.controls.pictureCame();
         self.rendering.layoutChanged();
         self.askImages();
@@ -1403,6 +1674,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         for (n in self.mutations.held()) { held.push(n); }
         for (n in self.waitingImages) { held.push(n); }
         for (j in self.loose) { held.push(j.node); }
+        for (j in self.deferred) { held.push(j.node); }
         let gone = self.doc.sweep(held);
         if (gone.length() == 0) { return; }
         for (w in self.allWorlds()) { w.forget(gone); }
@@ -1415,6 +1687,12 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         for (n in gone) { self.pictureUrls.remove(n); }
     }
 }
+
+## The earlier of two times; below 0 is none.
+pub func sooner(a: float, b: float): float { return if (a < 0.0) { b } else if (b < 0.0 or a < b) { a } else { b }; }
+
+## How long to wait before a server is looked at again, ms: often while things come, less often after a second of silence.
+pub func lookAgain(silent: float): float { return if (silent < 1000.0) { 3.0 } else { 15.0 }; }
 
 func isMediaName(name: string): bool { return name == "video" or name == "audio"; }
 

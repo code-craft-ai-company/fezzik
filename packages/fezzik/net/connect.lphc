@@ -1,6 +1,6 @@
 @mode(host.native)
 
-# From a host name to a stream that HTTP can use: the socket, a proxy's tunnel, TLS.
+# From a host name to a stream that HTTP can use: the socket, a proxy's tunnel, TLS. `Opening` does it bit by bit, `openChannel` waits for it.
 
 from fezzik.compress.held import (Held);
 from fezzik.net.http1 import (Http1Parser, writeRequest);
@@ -18,8 +18,8 @@ from fezzik.url.url import (hostOf, parseUrl);
 pub interface Connection {
     ## Some bytes, at least one; none at the end of the stream.
     func receive(): Held;
-    ## Sends all of `data`.
-    func send(data: bytes): void;
+    ## Sends all of `data`. In an object, for a native build never frees `bytes` that go through several hands to an interface.
+    func sendRaw(data: Held): void;
     func close(): void;
     ## 1: `receive` answers without waiting; 0: it would wait; -1: this system cannot tell.
     func ready(): int { return -1; }
@@ -35,6 +35,22 @@ pub interface Connector {
     func connectBy(host: string, port: int, rule: AddressRule): Connection { return self.connect(host, port); }
     ## Whether its connections can tell when data is there (`Connection.ready`).
     func tells(): bool { return false; }
+    ## Whether `dial` works, so that nobody has to wait while a name is looked up and a server called.
+    func canDial(): bool { return false; }
+    ## `connect`, or with a rule `connectBy`, without waiting.
+    func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { throw IoError("this system cannot do that"); }
+    ## Sleeps for some ms, where it can.
+    func rest(ms: int): void { }
+}
+
+## A call to a server that may not have answered yet.
+pub interface Dialing {
+    ## 0: not yet; 1: `connection` is there, to be taken once; 2: it failed, `why` says how.
+    func poll(): int;
+    func why(): string;
+    func connection(): Connection;
+    ## Ends it.
+    func drop(): void;
 }
 
 pub struct ProxySettings {
@@ -136,21 +152,22 @@ pub class Channel {
     }
 
     ## False when the connection broke; `error` says why.
-    pub safe modifier func send(data: bytes): bool {
+    pub safe modifier func sendOver(data: Held): bool {
         if (self.closed) {
             return false;
         }
         try {
             match self.tls {
                 Some(t) => {
-                    if (not t.write(data)) {
+                    if (not t.writeOver(data.data)) {
                         self.error = "The connection is closed.";
                         return false;
                     }
-                    self.connection.send(t.takeOutput());
+                    let closed = Held(t.takeOutput());
+                    self.connection.sendRaw(closed);
                 },
                 None => {
-                    self.connection.send(data);
+                    self.connection.sendRaw(data);
                 },
             }
             return true;
@@ -189,7 +206,7 @@ pub class Channel {
                         }
                         let answer = t.takeOutput();
                         if (answer.length() > 0) {
-                            self.connection.send(answer);
+                            self.connection.sendRaw(Held(answer));
                         }
                     }
                     return Held(b"");
@@ -236,7 +253,7 @@ pub class Channel {
                         }
                         let answer = t.takeOutput();
                         if (answer.length() > 0) {
-                            self.connection.send(answer);
+                            self.connection.sendRaw(Held(answer));
                         }
                     } catch (Exception as e) {
                         self.error = "The connection broke: " + e.message;
@@ -277,7 +294,7 @@ pub class Channel {
                     t.close();
                     let bye = t.takeOutput();
                     if (bye.length() > 0) {
-                        self.connection.send(bye);
+                        self.connection.sendRaw(Held(bye));
                     }
                 },
                 None => {
@@ -296,36 +313,6 @@ pub class Channel {
     }
 }
 
-# Asks an HTTP proxy for a tunnel: the bytes that came after its answer, or why it refused.
-safe func tunnel(connection: Connection, proxy: string, host: string, port: int): Result[list[int], string] {
-    let target = host + ":" + port.to_string();
-    let request = writeRequest("CONNECT", target, [Header(name = "Host", value = target)] + proxyHeaders(proxy), b"");
-    if (request.length() == 0) {
-        return Err("The address cannot be used.");
-    }
-    connection.send(bytesFromInts(request));
-    let parser = Http1Parser("CONNECT", 0);
-    while (not parser.done()) {
-        let came = connection.receive();
-        let data = came.data;
-        if (data.length() == 0) {
-            parser.endOfStream();
-        } else {
-            parser.feedBytes(data);
-        }
-    }
-    if (parser.error != "") {
-        return Err("The proxy did not answer as a proxy does.");
-    }
-    if (parser.status == 407) {
-        return Err("The proxy asks for a user name and a password.");
-    }
-    if (parser.status < 200 or parser.status > 299) {
-        return Err("The proxy refuses the connection to " + host + " (status " + parser.status.to_string() + ").");
-    }
-    return Ok(parser.rest());
-}
-
 func shutQuietly(connection: Connection): void {
     try {
         connection.close();
@@ -334,83 +321,244 @@ func shutQuietly(connection: Connection): void {
     }
 }
 
-## Opens a stream to `host`, through the proxy that the settings name. With `secure`, the server has proven its name when this answers Ok.
-pub safe func openChannel(connector: Connector, settings: ProxySettings, host: string, port: int, secure: bool, alpn: list[string],
-                          trust: TrustStore, clock: Clock, entropy: Entropy, session: Option[TlsSession],
-                          rule: Option[AddressRule]): Result[Channel, string] {
-    let proxy = proxyFor(settings, secure, host);
-    var toHost = host;
-    var toPort = port;
-    if (proxy != "") {
-        match parseUrl(proxy, None) {
-            Some(u) => {
-                if (u.scheme != "http") {
-                    return Err("Only http:// proxies are supported.");
-                }
-                toHost = hostOf(u);
-                toPort = u.effectivePort();
-            },
-            None => {
-                return Err("The address of the proxy is not valid.");
-            },
+const O_START: int = 0;
+const O_DIAL: int = 1;
+const O_TUNNEL: int = 2;
+const O_TLS: int = 3;
+const O_DONE: int = 4;
+
+## A stream to a server that is being opened, through the proxy that the settings name.
+pub class Opening {
+    let connector: Connector;
+    let proxy: string;
+    let host: string;
+    let port: int;
+    let secure: bool;
+    let alpn: list[string];
+    let trust: TrustStore;
+    let clock: Clock;
+    let entropy: Entropy;
+    let session: Option[TlsSession];
+    let rule: Option[AddressRule];
+    var phase: int;
+    var dialing: Option[Dialing];
+    var connection: Option[Connection];
+    var tunnel: Option[Http1Parser];
+    var tls: Option[TlsClient];
+    ## Set when it is done and went well. With `secure` the server has then proven its name.
+    pub var channel: Option[Channel];
+    ## Why there is no channel.
+    pub var error: string;
+
+    pub func constructor(connector: Connector, settings: ProxySettings, host: string, port: int, secure: bool, alpn: list[string],
+                         trust: TrustStore, clock: Clock, entropy: Entropy, session: Option[TlsSession], rule: Option[AddressRule]) {
+        self.connector = connector;
+        self.proxy = proxyFor(settings, secure, host);
+        self.host = host;
+        self.port = port;
+        self.secure = secure;
+        self.alpn = alpn;
+        self.trust = trust;
+        self.clock = clock;
+        self.entropy = entropy;
+        self.session = session;
+        self.rule = rule;
+        self.phase = O_START;
+        self.dialing = None;
+        self.connection = None;
+        self.tunnel = None;
+        self.tls = None;
+        self.channel = None;
+        self.error = "";
+    }
+
+    ## Goes on. True when it is over; false when it has to wait for the server, which `mayWait` keeps from happening.
+    pub safe modifier func step(mayWait: bool): bool {
+        try {
+            while (self.phase != O_DONE) {
+                let went = if (self.phase == O_START) { self.start(mayWait) }
+                    else if (self.phase == O_DIAL) { self.dial(mayWait) }
+                    else if (self.phase == O_TUNNEL) { self.dig(mayWait) }
+                    else { self.shake(mayWait) };
+                if (not went) { return false; }
+            }
+        } catch (Exception as e) {
+            self.fail(if (self.phase <= O_DIAL) { self.cannot(e.message) } else { "The connection to " + self.host + " broke: " + e.message });
         }
+        return true;
     }
-    # A resolver takes IPv6 addresses without their brackets.
-    if (toHost.startsWith("[")) {
-        toHost = toHost.slice(1, toHost.length() - 1);
+
+    ## Ends it, when nobody wants the channel any more.
+    pub safe modifier func drop(): void {
+        if (self.phase != O_DONE) { self.fail("The loading was cancelled."); }
     }
-    match rule {
-        Some(r) => {
-            # Also before a proxy, on whose network an address means something else, but nothing that a page should reach.
-            let why = barredHost(r, host, port);
-            if (why != "") { return Err("Cannot connect to " + host + ": " + why); }
-        },
-        None => {
-            let nothing = 0;
-        },
+
+    func cannot(why: string): string {
+        return "Cannot connect to " + (if (self.proxy == "") { self.host } else { "the proxy" }) + ": " + why;
     }
-    var opened: list[Connection] = [];
-    try {
-        # The user named the proxy, so it may stand anywhere; it resolves the server's name itself.
-        opened.push(match (if (proxy == "") { rule } else { None }) {
-            Some(r) => connector.connectBy(toHost, toPort, r),
-            None => connector.connect(toHost, toPort),
-        });
-    } catch (Exception as e) {
-        let who = if (proxy == "") { host } else { "the proxy" };
-        return Err("Cannot connect to " + who + ": " + e.message);
-    }
-    let connection = opened[0];
-    if (not secure) {
-        return Ok(Channel(connection, None, proxy != "", ""));
-    }
-    try {
-        let tls = TlsClient(host, alpn, trust, clock, entropy);
-        match session {
-            Some(s) => {
-                tls.resume(s);
-            },
-            None => {
-                let nothing = 0;
-            },
+
+    safe modifier func fail(why: string): void {
+        self.phase = O_DONE;
+        self.error = why;
+        match self.dialing {
+            Some(d) => { d.drop(); },
+            None => {},
         }
-        var early: list[int] = [];
-        if (proxy != "") {
-            match tunnel(connection, proxy, host, port) {
-                Ok(rest) => {
-                    early = rest;
+        self.dialing = None;
+        match self.connection {
+            Some(c) => { shutQuietly(c); },
+            None => {},
+        }
+        self.connection = None;
+    }
+
+    safe modifier func start(mayWait: bool): bool {
+        var toHost = self.host;
+        var toPort = self.port;
+        if (self.proxy != "") {
+            match parseUrl(self.proxy, None) {
+                Some(u) => {
+                    if (u.scheme != "http") {
+                        self.fail("Only http:// proxies are supported.");
+                        return true;
+                    }
+                    toHost = hostOf(u);
+                    toPort = u.effectivePort();
                 },
-                Err(why) => {
-                    shutQuietly(connection);
-                    return Err(why);
+                None => {
+                    self.fail("The address of the proxy is not valid.");
+                    return true;
                 },
             }
         }
-        connection.send(tls.takeOutput());
+        # A resolver takes IPv6 addresses without their brackets.
+        if (toHost.startsWith("[")) {
+            toHost = toHost.slice(1, toHost.length() - 1);
+        }
+        match self.rule {
+            Some(r) => {
+                # Also before a proxy, on whose network an address means something else, but nothing that a page should reach.
+                let why = barredHost(r, self.host, self.port);
+                if (why != "") {
+                    self.fail("Cannot connect to " + self.host + ": " + why);
+                    return true;
+                }
+            },
+            None => {},
+        }
+        # The user named the proxy, so it may stand anywhere; it resolves the server's name itself.
+        let rule = if (self.proxy == "") { self.rule } else { None };
+        if (not mayWait and self.connector.canDial()) {
+            self.dialing = Some(self.connector.dial(toHost, toPort, rule));
+            self.phase = O_DIAL;
+            return true;
+        }
+        match rule {
+            Some(r) => { self.begin(self.connector.connectBy(toHost, toPort, r)); },
+            None => { self.begin(self.connector.connect(toHost, toPort)); },
+        }
+        return true;
+    }
+
+    safe modifier func dial(mayWait: bool): bool {
+        match self.dialing {
+            Some(d) => {
+                while (true) {
+                    let state = d.poll();
+                    if (state == 1) {
+                        self.begin(d.connection());
+                        self.dialing = None;
+                        return true;
+                    }
+                    if (state == 2) {
+                        self.fail(self.cannot(d.why()));
+                        return true;
+                    }
+                    if (not mayWait) { return false; }
+                    self.connector.rest(2);
+                }
+                return false;
+            },
+            None => {
+                self.fail("");
+                return true;
+            },
+        }
+    }
+
+    # The server, or the proxy, has taken the call.
+    safe modifier func begin(connection: Connection): void {
+        self.connection = Some(connection);
+        if (not self.secure) {
+            self.channel = Some(Channel(connection, None, self.proxy != "", ""));
+            self.phase = O_DONE;
+            return;
+        }
+        if (self.proxy == "") {
+            self.greet([]);
+            return;
+        }
+        let target = self.host + ":" + self.port.to_string();
+        var headers: list[Header] = [Header(name = "Host", value = target)];
+        let more = proxyHeaders(self.proxy);
+        for (h in more) { headers.push(Header(name = h.name, value = h.value)); }
+        let request = writeRequest("CONNECT", target, headers);
+        if (request.length() == 0) {
+            self.fail("The address cannot be used.");
+            return;
+        }
+        connection.sendRaw(Held(bytesFromInts(request)));
+        self.tunnel = Some(Http1Parser("CONNECT", 0));
+        self.phase = O_TUNNEL;
+    }
+
+    # Waits for the proxy's tunnel.
+    safe modifier func dig(mayWait: bool): bool {
+        let connection = self.connection!;
+        let parser = self.tunnel!;
+        while (not parser.done()) {
+            if (not mayWait and connection.ready() == 0) { return false; }
+            let came = connection.receive();
+            let data = came.data;
+            if (data.length() == 0) {
+                parser.endOfStream();
+            } else {
+                parser.feedBytes(data);
+            }
+        }
+        if (parser.error != "") {
+            self.fail("The proxy did not answer as a proxy does.");
+        } else if (parser.status == 407) {
+            self.fail("The proxy asks for a user name and a password.");
+        } else if (parser.status < 200 or parser.status > 299) {
+            self.fail("The proxy refuses the connection to " + self.host + " (status " + parser.status.to_string() + ").");
+        } else {
+            self.greet(parser.rest());
+        }
+        return true;
+    }
+
+    # Begins TLS. `early`: what came with the proxy's answer.
+    safe modifier func greet(early: list[int]): void {
+        let tls = TlsClient(self.host, self.alpn, self.trust, self.clock, self.entropy);
+        match self.session {
+            Some(s) => { tls.resume(s); },
+            None => {},
+        }
+        let connection = self.connection!;
+        connection.sendRaw(Held(tls.takeOutput()));
         if (early.length() > 0) {
             tls.feed(bytesFromInts(early));
         }
+        self.tls = Some(tls);
+        self.phase = O_TLS;
+    }
+
+    safe modifier func shake(mayWait: bool): bool {
+        let connection = self.connection!;
+        let tls = self.tls!;
         while (tls.state() == TLS_HANDSHAKE or tls.state() == TLS_START) {
+            if (not mayWait and connection.ready() == 0) { return false; }
             let came = connection.receive();
             let data = came.data;
             if (data.length() == 0) {
@@ -420,16 +568,27 @@ pub safe func openChannel(connector: Connector, settings: ProxySettings, host: s
             }
             let answer = tls.takeOutput();
             if (answer.length() > 0) {
-                connection.send(answer);
+                connection.sendRaw(Held(answer));
             }
         }
         if (tls.state() == TLS_FAILED) {
-            shutQuietly(connection);
-            return Err(tls.failure());
+            self.fail(tls.failure());
+            return true;
         }
-        return Ok(Channel(connection, Some(tls), false, tls.alpnProtocol()));
-    } catch (Exception as e) {
-        shutQuietly(connection);
-        return Err("The connection to " + host + " broke: " + e.message);
+        self.channel = Some(Channel(connection, Some(tls), false, tls.alpnProtocol()));
+        self.phase = O_DONE;
+        return true;
+    }
+}
+
+## `Opening`, waited for.
+pub safe func openChannel(connector: Connector, settings: ProxySettings, host: string, port: int, secure: bool, alpn: list[string],
+                          trust: TrustStore, clock: Clock, entropy: Entropy, session: Option[TlsSession],
+                          rule: Option[AddressRule]): Result[Channel, string] {
+    let o = Opening(connector, settings, host, port, secure, alpn, trust, clock, entropy, session, rule);
+    let done = o.step(true);
+    match o.channel {
+        Some(c) => { return Ok(c); },
+        None => { return Err(o.error); },
     }
 }

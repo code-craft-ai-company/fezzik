@@ -2,7 +2,7 @@
 
 # The package's entrance: layoutDocument, and what one can ask of its result.
 
-from fezzik.base.display import (DisplayItem);
+from fezzik.base.display import (DisplayItem, DisplayList);
 from fezzik.base.glyphs import (FontSource);
 from fezzik.base.units import (LU, LuRect);
 from fezzik.layout.background import (inset);
@@ -70,6 +70,10 @@ pub class LayoutResult {
     # The first box of each node.
     var boxOf: dict[int, int];
     var painted: bool;
+    # The nodes that `restyle` was asked for last, their boxes, and these with all below them.
+    var lookNodes: list[int];
+    var looks: list[int];
+    var under: list[int];
     var offsets: list[ScrollOffset];
 
     pub func constructor(boxes: BoxTree) {
@@ -79,6 +83,9 @@ pub class LayoutResult {
         self.height = boxes.viewH;
         self.boxOf = {};
         self.painted = false;
+        self.lookNodes = [];
+        self.looks = [];
+        self.under = [];
         self.offsets = [];
         safe { self.finish(); }
     }
@@ -130,43 +137,72 @@ pub class LayoutResult {
     pub safe modifier func restyle(nodes: list[int]): list[LuRect]? {
         let c = self.boxes;
         let p = self.painter;
-        var own: list[int] = [];
-        for (i in c.order) {
+        if (!self.isSame(nodes)) {
+            var own: list[int] = [];
+            for (i in c.order) {
+                let b = c.boxes[i];
+                # In turned boxes the styles are turned too.
+                if (b.quarter != TURN_NONE) { return None; }
+                if (b.node < 0 or b.generated or !nodes.contains(b.node)) { continue; }
+                # The first two boxes may lend the page their background.
+                if (b.kind == K_TABLE or b.kind == K_TEXT or b.kind == K_INLINE or b.letterOf >= 0 or i == c.top or b.parent == c.top) { return None; }
+                own.push(i);
+            }
+            self.looks = own;
+            self.under = self.allUnder(own);
+            self.lookNodes = nodes;
+        }
+        # A transform makes its box the one that fixed boxes stand in.
+        for (i in self.looks) {
             let b = c.boxes[i];
-            # In turned boxes the styles are turned too.
-            if (b.quarter != TURN_NONE) { return None; }
-            if (b.node < 0 or b.generated or !nodes.contains(b.node)) { continue; }
-            let s = c.styles.of(b.node);
-            # A transform makes its box the one that fixed boxes stand in, and the first two boxes may lend the page their background.
-            if (b.kind == K_TABLE or b.kind == K_TEXT or b.kind == K_INLINE or b.letterOf >= 0 or i == c.top or b.parent == c.top
-                or (s.transform.length() > 0) != (b.style.transform.length() > 0)) { return None; }
-            own.push(i);
+            if ((c.styles.of(b.node).transform.length() > 0) != (b.style.transform.length() > 0)) { return None; }
         }
         var out: list[LuRect] = [];
-        if (own.length() == 0) { return Some(out); }
-        if (!self.reach(edits: out, own)) { return None; }
-        for (i in own) {
+        if (self.looks.length() == 0) { return Some(out); }
+        if (!self.reach(edits: out)) { return None; }
+        for (i in self.looks) {
             let b = c.boxes[i];
             b.style = c.styles.of(b.node);
         }
-        p.arrange(self.offsets);
-        self.painted = false;
-        self.reach(edits: out, own);
+        p.turnAgain(self.under);
+        if (self.painted) { self.painted = p.isStacked(self.looks) and p.paintAgain(self.looks); }
+        self.reach(edits: out);
+        # Before and after mostly lie over each other: then it is less work to draw what holds both.
+        let both = around(out[0], out[1]);
+        if (both.w * both.h <= out[0].w * out[0].h + out[1].w * out[1].h) { out = [both]; }
         return Some(out);
     }
 
-    # Where the boxes `tops` and all below them draw. False when that is hard to say.
-    safe func reach(edits out: list[LuRect], tops: list[int]): bool {
+    func isSame(nodes: list[int]): bool {
+        let n = nodes.length();
+        if (n == 0 or n != self.lookNodes.length()) { return false; }
+        for (i in 0..n) { if (nodes[i] != self.lookNodes[i]) { return false; } }
+        return true;
+    }
+
+    # The boxes `tops` and all below them, in the order of the tree.
+    func allUnder(tops: list[int]): list[int] {
         let c = self.boxes;
         var under: list[bool] = [];
         for (b in c.boxes) { under.push(false); }
         for (i in tops) { under[i] = true; }
+        var out: list[int] = [];
+        for (i in c.order) {
+            let up = c.boxes[i].parent;
+            if (up >= 0) { if (under[up]) { under[i] = true; } }
+            if (under[i]) { out.push(i); }
+        }
+        return out;
+    }
+
+    # Where the boxes `under` draw. False when that is hard to say.
+    safe func reach(edits out: list[LuRect]): bool {
+        let c = self.boxes;
         out.push(LuRect(x = 0, y = 0, w = 0, h = 0));
         let at = out.length() - 1;
-        for (i in c.order) {
+        for (k in 0..self.under.length()) {
+            let i = self.under[k];
             let b = c.boxes[i];
-            if (b.parent >= 0 and under[b.parent]) { under[i] = true; }
-            if (!under[i]) { continue; }
             let s = b.style;
             if (s.filter.length() > 0 or s.backdropFilter.length() > 0) { return false; }
             if (b.kind == K_INLINE or b.kind == K_TEXT or b.kind == K_BREAK) { continue; }
@@ -182,17 +218,25 @@ pub class LayoutResult {
     }
 
     pub safe modifier func displayList(scrollOffsets: list[ScrollOffset]): list[DisplayItem] {
-        self.offsets = scrollOffsets;
-        self.painted = true;
-        return self.painter.paint(scrollOffsets, self.width, self.height);
+        self.setScroll(scrollOffsets);
+        return self.drawn().items;
+    }
+
+    ## What to draw, scrolled as `setScroll` said. It is the same object after `restyle`, with only the changed part made anew.
+    pub safe modifier func drawn(): DisplayList {
+        if (not self.painted) {
+            self.painter.paint(self.offsets, self.width, self.height);
+            self.painted = true;
+        }
+        return self.painter.drawn();
     }
 
     ## What stands at a place of the page.
     pub safe modifier func hitTest(x: int, y: int): HitResult {
-        if (not self.painted) { self.displayList(self.offsets); }
+        self.drawn();
         let p = self.painter;
-        for (var i = p.hits.length() - 1; i >= 0; i = i - 1) {
-            let h = p.hits[i];
+        for (var i = p.touch.items.length() - 1; i >= 0; i = i - 1) {
+            let h = p.touch.items[i];
             match (p.back(x, y, h.matrix)) {
                 None => { continue; }
                 Some(at) => {

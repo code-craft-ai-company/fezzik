@@ -3,19 +3,20 @@
 from debug.assert import (expect, expectEq);
 from fezzik.compress.held import (Held);
 from fezzik.net.cache import (CacheAnswer, HttpCache, MemoryStorage);
-from fezzik.net.connect import (Connection, Connector, ProxySettings, proxyFor);
+from fezzik.net.connect import (Connection, Connector, Dialing, ProxySettings, proxyFor);
 from fezzik.net.cookies import (CookieContext, CookieJar);
 from fezzik.net.csp import (parseCsp);
 from fezzik.net.dates import (parseDate);
 from fezzik.net.fetch import (NetworkSession);
 from fezzik.net.hosts import (HostList);
+from fezzik.net.cors import (preflightRequest);
 from fezzik.net.near import (AddressRule, barredHost, ipText, isNear);
 from fezzik.net.hpack import (HpackDecoder, HpackEncoder);
 from fezzik.net.hsts import (HstsStore);
 from fezzik.net.http1 import (Http1Parser, writeRequest);
 from fezzik.net.http2 import (Http2Client);
-from fezzik.net.loader import (Loader, SchemeHandler);
-from fezzik.net.types import (Header, InterceptAction, LoadObserver, QuietObserver, Request, RequestInterceptor, Response, getRequest, headerOf, makeResponse);
+from fezzik.net.loader import (LoadJob, Loader, SchemeHandler);
+from fezzik.net.types import (Header, InterceptAction, LoadObserver, QuietObserver, Request, RequestInterceptor, Response, getRequest, headerOf, makeResponse, SentBody);
 from fezzik.net.sha1 import (sha1);
 from fezzik.net.websocket import (WS_CLOSE, WS_TEXT, WebSocketParser, openingProblem, openingRequest, writeFrame);
 from fezzik.tls.certs import (TrustStore);
@@ -67,7 +68,7 @@ safe func test_http1(): void {
     expectEq(parse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello", 9, false), "The answer gives two different lengths.", "");
     expectEq(parse("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n", 9, false), "The answer is too large.", "");
     expectEq(parse("SSH-2.0-x\r\n\r\n", 9, false), "The server did not answer with HTTP.", "");
-    expectEq(writeRequest("GET", "/", [Header(name = "A", value = "b\r\nC: d")], b""), [], "");
+    expectEq(writeRequest("GET", "/", [Header(name = "A", value = "b\r\nC: d")]), [], "");
 }
 
 # RFC 7541 C.4 and C.6.
@@ -84,7 +85,7 @@ safe func test_hpack(): void {
 
 safe func test_http2(): void {
     let c = Http2Client();
-    let s = c.open("GET", [Header(name = ":method", value = "GET")], b"", 1000)!;
+    let s = c.open("GET", [Header(name = ":method", value = "GET")], SentBody(b"", None), 1000)!;
     c.takeOutput();
     # SETTINGS, HEADERS with :status 200, and DATA that ends the stream.
     let wire = hex("000000040000000000" + "00000101040000000188" + "0000020001000000016869");
@@ -96,6 +97,30 @@ safe func test_http2(): void {
     expectEq(hexText(c.takeOutput().toList()), "000000040100000000", "");
     c.feed(bytesFromInts(hex("000000000000000009")));
     expect(c.error != "", "data for a stream that was never opened");
+}
+
+# A server that takes parts of a megabyte and opens its window far: what waits to be sent stays small.
+safe func test_http2_large_parts(): void {
+    let c = Http2Client();
+    c.feed(bytesFromInts(hex("00000c040000000000" + "000400100000" + "000500100000" + "000004080000000000" + "00100000")));
+    var much: list[int] = [];
+    for (i in 0..300000) { much.push(120); }
+    let s = c.open("POST", [Header(name = ":method", value = "POST")], SentBody(bytesFromInts(much), None), 1000)!;
+    var most = 0;
+    var all = 0;
+    for (i in 0..100) {
+        let n = c.takeOutput().len();
+        if (n > most) { most = n; }
+        all = all + n;
+    }
+    expect(all > 300000, i"all of it: {$ all $}");
+    expect(most < 90000, i"so much at once: {$ most $}");
+}
+
+safe func test_preflight_has_no_body(): void {
+    let r = Request(url = "http://b.test/", method = "PUT", origin = "http://a.test", body = b"secret", isLent = true);
+    let first = preflightRequest(r);
+    expect(first.method == "OPTIONS" and first.body.len() == 0 and !first.isLent, "");
 }
 
 safe func test_cookies(): void {
@@ -196,7 +221,8 @@ class TestConnection implements Connection {
         return Held(bytesFromInts(utf8Bytes(self.waiting.pop())));
     }
 
-    pub func send(data: bytes): void {
+    pub func sendRaw(given: Held): void {
+        let data = given.data;
         let text = data.decode();
         let path = text.split(" ")[1];
         self.waiting.push(match path {
@@ -204,6 +230,7 @@ class TestConnection implements Connection {
             "/end" => "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-Cookie: " + text.contains("Cookie: k=v").to_string() + "\r\n\r\nend",
             "/away" => "HTTP/1.1 302 Found\r\nLocation: http://c.test/end\r\nContent-Length: 0\r\n\r\n",
             "/open" => "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\n\r\nok",
+            "/over" => "HTTP/1.1 302 Found\r\nLocation: http://b.test/canned\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n",
             _ => "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nclosed",
         });
     }
@@ -229,6 +256,50 @@ class TestConnector implements Connector {
     }
 }
 
+# The canned server, looked at without waiting: it takes a while for everything, and /never is not answered.
+class SlowConnection implements Connection {
+    let inner: TestConnection;
+    var polls: int;
+    var silent: bool;
+
+    pub func constructor() {
+        self.inner = TestConnection();
+        self.polls = 0;
+        self.silent = false;
+    }
+
+    pub override safe modifier func ready(): int {
+        self.polls = self.polls + 1;
+        return if (self.polls % 3 == 0 and not self.silent) { 1 } else { 0 };
+    }
+    pub func receive(): Held { return self.inner.receive(); }
+    pub safe modifier func sendRaw(data: Held): void {
+        if (data.data.decode().contains(" /never ")) { self.silent = true; }
+        self.inner.sendRaw(data);
+    }
+    pub func close(): void { }
+}
+
+class SlowDialing implements Dialing {
+    var polls: int;
+    pub func constructor() { self.polls = 0; }
+    pub safe modifier func poll(): int {
+        self.polls = self.polls + 1;
+        return if (self.polls > 2) { 1 } else { 0 };
+    }
+    pub func why(): string { return ""; }
+    pub func connection(): Connection { return SlowConnection(); }
+    pub func drop(): void { }
+}
+
+class SlowConnector implements Connector {
+    pub func constructor() { }
+    pub func connect(host: string, port: int): Connection { throw IoError("this would wait"); }
+    pub override func tells(): bool { return true; }
+    pub override func canDial(): bool { return true; }
+    pub override func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { return SlowDialing(); }
+}
+
 class App implements SchemeHandler {
     pub func constructor() {
     }
@@ -247,7 +318,9 @@ class Watcher implements RequestInterceptor {
             return InterceptAction.Refuse(reason = "No ads.");
         }
         if (request.url.contains("canned")) {
-            return InterceptAction.Answer(response = makeResponse(200, "", b"canned"));
+            let answer = makeResponse(200, "", b"canned");
+            if (request.url.endsWith("/open")) { safe { answer.headers.push(Header(name = "Access-Control-Allow-Origin", value = "*")); } }
+            return InterceptAction.Answer(response = answer);
         }
         if (request.url.endsWith("/alias")) {
             return InterceptAction.Change(request = getRequest("http://a.test/moved"));
@@ -277,6 +350,35 @@ func short(r: Response): string {
     return if (r.kind == "error") { r.error } else { r.kind + " " + r.status.to_string() + " " + r.body.decode() };
 }
 
+safe func test_jobs(): void {
+    let session = NetworkSession(SlowConnector(), TrustStore(), TestClock(), TestEntropy());
+    let l = Loader(session);
+    let never = l.begin(getRequest("http://a.test/never"), QuietObserver());
+    let moved = l.begin(getRequest("http://a.test/moved"), QuietObserver());
+    let other = l.begin(getRequest("http://b.test/end"), QuietObserver());
+    var rounds = 0;
+    while (rounds < 100 and not (moved.step(false) and other.step(false))) {
+        rounds = rounds + 1;
+        expect(not never.step(false), "no answer");
+    }
+    expect(rounds > 5 and rounds < 100, "bit by bit");
+    expectEq([short(moved.answer()), short(other.answer())], ["basic 200 end", "basic 200 end"], "");
+    never.drop();
+    expect(never.step(false), "dropped");
+    expectEq(short(never.answer()), "The loading was cancelled.", "");
+    # Six at a time to one server; the seventh waits for a free place.
+    var all: list[LoadJob] = [];
+    for (i in 0..6) { all.push(l.begin(getRequest("http://c.test/never"), QuietObserver())); }
+    let last = l.begin(getRequest("http://c.test/end"), QuietObserver());
+    for (k in 0..30) {
+        for (j in all) { j.step(false); }
+        expect(not last.step(false), "no place");
+    }
+    all[0].drop();
+    for (k in 0..30) { last.step(false); }
+    expectEq(short(last.answer()), "basic 200 end", "");
+}
+
 safe func test_loader(): void {
     let session = NetworkSession(TestConnector(), TrustStore(), TestClock(), TestEntropy());
     let l = Loader(session);
@@ -289,7 +391,7 @@ safe func test_loader(): void {
     expectEq(short(l.load(getRequest("app://main/index.html"))), "default 200 <p>app", "");
     expectEq(short(l.load(getRequest("data:,a%20b"))), "basic 200 a b", "");
     expectEq(short(l.load(getRequest("http://ads.test/"))), "No ads.", "");
-    expectEq(short(l.load(getRequest("https://canned.test/"))), "default 200 canned", "");
+    expectEq(short(l.load(getRequest("https://canned.test/"))), "basic 200 canned", "");
     expectEq(short(l.load(getRequest("http://down.test/"))), "Cannot connect to down.test: no route", "");
     expectEq(short(l.loadWith(getRequest("http://a.test/end"), Impatient())), "The loading was cancelled.", "");
     var cross = getRequest("http://a.test/open");
@@ -297,6 +399,17 @@ safe func test_loader(): void {
     cross.credentials = "same-origin";
     cross.origin = "http://b.test";
     expectEq(short(l.load(cross)), "cors 200 ok", "");
+    # What the embedder answers itself counts like a server's answer, also after a redirect.
+    var kinds: list[string] = [];
+    for (url in ["https://canned.test/", "https://canned.test/open", "http://b.test/canned", "http://a.test/over"]) {
+        for (mode in ["cors", "no-cors", "same-origin", "navigate"]) {
+            cross.url = url;
+            cross.mode = mode;
+            kinds.push(l.load(cross).kind);
+        }
+    }
+    expectEq(kinds.join(" "), "error opaque error basic cors opaque error basic basic basic basic basic error opaque error basic", "answers in place");
+    cross.mode = "cors";
     cross.url = "http://a.test/closed";
     expectEq(short(l.load(cross)), "The server does not allow http://b.test to read its answer.", "");
     cross.mode = "same-origin";

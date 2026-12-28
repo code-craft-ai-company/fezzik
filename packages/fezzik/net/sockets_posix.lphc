@@ -3,9 +3,11 @@
 # TCP of Linux and macOS by the system's calls, for native programs: with time limits, and able to tell whether data is there, which
 # `runtime.net()` cannot.
 
+from system.time import (monotonicNs);
 from fezzik.compress.held import (Held);
-from fezzik.net.connect import (Connection, Connector);
+from fezzik.net.connect import (Connection, Connector, Dialing);
 from fezzik.net.near import (AddressRule, barredIp);
+from fezzik.tls.names import (ipBytes);
 from fezzik.sandbox.memory import (freeBlock, get32, get64, get8, getSigned32, newBlock, newCText, put32, put64, put8);
 
 # Loup's bootstrap compiler never frees the strings and objects of a function that calls a system function itself (loup#2124): these stand between.
@@ -25,6 +27,8 @@ func c_send(fd: int32, data: int, size: int, flags: int32): int { return raw_sen
 func c_recv(fd: int32, data: int, size: int, flags: int32): int { return raw_recv(fd, data, size, flags); }
 @symbol("poll") extern native "c" func raw_poll(fds: int, n: uint64, ms: int32): int32;
 func c_poll(fds: int, n: uint64, ms: int32): int32 { return raw_poll(fds, n, ms); }
+@symbol("getsockopt") extern native "c" func raw_getsockopt(fd: int32, level: int32, name: int32, value: int, size: int): int32;
+func c_getsockopt(fd: int32, level: int32, name: int32, value: int, size: int): int32 { return raw_getsockopt(fd, level, name, value, size); }
 @symbol("close") extern native "c" func raw_close(fd: int32): int32;
 func c_close(fd: int32): int32 { return raw_close(fd); }
 
@@ -48,25 +52,98 @@ func bytesAt(room: int, n: int): bytes {
     return bytesFromInts(out);
 }
 
+const POLLIN: int = 1;
+const POLLOUT: int = 4;
+const POLLBROKEN: int = 24;
+# So much may lie here for a server that is slow to take it; above that, sending waits.
+const MOST_UNSENT: int = 8388608;
+
+# What `poll` tells of a socket after `ms` at the most; 0 for nothing.
+func pollOne(fd: int, events: int, ms: int): int {
+    let p = newBlock(8);
+    put32(p, fd);
+    put32(p + 4, events);
+    let n = c_poll(p, 1 as uint64, ms as int32) as int;
+    # The upper two bytes are what happened.
+    let got = if (n > 0) { get8(p + 6) + get8(p + 7) * 256 } else { 0 };
+    freeBlock(p);
+    return got;
+}
+
+# The bytes that the system has not taken yet, from `at` to `end` of a block; block 0 for none.
+final class Unsent {
+    pub var block: int;
+    pub var at: int;
+    pub var end: int;
+    pub func constructor() {
+        self.block = 0;
+        self.at = 0;
+        self.end = 0;
+    }
+
+    pub func size(): int { return self.end - self.at; }
+
+    pub safe modifier func add(data: bytes): void {
+        let n = data.length();
+        let left = self.size();
+        let room = newBlock(left + n);
+        for (var i = 0; i < left; i = i + 1) { put8(room + i, get8(self.block + self.at + i)); }
+        for (var i = 0; i < n; i = i + 1) { put8(room + left + i, data[i] as int); }
+        self.clear();
+        self.block = room;
+        self.end = left + n;
+    }
+
+    pub safe modifier func took(n: int): void {
+        self.at = self.at + n;
+        if (self.at >= self.end) { self.clear(); }
+    }
+
+    pub safe modifier func clear(): void {
+        if (self.block != 0) { freeBlock(self.block); }
+        self.block = 0;
+        self.at = 0;
+        self.end = 0;
+    }
+}
+
 class PosixConnection implements Connection {
     let held: Descriptor;
     let isMac: bool;
+    let unsent: Unsent;
 
     pub func constructor(fd: int, isMac: bool) {
         self.held = Descriptor(fd);
         self.isMac = isMac;
+        self.unsent = Unsent();
+    }
+
+    # Gives the system what it takes now. False when the connection is broken.
+    func flush(): bool {
+        let u = self.unsent;
+        for (round in 0..64) {
+            if (u.size() == 0) { return true; }
+            let state = pollOne(self.held.fd, POLLOUT, 0);
+            if ((state & POLLBROKEN) != 0) { return false; }
+            if ((state & POLLOUT) == 0) { return true; }
+            # MSG_DONTWAIT and MSG_NOSIGNAL; macOS has SO_NOSIGPIPE instead.
+            let k = c_send(self.held.fd as int32, u.block + u.at, u.size(), (if (self.isMac) { 128 } else { 16448 }) as int32);
+            if (k <= 0) { return false; }
+            safe { u.took(k); }
+        }
+        return true;
     }
 
     # Whether there is something to read, or the end, within `ms`.
     func waits(ms: int): bool {
         if (self.held.fd < 0) { return true; }
-        let p = newBlock(8);
-        put32(p, self.held.fd);
-        # POLLIN
-        put32(p + 4, 1);
-        let n = c_poll(p, 1 as uint64, ms as int32) as int;
-        freeBlock(p);
-        return n > 0;
+        if (self.unsent.size() > 0) {
+            # A broken connection may still hold an answer, so reading finds out.
+            let good = self.flush();
+            if (!good) { safe { self.unsent.clear(); } }
+        }
+        let state = pollOne(self.held.fd, if (self.unsent.size() > 0) { POLLIN | POLLOUT } else { POLLIN }, ms);
+        return (state & (POLLIN | POLLBROKEN | 32)) != 0;
     }
 
     pub func ready(): int { return if (self.waits(0)) { 1 } else { 0 }; }
@@ -88,28 +165,30 @@ class PosixConnection implements Connection {
         return made;
     }
 
-    pub func send(data: bytes): void {
+    ## Does not wait for the system to take it, but when very much lies here already.
+    pub func sendRaw(given: Held): void {
+        let data = given.data;
         if (self.held.fd < 0) { throw IoError("The connection is closed."); }
-        let n = data.length();
-        if (n == 0) { return; }
-        let room = newBlock(n);
-        for (var i = 0; i < n; i = i + 1) { put8(room + i, data[i] as int); }
-        var at = 0;
-        while (at < n) {
-            # MSG_NOSIGNAL; macOS has SO_NOSIGPIPE instead.
-            let k = c_send(self.held.fd as int32, room + at, n - at, (if (self.isMac) { 0 } else { 16384 }) as int32);
-            if (k <= 0) { break; }
-            at = at + k;
+        if (data.length() == 0) { return; }
+        safe { self.unsent.add(data); }
+        var good = self.flush();
+        for (round in 0..SEND_SECONDS) {
+            if (!good or self.unsent.size() <= MOST_UNSENT) { break; }
+            let state = pollOne(self.held.fd, POLLOUT, 1000);
+            good = self.flush();
         }
-        freeBlock(room);
-        if (at < n) { throw IoError("The connection takes no more data."); }
+        if (!good or self.unsent.size() > MOST_UNSENT) { throw IoError("The connection takes no more data."); }
     }
 
     pub func close(): void {
         let f = self.held.fd;
         if (f >= 0) {
+            let good = self.flush();
             let h = self.held;
-            safe { h.fd = -1; }
+            safe {
+                self.unsent.clear();
+                h.fd = -1;
+            }
             c_close(f as int32);
         }
     }
@@ -140,70 +219,237 @@ func ipAt(address: int, mac: bool): list[int] {
     return out;
 }
 
-pub class PosixConnector implements Connector {
+## Looks names up without waiting. `names_linux` has one.
+pub interface NameLookup {
+    ## Begins; 0 when the system does not let it, else a number for the others.
+    func start(host: string, service: string): int;
+    ## -1: not yet; 0: `found` has the answer; else there is none.
+    func state(lookup: int): int;
+    ## The answer: a list as `getaddrinfo` gives it, which then is the caller's.
+    func found(lookup: int): int;
+    ## Ends it, in whatever state.
+    func end(lookup: int): void;
+}
+
+# The addresses of a name, of which one after the other is called. `first`: a list of `getaddrinfo`, freed at the end.
+class Calls {
+    let rule: Option[AddressRule];
+    let port: int;
+    let first: int;
+    var at: int;
+    var tried: int;
+    var barred: list[int];
+    pub var mac: bool;
+
+    pub func constructor(first: int, port: int, rule: Option[AddressRule]) {
+        self.rule = rule;
+        self.port = port;
+        self.first = first;
+        self.at = first;
+        self.tried = 0;
+        self.barred = [];
+        self.mac = false;
+    }
+
+    ## The socket that calls the next address, or -1 when there is none. With `waits` it has answered; else it may still.
+    pub safe modifier func next(waits: bool): int {
+        while (self.at != 0 and self.tried < MOST_ADDRESSES) {
+            let at = self.at;
+            self.tried = self.tried + 1;
+            self.at = get64(at + 40);
+            # macOS has the name (none here) before the address, Linux after it.
+            let here = get64(at + 24);
+            self.mac = here == 0;
+            let address = if (self.mac) { get64(at + 32) } else { here };
+            # What is looked at here is what the call below goes to: nobody can change it in between.
+            let ip = ipAt(address, self.mac);
+            let good = match self.rule {
+                Some(r) => ip.length() > 0 and r.mayReach(ip, self.port),
+                None => true,
+            };
+            if (not good) {
+                self.barred = ip;
+                continue;
+            }
+            # SOCK_NONBLOCK, of Linux alone.
+            let kind = getSigned32(at + 8) + (if (waits) { 0 } else { 2048 });
+            let s = c_socket(getSigned32(at + 4) as int32, kind as int32, getSigned32(at + 12) as int32) as int;
+            if (s < 0) { continue; }
+            let level = if (self.mac) { 65535 } else { 1 };
+            # SO_SNDTIMEO, of the call too; TCP_NODELAY; SO_NOSIGPIPE
+            setSeconds(s, level, if (self.mac) { 4101 } else { 21 }, CONNECT_SECONDS);
+            setNumber(s, 6, 1, 1);
+            if (self.mac) { setNumber(s, level, 4130, 1); }
+            let bad = c_connect(s as int32, address, get32(at + 16) as uint32) as int;
+            if (bad == 0 or not waits) { return s; }
+            c_close(s as int32);
+        }
+        return -1;
+    }
+
+    pub func why(): string {
+        return if (self.barred.length() > 0) { barredIp(self.barred) } else { "the server does not answer" };
+    }
+
+    pub safe modifier func end(): void { c_freeaddrinfo(self.first); }
+}
+
+func socketError(fd: int): int {
+    let p = newBlock(16);
+    put32(p + 8, 4);
+    # SOL_SOCKET and SO_ERROR of Linux.
+    let bad = c_getsockopt(fd as int32, 1 as int32, 4 as int32, p, p + 8) as int;
+    let e = getSigned32(p);
+    freeBlock(p);
+    return if (bad != 0) { -1 } else { e };
+}
+
+const NO_NAME: string = "no server of this name was found";
+const CONNECT_MILLIS: int = CONNECT_SECONDS * 1000;
+
+class PosixDialing implements Dialing {
+    let names: NameLookup;
+    let clock: NowMillis;
+    let port: int;
+    let rule: Option[AddressRule];
+    var lookup: int;
+    var calls: Option[Calls];
+    var fd: int;
+    var since: int;
+    var reason: string;
+    var state: int;
+
+    pub func constructor(names: NameLookup, host: string, port: int, rule: Option[AddressRule]) {
+        self.names = names;
+        self.clock = NowMillis();
+        self.port = port;
+        self.rule = rule;
+        self.lookup = 0;
+        self.calls = None;
+        self.fd = -1;
+        self.since = 0;
+        self.reason = "";
+        self.state = 0;
+        if (ipBytes(host).length() > 0) {
+            # An address needs nobody to look it up.
+            self.calls = Some(Calls(lookUp(host, port), port, rule));
+        } else {
+            self.lookup = names.start(host, port.to_string());
+            if (self.lookup == 0) { self.calls = Some(Calls(lookUp(host, port), port, rule)); }
+        }
+    }
+
+    pub safe modifier func poll(): int {
+        if (self.state != 0) { return self.state; }
+        if (self.lookup != 0) {
+            let s = self.names.state(self.lookup);
+            if (s < 0) { return 0; }
+            let first = if (s == 0) { self.names.found(self.lookup) } else { 0 };
+            self.names.end(self.lookup);
+            self.lookup = 0;
+            if (first == 0) { return self.fail(NO_NAME); }
+            self.calls = Some(Calls(first, self.port, self.rule));
+        }
+        let c = self.calls!;
+        for (round in 0..MOST_ADDRESSES + 1) {
+            if (self.fd < 0) {
+                self.fd = c.next(false);
+                self.since = self.clock.now();
+                if (self.fd < 0) { return self.fail(c.why()); }
+            }
+            let got = pollOne(self.fd, POLLOUT, 0);
+            if (got == 0 and self.clock.now() - self.since < CONNECT_MILLIS) { return 0; }
+            if ((got & POLLOUT) != 0 and socketError(self.fd) == 0) {
+                self.state = 1;
+                return 1;
+            }
+            c_close(self.fd as int32);
+            self.fd = -1;
+        }
+        return self.fail(c.why());
+    }
+
+    safe modifier func fail(why: string): int {
+        self.reason = why;
+        self.state = 2;
+        return 2;
+    }
+
+    pub func why(): string { return self.reason; }
+
+    pub safe modifier func connection(): Connection {
+        let c = PosixConnection(self.fd, false);
+        self.fd = -1;
+        self.drop();
+        return c;
+    }
+
+    pub safe modifier func drop(): void {
+        if (self.lookup != 0) { self.names.end(self.lookup); }
+        self.lookup = 0;
+        if (self.fd >= 0) { c_close(self.fd as int32); }
+        self.fd = -1;
+        match self.calls {
+            Some(c) => { c.end(); },
+            None => {},
+        }
+        self.calls = None;
+    }
+}
+
+class NowMillis {
     pub func constructor() { }
+    pub func now(): int { return monotonicNs() / 1000000; }
+}
+
+# What `getaddrinfo` gives, waited for.
+func lookUp(host: string, port: int): int {
+    let name = newCText(host);
+    let service = newCText(port.to_string());
+    # struct addrinfo: 48 bytes, all 0 but SOCK_STREAM.
+    let hints = newBlock(48);
+    put32(hints + 8, 1);
+    let out = newBlock(8);
+    let bad = c_getaddrinfo(name, service, hints, out) as int;
+    let first = get64(out);
+    freeBlock(name);
+    freeBlock(service);
+    freeBlock(hints);
+    freeBlock(out);
+    if (bad != 0 or first == 0) { throw IoError(NO_NAME); }
+    return first;
+}
+
+pub class PosixConnector implements Connector {
+    let names: Option[NameLookup];
+
+    ## With `names`, on Linux only, connections can also be opened without waiting.
+    pub func constructor(names: Option[NameLookup] = None) { self.names = names; }
 
     pub func tells(): bool { return true; }
+    pub func canDial(): bool { return self.names != None; }
+    pub func rest(ms: int): void { let n = c_poll(0, 0 as uint64, ms as int32); }
+
+    pub func dial(host: string, port: int, rule: Option[AddressRule]): Dialing {
+        match self.names {
+            Some(n) => { return PosixDialing(n, host, port, rule); },
+            None => { throw IoError("this system cannot do that"); },
+        }
+    }
 
     pub func connect(host: string, port: int): Connection { return self.open(host, port, None); }
     pub override func connectBy(host: string, port: int, rule: AddressRule): Connection { return self.open(host, port, Some(rule)); }
 
     func open(host: string, port: int, rule: Option[AddressRule]): Connection {
-        let name = newCText(host);
-        let service = newCText(port.to_string());
-        # struct addrinfo: 48 bytes, all 0 but SOCK_STREAM.
-        let hints = newBlock(48);
-        put32(hints + 8, 1);
-        let out = newBlock(8);
-        let bad = c_getaddrinfo(name, service, hints, out) as int;
-        let first = get64(out);
-        freeBlock(name);
-        freeBlock(service);
-        freeBlock(hints);
-        freeBlock(out);
-        if (bad != 0 or first == 0) { throw IoError("no server of this name was found"); }
-        var at = first;
-        var fd = -1;
-        var mac = false;
-        var barred: list[int] = [];
-        for (k in 0..MOST_ADDRESSES) {
-            if (at == 0) { break; }
-            # macOS has the name (none here) before the address, Linux after it.
-            let here = get64(at + 24);
-            mac = here == 0;
-            let address = if (mac) { get64(at + 32) } else { here };
-            # What is looked at here is what the call below goes to: nobody can change it in between.
-            let ip = ipAt(address, mac);
-            let good = match rule {
-                Some(r) => ip.length() > 0 and r.mayReach(ip, port),
-                None => true,
-            };
-            if (not good) {
-                barred = ip;
-                at = get64(at + 40);
-                continue;
-            }
-            let s = c_socket(getSigned32(at + 4) as int32, getSigned32(at + 8) as int32, getSigned32(at + 12) as int32) as int;
-            if (s >= 0) {
-                let level = if (mac) { 65535 } else { 1 };
-                # SO_SNDTIMEO, of the call too; TCP_NODELAY; SO_NOSIGPIPE
-                setSeconds(s, level, if (mac) { 4101 } else { 21 }, CONNECT_SECONDS);
-                setNumber(s, 6, 1, 1);
-                if (mac) { setNumber(s, level, 4130, 1); }
-                if (c_connect(s as int32, address, get32(at + 16) as uint32) as int == 0) {
-                    setSeconds(s, level, if (mac) { 4101 } else { 21 }, SEND_SECONDS);
-                    fd = s;
-                    break;
-                }
-                c_close(s as int32);
-            }
-            at = get64(at + 40);
+        let calls = Calls(lookUp(host, port), port, rule);
+        safe {
+            let fd = calls.next(true);
+            let why = if (fd < 0) { calls.why() } else { "" };
+            let mac = calls.mac;
+            calls.end();
+            if (fd < 0) { throw IoError(why); }
+            setSeconds(fd, if (mac) { 65535 } else { 1 }, if (mac) { 4101 } else { 21 }, SEND_SECONDS);
+            return PosixConnection(fd, mac);
         }
-        c_freeaddrinfo(first);
-        if (fd < 0 and barred.length() > 0) {
-            throw IoError(barredIp(barred));
-        }
-        if (fd < 0) { throw IoError("the server does not answer"); }
-        return PosixConnection(fd, mac);
     }
 }

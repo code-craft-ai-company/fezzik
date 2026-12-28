@@ -5,7 +5,8 @@
 
 from fezzik.engine.scripting import (Callback, ScriptResponse, ScriptSocket, SocketListener, StreamListener);
 from fezzik.engine.tasks import (Tasks);
-from fezzik.net.fetch import (LiveBody);
+from fezzik.net.exchange import (LiveBody);
+from fezzik.net.fetch import (SocketJob);
 from fezzik.net.socket import (WebSocketLine);
 from fezzik.net.websocket import (WS_TEXT);
 
@@ -21,8 +22,8 @@ pub interface OpenStream {
 }
 
 pub interface SocketOpener {
-    ## The line, or why there is none.
-    func open(): Result[WebSocketLine, string];
+    ## The line on its way, or why there will be none.
+    func open(): Result[SocketJob, string];
     func failed(why: string): void;
 }
 
@@ -30,6 +31,7 @@ pub class PageSocket implements ScriptSocket, Callback, OpenStream {
     let tasks: Tasks;
     let opener: SocketOpener;
     let listener: SocketListener;
+    var job: Option[SocketJob];
     var line: Option[WebSocketLine];
     # close() before it was open.
     var early: bool;
@@ -39,6 +41,7 @@ pub class PageSocket implements ScriptSocket, Callback, OpenStream {
         self.tasks = tasks;
         self.opener = opener;
         self.listener = listener;
+        self.job = None;
         self.line = None;
         self.early = false;
         self.told = false;
@@ -63,10 +66,24 @@ pub class PageSocket implements ScriptSocket, Callback, OpenStream {
 
     pub safe modifier func drop(): void {
         self.told = true;
+        self.dropJob();
         match (self.line) {
             Some(l) => { l.drop(1001); }
             None => {}
         }
+    }
+
+    safe modifier func dropJob(): void {
+        match (self.job) {
+            Some(j) => { j.drop(); }
+            None => {}
+        }
+        self.job = None;
+    }
+
+    safe modifier func fail(why: string): void {
+        self.opener.failed(why);
+        self.finish(1006, "", false);
     }
 
     safe modifier func finish(code: int, reason: string, clean: bool): void {
@@ -93,35 +110,57 @@ pub class PageSocket implements ScriptSocket, Callback, OpenStream {
             }
             None => {
                 if (self.early) {
+                    self.dropJob();
                     self.finish(1006, "", false);
                     return;
                 }
-                match (self.opener.open()) {
-                    Ok(l) => {
-                        self.line = Some(l);
-                        self.listener.opened(l.protocol);
-                        if (!self.told) { let next = self.tasks.setTimer(time, SOON, false, self); }
-                    }
-                    Err(why) => {
-                        self.opener.failed(why);
-                        self.finish(1006, "", false);
+                if (self.job == None) {
+                    match (self.opener.open()) {
+                        Ok(j) => { self.job = Some(j); }
+                        Err(why) => {
+                            self.fail(why);
+                            return;
+                        }
                     }
                 }
+                let j = self.job!;
+                if (j.step(false)) {
+                    self.job = None;
+                    match (j.result()) {
+                        Ok(l) => {
+                            self.line = Some(l);
+                            self.listener.opened(l.protocol);
+                        }
+                        Err(why) => { self.fail(why); }
+                    }
+                }
+                if (!self.told) { let next = self.tasks.setTimer(time, SOON, false, self); }
             }
         }
     }
 }
 
 pub interface PartsOpener {
+    func open(): PartsLoad;
+}
+
+## An answer on its way.
+pub interface PartsLoad {
+    func step(mayWait: bool): bool;
+    func eager(): bool;
+    func drop(): void;
     ## The answer, with an empty body or a whole one, and the rest of the body where it is still to come.
-    func open(): (ScriptResponse, Option[LiveBody]);
+    func answer(): ScriptResponse;
+    func live(): LiveBody?;
 }
 
 pub class PageParts implements Callback, OpenStream {
     let tasks: Tasks;
     let opener: PartsOpener;
     let listener: StreamListener;
+    var load: Option[PartsLoad];
     var live: Option[LiveBody];
+    var since: float;
     var begun: bool;
     var told: bool;
 
@@ -129,7 +168,9 @@ pub class PageParts implements Callback, OpenStream {
         self.tasks = tasks;
         self.opener = opener;
         self.listener = listener;
+        self.load = None;
         self.live = None;
+        self.since = 0.0;
         self.begun = false;
         self.told = false;
     }
@@ -138,6 +179,11 @@ pub class PageParts implements Callback, OpenStream {
 
     pub safe modifier func drop(): void {
         self.told = true;
+        match (self.load) {
+            Some(l) => { l.drop(); }
+            None => {}
+        }
+        self.load = None;
         match (self.live) {
             Some(l) => { l.close(); }
             None => {}
@@ -148,10 +194,19 @@ pub class PageParts implements Callback, OpenStream {
     pub safe modifier func call(time: float): void {
         if (self.told) { return; }
         if (!self.begun) {
+            if (self.load == None) {
+                self.load = Some(self.opener.open());
+                self.since = time;
+            }
+            let l = self.load!;
+            if (!l.step(false)) {
+                let next = self.tasks.setTimer(time, if (l.eager()) { 0.0 } else if (time - self.since < 1000.0) { SOON } else { QUIET }, false, self);
+                return;
+            }
             self.begun = true;
-            let o = self.opener;
-            let (whole, live) = o.open();
-            self.live = live;
+            self.load = None;
+            let whole = l.answer();
+            self.live = l.live();
             if (whole.kind == "error") {
                 self.told = true;
                 self.listener.ended(if (whole.error == "") { "The server did not answer." } else { whole.error });
