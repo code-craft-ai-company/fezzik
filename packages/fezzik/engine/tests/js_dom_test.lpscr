@@ -664,7 +664,7 @@ safe func test_js_waiting_for_databases(): void {
     expectEq(r.said(), "open UnknownError true|delete UnknownError true|list UnknownError true|d d1", "and lets go");
 }
 
-# A script goes on after its frame was taken away. Its console is silent then and its lists are empty, but it can
+# A script goes on after its frame was taken away. Its console is silent then, but it keeps what it holds and can
 # still store.
 safe func test_js_after_the_frame(): void {
     let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>setTimeout(() => console.log(['a', 'b', 'c', 'd'].map(k => localStorage.getItem(k)).join('|')), 300);</script><iframe src=f></iframe><iframe src=g></iframe><iframe src=h></iframe>",
@@ -693,7 +693,7 @@ safe func test_js_after_the_frame(): void {
     </script>"""}, None, None, Some(NetworkSession(FarConnector(), TrustStore(), FarClock(), FarChance())));
     r.open("a");
     r.wait(400.0);
-    expectEq(r.said(), "f,1,,readwrite,,s,,i,7,1,7,done|InvalidStateError,InvalidStateError,InvalidStateError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,undefined,InvalidStateError|" +
+    expectEq(r.said(), "f,1,s,readwrite,s,s,i,i,7,1,7,done|InvalidStateError,InvalidStateError,InvalidStateError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,undefined,InvalidStateError|" +
         "TransactionInactiveError g|ws://a.test/ 2 0  blob http://a.test/ 2 false", "after the frame");
 }
 
@@ -915,6 +915,97 @@ safe func test_js_long_addresses(): void {
         "1 1 11|KEPT|KEPT|1 1 11|NO|NO|1 1 11|2 4 100010|NO|2 4 100010", "addresses");
 }
 
+safe func test_js_large_states(): void {
+    expectEq(runFor(600.0, "", """
+        const tell = f => { try { return String(f()); } catch (e) { return e.name; } };
+        console.log(tell(() => history.pushState('x'.repeat(17 << 20), '')), history.length, history.state);
+        for (let i = 1; i < 6; i++) history.pushState(i + 'x'.repeat(15 << 20), '');
+        console.log(history.length, history.state.slice(0, 2));
+        const back = [-4, 1];
+        onpopstate = e => { console.log(e.state && e.state.slice(0, 2)); if (back.length) history.go(back.shift()); };
+        history.go(back.shift());
+    """), "DataCloneError 1 null|6 5x|null|2x", "states");
+}
+
+# Scripts go on for a moment after they took their own frame out of the page.
+safe func test_js_frames_that_left(): void {
+    var pages: dict[string, string] = {};
+    var frames = "";
+    let acts = ["d.write('x')", "d.writeln('x'); d.close()", "d.open(); d.write('x')", "d.close()", "pm('hi', '*')", "history.pushState(1, '', '#a')", "history.replaceState(1, '')", "location.hash = 'b'",
+        "d.write('x'); pm('second', '*')"];
+    for (i in 0..acts.length()) {
+        pages["f" + i.to_string()] = "<script>const d = document, pm = parent.postMessage, me = frameElement; setTimeout(() => { me.remove(); " + acts[i] + "; });</script>";
+        frames = frames + "<iframe src=f" + i.to_string() + "></iframe>";
+    }
+    pages["a"] = "<!DOCTYPE html><title>T</title><script>const all = []; onmessage = e => all.push(e.data + ' ' + e.origin); setTimeout(() => console.log(all.sort().join(), document.querySelectorAll('iframe').length), 300);</script>" + frames;
+    let r = Rig(pages);
+    r.open("a");
+    r.wait(500.0);
+    let said = r.said();
+    expect(said.contains("hi app://x,second app://x 0"), "what frames do that are gone: " + said);
+}
+
+# Frames keep their states next to those of the page around them.
+safe func test_js_states_of_frames(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><iframe src=f></iframe><iframe src=f></iframe><iframe src=f></iframe><script>" + """
+        onload = () => {
+            for (let i = 1; i < 4; i++) history.pushState(i + 'x'.repeat(15 << 20), '');
+            console.log([0, 1, 2].map(i => frames[i]).map(w => { try { w.history.replaceState('x'.repeat(15 << 20), ''); return w.history.state.length >> 20; } catch (e) { return e.name; } }).join());
+            onpopstate = e => console.log(e.state.slice(0, 2)); history.go(-2);
+        };""" + "</script>", "f": "<p>x"});
+    r.open("a");
+    r.wait(100.0);
+    expectEq(r.said(), "15,15,DataCloneError|1x", "states of frames");
+}
+
+# What a document without an origin sends to its own origin only.
+safe func test_js_messages_without_origin(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><iframe sandbox=allow-scripts src=f></iframe><script>" +
+        "const all = []; onmessage = e => all.push(e.data); setTimeout(() => console.log(all.sort().join()), 300);</script>",
+        "f": "<iframe src=g></iframe><script>onmessage = e => parent.postMessage('one ' + e.data, '*'); setTimeout(() => { postMessage('a', '/'); for (const t of ['/', 'data:x', '*']) document.querySelector('iframe').contentWindow.postMessage(t, t); }, 100);</script>",
+        "g": "<script>onmessage = e => parent.postMessage('two ' + e.data, '*');</script>"});
+    r.open("a");
+    r.wait(500.0);
+    expectEq(r.said(), "one a,one two *", "messages");
+}
+
+# A script that is stopped stops the others of the same turn, and none of the next. The site's clock goes on with each look at it, so the
+# inner loop keeps it slow enough.
+safe func test_js_stopped_scripts(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + """
+        const spin = () => { for (;;) { performance.now(); for (let i = 0; i < 150; i++); } };
+        let from = 0;
+        const later = next => setTimeout(() => { console.log(Math.round((performance.now() - from) / 5000)); if (next) next(); });
+        const second = () => {
+            from = performance.now(); onunhandledrejection = spin; later();
+            for (let i = 0; i < 3; i++) Promise.reject(i);
+        };
+        setTimeout(() => {
+            from = performance.now(); onerror = spin; later(second);
+            for (let i = 0; i < 3; i++) queueMicrotask(() => { throw i; });
+        }, 100);""" + "</script>"});
+    r.open("a");
+    r.wait(14000.0);
+    var said = "";
+    for (l in r.site.lines) { if (!l.startsWith("ERROR ")) { said = said + l; } }
+    expectEq(said, "11", "how long scripts ran, in units of 5 s");
+}
+
+# A tree that only a range or a walker still holds keeps what scripts gave to its nodes.
+safe func test_js_held_trees(): void {
+    expectEq(runFor(200.0, "", """
+        const tree = n => { const d = document.createElement('div'), p = document.createElement('p'); d.append('text', p); p.mark = 'kept' + n; return d; };
+        const held = (() => { const r = new Range(); r.setStart(tree(1), 0); return [r, document.createTreeWalker(tree(2)), document.createNodeIterator(tree(3))]; })();
+        let round = 0;
+        const again = () => {
+            const keep = []; for (let i = 0; i < 400000; i++) { const o = { q: i }; if (i % 8 === 0) keep.push(o); }
+            if (++round < 3) { setTimeout(again); return; }
+            console.log(held[0].startContainer.lastChild.mark, held[1].root.lastChild.mark, held[2].root.lastChild.mark);
+        };
+        setTimeout(again);
+    """), "kept1 kept2 kept3", "held trees");
+}
+
 # Two sites, a.test and b.test: the path decides, and /to/NAME of either leads to NAME of b.test.
 class TwoSites implements Connector {
     let page: string;
@@ -936,11 +1027,13 @@ class SiteLine implements Connection {
         if (path.startsWith("/to/")) { return Held(bytesOf("HTTP/1.1 302 Found\r\nLocation: http://b.test/" + path.substring(4, path.byteLength()) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")); }
         let (kind, body) = if (path.endsWith(".css")) { ("text/css", "#e { color: red } @media all { #e { top: 1px } }") }
             else if (path.endsWith("n.js") and path != "/own.js") { ("text/javascript", ";") }
+            else if (path == "/late.js") { ("text/javascript", "Promise.reject(new Error('r1')); Promise.reject('r2'); setTimeout(() => { throw 'plain' }); setTimeout(() => eval('throw new Error(1)'));") }
             else if (path.endsWith(".js")) { ("text/javascript", "setTimeout(() => { throw new Error('told later') }); throw 'told';") }
             else if (path.endsWith(".svg")) { ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4' fill='#123456'/></svg>") }
             else if (path.endsWith(".txt")) { ("text/plain", "#e { color: red }") }
             else if (path == "/old") { ("text/html", "<link rel=stylesheet href=own.txt><link rel=stylesheet href=/to/x.txt><p id=e><script>onload = () => console.log(document.styleSheets.length)</script>") }
             else if (path == "/many") { ("text/html", "<script>onerror = m => { console.log(m); return true; }; for (let i = 0; i < 510; i++) document.write(`<script src=http://b.test/${i}n.js><\\/script>`)</script><script src=http://b.test/x.js></script>") }
+            else if (path == "/late") { ("text/html", "<script>const all = []; onerror = m => { all.push(m); return true; }; onunhandledrejection = e => { all.push(String(e.reason)); e.preventDefault(); }; Promise.reject('before');</script><script src=http://b.test/late.js></script><script>Promise.reject(new Error('own')); setTimeout(() => console.log('HEARD ' + all.sort().join()), 50);</script>") }
             else { ("text/html", self.page) };
         let more = if (path.contains("cors")) { "Access-Control-Allow-Origin: *\r\n" } else { "" };
         return Held(bytesOf("HTTP/1.1 200 OK\r\nContent-Type: " + kind + "\r\n" + more + "Content-Length: " + body.byteLength().to_string() + "\r\nConnection: close\r\n\r\n" + body));
@@ -989,9 +1082,15 @@ safe func test_js_two_sites(): void {
     expect(r.page.settle(50000.0), "the page with many scripts loads");
     r.wait(100.0);
     expectEq(r.said(), "Script error.|Script error.", "the last of many scripts of another origin");
+    r.site.lines.clear();
+    r.page.navigate("http://a.test/late");
+    expect(r.page.settle(5000.0), "the page with rejections loads");
+    r.wait(200.0);
+    let late = r.said();
+    expect(late.contains("HEARD Error: own,Script error.,Script error.,before"), "rejections and plain values of another origin's script: " + late);
 }
 
-# Pixels whose element has lost its JavaScript object, and numbers of nodes that are given again.
+# Pixels of an element that only a range holds, and of elements whose numbers are given again.
 safe func test_js_pixels_without_objects(): void {
     let page = "<!DOCTYPE html><title>T</title><img src=http://b.test/x.svg><script>" + """
         const tell = f => { try { return String(f()); } catch (e) { return e.name; } }, shot = k => tell(() => k.toDataURL());
@@ -1017,7 +1116,7 @@ safe func test_js_pixels_without_objects(): void {
     r.page.navigate("http://a.test/");
     expect(r.page.settle(5000.0), "the page loads");
     r.wait(3000.0);
-    expectEq(r.said(), "undefined SecurityError SecurityError data:image/pn 0", "pixels without objects");
+    expectEq(r.said(), "1 SecurityError SecurityError data:image/pn 0", "pixels without objects");
 }
 
 safe func test_js_pixels(): void {

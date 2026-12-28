@@ -416,7 +416,8 @@ pub class JsEngine : Modules {
         let target = self.target;
         safe {
             m.inside = m.inside + 1;
-            if (m.inside == 1) {
+            # The jobs that one call of runJobs runs belong together.
+            if (m.inside == 1 and !m.pumping) {
                 m.used = 0;
                 m.nextSlice();
             }
@@ -519,33 +520,83 @@ pub class JsEngine : Modules {
 
     ## Runs the jobs of promises until there are none, and tells the host of rejections that nothing handles. Called outside of all
     ## scripts it also collects garbage when it is time: only values in a Root, or reachable, stay.
-    ## A call while a job runs does nothing, as in browsers.
+    ## A call while a job runs does nothing, as in browsers. When the scripts are stopped, the jobs that still
+    ## wait are dropped, and the rejections that were not told.
     pub func runJobs(): void {
         let m = self;
         if (self.pumping) { return; }
+        if (self.inside == 0) {
+            safe { m.used = 0; }
+            self.nextSlice();
+        }
         safe { m.pumping = true; }
+        try {
+            self.pump();
+        } finally {
+            safe { m.pumping = false; }
+        }
+    }
+
+    # What is told of stays in `rejections`, which the collector knows, while the host is told: a handler may reject and handle others.
+    func pump(): void {
+        let m = self;
+        let temps = self.tempTop;
+        var goesOn = self.runAllJobs();
+        var i = 0;
+        while (goesOn and i < self.rejections.length()) {
+            let p = self.rejections[i];
+            i = i + 1;
+            if (self.word(p, 8) != 0) { continue; }
+            self.writeWord(p, 8, 2);
+            self.keepTemp(p);
+            if (i > 1000 and i * 2 > self.rejections.length()) {
+                safe { m.rejections = m.rejections.slice(i, m.rejections.length()); }
+                i = 0;
+            }
+            self.host.promiseRejection(p, self.word(p, D1), false);
+            goesOn = !self.stoppedNow() and self.runAllJobs();
+            # Nothing that the host was given is needed any more.
+            if (self.inside == 0) {
+                if (self.tempTop > temps) { safe { m.tempTop = temps; } }
+                self.collectWhenDue();
+            }
+        }
+        safe {
+            m.rejections = [];
+            m.kept = [];
+        }
+        if (self.inside == 0) { self.collectWhenDue(); }
+    }
+
+    # False: the scripts are to end, and what waited is dropped.
+    func runAllJobs(): bool {
+        let m = self;
         while (self.hasJobs()) {
             let r = self.enterWith(self.realm, func(): int {
                 while (m.hasJobs()) { m.runJob(); }
                 return UNDEF;
             });
-            if (!r.ok) { self.host.uncaught(r); }
-            if (r.stopped) { break; }
-        }
-        let list_ = self.rejections;
-        safe {
-            m.pumping = false;
-            m.rejections = [];
-            m.kept = [];
-        }
-        for (p in list_) {
-            if (self.word(p, 8) == 0) {
-                self.writeWord(p, 8, 2);
-                self.host.promiseRejection(p, self.word(p, D1), false);
+            if (r.ok) { continue; }
+            self.host.uncaught(r);
+            if (r.stopped) {
+                self.dropJobs();
+                return false;
             }
+            # Jobs that throw at once need hardly any steps, but the host's part takes its time.
+            if (self.stoppedNow()) { return false; }
         }
-        if (self.inside == 0) { self.collectWhenDue(); }
+        return true;
     }
+
+    # Asks between two calls of scripts whether they are to end.
+    func stoppedNow(): bool {
+        if (self.fault == "" and !self.outOfSteps() and !self.host.interrupted()) { return false; }
+        if (self.fault == "") { self.host.uncaught(JsResult(ok = false, message = "The script was stopped", stopped = true)); }
+        self.dropJobs();
+        return true;
+    }
+
+    func outOfSteps(): bool { return self.limits.steps > 0 and self.used >= self.limits.steps; }
 
     ## Frees what cannot be reached, when enough was made since the last time. Not while a script runs.
     pub func collectWhenDue(): void { if (self.fresh > self.due or self.heldBack or self.links > 1000) { self.collectNow(); } }
@@ -598,7 +649,7 @@ pub class JsEngine : Modules {
             self.nextSlice();
             return;
         }
-        if (self.fault != "" or (self.limits.steps > 0 and self.used >= self.limits.steps) or self.host.interrupted()) { throw JsStop("stopped"); }
+        if (self.fault != "" or self.outOfSteps() or self.host.interrupted()) { throw JsStop("stopped"); }
         self.nextSlice();
     }
 

@@ -159,10 +159,14 @@ def main():
     built = subprocess.run(command, cwd=work, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     if built.returncode != 0 or not exe.exists():
-        lines = built.stdout.splitlines()
-        print("\n".join(x for x in lines if x.startswith("error"))[:6000])
+        code = built.returncode
+        # The compiler's warnings are long; what clang and the linker say stands somewhere between them.
+        said = re.compile(r"^error|^clang|\bld: |undefined (reference|symbol)|: (fatal )?error: |No space left|Killed|LLVM ERROR")
+        print("\n".join(x for x in built.stdout.splitlines() if said.search(x))[:6000])
         print(built.stdout[-4000:])
-        print("Tests: %s did not build natively" % pkg)
+        print("Tests: %s did not build natively: %s" % (pkg, "ended by signal %d" % -code if code < 0 else "exit code %d" % code))
+        if code < 0 or code > 128:
+            sys.exit(code if code > 0 else 128 - code)
         sys.exit(2)
     sys.stdout.flush()
     code = run_tests(exe)

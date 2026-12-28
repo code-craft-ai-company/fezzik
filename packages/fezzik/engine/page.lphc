@@ -25,6 +25,11 @@ from fezzik.url.url import (Url, parseUrl);
 
 const MOST_FRAMES: int = 200;
 const MOST_ENTRIES: int = 100;
+# The bytes of one state that a script gives to the history, and of all that a page keeps.
+const MOST_OF_STATE: int = 16777216;
+const MOST_OF_STATES: int = 67108864;
+# The same for all frames in it, which have one state each.
+const MOST_OF_FRAME_STATES: int = 33554432;
 # How long one call of `tick` works on loads and scripts, ms.
 const BUDGET: float = 8.0;
 const FRAME: float = 16.7;
@@ -85,6 +90,8 @@ class Awaited implements ReplyCallback {
         }
     }
 }
+
+func apart(a: int, b: int): int { return if (a > b) { a - b } else { b - a }; }
 
 class HistoryEntry {
     pub var url: string;
@@ -173,6 +180,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
     # Counts the turns of the event loop; the turn in which a script was asked about last, when that was, and when the script began, ms.
     var turn: int;
     var slowTurn: int;
+    # The turn in which scripts were stopped: none of the page runs for long until the next one.
+    var stoppedTurn: int;
     var slowSeen: float;
     var slowSince: float;
     # The top document that asked last, how often it did, and whether the user wants no more of it.
@@ -217,6 +226,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.hosts = {};
         self.turn = 0;
         self.slowTurn = -1;
+        self.stoppedTurn = -1;
         self.slowSeen = 0.0;
         self.slowSince = 0.0;
         self.closed = false;
@@ -1203,13 +1213,17 @@ pub class Page implements FrameOwner, PageServices, PageView {
         return None;
     }
 
-    pub safe modifier func post(from_: Frame, to: int, data: string, targetOrigin: string): void {
+    pub safe modifier func post(from_: Frame, sender: Content, to: int, data: string, targetOrigin: string): void {
         match (self.engine.frameByNumber(to)) {
             Some(f) => {
                 match (f.content) {
                     Some(c) => {
-                        if (targetOrigin != "*" and targetOrigin != c.policy.origin) { return; }
-                        c.tasks.queueTask(MessageTask(c, data, from_.content!.policy.origin, from_.number));
+                        let origin = sender.policy.origin;
+                        if (targetOrigin == "/" and origin == "null") {
+                            # "null" is no origin that two could share, but for the files of this computer.
+                            if (c.number != sender.number and !(sender.policy.url.scheme == "file" and c.policy.url.scheme == "file" and c.policy.origin == "null")) { return; }
+                        } else if (targetOrigin != "*" and (c.policy.origin == "null" or c.policy.origin != (if (targetOrigin == "/") { origin } else { targetOrigin }))) { return; }
+                        c.tasks.queueTask(MessageTask(c, data, origin, from_.number));
                     }
                     None => {}
                 }
@@ -1246,18 +1260,22 @@ pub class Page implements FrameOwner, PageServices, PageView {
         # One at a time; and none once the page is to go.
         if (self.closed or self.isAsking() or self.after.length() > 0 or !self.mayAsk()) { return None; }
         let answer = Awaited();
-        self.waiting = true;
-        let early = self.put(Question(id = 0, page = self.number_, origin = origin, kind = kind, text = text, initial = initial, repeated = self.askedTimes > 1), None, -1, Some(answer));
-        if (!early) {
-            let e = self.embedder();
-            if (e.canWait()) { e.waitFor(func(): bool { return answer.done; }); }
-            # An alert that cannot be waited for stays, as nothing hangs on its answer.
-            if (!answer.done and (kind != ASK_ALERT or e.canWait())) { self.takeBack(); }
+        try {
+            self.waiting = true;
+            let early = self.put(Question(id = 0, page = self.number_, origin = origin, kind = kind, text = text, initial = initial, repeated = self.askedTimes > 1), None, -1, Some(answer));
+            if (!early) {
+                let e = self.embedder();
+                if (e.canWait()) { e.waitFor(func(): bool { return answer.done; }); }
+                # An alert that cannot be waited for stays, as nothing hangs on its answer.
+                if (!answer.done and (kind != ASK_ALERT or e.canWait())) { self.takeBack(); }
+            }
+        } finally {
+            self.waiting = false;
         }
-        self.waiting = false;
         return answer.text;
     }
     pub safe modifier func shouldStop(origin: string): bool {
+        if (self.stoppedTurn == self.turn) { return true; }
         let now = self.embedder().monotonic();
         # Worlds ask all the time, so after a pause it is another script.
         if (self.slowTurn != self.turn or now - self.slowSeen > SLOW_PAUSE) { self.slowSince = now; }
@@ -1266,6 +1284,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
         if (now - self.slowSince < SLOW) { return false; }
         let goOn = self.askAndWait(ASK_SLOW, origin, "A script on this page does not end, and nothing else on the page works until it does. Keep waiting?", "") != None;
         self.slowTurn = -1;
+        if (!goOn) { self.stoppedTurn = self.turn; }
         return !goOn;
     }
     # Declines what a script asks.
@@ -1306,18 +1325,44 @@ pub class Page implements FrameOwner, PageServices, PageView {
         if (frame.number == self.top.number and self.at >= 0) { return self.entries[self.at].state; }
         return self.states.get(frame.number) ?? "";
     }
-    pub safe modifier func setHistory(frame: Frame, state: string, url: Url?, replace: bool): void {
+    # Whether a state of so many bytes can be kept. For the page itself the entries that are farthest away give theirs up; a frame takes nothing from others.
+    safe modifier func makeRoom(frame: int, n: int): bool {
+        if (n > MOST_OF_STATE) { return false; }
+        var all = n;
+        if (frame != self.top.number) {
+            for ((k, s) in self.states.entries()) { if (k != frame) { all = all + s.byteLength(); } }
+            return all <= MOST_OF_FRAME_STATES;
+        }
+        for (e in self.entries) { all = all + e.state.byteLength(); }
+        for (round in 0..MOST_ENTRIES) {
+            if (all <= MOST_OF_STATES) { return true; }
+            var far = -1;
+            for (i in 0..self.entries.length()) {
+                if (i == self.at or self.entries[i].state == "") { continue; }
+                if (far < 0 or apart(i, self.at) > apart(far, self.at)) { far = i; }
+            }
+            if (far < 0) { return false; }
+            let e = self.entries[far];
+            all = all - e.state.byteLength();
+            e.change("", e.url);
+        }
+        return all <= MOST_OF_STATES;
+    }
+    pub safe modifier func setHistory(frame: Frame, state: string, url: Url?, replace: bool): bool {
         let f = frame;
+        if (f.content == None) { return true; }
+        if (!self.makeRoom(f.number, state.byteLength())) { return false; }
         match (url) {
             Some(u) => { f.setAddress(u); }
             None => {}
         }
         if (f.number != self.top.number) {
             self.states[f.number] = state;
-            return;
+            return true;
         }
         if (!replace) { self.committed(f, HISTORY_PUSH, -1); }
         self.entries[self.at].change(state, f.content!.policy.url.href());
+        return true;
     }
     pub func lastAct(): float { return self.act_; }
     pub safe modifier func takeCopy(): bool {
