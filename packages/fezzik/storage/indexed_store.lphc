@@ -1,0 +1,379 @@
+@mode(host.native)
+
+# Ported in part from Ladybird (Libraries/LibWebCommon/Rust/src/indexed_db/backend/store.rs), Copyright (c) 2024-2026, the Ladybird developers.
+# BSD-2-Clause; see LICENSES/ladybird.txt.
+#
+# The object stores and indexes of a database in memory, with their records and what a transaction goes back to: the parts of `indexed`.
+
+from fezzik.storage.backend import (StorageBackend);
+from fezzik.storage.codec import (Packer, Unpacker);
+from fezzik.storage.keys import (AFTER);
+from fezzik.storage.rows import (IndexRef, Row, RowMap, RowMark);
+
+## `name` is that of the DOMException.
+pub final class IdbError {
+    pub let name: string;
+    pub let message: string;
+    pub func constructor(name: string, message: string) {
+        self.name = name;
+        self.message = message;
+    }
+}
+
+## One path, or several when the key path is a list.
+pub final class KeyPath {
+    pub let paths: list[string];
+    pub let isList: bool;
+    pub func constructor(paths: list[string], isList: bool) {
+        self.paths = paths;
+        self.isList = isList;
+    }
+}
+
+## The keys that a value has for an index, as `KeyWriter` makes them.
+pub final class IndexKeys {
+    pub let index: int;
+    pub var keys: list[string];
+    ## They were more than a record may have, and `keys` is empty.
+    pub var isTooLarge: bool = false;
+    pub func constructor(index: int, keys: list[string]) {
+        self.index = index;
+        self.keys = keys;
+    }
+}
+
+pub final class IdbIndex {
+    pub let id: int;
+    pub var name: string;
+    pub let path: KeyPath;
+    pub let onlyOnce: bool;
+    pub let multiEntry: bool;
+    pub let rows: RowMap;
+
+    pub func constructor(id: int, name: string, path: KeyPath, onlyOnce: bool, multiEntry: bool, rows: RowMap) {
+        self.id = id;
+        self.name = name;
+        self.path = path;
+        self.onlyOnce = onlyOnce;
+        self.multiEntry = multiEntry;
+        self.rows = rows;
+    }
+
+    pub safe func rename(name: string): void { let me = self; me.name = name; }
+}
+
+pub final class IdbStore {
+    ## Of its own in the database, also after a rename; indexes are counted along.
+    pub let id: int;
+    pub var name: string;
+    pub let path: KeyPath?;
+    pub let autoIncrement: bool;
+    pub let rows: RowMap;
+    ## Of the key generator.
+    pub var next: int;
+    pub var indexes: list[IdbIndex];
+
+    pub func constructor(id: int, name: string, path: KeyPath?, autoIncrement: bool, rows: RowMap) {
+        self.id = id;
+        self.name = name;
+        self.path = path;
+        self.autoIncrement = autoIncrement;
+        self.rows = rows;
+        self.next = 1;
+        self.indexes = [];
+    }
+
+    pub func indexNamed(name: string): IdbIndex? {
+        for (x in self.indexes) { if (x.name == name) { return Some(x); } }
+        return None;
+    }
+    pub func index(id: int): IdbIndex? {
+        for (x in self.indexes) { if (x.id == id) { return Some(x); } }
+        return None;
+    }
+
+    ## Bytes.
+    pub func size(): int {
+        var n = self.rows.size;
+        for (x in self.indexes) { n = n + x.rows.size; }
+        return n;
+    }
+    pub func isDamaged(): bool {
+        if (self.rows.damaged) { return true; }
+        for (x in self.indexes) { if (x.rows.damaged) { return true; } }
+        return false;
+    }
+
+    pub safe func rename(name: string): void { let me = self; me.name = name; }
+    pub safe func setNext(n: int): void { let me = self; me.next = n; }
+    pub safe func addIndex(x: IdbIndex): void { self.indexes.push(x); }
+    pub safe func removeIndex(id: int): void {
+        for (var i = 0; i < self.indexes.length(); i = i + 1) {
+            let x = self.indexes[i];
+            if (x.id == id) {
+                let gone = self.indexes.remove(i);
+                return;
+            }
+        }
+    }
+
+    # ---- Records ----
+
+    ## Which entries a record gets; None when an index that takes each key once has one of them for another record: that index is in `refused`.
+    pub safe func refsFor(primary: string, keys: list[IndexKeys], edits out: list[IndexRef]): IdbIndex? {
+        for (k in keys) {
+            let index = self.index(k.index);
+            match (index) {
+                Some(x) => {
+                    var seen: dict[string, bool] = {};
+                    for (key in k.keys) {
+                        if (key == "" or seen.containsKey(key)) { continue; }
+                        seen[key] = true;
+                        if (x.onlyOnce) {
+                            let there = x.rows.first(key);
+                            match (there) {
+                                Some(r) => { if (r.key < key + AFTER and r.key != key + primary) { return Some(x); } }
+                                None => {}
+                            }
+                        }
+                        out.push(IndexRef(x.id, key));
+                    }
+                }
+                None => {}
+            }
+        }
+        return None;
+    }
+
+    ## Puts a record in its place; `fresh` are the entries that its indexes do not have yet.
+    pub safe func place(r: Row, fresh: list[IndexRef]): void {
+        self.rows.put(r);
+        for (x in fresh) {
+            let index = self.index(x.index);
+            match (index) {
+                Some(i) => { i.rows.put(Row(x.key + r.key, b"", [])); }
+                None => {}
+            }
+        }
+    }
+
+    ## Also from the indexes. False when there is none.
+    pub safe func remove(primary: string): bool {
+        let old = self.rows.remove(primary);
+        match (old) {
+            Some(r) => {
+                for (x in r.refs) {
+                    let index = self.index(x.index);
+                    match (index) {
+                        Some(i) => { let gone = i.rows.remove(x.key + primary); }
+                        None => {}
+                    }
+                }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    pub safe func clear(): void {
+        self.rows.clear();
+        for (x in self.indexes) { x.rows.clear(); }
+    }
+}
+
+final class SavedIndex {
+    pub let index: IdbIndex;
+    pub let name: string;
+    pub let rows: RowMark;
+    pub func constructor(index: IdbIndex) {
+        self.index = index;
+        self.name = index.name;
+        self.rows = index.rows.mark();
+    }
+}
+
+## What a store was at one time.
+pub final class SavedStore {
+    pub let store: IdbStore;
+    pub let name: string;
+    pub let next: int;
+    let rows: RowMark;
+    let indexes: list[SavedIndex];
+
+    pub func constructor(s: IdbStore) {
+        self.store = s;
+        self.name = s.name;
+        self.next = s.next;
+        self.rows = s.rows.mark();
+        self.indexes = [];
+        for (x in s.indexes) { self.indexes.push(SavedIndex(x)); }
+    }
+
+    pub safe func restore(): void {
+        let s = self.store;
+        s.rename(self.name);
+        s.setNext(self.next);
+        s.rows.restore(self.rows);
+        while (s.indexes.length() > 0) {
+            let last = s.indexes[s.indexes.length() - 1];
+            s.removeIndex(last.id);
+        }
+        for (x in self.indexes) {
+            let index = x.index;
+            index.rename(x.name);
+            index.rows.restore(x.rows);
+            s.addIndex(index);
+        }
+    }
+
+    pub func numbers(edits out: dict[int, bool]): void {
+        self.rows.numbers(edits: out);
+        for (x in self.indexes) { x.rows.numbers(edits: out); }
+    }
+
+    pub safe func pack(p: Packer): void {
+        let s = self.store;
+        p.number(s.id);
+        p.text(self.name);
+        match (s.path) {
+            Some(x) => { packPath(p, x); }
+            None => { p.number(0); }
+        }
+        p.flag(s.autoIncrement);
+        p.number(self.next);
+        self.rows.pack(p);
+        p.number(self.indexes.length());
+        for (x in self.indexes) {
+            let i = x.index;
+            p.number(i.id);
+            p.text(x.name);
+            packPath(p, i.path);
+            p.flag(i.onlyOnce);
+            p.flag(i.multiEntry);
+            x.rows.pack(p);
+        }
+    }
+}
+
+safe func packPath(p: Packer, x: KeyPath): void {
+    p.number(if (x.isList) { 2 } else { 1 });
+    p.texts(x.paths);
+}
+
+## None for the path of a store that has none. There is never one without parts.
+safe func unpackPath(u: Unpacker): KeyPath? {
+    let kind = u.number();
+    if (kind == 0) { return None; }
+    let parts = u.texts();
+    if (parts.length() == 0) { return None; }
+    return Some(KeyPath(parts, kind == 2));
+}
+
+pub final class IdbDatabase {
+    pub let id: int;
+    pub let name: string;
+    pub var version: int;
+    pub var stores: list[IdbStore];
+    ## The next number for a store, an index or a page.
+    pub var next: int;
+    ## The numbers of the pages that the backend's list of pages has.
+    pub var written: dict[int, bool];
+
+    pub func constructor(id: int, name: string) {
+        self.id = id;
+        self.name = name;
+        self.version = 0;
+        self.stores = [];
+        self.next = 1;
+        self.written = {};
+    }
+
+    pub func store(id: int): IdbStore? {
+        for (s in self.stores) { if (s.id == id) { return Some(s); } }
+        return None;
+    }
+    pub func storeNamed(name: string): IdbStore? {
+        for (s in self.stores) { if (s.name == name) { return Some(s); } }
+        return None;
+    }
+
+    pub func size(): int {
+        var n = 0;
+        for (s in self.stores) { n = n + s.size(); }
+        return n;
+    }
+
+    pub safe func setVersion(v: int): void { let me = self; me.version = v; }
+    pub safe func setNext(n: int): void { let me = self; me.next = n; }
+    pub safe func setWritten(edits numbers: dict[int, bool]): void {
+        let me = self;
+        me.written = {};
+        for (n in numbers.keys()) { me.written[n] = true; }
+    }
+    pub safe func number(): int {
+        let me = self;
+        me.next = self.next + 1;
+        return self.next - 1;
+    }
+    pub safe func addStore(s: IdbStore): void { self.stores.push(s); }
+    pub safe func removeStore(id: int): void {
+        for (var i = 0; i < self.stores.length(); i = i + 1) {
+            let s = self.stores[i];
+            if (s.id == id) {
+                let gone = self.stores.remove(i);
+                return;
+            }
+        }
+    }
+
+    ## Forgets the pages that can be read again when more than `most` bytes of them are held.
+    pub safe func letGo(most: int): void {
+        var held = 0;
+        for (s in self.stores) {
+            held = held + s.rows.held;
+            for (x in s.indexes) { held = held + x.rows.held; }
+        }
+        if (held <= most) { return; }
+        for (s in self.stores) {
+            s.rows.letGo();
+            for (x in s.indexes) { x.rows.letGo(); }
+        }
+    }
+}
+
+## What the backend's list of pages says; None when it is damaged.
+pub safe func unpackDatabase(id: int, backend: StorageBackend, prefix: string, data: bytes): IdbDatabase? {
+    let u = Unpacker(data);
+    let d = IdbDatabase(id, u.text());
+    d.setVersion(u.number());
+    d.setNext(u.number());
+    let n = u.count();
+    for (var i = 0; i < n; i = i + 1) {
+        let storeId = u.number();
+        let name = u.text();
+        let path = unpackPath(u);
+        let auto = u.flag();
+        let s = IdbStore(storeId, name, path, auto, RowMap(backend, prefix));
+        s.setNext(u.number());
+        s.rows.unpack(u);
+        let k = u.count();
+        for (var j = 0; j < k; j = j + 1) {
+            let indexId = u.number();
+            let indexName = u.text();
+            let indexPath = unpackPath(u) ?? KeyPath([""], false);
+            let onlyOnce = u.flag();
+            let x = IdbIndex(indexId, indexName, indexPath, onlyOnce, u.flag(), RowMap(backend, prefix));
+            x.rows.unpack(u);
+            s.addIndex(x);
+        }
+        d.addStore(s);
+    }
+    if (u.bad or !u.atEnd()) { return None; }
+    var numbers: dict[int, bool] = {};
+    for (s in d.stores) {
+        let now = SavedStore(s);
+        now.numbers(edits: numbers);
+    }
+    d.setWritten(edits: numbers);
+    return Some(d);
+}

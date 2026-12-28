@@ -1,50 +1,99 @@
 @mode(host.scripted)
 
 from debug.assert import (expect);
-from fezzik.storage.backend import (MemoryBackend, StorageKey, keyPart, originPrefix);
-from fezzik.storage.keys import (IdbKey, KeyRange, compareKeys, keyInRange, packKey, packedEnd, textKey, unpackKey);
+from fezzik.compress.held import (Held);
+from fezzik.storage.backend import (MemoryBackend, StorageBackend, StorageKey, keyPart, originPrefix);
+from fezzik.storage.keys import (DEEPEST_KEY, LARGEST_KEY, KEY_BINARY, KEY_DATE, KEY_END, KEY_LIST, KEY_NUMBER, KEY_TEXT, KeyRange, KeyReader, KeyWriter, allKeys, compareKeys,
+    keyEnd, numberKey, onlyKey, textKey);
 from fezzik.net.cookies import (CookieContext, CookieJar);
 from fezzik.storage.caches import (CachePut, CacheQuery, CacheStore, CachedRequest, CachedResponse);
-from fezzik.storage.codec import (bytesOf);
+from fezzik.storage.codec import (Packer, bytesOf);
 from fezzik.storage.cookies import (loadCookies, saveCookies);
-from fezzik.storage.indexed import (DIRECTION_NEXT, DIRECTION_NEXT_UNIQUE, DIRECTION_PREV, DIRECTION_PREV_UNIQUE, DatabaseInfo, IdbCursor, IdbError, IdbEvent,
-    IdbRecord, IndexedDb, IndexKeys, KeyPath, MODE_READ, MODE_WRITE);
+from fezzik.storage.indexed import (DIRECTION_NEXT, DIRECTION_NEXT_UNIQUE, DIRECTION_PREV, DIRECTION_PREV_UNIQUE, DatabaseInfo, IDB_ABORTED, IDB_BLOCKED, IDB_COMPLETED,
+    IDB_DELETED, IDB_FAILED, IDB_LOST, IDB_OPENED, IDB_STARTED, IDB_UPGRADE_NEEDED, IDB_VERSION_CHANGE, IdbCursor, IdbEvent, IdbListener, IdbRecord, IndexedDb,
+    MODE_READ, MODE_WRITE);
+from fezzik.storage.indexed_store import (IdbError, IndexKeys, KeyPath);
 from fezzik.storage.quota import (OriginUsage);
 from fezzik.storage.rows import (Row, RowMap);
 from fezzik.storage.storage import (StorageLimits, StorageRoot);
 from fezzik.storage.web import (WebStorageArea);
 from fezzik.url.url import (parseUrl);
 
-func num(v: float): IdbKey { return IdbKey.Number(value = v); }
+func num(v: float): string { return numberKey(v); }
+
+func listKey(items: list[string]): string { return "P" + items.join("") + "\u{1}"; }
+func binaryKey(b: bytes): string {
+    let w = KeyWriter();
+    w.binary(b);
+    return w.done();
+}
+func dateKey(ms: float): string {
+    let w = KeyWriter();
+    w.date(ms);
+    return w.done();
+}
 
 func test_key_order(): void {
-    let keys = [num(-1.0e300), num(-2.0), num(0.0), num(0.5), num(3.0), num(1.0e10), IdbKey.Date(ms = -5.0), IdbKey.Date(ms = 7.0), textKey(""), textKey("a"),
-        textKey("ab"), textKey("b"), textKey("é"), textKey("\u{1F600}"), textKey("\u{FFFD}"), IdbKey.Binary(data = b""), IdbKey.Binary(data = b"\x00"),
-        IdbKey.Binary(data = b"\xff\x01"), IdbKey.Array(items = []), IdbKey.Array(items = [num(1.0)]), IdbKey.Array(items = [num(1.0), num(1.0)]),
-        IdbKey.Array(items = [textKey("a"), num(2.0)]), IdbKey.Array(items = [IdbKey.Array(items = [])])];
+    let keys = [num(-1.0e300), num(-2.0), num(0.0), num(0.5), num(3.0), num(1.0e10), dateKey(-5.0), dateKey(7.0), textKey(""), textKey("a"),
+        textKey("ab"), textKey("b"), textKey("é"), textKey("\u{1F600}"), textKey("\u{FFFD}"), binaryKey(b""), binaryKey(b"\x00"),
+        binaryKey(b"\xff\x01"), listKey([]), listKey([num(1.0)]), listKey([num(1.0), num(1.0)]),
+        listKey([textKey("a"), num(2.0)]), listKey([listKey([])])];
     for (i in 0..keys.len()) {
-        let p = packKey(keys[i])!;
-        expect(compareKeys(unpackKey(p), keys[i]) == 0, i"key {$ i $} comes back");
-        expect(packedEnd(p + p) == p.byteLength(), i"key {$ i $} ends");
+        expect(keyEnd(keys[i] + keys[i]) == keys[i].byteLength(), i"key {$ i $} ends");
         if (i > 0) { expect(compareKeys(keys[i - 1], keys[i]) == -1, i"key {$ i $} is greater than the one before"); }
     }
-    expect(packKey(num(0.0 / 0.0)).is_none(), "NaN is no key");
-    let r = KeyRange(lower = Some(num(1.0)), upper = Some(num(3.0)), lowerOpen = true);
-    expect(!keyInRange(r, num(1.0)) and keyInRange(r, num(1.5)) and keyInRange(r, num(3.0)) and !keyInRange(r, num(3.5)), "range");
+    expect(num(0.0 / 0.0) == "", "NaN is no key");
+    expect(num(-0.0) == num(0.0), "one zero");
+    let w = KeyWriter();
+    for (i in 0..DEEPEST_KEY + 1) { w.startList(); }
+    for (i in 0..DEEPEST_KEY + 1) { w.endList(); }
+    expect(w.done() == "", "too deep");
+    let large = KeyWriter();
+    large.startList();
+    for (i in 0..LARGEST_KEY / 8) { large.binary(b"123456789"); }
+    expect(large.bad and large.done() == "", "too large");
+    let r = KeyRange(num(1.0), num(3.0), true, false);
+    expect(!r.has(num(1.0)) and r.has(num(1.5)) and r.has(num(3.0)) and !r.has(num(3.5)), "range");
 }
+
+func test_key_reader(): void {
+    let w = KeyWriter();
+    w.startList();
+    w.number(-1.5);
+    w.date(12.0);
+    w.text([0x61, 0xD800, 0x78, 0x79]);
+    w.binary(b"\x00\xfe");
+    w.endList();
+    let r = KeyReader(w.done());
+    expect(r.next() == KEY_LIST and r.next() == KEY_NUMBER and r.number() == -1.5 and r.next() == KEY_DATE and r.number() == 12.0, "numbers");
+    expect(r.next() == KEY_TEXT and r.units() == [0x61, 0xD800, 0x78, 0x79], "units");
+    expect(r.next() == KEY_BINARY and r.units() == [0, 254] and r.next() == KEY_END, "bytes");
+}
+
+func row(key: string): Row { return Row(key, b"v", []); }
 
 func test_rows(): void {
     let b = MemoryBackend();
     let m = RowMap(b, "x/");
-    for (i in 0..500) { m.put(Row(key = (1000 + i * 7 % 500).to_string(), value = b"v")); }
+    for (i in 0..500) { m.put(row((1000 + i * 7 % 500).to_string())); }
     expect(m.count == 500 and m.get("1250").is_some() and m.get("2").is_none(), "added");
     expect(m.first("1100")!.key == "1100" and m.last("1100")!.key == "1099" and m.first("15").is_none(), "neighbours");
     expect(m.countIn("1100", "1200") == 100, "count");
-    let before = m.pages;
+    let before = m.mark();
     for (i in 0..300) { m.remove((1000 + i).to_string()); }
     expect(m.count == 200 and m.first("")!.key == "1300", "removed");
+    m.put(Row("1400", b"new", []));
     m.restore(before);
-    expect(m.count == 500 and m.get("1003").is_some(), "back");
+    expect(m.count == 500 and m.get("1003").is_some() and m.get("1400")!.value == b"v" and m.countIn("", "2") == 500, "back");
+    var written: list[int] = [];
+    expect(m.write(1, edits: written) == written.len() + 1, "written");
+    m.letGo();
+    expect(m.held == 0 and m.get("1250").is_some() and !m.damaged and m.held > 0, "read again");
+    m.letGo();
+    b.dropValue("x/" + written[0].to_string());
+    expect(m.first("").is_none() and m.damaged, "a page is gone");
+    m.put(row("1000"));
+    expect(m.count == 500, "what cannot be read is not written over");
 }
 
 func test_web_storage(): void {
@@ -64,111 +113,296 @@ func test_backend_keys(): void {
     expect(originPrefix(StorageKey(origin = "https://a.b", partition = "persist:x")) == "p/persist%3Ax/o/https%3A%2F%2Fa.b/%/", "prefix");
 }
 
-func opened(db: IndexedDb): int {
-    for (e in db.takeEvents()) {
-        match e {
-            Opened(request, connection) => { return connection; }
-            _ => {}
-        }
+# Notes what it hears.
+class Ear implements IdbListener {
+    pub let heard: list[IdbEvent] = [];
+    pub func constructor() {}
+    pub func happened(e: IdbEvent): void { self.heard.push(e); }
+    # The kinds since the last call.
+    pub func kinds(): list[int] {
+        var out: list[int] = [];
+        for (e in self.heard) { out.push(e.kind); }
+        self.heard.clear();
+        return out;
     }
-    return -1;
+    pub func last(): IdbEvent { return self.heard[self.heard.len() - 1]; }
 }
 
-func upgrade(db: IndexedDb): (int, int) {
-    for (e in db.takeEvents()) {
-        match e {
-            UpgradeNeeded(request, connection, transaction, oldVersion, newVersion) => { return (connection, transaction); }
-            _ => {}
-        }
+class Rig {
+    pub let db: IndexedDb;
+    pub let ear: Ear;
+    pub let client: int;
+    pub func constructor(b: StorageBackend, quota: int) {
+        self.db = IndexedDb(b, "db/", OriginUsage(quota));
+        self.ear = Ear();
+        self.client = self.db.join(self.ear);
     }
-    return (-1, -1);
+    # A connection to "d", which has a version.
+    pub safe func open(): int {
+        self.db.open(self.client, "d", 0);
+        expect(self.ear.last().kind == IDB_OPENED, "opened");
+        return self.ear.last().connection;
+    }
+    pub func store(c: int, name: string): int { return self.db.database(c)!.storeNamed(name)!.id; }
+    pub safe func begin(c: int, mode: int): int { return self.db.transaction(c, [self.store(c, "people")], mode)!; }
+    # The values in the order of the index "age", or of the store.
+    pub safe func values(t: int, store: int, index: int, direction: int): string {
+        var all: list[IdbRecord] = [];
+        done(self.db.getAll(t, store, index, allKeys(), direction, 0, false, edits: all));
+        var out: list[string] = [];
+        for (r in all) { out.push(r.value.decode()); }
+        return out.join(" ");
+    }
 }
 
-# A database with the store "people" (names as keys) and its index "age".
-func people(b: MemoryBackend): IndexedDb {
-    let db = IndexedDb(b, "db/", OriginUsage(100000));
-    db.open("d", 1);
-    let (c, t) = upgrade(db);
-    db.createStore(t, "people", None, true)!;
-    db.createIndex(t, "people", "age", KeyPath(paths = ["age"]), false, false)!;
-    for ((name, age) in [("ann", 40.0), ("bob", 30.0), ("cid", 40.0), ("dan", 20.0)]) {
-        db.put(t, "people", Some(textKey(name)), bytesOf(name), [IndexKeys(index = "age", keys = [num(age)])], true)!;
+func done(e: IdbError?): void {
+    match (e) {
+        Some(x) => { throw Exception(x.name + ": " + x.message); }
+        None => {}
     }
+}
+func nameOf(e: IdbError?): string {
+    return match (e) {
+        Some(x) => x.name,
+        None => ""
+    };
+}
+
+# A database "d" with the store "people" (names as keys) and its index "age".
+safe func people(b: StorageBackend): Rig {
+    let rig = Rig(b, 100000);
+    let db = rig.db;
+    db.open(rig.client, "d", 1);
+    let t = rig.ear.last().transaction;
+    let s = db.createStore(t, "people", None, true)!;
+    let x = db.createIndex(t, s, "age", KeyPath(["age"], false), false, false)!;
+    for ((name, age) in [("ann", 40.0), ("bob", 30.0), ("cid", 40.0), ("dan", 20.0)]) { done(db.put(t, s, textKey(name), bytesOf(name), [IndexKeys(x, [num(age)])], true)); }
     db.commit(t);
-    db.close(opened(db));
-    return db;
+    let c = rig.ear.last().connection;
+    expect(rig.ear.kinds() == [IDB_UPGRADE_NEEDED, IDB_COMPLETED, IDB_OPENED], "upgraded");
+    db.close(c);
+    return rig;
 }
 
-func names(l: list[IdbRecord]): string {
-    var out: list[string] = [];
-    for (r in l) { out.push(r.value.decode()); }
-    return out.join(" ");
-}
-
-func test_indexed_reads(): void {
-    let db = people(MemoryBackend());
-    db.open("d", 0);
-    let c = opened(db);
-    let t = db.transaction(c, ["people"], MODE_READ)!;
+safe func test_indexed_reads(): void {
+    let rig = people(MemoryBackend());
+    let db = rig.db;
+    let c = rig.open();
+    let s = rig.store(c, "people");
+    let x = db.database(c)!.storeNamed("people")!.indexNamed("age")!.id;
+    let t = rig.begin(c, MODE_READ);
     expect(db.isActive(t), "starts at once");
-    expect(names(db.getAll(t, "people", "", KeyRange(), DIRECTION_NEXT, 0, false)!) == "ann bob cid dan", "all");
-    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "dan bob ann cid", "by index");
-    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_PREV, 0, false)!) == "cid ann bob dan", "back");
-    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_PREV_UNIQUE, 0, false)!) == "ann bob dan", "back, unique");
-    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_NEXT_UNIQUE, 0, false)!) == "dan bob ann", "unique");
-    expect(db.count(t, "people", "age", KeyRange(lower = Some(num(30.0)), lowerOpen = true))! == 2, "count");
-    let cursor = IdbCursor("people", "age", KeyRange(), DIRECTION_NEXT, false);
-    db.advanceCursor(t, cursor, 1)!;
-    let r = db.continueCursor(t, cursor, num(40.0), Some(textKey("b")))!!;
+    expect(rig.values(t, s, 0, DIRECTION_NEXT) == "ann bob cid dan", "all");
+    expect(rig.values(t, s, x, DIRECTION_NEXT) == "dan bob ann cid", "by index");
+    expect(rig.values(t, s, x, DIRECTION_PREV) == "cid ann bob dan", "back");
+    expect(rig.values(t, s, x, DIRECTION_PREV_UNIQUE) == "ann bob dan", "back, each key once");
+    expect(rig.values(t, s, x, DIRECTION_NEXT_UNIQUE) == "dan bob ann", "each key once");
+    expect(rig.values(t, s, 0, DIRECTION_PREV_UNIQUE) == "dan cid bob ann", "back in the store");
+    expect(db.count(t, s, x, KeyRange(num(30.0), "", true, false))! == 2, "count");
+    let cursor = IdbCursor(s, x, allKeys(), DIRECTION_NEXT, false);
+    done(db.advanceCursor(t, cursor, 1));
+    expect(cursor.isFurther(num(40.0), textKey("b")) and !cursor.isFurther(num(1.0), "") and !cursor.isFurther(num(20.0), ""), "further");
+    done(db.continueCursor(t, cursor, num(40.0), textKey("b")));
+    let r = cursor.record!;
     expect(r.value == b"cid" and r.key == num(40.0) and r.primaryKey == textKey("cid"), "continuePrimaryKey");
-    expect(db.continueCursor(t, cursor, num(1.0), None).is_err(), "not backwards");
-    expect(db.put(t, "people", None, b"", [], false).is_err(), "read-only");
+    done(db.advanceCursor(t, cursor, 1));
+    expect(cursor.record.is_none() and cursor.ended, "the end");
+    expect(nameOf(db.put(t, s, num(1.0), b"", [], false)) == "ReadOnlyError", "read-only");
+    expect(nameOf(db.renameStore(t, s, "x")) == "InvalidStateError", "no upgrade");
 }
 
-func test_indexed_writes(): void {
+safe func test_indexed_writes(): void {
     let b = MemoryBackend();
-    let db = people(b);
+    let rig = people(b);
+    let db = rig.db;
     let size = b.items.len();
-    db.open("d", 0);
-    let c = opened(db);
-    let t = db.transaction(c, ["people"], MODE_WRITE)!;
-    let later = db.transaction(c, ["people"], MODE_READ)!;
+    let c = rig.open();
+    let s = rig.store(c, "people");
+    let x = db.database(c)!.storeNamed("people")!.indexNamed("age")!.id;
+    let t = rig.begin(c, MODE_WRITE);
+    let later = rig.begin(c, MODE_READ);
     expect(!db.isActive(later), "waits");
-    db.put(t, "people", Some(num(7.5)), b"n", [], false)!;
-    expect(db.put(t, "people", None, b"m", [], false)! == num(8.0), "generator");
-    expect(db.put(t, "people", Some(textKey("bob")), b"x", [], true).is_err(), "add");
-    db.put(t, "people", Some(textKey("bob")), b"new bob", [IndexKeys(index = "age", keys = [num(1.0)])], false)!;
-    expect(names(db.getAll(t, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "new bob dan ann cid", "index follows");
-    db.abort(t, IdbError(name = "AbortError", message = ""));
-    expect(db.isActive(later) and names(db.getAll(later, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "dan bob ann cid", "undone");
+    db.raiseGenerator(t, s, 7.5);
+    expect(db.generateKey(t, s)! == num(8.0), "generator");
+    expect(nameOf(db.put(t, s, textKey("bob"), b"x", [], true)) == "ConstraintError", "add");
+    done(db.put(t, s, textKey("bob"), b"new bob", [IndexKeys(x, [num(1.0), "", num(1.0)])], false));
+    expect(rig.values(t, s, x, DIRECTION_NEXT) == "new bob dan ann cid", "index follows");
+    rig.ear.kinds();
+    db.abort(t, IdbError("AbortError", ""));
+    expect(rig.ear.kinds() == [IDB_ABORTED, IDB_STARTED], "the next one starts");
+    expect(db.isActive(later) and rig.values(later, s, x, DIRECTION_NEXT) == "dan bob ann cid", "undone");
     db.commit(later);
-    let w = db.transaction(c, ["people"], MODE_WRITE)!;
-    db.delete(w, "people", KeyRange(upper = Some(textKey("bob"))))!;
-    expect(db.put(w, "people", None, b"z", [], false)! == num(1.0), "the generator was undone too");
+    let w = rig.begin(c, MODE_WRITE);
+    done(db.delete(w, s, KeyRange("", textKey("bob"), false, false)));
+    expect(db.generateKey(w, s)! == num(1.0), "the generator was undone too");
     db.commit(w);
     expect(b.items.len() == size, "old pages are gone");
-    let again = IndexedDb(b, "db/", OriginUsage(1000));
-    again.open("d", 0);
-    let t2 = again.transaction(opened(again), ["people"], MODE_READ)!;
-    expect(names(again.getAll(t2, "people", "age", KeyRange(), DIRECTION_NEXT, 0, false)!) == "dan cid", "kept");
+    let again = Rig(b, 1000);
+    let c2 = again.open();
+    let t2 = again.begin(c2, MODE_WRITE);
+    expect(again.values(t2, s, x, DIRECTION_NEXT) == "dan cid", "kept");
+    expect(nameOf(again.db.put(t2, s, num(1.0), bytesOf(long(2000)), [], false)) == "QuotaExceededError", "quota");
+    done(again.db.clear(t2, s));
+    expect(again.db.count(t2, s, x, allKeys())! == 0, "clear");
 }
 
-func test_indexed_versions(): void {
-    let db = people(MemoryBackend());
-    db.open("d", 0);
-    let c = opened(db);
-    let r = db.open("d", 2);
-    expect(db.takeEvents() == [IdbEvent.VersionChange(request = r, connection = c, oldVersion = 1, newVersion = 2)], "versionchange");
-    db.delivered(r);
-    expect(db.takeEvents() == [IdbEvent.Blocked(request = r, oldVersion = 1, newVersion = 2)], "blocked");
+# Two transactions on stores of their own: what one has written so far is not kept with the other's.
+safe func test_indexed_side_by_side(): void {
+    let b = MemoryBackend();
+    let rig = Rig(b, 100000);
+    let db = rig.db;
+    db.open(rig.client, "d", 1);
+    let up = rig.ear.last().transaction;
+    let one = db.createStore(up, "one", None, false)!;
+    let two = db.createStore(up, "two", None, false)!;
+    db.commit(up);
+    let c = rig.ear.last().connection;
+    let t1 = db.transaction(c, [one], MODE_WRITE)!;
+    let t2 = db.transaction(c, [two], MODE_WRITE)!;
+    expect(db.isActive(t2), "at the same time");
+    done(db.put(t1, one, num(1.0), b"half", [], false));
+    done(db.put(t2, two, num(1.0), b"whole", [], false));
+    db.commit(t2);
+    let crashed = Rig(copyOf(b), 100000);
+    let c2 = crashed.open();
+    let r = crashed.db.transaction(c2, [one, two], MODE_READ)!;
+    expect(crashed.values(r, one, 0, DIRECTION_NEXT) == "" and crashed.values(r, two, 0, DIRECTION_NEXT) == "whole", "only what was committed");
+    db.commit(t1);
+    let after = Rig(b, 100000);
+    let c3 = after.open();
+    let r3 = after.db.transaction(c3, [one, two], MODE_READ)!;
+    expect(after.values(r3, one, 0, DIRECTION_NEXT) == "half" and after.values(r3, two, 0, DIRECTION_NEXT) == "whole", "both");
+}
+
+func copyOf(b: MemoryBackend): MemoryBackend {
+    let out = MemoryBackend();
+    for (k in b.items.keys()) { out.items[k] = b.items[k]; }
+    return out;
+}
+
+# Ends after some writes and deletions, as a crash does; or says no.
+class Crashing implements StorageBackend {
+    pub let under: MemoryBackend;
+    pub let left: list[int];
+    let refuses: bool;
+    pub func constructor(under: MemoryBackend, left: int, refuses: bool) {
+        self.under = under;
+        self.left = [left];
+        self.refuses = refuses;
+    }
+    func isDead(): bool {
+        self.left[0] = self.left[0] - 1;
+        return self.left[0] < 0;
+    }
+    pub func keepValue(key: string, value: Held): bool {
+        if (self.isDead()) { return !self.refuses; }
+        return self.under.keepValue(key, value);
+    }
+    pub func loadValue(key: string): Held? { return self.under.loadValue(key); }
+    pub func dropValue(key: string): void { if (self.refuses or !self.isDead()) { self.under.dropValue(key); } }
+    pub func valueKeys(prefix: string): list[string] { return self.under.valueKeys(prefix); }
+}
+
+safe func test_indexed_crash(): void {
+    let kept = MemoryBackend();
+    people(kept);
+    var before = 0;
+    var after = 0;
+    for (n in 0..12) {
+        for (refuses in [false, true]) {
+            let b = copyOf(kept);
+            let rig = Rig(Crashing(b, n, refuses), 1000000);
+            let c = rig.open();
+            let s = rig.store(c, "people");
+            let x = rig.db.database(c)!.storeNamed("people")!.indexNamed("age")!.id;
+            let t = rig.begin(c, MODE_WRITE);
+            for (i in 0..100) { done(rig.db.put(t, s, num(i as float), bytesOf(i.to_string()), [IndexKeys(x, [num(i as float)])], false)); }
+            done(rig.db.delete(t, s, onlyKey(textKey("ann"))));
+            rig.db.commit(t);
+            let good = rig.ear.last().kind == IDB_COMPLETED;
+            let next = Rig(b, 1000000);
+            let c2 = next.open();
+            let r = next.begin(c2, MODE_READ);
+            let total = next.db.count(r, s, 0, allKeys())!;
+            let indexed = next.db.count(r, s, x, allKeys())!;
+            var all: list[IdbRecord] = [];
+            done(next.db.getAll(r, s, 0, allKeys(), DIRECTION_NEXT, 0, false, edits: all));
+            expect((total == 4 or total == 103) and indexed == total and all.len() == total, i"before or after, not between: {$ n $}");
+            if (refuses) {
+                expect(good == (total == 103), "told right");
+                if (!good) {
+                    let t3 = rig.begin(c, MODE_READ);
+                    expect(rig.values(t3, s, 0, DIRECTION_NEXT) == "ann bob cid dan", "undone in memory");
+                }
+            }
+            if (total == 4) { before = before + 1; } else { after = after + 1; }
+            var pages = 0;
+            for (k in b.items.keys()) { pages = pages + 1; }
+            expect(pages < 10, "nothing is left over");
+        }
+    }
+    expect(before > 0 and after > 0, "both happened");
+}
+
+safe func test_indexed_versions(): void {
+    let rig = people(MemoryBackend());
+    let db = rig.db;
+    let c = rig.open();
+    let other = Ear();
+    let page = db.join(other);
+    let r = db.open(page, "d", 2);
+    let e = rig.ear.last();
+    expect(e.kind == IDB_VERSION_CHANGE and e.request == r and e.connection == c and e.oldVersion == 1 and e.newVersion == 2, "versionchange");
+    expect(other.heard.len() == 0, "not blocked yet");
+    db.delivered(r, c);
+    expect(other.last().kind == IDB_BLOCKED and other.last().newVersion == 2, "blocked");
     db.close(c);
-    let (c2, t) = upgrade(db);
-    db.deleteStore(t, "people")!;
-    db.abort(t, IdbError(name = "AbortError", message = ""));
-    db.takeEvents();
-    expect(db.list_() == [DatabaseInfo(name = "d", version = 1)], "the old version is back");
-    let d = db.deleteDatabase("d");
-    expect(db.takeEvents() == [IdbEvent.Deleted(request = d, oldVersion = 1)] and db.list_().len() == 0, "deleted");
+    let up = other.last();
+    expect(up.kind == IDB_UPGRADE_NEEDED and up.oldVersion == 1, "upgradeneeded");
+    let d = db.database(up.connection)!;
+    let s = d.storeNamed("people")!;
+    expect(nameOf(db.renameStore(up.transaction, s.id, "folk")) == "" and s.name == "folk", "renamed");
+    done(db.deleteIndex(up.transaction, s.id, s.indexNamed("age")!.id));
+    let made = db.createStore(up.transaction, "fresh", None, false)!;
+    let fresh = d.storeNamed("fresh")!;
+    db.createIndex(up.transaction, made, "i", KeyPath(["a", "b"], true), true, false)!;
+    expect(db.createIndex(up.transaction, made, "j", KeyPath(["a", "b"], true), true, true).is_err(), "multiEntry");
+    var infos: list[DatabaseInfo] = [];
+    db.databaseList(edits: infos);
+    expect(infos.len() == 1 and infos[0].version == 1, "the old version while it is upgraded");
+    other.kinds();
+    db.abort(up.transaction, IdbError("AbortError", ""));
+    expect(other.kinds() == [IDB_ABORTED, IDB_FAILED], "the request fails");
+    expect(d.version == 1 and d.stores.len() == 1 and s.name == "people" and s.indexNamed("age").is_some() and fresh.indexes.len() == 0, "as it was");
+    db.deleteDatabase(page, "d");
+    expect(other.last().kind == IDB_DELETED and other.last().oldVersion == 1, "deleted");
+    db.deleteDatabase(page, "d");
+    expect(other.last().kind == IDB_DELETED and other.last().oldVersion == 0, "there was none");
+    var none: list[DatabaseInfo] = [];
+    db.databaseList(edits: none);
+    expect(none.len() == 0, "none");
+}
+
+safe func test_indexed_pages(): void {
+    let rig = people(MemoryBackend());
+    let db = rig.db;
+    let c = rig.open();
+    let s = rig.store(c, "people");
+    let t = rig.begin(c, MODE_WRITE);
+    done(db.clear(t, s));
+    let other = Ear();
+    let page = db.join(other);
+    db.deleteDatabase(page, "d");
+    db.open(page, "d", 0);
+    db.leave(rig.client);
+    expect(other.kinds() == [IDB_DELETED, IDB_UPGRADE_NEEDED], "a page that goes away is in nobody's way");
+    db.leave(page);
+    let rig2 = people(MemoryBackend());
+    let c2 = rig2.open();
+    rig2.begin(c2, MODE_READ);
+    rig2.ear.kinds();
+    rig2.db.clearAll();
+    expect(rig2.ear.kinds() == [IDB_ABORTED, IDB_LOST] and rig2.db.database(c2).is_none(), "cleared");
 }
 
 func test_caches(): void {
@@ -228,4 +462,20 @@ func test_root(): void {
     again.clearOrigin("persist:x", "https://a.example");
     expect(y.local().count() == 0 and b.items.len() == 0, "cleared");
     expect(root.shelf(StorageKey(origin = "null")).is_none(), "opaque");
+    # Labels that name another folder, or nobody.
+    let other = StorageKey(origin = "https://b.example", partition = "persist:x");
+    let labels = [("null", originPrefix(StorageKey(origin = "null", partition = "persist:x"))), ("https://a.example", originPrefix(other))];
+    for ((name, at) in labels) {
+        let p = Packer();
+        p.texts(["persist:x", name, ""]);
+        let kept = b.keepValue(at + "key", p.held());
+    }
+    let third = StorageRoot(b, StorageLimits());
+    third.clearOrigin("persist:x", "null");
+    third.clearOrigin("persist:x", "https://a.example");
+    expect(third.keys("persist:x").len() == 0 and b.items.len() == 1, "only true labels");
+    let base = third.shelf(other)!.databases();
+    expect(third.keys("persist:x") == [other], "its own label comes back");
+    third.clearPartition("persist:x");
+    expect(b.items.len() == 0, "all gone");
 }

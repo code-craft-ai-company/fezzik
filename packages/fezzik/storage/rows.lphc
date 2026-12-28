@@ -1,7 +1,9 @@
 @mode(host.native)
 
-# Records in the order of their packed keys, in pages that are read when needed and written when changed. A changed page is written under a new
+# Records in the order of their keys, in pages that are read when needed and written when changed. A changed page is written under a new
 # number, and the old one is deleted only after the list of pages has been written: so a crash leaves the state before or after a transaction.
+#
+# A `RowMark` is what a transaction goes back to: it shares the pages, and a page that others share is copied before it changes.
 
 from fezzik.storage.backend import (StorageBackend);
 from fezzik.storage.codec import (Packer, Unpacker);
@@ -9,19 +11,35 @@ from fezzik.storage.codec import (Packer, Unpacker);
 const PAGE_ROWS: int = 64;
 const PAGE_BYTES: int = 65536;
 
-pub struct IndexRef {
+pub final class IndexRef {
+    ## The number of the index.
     pub let index: int;
     pub let key: string;
+    pub func constructor(index: int, key: string) {
+        self.index = index;
+        self.key = key;
+    }
 }
 
-pub struct Row {
+## Never changes. In an index `key` is the index's key and the primary key after it.
+pub final class Row {
     pub let key: string;
-    pub let value: bytes = b"";
-    ## The index entries of this record, packed as in the index.
-    pub let refs: list[IndexRef] = [];
+    pub let value: bytes;
+    ## The entries of this record in the indexes.
+    pub let refs: list[IndexRef];
+    pub let size: int;
+
+    pub func constructor(key: string, value: bytes, refs: list[IndexRef]) {
+        self.key = key;
+        self.value = value;
+        self.refs = refs;
+        var n = key.byteLength() + value.length() + 8;
+        for (x in refs) { n = n + x.key.byteLength() + 2; }
+        self.size = n;
+    }
 }
 
-pub struct RowPage {
+final class RowPage {
     ## 0: not written.
     pub var number: int = 0;
     pub var first: string = "";
@@ -29,183 +47,329 @@ pub struct RowPage {
     pub var size: int = 0;
     pub var loaded: bool = true;
     pub var rows: list[Row] = [];
+    ## The `turn` of the map in which it was made: only then it may change.
+    pub let turn: int;
+
+    pub func constructor(turn: int) { self.turn = turn; }
+
+    pub safe func place(number: int, first: string, count: int, size: int): void {
+        let me = self;
+        me.number = number;
+        me.first = first;
+        me.count = count;
+        me.size = size;
+        me.loaded = false;
+    }
+    pub safe func setNumber(n: int): void { let me = self; me.number = n; }
+    pub safe func setLoaded(yes: bool): void {
+        let me = self;
+        me.loaded = yes;
+        if (!yes) { me.rows = []; }
+    }
+    ## After a change of `rows`.
+    pub safe func count_(more: int): void {
+        let me = self;
+        me.number = 0;
+        me.count = self.rows.length();
+        me.size = self.size + more;
+        if (self.rows.length() > 0) {
+            let r = self.rows[0];
+            me.first = r.key;
+        }
+    }
+    ## One that the backend has.
+    pub safe func take(r: Row): void { self.rows.push(r); }
+    pub safe func add(r: Row): void {
+        self.rows.push(r);
+        self.count_(r.size);
+    }
+    # In place: a native build never frees the rows of lists that are put together anew.
+    pub safe func insert(at: int, r: Row): void {
+        let me = self;
+        let n = self.rows.length();
+        self.rows.push(r);
+        for (var k = n; k > at; k = k - 1) { me.rows[k] = self.rows[k - 1]; }
+        me.rows[at] = r;
+        self.count_(r.size);
+    }
+    pub safe func replace(at: int, r: Row): void {
+        let me = self;
+        let old = self.rows[at];
+        me.rows[at] = r;
+        self.count_(r.size - old.size);
+    }
+    pub safe func remove(at: int): void {
+        let me = self;
+        let old = self.rows[at];
+        for (var k = at; k < self.rows.length() - 1; k = k + 1) { me.rows[k] = self.rows[k + 1]; }
+        let last = self.rows.pop();
+        self.count_(-old.size);
+    }
 }
 
-func sizeOf(r: Row): int {
-    var n = r.key.byteLength() + r.value.len() + 8;
-    for (x in r.refs) { n = n + x.key.byteLength() + 2; }
-    return n;
+## The pages of a map at one time.
+pub final class RowMark {
+    pub let pages: list[RowPage];
+    pub let count: int;
+    pub let size: int;
+    pub func constructor(pages: list[RowPage], count: int, size: int) {
+        self.pages = pages;
+        self.count = count;
+        self.size = size;
+    }
+    pub func numbers(edits out: dict[int, bool]): void { for (p in self.pages) { if (p.number != 0) { out[p.number] = true; } } }
+    pub func pack(p: Packer): void {
+        p.number(self.pages.length());
+        for (x in self.pages) {
+            p.number(x.number);
+            p.text(x.first);
+            p.number(x.count);
+            p.number(x.size);
+        }
+    }
 }
 
-pub class RowMap {
+pub final class RowMap {
     let backend: StorageBackend;
     ## Before the numbers of the pages in the backend.
     let prefix: string;
-    pub var pages: list[RowPage] = [];
+    var pages: list[RowPage] = [];
     pub var count: int = 0;
     pub var size: int = 0;
-    ## A page was missing or damaged.
+    ## About how many bytes were read or put since `letGo`.
+    pub var held: int = 0;
+    ## A page is missing or damaged, or could not be read. What needs it finds nothing, and `put` and `remove` do nothing: ask after each call.
     pub var damaged: bool = false;
+    var turn: int = 1;
 
     pub func constructor(backend: StorageBackend, prefix: string) {
         self.backend = backend;
         self.prefix = prefix;
-        self.pages = [];
     }
 
-    ## Puts back what `pages` was.
-    pub safe func restore(pages: list[RowPage]): void {
+    ## What it is now; it stays as it is.
+    pub safe func mark(): RowMark {
         let me = self;
-        me.pages = pages;
-        me.count = 0;
-        me.size = 0;
-        for (p in pages) {
-            me.count = self.count + p.count;
-            me.size = self.size + p.size;
-        }
+        me.turn = self.turn + 1;
+        var out: list[RowPage] = [];
+        for (p in self.pages) { out.push(p); }
+        return RowMark(out, self.count, self.size);
+    }
+
+    pub safe func restore(m: RowMark): void {
+        let me = self;
+        me.turn = self.turn + 1;
+        var out: list[RowPage] = [];
+        for (p in m.pages) { out.push(p); }
+        me.pages = out;
+        me.count = m.count;
+        me.size = m.size;
+        me.damaged = false;
     }
 
     # The page where a key is or belongs; -1 when there are none.
     func pageOf(key: string): int {
         var low = 0;
-        var high = self.pages.len();
+        var high = self.pages.length();
+        if (high == 0) { return -1; }
         while (low < high) {
             let mid = (low + high) / 2;
-            if (self.pages[mid].first <= key) { low = mid + 1; } else { high = mid; }
+            let p = self.pages[mid];
+            if (p.first <= key) { low = mid + 1; } else { high = mid; }
         }
-        return if (low == 0) { if (self.pages.len() == 0) { -1 } else { 0 } } else { low - 1 };
+        return if (low == 0) { 0 } else { low - 1 };
     }
 
     # The first place in a page whose key is not less.
-    func placeOf(page: int, key: string): int {
+    func placeOf(p: RowPage, key: string): int {
         var low = 0;
-        var high = self.pages[page].rows.len();
+        var high = p.rows.length();
         while (low < high) {
             let mid = (low + high) / 2;
-            if (self.pages[page].rows[mid].key < key) { low = mid + 1; } else { high = mid; }
+            let r = p.rows[mid];
+            if (r.key < key) { low = mid + 1; } else { high = mid; }
         }
         return low;
     }
 
-    safe func load(i: int): void {
+    # False when it cannot be read.
+    safe func load(p: RowPage): bool {
         let me = self;
-        if (self.pages[i].loaded) { return; }
-        var rows: list[Row] = [];
-        match self.backend.read(self.prefix + self.pages[i].number.to_string()) {
-            Some(data) => {
-                let u = Unpacker(data);
+        if (p.loaded) { return true; }
+        let key = self.prefix + p.number.to_string();
+        let found = self.backend.loadValue(key);
+        match (found) {
+            Some(h) => {
+                let u = Unpacker(h.data);
+                var rows: list[Row] = [];
                 while (!u.atEnd()) {
-                    let key = u.text();
+                    let name = u.text();
                     let value = u.data();
                     var refs: list[IndexRef] = [];
                     let n = u.count();
-                    for (k in 0..n) {
+                    for (var k = 0; k < n; k = k + 1) {
                         let index = u.number();
-                        refs.push(IndexRef(index = index, key = u.text()));
+                        refs.push(IndexRef(index, u.text()));
                     }
-                    if (!u.bad) { rows.push(Row(key = key, value = value, refs = refs)); }
+                    if (!u.bad) { rows.push(Row(name, value, refs)); }
                 }
-                if (u.bad) { me.damaged = true; }
+                if (u.bad or rows.length() != p.count) {
+                    me.damaged = true;
+                    return false;
+                }
+                for (r in rows) { p.take(r); }
             }
-            None => { me.damaged = true; }
+            None => {
+                me.damaged = true;
+                return false;
+            }
         }
-        me.pages[i].rows = rows;
-        me.pages[i].loaded = true;
+        p.setLoaded(true);
+        me.held = self.held + p.size;
+        return true;
     }
 
-    pub safe func get(key: string): Option[Row] {
+    ## Forgets the pages that can be read again.
+    pub safe func letGo(): void {
+        let me = self;
+        me.held = 0;
+        for (p in self.pages) {
+            let q = p;
+            if (q.loaded and q.number != 0) { q.setLoaded(false); }
+        }
+    }
+
+    pub safe func get(key: string): Row? {
         let i = self.pageOf(key);
         if (i < 0) { return None; }
-        self.load(i);
-        let at = self.placeOf(i, key);
-        if (at < self.pages[i].rows.len() and self.pages[i].rows[at].key == key) { return Some(self.pages[i].rows[at]); }
-        return None;
+        let p = self.pages[i];
+        if (!self.load(p)) { return None; }
+        let at = self.placeOf(p, key);
+        if (at >= p.rows.length()) { return None; }
+        let r = p.rows[at];
+        return if (r.key == key) { Some(r) } else { None };
     }
 
-    # Page i got `more` rows and `moreBytes` bytes: it has to be written again.
-    safe func changed(i: int, more: int, moreBytes: int): void {
+    # Page i, to be changed.
+    safe func own(i: int): RowPage {
         let me = self;
-        me.pages[i].count = self.pages[i].rows.len();
-        me.pages[i].size = self.pages[i].size + moreBytes;
-        me.pages[i].number = 0;
-        if (self.pages[i].rows.len() > 0) { me.pages[i].first = self.pages[i].rows[0].key; }
+        let old = self.pages[i];
+        if (old.turn == self.turn) { return old; }
+        let p = RowPage(self.turn);
+        for (r in old.rows) { p.rows.push(r); }
+        p.count_(old.size);
+        me.pages[i] = p;
+        return p;
+    }
+
+    safe func counted(more: int, moreBytes: int): void {
+        let me = self;
         me.count = self.count + more;
         me.size = self.size + moreBytes;
     }
 
     ## Adds a row, or puts it in the place of the one with its key.
     pub safe func put(r: Row): void {
-        if (self.pages.len() == 0) { self.pages.push(RowPage(first = r.key)); }
-        let i = self.pageOf(r.key);
-        self.load(i);
         let me = self;
-        let at = self.placeOf(i, r.key);
-        let n = self.pages[i].rows.len();
-        # In place: a native build never frees the rows of lists that are put together anew (docs/loup-findings.md).
-        if (at < n and self.pages[i].rows[at].key == r.key) {
-            let more = sizeOf(r) - sizeOf(self.pages[i].rows[at]);
-            me.pages[i].rows[at] = r;
-            self.changed(i, 0, more);
-        } else {
-            me.pages[i].rows.push(r);
-            for (var k = n; k > at; k = k - 1) { me.pages[i].rows[k] = me.pages[i].rows[k - 1]; }
-            me.pages[i].rows[at] = r;
-            self.changed(i, 1, sizeOf(r));
+        if (self.pages.length() == 0) {
+            let fresh = RowPage(self.turn);
+            fresh.add(r);
+            self.pages.push(fresh);
+            self.counted(1, r.size);
+            return;
         }
-        if (self.pages[i].rows.len() > PAGE_ROWS or (self.pages[i].size > PAGE_BYTES and self.pages[i].rows.len() > 1)) { self.split(i); }
+        let i = self.pageOf(r.key);
+        let there = self.pages[i];
+        if (!self.load(there)) { return; }
+        let p = self.own(i);
+        let at = self.placeOf(p, r.key);
+        var same = false;
+        if (at < p.rows.length()) {
+            let old = p.rows[at];
+            same = old.key == r.key;
+            if (same) { self.counted(0, r.size - old.size); }
+        }
+        if (same) { p.replace(at, r); } else {
+            p.insert(at, r);
+            self.counted(1, r.size);
+        }
+        me.held = self.held + r.size;
+        if (p.rows.length() > PAGE_ROWS or (p.size > PAGE_BYTES and p.rows.length() > 1)) { self.split(i); }
     }
 
     safe func split(i: int): void {
         let me = self;
-        let rows = self.pages[i].rows;
+        let p = self.pages[i];
+        let n = p.rows.length();
         # Rows that come in order fill their pages: then only the last one goes to a new page.
-        let half = if (i == self.pages.len() - 1) { rows.len() - 1 } else { rows.len() / 2 };
-        # Named: a slice made for a call is never freed in a native build (docs/loup-findings.md).
-        let low = rows.slice(0, half);
-        let high = rows.slice(half, rows.len());
-        let left = pageWith(low);
-        let right = pageWith(high);
-        me.pages = self.pages.slice(0, i) + [left, right] + self.pages.slice(i + 1, self.pages.len());
+        let half = if (i == self.pages.length() - 1) { n - 1 } else { n / 2 };
+        let low = RowPage(self.turn);
+        let high = RowPage(self.turn);
+        for ((k, r) in p.rows.enumerate()) { if (k < half) { low.add(r); } else { high.add(r); } }
+        self.pages.push(high);
+        for (var k = self.pages.length() - 1; k > i + 1; k = k - 1) { me.pages[k] = self.pages[k - 1]; }
+        me.pages[i] = low;
+        me.pages[i + 1] = high;
     }
 
-    pub safe func remove(key: string): Option[Row] {
+    ## The row that went.
+    pub safe func remove(key: string): Row? {
         let me = self;
         let i = self.pageOf(key);
         if (i < 0) { return None; }
-        self.load(i);
-        let at = self.placeOf(i, key);
-        let n = self.pages[i].rows.len();
-        if (at >= n or self.pages[i].rows[at].key != key) { return None; }
-        let old = self.pages[i].rows[at];
-        for (var k = at; k < n - 1; k = k + 1) { me.pages[i].rows[k] = me.pages[i].rows[k + 1]; }
-        me.pages[i].rows.pop();
-        self.changed(i, -1, -sizeOf(old));
-        if (self.pages[i].rows.len() == 0) { me.pages = self.pages.slice(0, i) + self.pages.slice(i + 1, self.pages.len()); }
+        let there = self.pages[i];
+        if (!self.load(there)) { return None; }
+        let at = self.placeOf(there, key);
+        if (at >= there.rows.length()) { return None; }
+        let old = there.rows[at];
+        if (old.key != key) { return None; }
+        let p = self.own(i);
+        p.remove(at);
+        self.counted(-1, -old.size);
+        if (p.rows.length() == 0) {
+            for (var k = i; k < self.pages.length() - 1; k = k + 1) { me.pages[k] = self.pages[k + 1]; }
+            let last = self.pages.pop();
+        }
         return Some(old);
     }
 
-    pub safe func clear(): void { self.restore([]); }
+    pub safe func clear(): void {
+        let me = self;
+        me.pages = [];
+        me.count = 0;
+        me.size = 0;
+        me.held = 0;
+        me.damaged = false;
+    }
 
     ## The first row whose key is `from_` or more.
-    pub safe func first(from_: string): Option[Row] {
+    pub safe func first(from_: string): Row? {
         var i = self.pageOf(from_);
         if (i < 0) { return None; }
-        while (i < self.pages.len()) {
-            self.load(i);
-            let at = self.placeOf(i, from_);
-            if (at < self.pages[i].rows.len()) { return Some(self.pages[i].rows[at]); }
+        while (i < self.pages.length()) {
+            let p = self.pages[i];
+            if (!self.load(p)) { return None; }
+            let at = self.placeOf(p, from_);
+            if (at < p.rows.length()) {
+                let r = p.rows[at];
+                return Some(r);
+            }
             i = i + 1;
         }
         return None;
     }
 
     ## The last row whose key is less than `to`.
-    pub safe func last(to: string): Option[Row] {
+    pub safe func last(to: string): Row? {
         var i = self.pageOf(to);
         while (i >= 0) {
-            self.load(i);
-            let at = self.placeOf(i, to);
-            if (at > 0) { return Some(self.pages[i].rows[at - 1]); }
+            let p = self.pages[i];
+            if (!self.load(p)) { return None; }
+            let at = self.placeOf(p, to);
+            if (at > 0) {
+                let r = p.rows[at - 1];
+                return Some(r);
+            }
             i = i - 1;
         }
         return None;
@@ -216,9 +380,15 @@ pub class RowMap {
         let i = self.pageOf(key);
         if (i < 0) { return 0; }
         var n = 0;
-        for (k in 0..i) { n = n + self.pages[k].count; }
-        self.load(i);
-        return n + self.placeOf(i, key);
+        for (var k = 0; k < i; k = k + 1) {
+            let before = self.pages[k];
+            n = n + before.count;
+        }
+        let p = self.pages[i];
+        # All of it: no need to read it.
+        if (key == "") { return 0; }
+        if (!self.load(p)) { return n; }
+        return n + self.placeOf(p, key);
     }
 
     pub safe func countIn(from_: string, to: string): int {
@@ -228,59 +398,41 @@ pub class RowMap {
 
     ## Writes the pages that have no number, with numbers from `next` on; the next free number, or -1 when the backend refused.
     pub safe func write(next: int, edits written: list[int]): int {
-        let me = self;
         var number = next;
-        for (i in 0..self.pages.len()) {
-            if (self.pages[i].number != 0) { continue; }
+        for (x in self.pages) {
+            let page = x;
+            if (page.number != 0) { continue; }
             let p = Packer();
-            for (r in self.pages[i].rows) {
+            for (r in page.rows) {
                 p.text(r.key);
                 p.data(r.value);
-                p.number(r.refs.len());
-                for (x in r.refs) {
-                    p.number(x.index);
-                    p.text(x.key);
+                p.number(r.refs.length());
+                for (f in r.refs) {
+                    p.number(f.index);
+                    p.text(f.key);
                 }
             }
             written.push(number);
-            if (!self.backend.write(self.prefix + number.to_string(), p.done())) { return -1; }
-            me.pages[i].number = number;
+            let data = p.held();
+            let key = self.prefix + number.to_string();
+            if (!self.backend.keepValue(key, data)) { return -1; }
+            page.setNumber(number);
             number = number + 1;
         }
         return number;
     }
 
-    pub func numbers(): list[int] {
-        var out: list[int] = [];
-        for (p in self.pages) { out.push(p.number); }
-        return out;
-    }
-
-    pub func pack(p: Packer): void {
-        p.number(self.pages.len());
-        for (x in self.pages) {
-            p.number(x.number);
-            p.text(x.first);
-            p.number(x.count);
-            p.number(x.size);
-        }
-    }
-
     pub safe func unpack(u: Unpacker): void {
-        var pages: list[RowPage] = [];
+        let me = self;
         let n = u.count();
-        for (i in 0..n) {
+        for (var i = 0; i < n; i = i + 1) {
             let number = u.number();
             let first = u.text();
             let count = u.number();
-            pages.push(RowPage(number = number, first = first, count = count, size = u.number(), loaded = false));
+            let p = RowPage(self.turn);
+            p.place(number, first, count, u.number());
+            self.pages.push(p);
+            self.counted(count, p.size);
         }
-        self.restore(pages);
     }
-}
-
-func pageWith(rows: list[Row]): RowPage {
-    var size = 0;
-    for (r in rows) { size = size + sizeOf(r); }
-    return RowPage(first = rows[0].key, count = rows.len(), size = size, rows = rows);
 }

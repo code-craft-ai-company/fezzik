@@ -11,7 +11,7 @@ belongs. Loup source only, over the systems' own calls (`extern native`): it run
 - `Files`: `places(name): Result[Places, FileFault]`, `openFolder(path)`, `exists(path)`, `startDownload(path): Result[PartFile, FileFault]`.
 - `openStore(files, path): Result[FileStore, FileFault]`: makes the folder when needed and locks it. `e.kind == FAULT_IN_USE`: another process has it. The lock goes with
   the process, however that ends.
-- `FileStore`, a `StorageBackend`: `read`, `write`, `delete`, `list_`; `takeFaults()` tells what went wrong since the last call; `close()`.
+- `FileStore`, a `StorageBackend`: `loadValue`, `keepValue`, `dropValue`, `valueKeys`; `takeFaults()` tells what went wrong since the last call; `close()`.
 - `PartFile`: `path()`, `append(data)`, `finish(name)`, `cancel()`. The file is `NAME.part` until `finish`; "" stands for the name it was begun with. Neither step
   ever writes over a file: `FAULT_EXISTS` then, and `finish` can be called again with another name.
 - `saveDownload(files, path, data)`: all of that at once, for `Embedder.saveFile`. `DiskLook(files)`: the `FileLook` for `Downloads.freePath`.
@@ -30,7 +30,7 @@ belongs. Loup source only, over the systems' own calls (`extern native`): it run
 - **Names.** Only a-z, 0-9 and `-_.%=`, with a mark in front (`names.lphc`). So no key leaves the folder, meets another key on a disk that takes "A" for "a", or is a device
   of Windows. What is not named so is not listed.
 - **Whole writes.** A new file, sync (`F_FULLFSYNC` on macOS), rename, sync of the folder. A write that answers true is on the disk; one that is cut off leaves the older
-  value. `delete` is not synced: after a power cut a deleted value may be back.
+  value. `dropValue` is not synced: after a power cut a deleted value may be back.
 - **Unread is not missing.** A key whose file is there and cannot be read answers None, and `write` refuses it until it was read or deleted.
 - **Links.** Below the store's folder none is followed. The folder itself, and the one for downloads, may be reached by one: users move them. On Windows the folders are
   checked before each use, not held open.

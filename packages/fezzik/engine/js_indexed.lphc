@@ -1,0 +1,1573 @@
+@mode(host.native)
+
+# Ported in part from Ladybird (Libraries/LibWeb/Bindings/Rust/src/indexed_db), Copyright (c) 2024-2026, the Ladybird developers.
+# BSD-2-Clause; see LICENSES/ladybird.txt.
+#
+# IndexedDB for scripts, over `fezzik.storage.indexed`, as https://w3c.github.io/IndexedDB/ asks. A request is carried out as soon as its
+# transaction has started, and its event comes in a task of its own; a transaction that has neither requests left nor the attention of a script is
+# committed. Values are kept as the bytes of their structured clones.
+
+from fezzik.compress.held import (Held);
+from fezzik.encoding.decode import (decodeText);
+from fezzik.engine.clone import (CloneData, bytesOf, parseClone);
+from fezzik.engine.js_events import (HostCallback);
+from fezzik.engine.js_indexed_keys import (FoundKey, PATH_KEY, PATH_NOTHING, canInject, indexKeysOf, inject, isKeyPathList);
+from fezzik.engine.js_indexed_state import (CursorState, DbState, IdbEar, IdbNews, IndexHandle, STEP_ALL, STEP_ALL_KEYS, STEP_ALL_RECORDS, STEP_CLEAR,
+    STEP_COUNT, STEP_CURSOR, STEP_DELETE, STEP_GET, STEP_GET_KEY, STEP_INDEX, STEP_PUT, StepState, StoreHandle, TxState);
+from fezzik.engine.js_tables import (IF_DOMStringList, IF_Event, IF_IDBCursor, IF_IDBCursorWithValue, IF_IDBDatabase, IF_IDBFactory, IF_IDBIndex, IF_IDBKeyRange,
+    IF_IDBObjectStore, IF_IDBOpenDBRequest, IF_IDBRecord, IF_IDBRequest, IF_IDBTransaction, IF_IDBVersionChangeEvent, SLOT_IDBCursor__value, SLOT_IDBCursor_direction,
+    SLOT_IDBCursor_key, SLOT_IDBCursor_primaryKey, SLOT_IDBCursor_request, SLOT_IDBCursor_source, SLOT_IDBIndex_keyPath, SLOT_IDBIndex_multiEntry,
+    SLOT_IDBIndex_objectStore, SLOT_IDBIndex_unique, SLOT_IDBObjectStore_autoIncrement, SLOT_IDBObjectStore_keyPath, SLOT_IDBObjectStore_transaction,
+    SLOT_IDBRecord_key, SLOT_IDBRecord_primaryKey, SLOT_IDBRecord_value, SLOT_IDBRequest__done, SLOT_IDBRequest__error, SLOT_IDBRequest__result,
+    SLOT_IDBRequest__source, SLOT_IDBRequest__transaction, SLOT_IDBTransaction__error, SLOT_IDBTransaction_db, SLOT_IDBTransaction_durability,
+    SLOT_IDBTransaction_mode, SLOT_IDBVersionChangeEvent_newVersion, SLOT_IDBVersionChangeEvent_oldVersion);
+from fezzik.engine.js_workers import (JsWorkers);
+from fezzik.engine.scripting import (ScriptHost);
+from fezzik.js.builtins_date import (newDate);
+from fezzik.js.engine import (JsLimits, JsResult);
+from fezzik.js.exotics import (B_DETACHED);
+from fezzik.js.objects import (D0, D1, D3, I_DATE, O_ARRAY, O_BUFFER, O_DATAVIEW, O_DATE, O_TYPED);
+from fezzik.js.strings import (strOfUnitsIn, unitsOfIn);
+from fezzik.js.value import (FALSE, HOLE, NULL, TRUE, UNDEF, isNullish, isNum, isObj, isStr, numOf, ofBool, ofFloat, ofInt);
+from fezzik.storage.indexed import (DIRECTION_NEXT, DIRECTION_NEXT_UNIQUE, DIRECTION_PREV, DIRECTION_PREV_UNIQUE, DatabaseInfo, IDB_ABORTED, IDB_BLOCKED,
+    IDB_COMPLETED, IDB_DELETED, IDB_FAILED, IDB_LOST, IDB_OPENED, IDB_STARTED, IDB_UPGRADE_NEEDED, IDB_VERSION_CHANGE, IdbCursor, IdbEvent, IdbRecord, IndexedDb,
+    MODE_READ, MODE_WRITE);
+from fezzik.storage.indexed_store import (IdbError, IdbIndex, IdbStore, IndexKeys, KeyPath);
+from fezzik.storage.keys import (DEEPEST_KEY, KEY_BINARY, KEY_DATE, KEY_LIST, KEY_NUMBER, KEY_TEXT, KeyRange, KeyReader, KeyWriter, allKeys, compareKeys, onlyKey);
+
+const DIRECTIONS: list[string] = ["next", "nextunique", "prev", "prevunique"];
+
+func tooManyKeys(): IdbError { return IdbError("QuotaExceededError", "The keys of the record for an index are too large."); }
+
+pub abstract class JsIndexed : JsWorkers {
+    # None until a script uses it.
+    var idb: IndexedDb? = None;
+    var idbClient: int = 0;
+    var idbFactory: int = 0;
+    var dbs: dict[int, DbState] = {};
+    var txs: dict[int, TxState] = {};
+    var idbStores: dict[int, StoreHandle] = {};
+    var idbIndexes: dict[int, IndexHandle] = {};
+    var idbCursors: dict[int, CursorState] = {};
+    var idbRanges: dict[int, KeyRange] = {};
+    # Objects by the numbers of `IndexedDb`: requests to open and delete, connections, transactions.
+    var askedFor: dict[int, int] = {};
+    var connectionObjects: dict[int, int] = {};
+    var txNumbers: dict[int, int] = {};
+    var idbNews: list[IdbNews] = [];
+    # Transactions that this turn of the scripts made: they stay active to its end.
+    var freshTxs: list[TxState] = [];
+    # Exceptions that listeners threw.
+    var thrownNow: int = 0;
+
+    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }
+
+    pub override safe modifier func shut(): void {
+        # The storage holds the world by its listener.
+        match (self.idb) {
+            Some(d) => { d.leave(self.idbClient); }
+            None => {}
+        }
+        self.idb = None;
+        for (x in self.txs.values()) { x.end(); }
+        # A script may still run, and ask the objects it has: what stands behind them stays.
+        self.idbNews = [];
+        self.freshTxs = [];
+        super.shut();
+    }
+
+    pub safe func hideIndexed(): void { if (!self.host.offersDatabases()) { let gone = self.vm.deleteOwn(self.window, self.vm.key("indexedDB")); } }
+
+    pub override safe func indexedFactory(): int {
+        let m = self;
+        if (self.idbFactory == 0) { safe { m.idbFactory = self.newObject(IF_IDBFactory); } }
+        return self.idbFactory;
+    }
+
+    safe func dbNow(): IndexedDb {
+        let m = self;
+        match (self.idb) {
+            Some(d) => { return d; }
+            None => {}
+        }
+        if (self.isClosed()) { self.fail("InvalidStateError", "The document of this window is gone."); }
+        let offered = self.host.databases();
+        match (offered) {
+            Some(d) => {
+                let client = d.join(IdbEar(func(e: IdbEvent): void { m.heardFrom(e); }));
+                safe {
+                    m.idb = Some(d);
+                    m.idbClient = client;
+                }
+                return d;
+            }
+            None => {}
+        }
+        let stop = self.fail("SecurityError", "Access to IndexedDB is denied for this document.");
+        throw Exception("not reached");
+    }
+
+    # ---------------------------------------------------------------- news and turns
+
+    safe func tellLater(news: IdbNews): void {
+        let w = self;
+        self.idbNews.push(news);
+        self.host.queueTask(HostCallback(func(time: float): void { w.nextNews(); }));
+    }
+
+    safe func heardFrom(e: IdbEvent): void {
+        let news = IdbNews(None, Some(e));
+        self.tellLater(news);
+    }
+
+    safe func nextNews(): void {
+        if (self.isClosed() or self.idbNews.length() == 0) { return; }
+        let news = self.idbNews.remove(0);
+        match (news.step) {
+            Some(x) => { self.stepEnded(x); }
+            None => {}
+        }
+        match (news.event) {
+            Some(e) => { self.storageSaid(e); }
+            None => {}
+        }
+    }
+
+    pub override safe func failed(r: JsResult): void {
+        let m = self;
+        safe { m.thrownNow = self.thrownNow + 1; }
+        super.failed(r);
+    }
+
+    # A transaction is active until the script that made it has ended, with the jobs it left.
+    pub override safe func turnEnded(): void {
+        super.turnEnded();
+        if (self.freshTxs.length() == 0 or !self.vm.isResting()) { return; }
+        let m = self;
+        let all = self.freshTxs;
+        safe { m.freshTxs = []; }
+        for (x in all) {
+            let tx = x;
+            tx.isActive = false;
+            self.commitWhenDone(tx);
+        }
+    }
+
+    # Fires an event at an object and says whether nothing prevented it. Each listener is a turn of its own, whose jobs run before the next one.
+    safe func fire(o: int, make: fn(): int): bool {
+        let w = self;
+        let e = self.enter(func(): int {
+            let made = make();
+            w.hold(made);
+            return made;
+        });
+        if (self.isClosed() or e == UNDEF) { return true; }
+        let good = self.dispatchObject(self.vm.word(o, D1), e);
+        self.letGo(e);
+        return good;
+    }
+    safe func firePlain(o: int, kind: string, bubbles: bool, cancelable: bool): bool {
+        let w = self;
+        return self.fire(o, func(): int { return w.newEvent(IF_Event, kind, bubbles, cancelable); });
+    }
+    # newVersion -1: null
+    safe func fireVersions(o: int, kind: string, oldVersion: int, newVersion: int): bool {
+        let w = self;
+        return self.fire(o, func(): int {
+            let e = w.newEvent(IF_IDBVersionChangeEvent, kind, false, false);
+            w.putSlot(e, SLOT_IDBVersionChangeEvent_oldVersion, ofFloat(oldVersion as float));
+            w.putSlot(e, SLOT_IDBVersionChangeEvent_newVersion, if (newVersion < 0) { NULL } else { ofFloat(newVersion as float) });
+            return e;
+        });
+    }
+
+    # ---------------------------------------------------------------- steps
+
+    # A request for a step, which is carried out now or when the transaction starts. `again`: the object of a cursor's request, or 0.
+    safe func place(given: StepState, source: int, again: int): int {
+        let step = given;
+        let x = step.tx;
+        # A getter in the key may have ended it.
+        self.needActive(x, false);
+        var o = again;
+        if (o == 0) {
+            o = self.newTargetObject(IF_IDBRequest, x.target);
+            self.putSlot(o, SLOT_IDBRequest__source, source);
+            self.putSlot(o, SLOT_IDBRequest__transaction, x.object);
+        } else {
+            self.putSlot(o, SLOT_IDBRequest__done, FALSE);
+        }
+        step.request = o;
+        self.hold(o);
+        self.placeQuiet(step);
+        return o;
+    }
+    safe func placeQuiet(step: StepState): void {
+        let x = step.tx;
+        x.steps.push(step);
+        if (x.isStarted) { self.carryOut(step); }
+    }
+
+    safe func carryOut(step: StepState): void {
+        let s = step;
+        let there = self.idb;
+        match (there) {
+            Some(db) => {
+                match (s.kind) {
+                    STEP_PUT => { self.carryPut(db, s); }
+                    STEP_INDEX => { self.fillIndex(db, s); }
+                    STEP_CURSOR => { self.moveCursor(db, s); }
+                    STEP_CLEAR => { s.error = db.clear(s.tx.id, s.store); }
+                    _ => {
+                        let range = s.range ?? allKeys();
+                        if (s.kind == STEP_DELETE) { s.error = db.delete(s.tx.id, s.store, range); } else if (s.kind == STEP_COUNT) {
+                            let n = db.count(s.tx.id, s.store, s.index, range);
+                            match (n) {
+                                Ok(k) => { s.count = k; }
+                                Err(e) => { s.error = Some(e); }
+                            }
+                        } else {
+                            let keysOnly = s.kind == STEP_GET_KEY or s.kind == STEP_ALL_KEYS;
+                            var all: list[IdbRecord] = [];
+                            s.error = db.getAll(s.tx.id, s.store, s.index, range, s.direction, s.most, keysOnly, edits: all);
+                            for (r in all) { s.records.push(r); }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        s.isDone = true;
+        self.tellLater(IdbNews(Some(s), None));
+    }
+
+    safe func carryPut(db: IndexedDb, step: StepState): void {
+        let s = step;
+        match (s.from_) {
+            Some(h) => {
+                let store = h.store;
+                var numbered = -1.0;
+                if (s.key == "") {
+                    let made = db.generateKey(s.tx.id, s.store);
+                    match (made) {
+                        Ok(k) => {
+                            s.key = k;
+                            let r = KeyReader(k);
+                            let kind = r.next();
+                            numbered = r.number();
+                        }
+                        Err(e) => {
+                            s.error = Some(e);
+                            return;
+                        }
+                    }
+                }
+                var keys: list[IndexKeys] = [];
+                if (store.indexes.length() > 0 or (numbered >= 0.0 and store.path.is_some())) {
+                    let parsed = parseClone(s.text);
+                    match (parsed) {
+                        Ok(data) => {
+                            if (numbered >= 0.0) {
+                                match (store.path) {
+                                    Some(p) => {
+                                        let way = p.paths[0];
+                                        inject(data, way, numbered);
+                                        s.text = data.written();
+                                    }
+                                    None => {}
+                                }
+                            }
+                            for (x in store.indexes) {
+                                let found = indexKeysOf(data, x);
+                                if (found.isTooLarge) { s.error = Some(tooManyKeys()); }
+                                keys.push(found);
+                            }
+                        }
+                        Err(e) => {}
+                    }
+                }
+                if (s.error.is_none()) {
+                    let value = bytesOf(s.text);
+                    s.error = db.put(s.tx.id, s.store, s.key, value, keys, s.isAdd);
+                }
+                if (s.error.is_some()) {
+                    if (numbered >= 0.0) { db.takeBackKey(s.tx.id, s.store, numbered); }
+                } else if (numbered < 0.0 and store.autoIncrement) {
+                    let r = KeyReader(s.key);
+                    if (r.next() == KEY_NUMBER) { db.raiseGenerator(s.tx.id, s.store, r.number()); }
+                }
+                s.text = "";
+            }
+            None => {}
+        }
+    }
+
+    safe func fillIndex(db: IndexedDb, step: StepState): void {
+        let s = step;
+        match (s.newIndex) {
+            Some(x) => {
+                let c = IdbCursor(s.store, 0, allKeys(), DIRECTION_NEXT, false);
+                while (true) {
+                    s.error = db.advanceCursor(s.tx.id, c, 1);
+                    if (s.error.is_some()) { return; }
+                    match (c.record) {
+                        Some(r) => {
+                            let text = decodeText(r.value, "utf-8");
+                            let parsed = parseClone(text);
+                            match (parsed) {
+                                Ok(data) => {
+                                    let found = indexKeysOf(data, x);
+                                    let keys = found.keys;
+                                    s.error = if (found.isTooLarge) { Some(tooManyKeys()) } else { db.addIndexKeys(s.tx.id, s.store, x.id, r.primaryKey, keys) };
+                                }
+                                Err(e) => {}
+                            }
+                            if (s.error.is_some()) { return; }
+                        }
+                        None => { return; }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    safe func moveCursor(db: IndexedDb, step: StepState): void {
+        let s = step;
+        match (s.cursor) {
+            Some(c) => {
+                s.error = if (s.key == "") { db.advanceCursor(s.tx.id, c.place, s.count) } else { db.continueCursor(s.tx.id, c.place, s.key, s.primaryKey) };
+                match (c.place.record) {
+                    Some(r) => { s.records.push(r); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    # What the request of a step answers.
+    safe func resultOf(step: StepState): int {
+        let s = step;
+        let vm = self.vm;
+        if (s.kind == STEP_ALL or s.kind == STEP_ALL_KEYS or s.kind == STEP_ALL_RECORDS) {
+            let out = vm.newArray(s.records.length());
+            for (r in s.records) { vm.push(out, if (s.kind == STEP_ALL) { self.valueOf(r) } else if (s.kind == STEP_ALL_KEYS) { self.keyValue(r.primaryKey) } else { self.recordObject(r) }); }
+            return out;
+        }
+        match (s.kind) {
+            STEP_PUT => { return self.keyValue(s.key); }
+            STEP_COUNT => { return ofInt(s.count); }
+            STEP_GET => { return if (s.records.length() == 0) { UNDEF } else { self.valueOf(s.records[0]) }; }
+            STEP_GET_KEY => { return if (s.records.length() == 0) { UNDEF } else { self.keyValue(s.records[0].primaryKey) }; }
+            STEP_CURSOR => {
+                match (s.cursor) {
+                    Some(c) => {
+                        if (s.records.length() == 0) {
+                            self.putSlot(c.object, SLOT_IDBCursor_key, UNDEF);
+                            self.putSlot(c.object, SLOT_IDBCursor_primaryKey, UNDEF);
+                            self.putSlot(c.object, SLOT_IDBCursor__value, UNDEF);
+                            return NULL;
+                        }
+                        # Reading a value may run scripts.
+                        vm.keepTemp(c.object);
+                        let r = s.records[0];
+                        # The same object as long as the key is the same.
+                        if (c.key != r.key) { self.putSlot(c.object, SLOT_IDBCursor_key, self.keyValue(r.key)); }
+                        if (c.primaryKey != r.primaryKey) { self.putSlot(c.object, SLOT_IDBCursor_primaryKey, self.keyValue(r.primaryKey)); }
+                        c.key = r.key;
+                        c.primaryKey = r.primaryKey;
+                        if (!c.place.keysOnly) { self.putSlot(c.object, SLOT_IDBCursor__value, self.valueOf(r)); }
+                        c.hasValue = true;
+                        return c.object;
+                    }
+                    None => { return NULL; }
+                }
+            }
+            _ => { return UNDEF; }
+        }
+    }
+    safe func valueOf(r: IdbRecord): int {
+        let text = decodeText(r.value, "utf-8");
+        return self.revived(text);
+    }
+    safe func recordObject(r: IdbRecord): int {
+        let o = self.newObject(IF_IDBRecord);
+        self.putSlot(o, SLOT_IDBRecord_key, self.keyValue(r.key));
+        self.putSlot(o, SLOT_IDBRecord_primaryKey, self.keyValue(r.primaryKey));
+        self.putSlot(o, SLOT_IDBRecord_value, self.valueOf(r));
+        return o;
+    }
+
+    # Tells the script of a step.
+    safe func stepEnded(step: StepState): void {
+        let s = step;
+        let x = s.tx;
+        let w = self;
+        let o = s.request;
+        let at = x.steps.indexOf(s);
+        if (at >= 0) { let gone = x.steps.remove(at); }
+        if (s.isDropped) {
+            let why = IdbError("AbortError", "The transaction was aborted.");
+            s.error = Some(why);
+        }
+        let error = s.error;
+        if (o == 0) {
+            if (s.isDropped) { return; }
+            match (error) {
+                Some(e) => { self.abortTx(x, Some(e), 0); }
+                None => { self.commitWhenDone(x); }
+            }
+            return;
+        }
+        let set = self.enter(func(): int {
+            w.putSlot(o, SLOT_IDBRequest__done, TRUE);
+            match (error) {
+                Some(e) => {
+                    w.putSlot(o, SLOT_IDBRequest__result, UNDEF);
+                    w.putSlot(o, SLOT_IDBRequest__error, w.newDomException(e.name, e.message));
+                }
+                None => {
+                    w.putSlot(o, SLOT_IDBRequest__error, NULL);
+                    w.putSlot(o, SLOT_IDBRequest__result, w.resultOf(s));
+                }
+            }
+            return UNDEF;
+        });
+        if (self.isClosed()) { return; }
+        if (!s.isDropped and !x.isCommitting) { x.isActive = true; }
+        let before = self.thrownNow;
+        let good = if (error.is_some()) { self.firePlain(o, "error", true, true) } else { self.firePlain(o, "success", false, false) };
+        self.letGo(o);
+        if (self.isClosed()) { return; }
+        x.isActive = false;
+        if (s.isDropped or x.isFinished) { return; }
+        # After `commit()` an exception changes nothing any more.
+        if (self.thrownNow != before and !x.isCommitting) {
+            self.abortTx(x, Some(IdbError("AbortError", "A listener of the request threw an exception.")), 0);
+        } else if (error.is_some() and good) {
+            self.abortTx(x, error, self.slot(o, SLOT_IDBRequest__error));
+        } else {
+            self.commitWhenDone(x);
+        }
+    }
+
+    # ---------------------------------------------------------------- transactions
+
+    safe func commitWhenDone(tx: TxState): void {
+        let x = tx;
+        if (!x.isStarted or x.isFinished or x.isActive or x.isSent or x.steps.length() > 0) { return; }
+        x.isSent = true;
+        match (self.idb) {
+            Some(d) => { d.commit(x.id); }
+            None => {}
+        }
+    }
+
+    # `value`: the DOMException to show, 0 for a new one of `error`; None: `abort()` was called.
+    safe func abortTx(tx: TxState, error: IdbError?, value: int): void {
+        let x = tx;
+        if (x.isFinished) { return; }
+        x.isFinished = true;
+        x.isActive = false;
+        let w = self;
+        match (error) {
+            Some(e) => {
+                if (value != 0) { self.putSlot(x.object, SLOT_IDBTransaction__error, value); } else {
+                    let set = self.enter(func(): int {
+                        w.putSlot(x.object, SLOT_IDBTransaction__error, w.newDomException(e.name, e.message));
+                        return UNDEF;
+                    });
+                }
+            }
+            None => {}
+        }
+        # Their events come first, those that were carried out have theirs under way.
+        for (s in x.steps) {
+            let step = s;
+            step.isDropped = true;
+            if (!step.isDone) { self.tellLater(IdbNews(Some(step), None)); }
+        }
+        match (self.idb) {
+            Some(d) => { d.abort(x.id, error ?? IdbError("", "")); }
+            None => {}
+        }
+        self.undone(x);
+    }
+
+    # The handles say again what they said before the transaction.
+    safe func undone(tx: TxState): void {
+        let x = tx;
+        if (x.isUndone) { return; }
+        x.isUndone = true;
+        let db = x.db;
+        if (x.isUpgrade) {
+            db.version = x.oldVersion;
+            for (h in x.stores) {
+                let handle = h;
+                if (handle.isNew) {
+                    handle.isDeleted = true;
+                    handle.indexNames = [];
+                    handle.isFrozen = true;
+                } else {
+                    handle.isDeleted = false;
+                    handle.name = handle.store.name;
+                }
+                for (i in handle.indexes) {
+                    let index = i;
+                    if (index.isNew) { index.isDeleted = true; } else {
+                        index.isDeleted = handle.isNew;
+                        index.name = index.index.name;
+                    }
+                }
+            }
+        }
+        self.freeze(x);
+        if (x.isUpgrade) {
+            var names: list[string] = [];
+            for (n in x.names) { names.push(n); }
+            db.stores = names;
+            db.isClosed = true;
+        }
+    }
+    safe func freeze(x: TxState): void {
+        for (h in x.stores) {
+            let handle = h;
+            if (!handle.isFrozen) {
+                handle.indexNames = namesOfIndexes(handle.store);
+                handle.isFrozen = true;
+            }
+        }
+    }
+
+    # After a change of the stores in an upgrade.
+    safe func readStores(state: DbState): void {
+        let db = state;
+        match (self.idb) {
+            Some(d) => {
+                let there = d.database(db.connection);
+                match (there) {
+                    Some(x) => {
+                        var names: list[string] = [];
+                        for (s in x.stores) { names.push(s.name); }
+                        names.sort(func(a: string, b: string): int { return if (a < b) { -1 } else { 1 }; });
+                        db.stores = names;
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---------------------------------------------------------------- what the storage says
+
+    safe func storageSaid(e: IdbEvent): void {
+        let w = self;
+        match (e.kind) {
+            IDB_STARTED => {
+                match (self.txOf(e.transaction)) {
+                    Some(x) => {
+                        x.isStarted = true;
+                        for (s in x.steps) { self.carryOut(s); }
+                        self.commitWhenDone(x);
+                    }
+                    None => {}
+                }
+            }
+            IDB_COMPLETED => {
+                match (self.txOf(e.transaction)) {
+                    Some(x) => {
+                        x.isFinished = true;
+                        self.freeze(x);
+                        if (x.isUpgrade) { x.db.upgrade = 0; }
+                        if (x.db.isClosed) { self.connectionGone(x.db); }
+                        self.firePlain(x.object, "complete", false, false);
+                        self.txGone(x);
+                    }
+                    None => {}
+                }
+            }
+            IDB_ABORTED => {
+                match (self.txOf(e.transaction)) {
+                    Some(x) => {
+                        let why = e.error;
+                        if (!x.isFinished) {
+                            # The storage did it by itself.
+                            x.isFinished = true;
+                            x.isActive = false;
+                            for (s in x.steps) {
+                                let step = s;
+                                step.isDropped = true;
+                                if (!step.isDone) { self.tellLater(IdbNews(Some(step), None)); }
+                            }
+                            let set = self.enter(func(): int {
+                                w.putSlot(x.object, SLOT_IDBTransaction__error, w.newDomException(why.name, why.message));
+                                return UNDEF;
+                            });
+                        }
+                        self.undone(x);
+                        if (x.isUpgrade) { x.db.upgrade = 0; }
+                        self.firePlain(x.object, "abort", true, false);
+                        self.txGone(x);
+                    }
+                    None => {}
+                }
+            }
+            IDB_UPGRADE_NEEDED => { self.upgradeNeeded(e); }
+            IDB_VERSION_CHANGE => {
+                let o = self.connectionObjects.get(e.connection) ?? 0;
+                if (o != 0) {
+                    let db = self.dbs[self.vm.word(o, D1)];
+                    if (!db.isClosed) { self.fireVersions(o, "versionchange", e.oldVersion, e.newVersion); }
+                }
+                match (self.idb) {
+                    Some(d) => { d.delivered(e.request, e.connection); }
+                    None => {}
+                }
+            }
+            IDB_LOST => {
+                let o = self.connectionObjects.get(e.connection) ?? 0;
+                if (o == 0) { return; }
+                let db = self.dbs[self.vm.word(o, D1)];
+                if (db.isClosed) { return; }
+                db.isClosed = true;
+                self.firePlain(o, "close", false, false);
+                self.connectionGone(db);
+            }
+            _ => { self.answerAsked(e); }
+        }
+    }
+
+    safe func txOf(id: int): TxState? { return self.txs.get(self.txNumbers.get(id) ?? 0); }
+
+    safe func txGone(x: TxState): void {
+        self.txNumbers.remove(x.id);
+        x.end();
+        self.letGo(x.object);
+    }
+    safe func connectionGone(db: DbState): void {
+        if (self.connectionObjects.containsKey(db.connection)) {
+            self.connectionObjects.remove(db.connection);
+            self.letGo(db.object);
+        }
+    }
+
+    # success, error and blocked for a request to open or delete.
+    safe func answerAsked(e: IdbEvent): void {
+        let w = self;
+        let o = self.askedFor.get(e.request) ?? 0;
+        if (o == 0) { return; }
+        if (e.kind == IDB_BLOCKED) {
+            self.fireVersions(o, "blocked", e.oldVersion, e.newVersion);
+            return;
+        }
+        self.askedFor.remove(e.request);
+        let set = self.enter(func(): int {
+            w.putSlot(o, SLOT_IDBRequest__done, TRUE);
+            w.putSlot(o, SLOT_IDBRequest__transaction, NULL);
+            w.putSlot(o, SLOT_IDBRequest__result, UNDEF);
+            if (e.kind == IDB_OPENED) {
+                var db = w.connectionObjects.get(e.connection) ?? 0;
+                if (db == 0) { db = w.newConnection(e.connection, e.newVersion); }
+                w.putSlot(o, SLOT_IDBRequest__result, db);
+            } else if (e.kind == IDB_FAILED) {
+                w.putSlot(o, SLOT_IDBRequest__error, w.newDomException(e.error.name, e.error.message));
+            }
+            return UNDEF;
+        });
+        if (self.isClosed()) { return; }
+        if (e.kind == IDB_FAILED) {
+            self.firePlain(o, "error", true, true);
+            let object = self.connectionObjects.get(e.connection) ?? 0;
+            if (object != 0) { self.connectionGone(self.dbs[self.vm.word(object, D1)]); }
+        } else if (e.kind == IDB_DELETED) { self.fireVersions(o, "success", e.oldVersion, -1); } else { self.firePlain(o, "success", false, false); }
+        self.letGo(o);
+    }
+
+    safe func newConnection(connection: int, version: int): int {
+        let o = self.newTargetObject(IF_IDBDatabase);
+        var name = "";
+        match (self.idb) {
+            Some(d) => {
+                let there = d.database(connection);
+                match (there) {
+                    Some(x) => { name = x.name; }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        let db = DbState(connection, o, name, version);
+        self.readStores(db);
+        self.dbs[self.vm.word(o, D1)] = db;
+        self.connectionObjects[connection] = o;
+        # An open connection stays although no script holds it: it may still hear of a new version.
+        self.hold(o);
+        return o;
+    }
+
+    safe func newTx(id: int, db: DbState, mode: string, durability: string, names: list[string], isStarted: bool, request: int, oldVersion: int): TxState {
+        let o = self.newTargetObject(IF_IDBTransaction, self.vm.word(db.object, D1));
+        let t = self.vm.word(o, D1);
+        self.putSlot(o, SLOT_IDBTransaction_db, db.object);
+        self.setSlotText(o, SLOT_IDBTransaction_mode, mode);
+        self.setSlotText(o, SLOT_IDBTransaction_durability, durability);
+        let x = TxState(id, t, o, db, mode == "versionchange", mode == "readonly", names, isStarted, request, oldVersion);
+        self.txs[t] = x;
+        self.txNumbers[id] = t;
+        self.hold(o);
+        return x;
+    }
+
+    safe func upgradeNeeded(e: IdbEvent): void {
+        let w = self;
+        let o = self.askedFor.get(e.request) ?? 0;
+        if (o == 0) { return; }
+        let set = self.enter(func(): int {
+            let object = w.newConnection(e.connection, e.newVersion);
+            let db = w.dbs[w.vm.word(object, D1)];
+            var names: list[string] = [];
+            for (n in db.stores) { names.push(n); }
+            let x = w.newTx(e.transaction, db, "versionchange", "default", names, true, o, e.oldVersion);
+            db.upgrade = x.target;
+            w.putSlot(o, SLOT_IDBRequest__done, TRUE);
+            w.putSlot(o, SLOT_IDBRequest__result, object);
+            w.putSlot(o, SLOT_IDBRequest__transaction, x.object);
+            return UNDEF;
+        });
+        match (self.txOf(e.transaction)) {
+            Some(x) => {
+                let before = self.thrownNow;
+                self.fireVersions(o, "upgradeneeded", e.oldVersion, e.newVersion);
+                x.isActive = false;
+                if (self.isClosed()) { return; }
+                if (self.thrownNow != before) { self.abortTx(x, Some(IdbError("AbortError", "A listener of upgradeneeded threw an exception.")), 0); } else { self.commitWhenDone(x); }
+            }
+            None => {}
+        }
+    }
+
+    # ---------------------------------------------------------------- keys
+
+    # A value as a key, "" when it is none; what the script throws meanwhile goes on.
+    safe func keyFrom(v: int): string {
+        let w = KeyWriter();
+        var open: list[int] = [];
+        if (!self.writeKey(v, w, edits: open)) { return ""; }
+        return w.done();
+    }
+    safe func writeKey(v: int, into: KeyWriter, edits open: list[int]): bool {
+        let vm = self.vm;
+        # A getter of a list may take v out of it.
+        if (isObj(v)) { vm.keepTemp(v); }
+        if (isNum(v)) { into.number(numOf(v)); } else if (isStr(v)) {
+            let units = unitsOfIn(vm, v);
+            into.text(units);
+        } else if (!isObj(v)) { return false; } else if (vm.isKind(v, O_DATE)) { into.date(numOf(vm.word(v, D0))); } else if (vm.isKind(v, O_BUFFER) or vm.isKind(v, O_TYPED) or vm.isKind(v, O_DATAVIEW)) {
+            let buffer = if (vm.isKind(v, O_BUFFER)) { v } else { vm.word(v, D0) };
+            if ((vm.word(buffer, D3) & B_DETACHED) != 0) { return false; }
+            let data = self.bytesIn(v);
+            match (data) {
+                Some(h) => { into.binary(h.data); }
+                None => { return false; }
+            }
+        } else if (vm.isArray(v)) {
+            if (open.contains(v)) { return false; }
+            open.push(v);
+            into.startList();
+            let n = vm.lengthOf(v);
+            for (var i = 0; i < n; i = i + 1) {
+                let k = vm.indexKey(i);
+                if (vm.ownValue(v, k) == HOLE) { return false; }
+                if (into.bad or !self.writeKey(vm.get(v, k), into, edits: open)) { return false; }
+            }
+            into.endList();
+            open.pop();
+        } else { return false; }
+        return !into.bad;
+    }
+    safe func needKey(v: int): string {
+        let k = self.keyFrom(v);
+        if (k == "") { self.fail("DataError", "The parameter is not a valid key."); }
+        return k;
+    }
+
+    safe func keyValue(key: string): int { return self.readKey(KeyReader(key), 0, 0); }
+    # `kind`: what `next` said, or 0 when it was not asked yet. `depth`: the lists around it.
+    safe func readKey(r: KeyReader, kind: int, depth: int): int {
+        let vm = self.vm;
+        let what = if (kind == 0) { r.next() } else { kind };
+        match (what) {
+            KEY_NUMBER => { return ofFloat(r.number()); }
+            KEY_DATE => { return newDate(vm, r.number(), vm.intrinsic(I_DATE)); }
+            KEY_TEXT => {
+                let units = r.units();
+                return strOfUnitsIn(vm, units);
+            }
+            KEY_BINARY => {
+                let units = r.units();
+                let data = Held(bytesFromInts(units));
+                return self.bufferOf(data.data);
+            }
+            KEY_LIST => {
+                if (depth > DEEPEST_KEY) { return UNDEF; }
+                let out = vm.newArray(0);
+                while (true) {
+                    let next = r.next();
+                    if (next == 0) { break; }
+                    vm.push(out, self.readKey(r, next, depth + 1));
+                }
+                return out;
+            }
+            _ => { return UNDEF; }
+        }
+    }
+
+    # A query: a range, or a key. `isNeeded`: undefined and null are a DataError, else they mean everything.
+    safe func rangeFrom(v: int, isNeeded: bool): KeyRange {
+        if (self.isA(v, IF_IDBKeyRange)) { return self.idbRanges[self.vm.word(v, D1)]; }
+        if (isNullish(v) and !isNeeded) { return allKeys(); }
+        return onlyKey(self.needKey(v));
+    }
+    safe func rangeObject(r: KeyRange): int {
+        let n = self.nextNumber();
+        self.idbRanges[n] = r;
+        return self.newObjectAt(IF_IDBKeyRange, n);
+    }
+
+    pub override safe func IDBKeyRange_lower(t: int, o: int): int { return self.keyValue(self.idbRanges[t].lower); }
+    pub override safe func IDBKeyRange_upper(t: int, o: int): int { return self.keyValue(self.idbRanges[t].upper); }
+    pub override safe func IDBKeyRange_lowerOpen(t: int, o: int): bool { return self.idbRanges[t].lowerOpen; }
+    pub override safe func IDBKeyRange_upperOpen(t: int, o: int): bool { return self.idbRanges[t].upperOpen; }
+    pub override safe func IDBKeyRange_only(value: int): int { return self.rangeObject(onlyKey(self.needKey(value))); }
+    pub override safe func IDBKeyRange_lowerBound(lower: int, open: int): int { return self.rangeObject(KeyRange(self.needKey(lower), "", self.vm.toBool(open), true)); }
+    pub override safe func IDBKeyRange_upperBound(upper: int, open: int): int { return self.rangeObject(KeyRange("", self.needKey(upper), true, self.vm.toBool(open))); }
+    pub override safe func IDBKeyRange_bound(lower: int, upper: int, lowerOpen: int, upperOpen: int): int {
+        let a = self.needKey(lower);
+        let b = self.needKey(upper);
+        let isOpen = self.vm.toBool(lowerOpen);
+        let isUpperOpen = self.vm.toBool(upperOpen);
+        if (a > b) { self.fail("DataError", "The lower key is greater than the upper key."); }
+        if (a == b and (isOpen or isUpperOpen)) { self.fail("DataError", "The lower key and upper key are equal and one of the bounds is open."); }
+        return self.rangeObject(KeyRange(a, b, isOpen, isUpperOpen));
+    }
+    pub override safe func IDBKeyRange_includes(t: int, o: int, key: int): bool { return self.idbRanges[t].has(self.needKey(key)); }
+
+    # [EnforceRange]: a whole number of 0 to `most`.
+    safe func countFrom(v: int, most: float): float {
+        let n = self.vm.toFloat(v);
+        if (n != n or n - n != 0.0) { self.vm.throwType("The value is not a finite number."); }
+        # Before it becomes an int: not every float fits.
+        if (n <= -1.0 or n >= most + 1.0) { self.vm.throwType("The value is out of range."); }
+        return if (n < 0.0) { 0.0 } else { n as int as float };
+    }
+
+    safe func pathFrom(v: int): KeyPath {
+        let vm = self.vm;
+        if (isObj(v)) {
+            if (vm.isArray(v) or !isNullish(vm.get(v, vm.sIterator))) {
+                var all: list[string] = [];
+                let given = vm.listOf(v);
+                # Their toString() may take the later ones out of the list.
+                for (x in given) { vm.keepTemp(x); }
+                for (x in given) { all.push(vm.toText(x)); }
+                return KeyPath(all, true);
+            }
+        }
+        return KeyPath([vm.toText(v)], false);
+    }
+    safe func pathValue(p: KeyPath): int {
+        if (p.isList) { return self.textArray(p.paths); }
+        return self.vm.str(p.paths[0]);
+    }
+    safe func namesObject(names: list[string]): int {
+        var out: list[int] = [];
+        for (n in names) { out.push(self.vm.str(n)); }
+        return self.listObject(IF_DOMStringList, out);
+    }
+
+    # ---------------------------------------------------------------- IDBFactory
+
+    pub override safe func IDBFactory_cmp(t: int, o: int, first: int, second: int): int {
+        let a = self.needKey(first);
+        let b = self.needKey(second);
+        return compareKeys(a, b);
+    }
+    pub override safe func IDBFactory_open(t: int, o: int, name: string, version: int): int {
+        var n = 0;
+        if (version != UNDEF) {
+            n = self.countFrom(version, 9007199254740991.0) as int;
+            if (n == 0) { self.vm.throwType("The version provided must not be 0."); }
+        }
+        let d = self.dbNow();
+        return self.askedObject(d.open(self.idbClient, name, n));
+    }
+    pub override safe func IDBFactory_deleteDatabase(t: int, o: int, name: string): int {
+        let d = self.dbNow();
+        return self.askedObject(d.deleteDatabase(self.idbClient, name));
+    }
+    safe func askedObject(request: int): int {
+        let o = self.newTargetObject(IF_IDBOpenDBRequest);
+        self.askedFor[request] = o;
+        self.hold(o);
+        return o;
+    }
+    pub override safe func IDBFactory_databases(t: int, o: int): int {
+        let w = self;
+        return self.promised(func(): int { return w.databaseArray(); });
+    }
+    safe func databaseArray(): int {
+        let vm = self.vm;
+        let d = self.dbNow();
+        var all: list[DatabaseInfo] = [];
+        d.databaseList(edits: all);
+        let out = vm.newArray(all.length());
+        for (x in all) {
+            let one = vm.newObject();
+            vm.setMember(one, vm.kName, vm.str(x.name));
+            vm.setMember(one, vm.key("version"), ofFloat(x.version as float));
+            vm.push(out, one);
+        }
+        return out;
+    }
+
+    # ---------------------------------------------------------------- IDBRequest
+
+    pub override safe func IDBRequest_result(t: int, o: int): int {
+        if (self.slot(o, SLOT_IDBRequest__done) != TRUE) { self.fail("InvalidStateError", "The request has not finished."); }
+        return self.slot(o, SLOT_IDBRequest__result);
+    }
+    pub override safe func IDBRequest_error(t: int, o: int): int {
+        if (self.slot(o, SLOT_IDBRequest__done) != TRUE) { self.fail("InvalidStateError", "The request has not finished."); }
+        return self.slot(o, SLOT_IDBRequest__error);
+    }
+
+    # ---------------------------------------------------------------- IDBDatabase
+
+    pub override safe func IDBDatabase_name(t: int, o: int): string {
+        let db = self.dbs[t];
+        return db.name;
+    }
+    pub override safe func IDBDatabase_version(t: int, o: int): int { return self.dbs[t].version; }
+    pub override safe func IDBDatabase_objectStoreNames(t: int, o: int): int {
+        let db = self.dbs[t];
+        return self.namesObject(db.stores);
+    }
+
+    pub override safe func IDBDatabase_close(t: int, o: int): void {
+        let db = self.dbs[t];
+        if (db.isClosed) { return; }
+        db.isClosed = true;
+        match (self.idb) {
+            Some(d) => { d.close(db.connection); }
+            None => {}
+        }
+        if (db.upgrade == 0) { self.connectionGone(db); }
+    }
+
+    pub override safe func IDBDatabase_transaction(t: int, o: int, storeNames: int, mode: int, options: int): int {
+        let vm = self.vm;
+        let db = self.dbs[t];
+        let asked = self.pathFrom(storeNames);
+        let how = if (mode == UNDEF) { "readonly" } else { vm.toText(mode) };
+        if (how != "readonly" and how != "readwrite" and how != "versionchange") { vm.throwType("The provided value '" + how + "' is not a valid enum value of type IDBTransactionMode."); }
+        let durability = self.optionText(options, "durability", "default");
+        if (durability != "default" and durability != "strict" and durability != "relaxed") { vm.throwType("The provided value '" + durability + "' is not a valid enum value of type IDBTransactionDurability."); }
+        if (db.upgrade != 0) { self.fail("InvalidStateError", "A version change transaction is running."); }
+        if (db.isClosed) { self.fail("InvalidStateError", "The database connection is closing."); }
+        var names: list[string] = [];
+        for (n in asked.paths) { if (!names.contains(n)) { names.push(n); } }
+        names.sort(func(a: string, b: string): int { return if (a < b) { -1 } else { 1 }; });
+        let d = self.dbNow();
+        var ids: list[int] = [];
+        let there = d.database(db.connection);
+        match (there) {
+            Some(x) => {
+                for (n in names) {
+                    let store = x.storeNamed(n);
+                    match (store) {
+                        Some(s) => { ids.push(s.id); }
+                        None => { self.fail("NotFoundError", "One of the specified object stores was not found."); }
+                    }
+                }
+            }
+            None => { self.fail("InvalidStateError", "The database connection is closed."); }
+        }
+        if (names.length() == 0) { self.fail("InvalidAccessError", "The storeNames parameter was empty."); }
+        if (how == "versionchange") { vm.throwType("A version change transaction cannot be made."); }
+        let made = d.transaction(db.connection, ids, if (how == "readonly") { MODE_READ } else { MODE_WRITE });
+        match (made) {
+            Ok(id) => {
+                let x = self.newTx(id, db, how, durability, names, d.isActive(id), 0, 0);
+                self.freshTxs.push(x);
+                return x.object;
+            }
+            Err(e) => { return self.fail(e.name, e.message); }
+        }
+    }
+
+    # The upgrade that runs, for a change of the stores.
+    safe func upgradeOf(db: DbState): TxState {
+        if (db.upgrade == 0) { self.fail("InvalidStateError", "The database is not running a version change transaction."); }
+        let x = self.txs[db.upgrade];
+        if (x.isFinished) { self.fail(if (x.isUndone) { "InvalidStateError" } else { "TransactionInactiveError" }, "The version change transaction has ended."); }
+        if (!x.isActive) { self.fail("TransactionInactiveError", "The transaction is not active."); }
+        return x;
+    }
+
+    pub override safe func IDBDatabase_createObjectStore(t: int, o: int, name: string, options: int): int {
+        let given = self.option(options, "keyPath");
+        self.vm.keepTemp(given);
+        let auto = self.optionBool(options, "autoIncrement");
+        var path: KeyPath? = None;
+        if (!isNullish(given)) { path = Some(self.pathFrom(given)); }
+        let db = self.dbs[t];
+        let x = self.upgradeOf(db);
+        match (path) {
+            Some(p) => { if (!isKeyPathList(p)) { self.fail("SyntaxError", "The keyPath option is not a valid key path."); } }
+            None => {}
+        }
+        if (db.stores.contains(name)) { self.fail("ConstraintError", "An object store with the name '" + name + "' already exists."); }
+        match (path) {
+            Some(p) => { if (auto and (p.isList or p.paths[0] == "")) { self.fail("InvalidAccessError", "The autoIncrement option was set but the keyPath option was empty or an array."); } }
+            None => {}
+        }
+        let d = self.dbNow();
+        let made = d.createStore(x.id, name, path, auto);
+        match (made) {
+            Ok(id) => {
+                self.readStores(db);
+                let there = d.database(db.connection);
+                match (there) {
+                    Some(all) => {
+                        let store = all.store(id);
+                        match (store) {
+                            Some(s) => { return self.storeObject(x, s, true); }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                return self.fail("UnknownError", "The object store is not there.");
+            }
+            Err(e) => { return self.fail(e.name, e.message); }
+        }
+    }
+
+    pub override safe func IDBDatabase_deleteObjectStore(t: int, o: int, name: string): void {
+        let db = self.dbs[t];
+        let x = self.upgradeOf(db);
+        let d = self.dbNow();
+        var id = 0;
+        let there = d.database(db.connection);
+        match (there) {
+            Some(all) => {
+                let store = all.storeNamed(name);
+                match (store) {
+                    Some(s) => { id = s.id; }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        if (id == 0) { self.fail("NotFoundError", "The specified object store was not found."); }
+        self.need(d.deleteStore(x.id, id));
+        for (h in x.stores) {
+            let handle = h;
+            if (handle.store.id == id) {
+                handle.isDeleted = true;
+                for (i in handle.indexes) {
+                    let index = i;
+                    index.isDeleted = true;
+                }
+            }
+        }
+        self.readStores(db);
+    }
+
+    safe func need(e: IdbError?): void {
+        match (e) {
+            Some(x) => { self.fail(x.name, x.message); }
+            None => {}
+        }
+    }
+
+    # ---------------------------------------------------------------- IDBTransaction
+
+    pub override safe func IDBTransaction_objectStoreNames(t: int, o: int): int {
+        let x = self.txs[t];
+        if (x.isUpgrade) {
+            let db = x.db;
+            return self.namesObject(db.stores);
+        }
+        return self.namesObject(x.names);
+    }
+
+    pub override safe func IDBTransaction_objectStore(t: int, o: int, name: string): int {
+        let x = self.txs[t];
+        if (x.isFinished) { self.fail("InvalidStateError", "The transaction has finished."); }
+        if (x.isUpgrade or x.names.contains(name)) {
+            let d = self.dbNow();
+            let there = d.database(x.db.connection);
+            match (there) {
+                Some(all) => {
+                    let store = all.storeNamed(name);
+                    match (store) {
+                        Some(s) => { return self.storeObject(x, s, false); }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        return self.fail("NotFoundError", "The specified object store was not found.");
+    }
+
+    pub override safe func IDBTransaction_commit(t: int, o: int): void {
+        let x = self.txs[t];
+        if (!x.isActive or x.isFinished) { self.fail("InvalidStateError", "The transaction is not active."); }
+        x.isCommitting = true;
+        x.isActive = false;
+        self.commitWhenDone(x);
+    }
+
+    pub override safe func IDBTransaction_abort(t: int, o: int): void {
+        let x = self.txs[t];
+        if (x.isFinished or x.isCommitting or x.isSent) { self.fail("InvalidStateError", "The transaction has finished."); }
+        self.abortTx(x, None, 0);
+    }
+
+    # ---------------------------------------------------------------- IDBObjectStore
+
+    # The object of a store in a transaction, the same one each time.
+    safe func storeObject(tx: TxState, s: IdbStore, isNew: bool): int {
+        let x = tx;
+        let known = x.handles.get(s.id) ?? 0;
+        if (known != 0) { return known; }
+        let n = self.nextNumber();
+        let o = self.newObjectAt(IF_IDBObjectStore, n);
+        let h = StoreHandle(s, x, isNew);
+        self.idbStores[n] = h;
+        x.stores.push(h);
+        x.handles[s.id] = o;
+        self.putSlot(o, SLOT_IDBObjectStore_transaction, x.object);
+        self.putSlot(o, SLOT_IDBObjectStore_autoIncrement, ofBool(s.autoIncrement));
+        match (s.path) {
+            Some(p) => { self.putSlot(o, SLOT_IDBObjectStore_keyPath, self.pathValue(p)); }
+            None => {}
+        }
+        return o;
+    }
+
+    # The store of an object that is asked for something: it is there, and its transaction active.
+    safe func storeOf(t: int, isWrite: bool): StoreHandle {
+        let h = self.idbStores[t];
+        if (h.isDeleted) { self.fail("InvalidStateError", "The object store has been deleted."); }
+        self.needActive(h.tx, isWrite);
+        return h;
+    }
+    safe func needActive(x: TxState, isWrite: bool): void {
+        if (!x.isActive or x.isFinished) { self.fail("TransactionInactiveError", "The transaction is not active."); }
+        if (isWrite and x.isReadOnly) { self.fail("ReadOnlyError", "The transaction is read-only."); }
+    }
+    # The same for an index.
+    safe func indexOf_(t: int): StoreHandle {
+        let i = self.idbIndexes[t];
+        let h = self.idbStores[self.vm.word(i.owner, D1)];
+        if (i.isDeleted or h.isDeleted) { self.fail("InvalidStateError", "The index or its object store has been deleted."); }
+        self.needActive(h.tx, false);
+        return h;
+    }
+    # For a change of its indexes or its name.
+    safe func storeToChange(t: int): StoreHandle {
+        let h = self.idbStores[t];
+        let x = h.tx;
+        if (!x.isUpgrade) { self.fail("InvalidStateError", "The database is not running a version change transaction."); }
+        if (h.isDeleted) { self.fail("InvalidStateError", "The object store has been deleted."); }
+        if (!x.isActive or x.isFinished) { self.fail("TransactionInactiveError", "The transaction is not active."); }
+        return h;
+    }
+
+    pub override safe func IDBObjectStore_name(t: int, o: int): string {
+        let h = self.idbStores[t];
+        return h.name;
+    }
+    pub override safe func IDBObjectStore_set_name(t: int, o: int, v: string): void {
+        let h = self.idbStores[t];
+        if (h.isDeleted) { self.fail("InvalidStateError", "The object store has been deleted."); }
+        let same = self.storeToChange(t);
+        if (h.name == v) { return; }
+        let d = self.dbNow();
+        self.need(d.renameStore(h.tx.id, h.store.id, v));
+        h.name = v;
+        self.readStores(h.tx.db);
+    }
+    pub override safe func IDBObjectStore_indexNames(t: int, o: int): int {
+        let h = self.idbStores[t];
+        if (h.isDeleted) { return self.namesObject([]); }
+        if (h.isFrozen) { return self.namesObject(h.indexNames); }
+        let names = namesOfIndexes(h.store);
+        return self.namesObject(names);
+    }
+
+    pub override safe func IDBObjectStore_put(t: int, o: int, value: int, key: int): int { return self.store_(self.storeOf(t, true), o, value, key, "", false); }
+    pub override safe func IDBObjectStore_add(t: int, o: int, value: int, key: int): int { return self.store_(self.storeOf(t, true), o, value, key, "", true); }
+
+    # `place`: the primary key of the cursor that changes its record, else "".
+    safe func store_(h: StoreHandle, source: int, value: int, key: int, place: string, isAdd: bool): int {
+        let store = h.store;
+        let x = h.tx;
+        let step = StepState(STEP_PUT, x, store.id, 0);
+        step.isAdd = isAdd;
+        step.from_ = Some(h);
+        step.key = place;
+        if (place == "") {
+            if (store.path.is_some() and key != UNDEF) { self.fail("DataError", "The object store uses in-line keys and a key was given."); }
+            if (store.path.is_none() and !store.autoIncrement and key == UNDEF) { self.fail("DataError", "The object store uses out-of-line keys, has no key generator, and no key was given."); }
+            if (key != UNDEF) { step.key = self.needKey(key); }
+        }
+        # Getters of the value find it inactive.
+        x.isActive = false;
+        try {
+            step.text = self.cloneOf(value);
+        } finally {
+            x.isActive = !x.isFinished;
+        }
+        self.needActive(x, false);
+        match (store.path) {
+            Some(p) => {
+                let parsed = parseClone(step.text);
+                match (parsed) {
+                    Ok(data) => {
+                        let found = FoundKey(data, p);
+                        if (found.state != PATH_KEY and (found.state != PATH_NOTHING or !store.autoIncrement or place != "")) { self.fail("DataError", "Evaluating the object store's key path yielded no valid key."); }
+                        if (found.state == PATH_NOTHING and !canInject(data, p.paths[0])) { self.fail("DataError", "A generated key could not be put into the value."); }
+                        if (place != "" and found.key != place) { self.fail("DataError", "The key of the value differs from the key of the cursor's record."); }
+                        step.key = found.key;
+                    }
+                    Err(e) => { self.fail("DataCloneError", "The value could not be cloned."); }
+                }
+            }
+            None => {}
+        }
+        return self.place(step, source, 0);
+    }
+
+    pub override safe func IDBObjectStore_delete(t: int, o: int, query: int): int {
+        let h = self.storeOf(t, true);
+        let step = StepState(STEP_DELETE, h.tx, h.store.id, 0);
+        step.range = Some(self.rangeFrom(query, true));
+        return self.place(step, o, 0);
+    }
+    pub override safe func IDBObjectStore_clear(t: int, o: int): int {
+        let h = self.storeOf(t, true);
+        return self.place(StepState(STEP_CLEAR, h.tx, h.store.id, 0), o, 0);
+    }
+
+    # get, getKey, count: `index` is 0 for the store itself.
+    safe func ask_(kind: int, h: StoreHandle, index: int, source: int, query: int): int {
+        let step = StepState(kind, h.tx, h.store.id, index);
+        step.range = Some(self.rangeFrom(query, kind != STEP_COUNT));
+        step.most = 1;
+        return self.place(step, source, 0);
+    }
+    # getAll and its like: with a query and a count, or, as getAllRecords always, with one object of options.
+    safe func askAll(kind: int, h: StoreHandle, index: int, source: int, query: int, count: int): int {
+        let vm = self.vm;
+        let step = StepState(kind, h.tx, h.store.id, index);
+        var isOptions = kind == STEP_ALL_RECORDS;
+        if (!isOptions and isObj(query) and !self.isA(query, IF_IDBKeyRange)) {
+            isOptions = !vm.isArray(query) and !vm.isKind(query, O_DATE) and !vm.isKind(query, O_BUFFER) and !vm.isKind(query, O_TYPED) and !vm.isKind(query, O_DATAVIEW);
+        }
+        var range = query;
+        var most = count;
+        if (isOptions) {
+            if (!isObj(query) and !isNullish(query)) { vm.throwType("The options are not an object."); }
+            most = self.option(query, "count");
+            if (most != UNDEF) { most = ofFloat(self.countFrom(most, 4294967295.0)); }
+            step.direction = self.directionFrom(self.option(query, "direction"));
+            range = self.option(query, "query");
+        }
+        if (most != UNDEF) { step.most = self.countFrom(most, 4294967295.0) as int; }
+        step.range = Some(self.rangeFrom(range, false));
+        return self.place(step, source, 0);
+    }
+    safe func directionFrom(v: int): int {
+        if (v == UNDEF) { return DIRECTION_NEXT; }
+        let word = self.vm.toText(v);
+        let i = DIRECTIONS.indexOf(word);
+        if (i < 0) { self.vm.throwType("The provided value '" + word + "' is not a valid enum value of type IDBCursorDirection."); }
+        return i;
+    }
+
+    pub override safe func IDBObjectStore_get(t: int, o: int, query: int): int { return self.ask_(STEP_GET, self.storeOf(t, false), 0, o, query); }
+    pub override safe func IDBObjectStore_getKey(t: int, o: int, query: int): int { return self.ask_(STEP_GET_KEY, self.storeOf(t, false), 0, o, query); }
+    pub override safe func IDBObjectStore_count(t: int, o: int, query: int): int { return self.ask_(STEP_COUNT, self.storeOf(t, false), 0, o, query); }
+    pub override safe func IDBObjectStore_getAll(t: int, o: int, query: int, count: int): int { return self.askAll(STEP_ALL, self.storeOf(t, false), 0, o, query, count); }
+    pub override safe func IDBObjectStore_getAllKeys(t: int, o: int, query: int, count: int): int { return self.askAll(STEP_ALL_KEYS, self.storeOf(t, false), 0, o, query, count); }
+    pub override safe func IDBObjectStore_getAllRecords(t: int, o: int, options: int): int { return self.askAll(STEP_ALL_RECORDS, self.storeOf(t, false), 0, o, options, UNDEF); }
+    pub override safe func IDBObjectStore_openCursor(t: int, o: int, query: int, direction: int): int {
+        let way = self.directionFrom(direction);
+        return self.cursorOn(self.storeOf(t, false), None, o, query, way, false);
+    }
+    pub override safe func IDBObjectStore_openKeyCursor(t: int, o: int, query: int, direction: int): int {
+        let way = self.directionFrom(direction);
+        return self.cursorOn(self.storeOf(t, false), None, o, query, way, true);
+    }
+
+    safe func namedIndex(s: IdbStore, name: string): IdbIndex? { return s.indexNamed(name); }
+
+    pub override safe func IDBObjectStore_index(t: int, o: int, name: string): int {
+        let h = self.idbStores[t];
+        if (h.isDeleted) { self.fail("InvalidStateError", "The object store has been deleted."); }
+        if (h.tx.isFinished) { self.fail("InvalidStateError", "The transaction has finished."); }
+        let there = self.namedIndex(h.store, name);
+        match (there) {
+            Some(x) => { return self.indexObject(h, o, x, false); }
+            None => { return self.fail("NotFoundError", "The specified index was not found."); }
+        }
+    }
+    pub override safe func IDBObjectStore_createIndex(t: int, o: int, name: string, keyPath: int, options: int): int {
+        let path = self.pathFrom(keyPath);
+        let multi = self.optionBool(options, "multiEntry");
+        let onlyOnce = self.optionBool(options, "unique");
+        let h = self.storeToChange(t);
+        if (h.store.indexNamed(name).is_some()) { self.fail("ConstraintError", "An index with the name '" + name + "' already exists."); }
+        if (!isKeyPathList(path)) { self.fail("SyntaxError", "The keyPath argument contains an invalid key path."); }
+        if (path.isList and multi) { self.fail("InvalidAccessError", "The keyPath argument was an array and the multiEntry option is true."); }
+        let d = self.dbNow();
+        let made = d.createIndex(h.tx.id, h.store.id, name, path, onlyOnce, multi);
+        match (made) {
+            Ok(id) => {
+                let index = h.store.index(id);
+                match (index) {
+                    Some(x) => {
+                        let step = StepState(STEP_INDEX, h.tx, h.store.id, id);
+                        step.newIndex = Some(x);
+                        self.placeQuiet(step);
+                        return self.indexObject(h, o, x, true);
+                    }
+                    None => { return self.fail("UnknownError", "The index is not there."); }
+                }
+            }
+            Err(e) => { return self.fail(e.name, e.message); }
+        }
+    }
+    pub override safe func IDBObjectStore_deleteIndex(t: int, o: int, name: string): void {
+        let h = self.storeToChange(t);
+        let there = self.namedIndex(h.store, name);
+        match (there) {
+            Some(x) => {
+                let d = self.dbNow();
+                self.need(d.deleteIndex(h.tx.id, h.store.id, x.id));
+                for (i in h.indexes) {
+                    let index = i;
+                    if (index.index.id == x.id) { index.isDeleted = true; }
+                }
+            }
+            None => { self.fail("NotFoundError", "The specified index was not found."); }
+        }
+    }
+
+    # ---------------------------------------------------------------- IDBIndex
+
+    safe func indexObject(store: StoreHandle, owner: int, i: IdbIndex, isNew: bool): int {
+        let h = store;
+        let x = h.tx;
+        let known = x.handles.get(i.id) ?? 0;
+        if (known != 0) { return known; }
+        let n = self.nextNumber();
+        let o = self.newObjectAt(IF_IDBIndex, n);
+        let index = IndexHandle(i, owner, isNew);
+        self.idbIndexes[n] = index;
+        h.indexes.push(index);
+        x.handles[i.id] = o;
+        self.putSlot(o, SLOT_IDBIndex_objectStore, owner);
+        self.putSlot(o, SLOT_IDBIndex_multiEntry, ofBool(i.multiEntry));
+        self.putSlot(o, SLOT_IDBIndex_unique, ofBool(i.onlyOnce));
+        self.putSlot(o, SLOT_IDBIndex_keyPath, self.pathValue(i.path));
+        return o;
+    }
+    safe func indexId(t: int): int { return self.idbIndexes[t].index.id; }
+
+    pub override safe func IDBIndex_name(t: int, o: int): string {
+        let i = self.idbIndexes[t];
+        return i.name;
+    }
+    pub override safe func IDBIndex_set_name(t: int, o: int, v: string): void {
+        let i = self.idbIndexes[t];
+        let h = self.storeToChange(self.vm.word(i.owner, D1));
+        if (i.isDeleted) { self.fail("InvalidStateError", "The index has been deleted."); }
+        if (i.name == v) { return; }
+        let d = self.dbNow();
+        self.need(d.renameIndex(h.tx.id, h.store.id, i.index.id, v));
+        i.name = v;
+    }
+    pub override safe func IDBIndex_get(t: int, o: int, query: int): int { return self.ask_(STEP_GET, self.indexOf_(t), self.indexId(t), o, query); }
+    pub override safe func IDBIndex_getKey(t: int, o: int, query: int): int { return self.ask_(STEP_GET_KEY, self.indexOf_(t), self.indexId(t), o, query); }
+    pub override safe func IDBIndex_count(t: int, o: int, query: int): int { return self.ask_(STEP_COUNT, self.indexOf_(t), self.indexId(t), o, query); }
+    pub override safe func IDBIndex_getAll(t: int, o: int, query: int, count: int): int { return self.askAll(STEP_ALL, self.indexOf_(t), self.indexId(t), o, query, count); }
+    pub override safe func IDBIndex_getAllKeys(t: int, o: int, query: int, count: int): int { return self.askAll(STEP_ALL_KEYS, self.indexOf_(t), self.indexId(t), o, query, count); }
+    pub override safe func IDBIndex_getAllRecords(t: int, o: int, options: int): int { return self.askAll(STEP_ALL_RECORDS, self.indexOf_(t), self.indexId(t), o, options, UNDEF); }
+    pub override safe func IDBIndex_openCursor(t: int, o: int, query: int, direction: int): int {
+        let way = self.directionFrom(direction);
+        return self.cursorOn(self.indexOf_(t), Some(self.idbIndexes[t]), o, query, way, false);
+    }
+    pub override safe func IDBIndex_openKeyCursor(t: int, o: int, query: int, direction: int): int {
+        let way = self.directionFrom(direction);
+        return self.cursorOn(self.indexOf_(t), Some(self.idbIndexes[t]), o, query, way, true);
+    }
+
+    # ---------------------------------------------------------------- IDBCursor
+
+    safe func cursorOn(h: StoreHandle, index: IndexHandle?, source: int, query: int, direction: int, keysOnly: bool): int {
+        let range = self.rangeFrom(query, false);
+        var id = 0;
+        match (index) {
+            Some(i) => { id = i.index.id; }
+            None => {}
+        }
+        let n = self.nextNumber();
+        let o = self.newObjectAt(if (keysOnly) { IF_IDBCursor } else { IF_IDBCursorWithValue }, n);
+        let c = CursorState(IdbCursor(h.store.id, id, range, direction, keysOnly), h, index, o);
+        self.idbCursors[n] = c;
+        self.putSlot(o, SLOT_IDBCursor_source, source);
+        self.setSlotText(o, SLOT_IDBCursor_direction, DIRECTIONS[direction]);
+        let step = StepState(STEP_CURSOR, h.tx, h.store.id, id);
+        step.cursor = Some(c);
+        step.count = 1;
+        let request = self.place(step, source, 0);
+        self.putSlot(o, SLOT_IDBCursor_request, request);
+        # Until its first event nothing else knows it.
+        self.putSlot(request, SLOT_IDBRequest__result, o);
+        return request;
+    }
+
+    safe func needSource(c: CursorState): void {
+        var gone = c.store.isDeleted;
+        match (c.index) {
+            Some(i) => { gone = gone or i.isDeleted; }
+            None => {}
+        }
+        if (gone) { self.fail("InvalidStateError", "The cursor's source has been deleted."); }
+    }
+    safe func needValue(c: CursorState): void { if (!c.hasValue) { self.fail("InvalidStateError", "The cursor is being moved, or has gone past its end."); } }
+
+    safe func move(state: CursorState, o: int, count: int, key: string, primaryKey: string): void {
+        let c = state;
+        c.hasValue = false;
+        let step = StepState(STEP_CURSOR, c.store.tx, c.place.store, c.place.index);
+        step.cursor = Some(c);
+        step.count = count;
+        step.key = key;
+        step.primaryKey = primaryKey;
+        let request = self.place(step, UNDEF, self.slot(o, SLOT_IDBCursor_request));
+    }
+
+    pub override safe func IDBCursor_advance(t: int, o: int, count: int): void {
+        let n = self.countFrom(count, 4294967295.0) as int;
+        if (n == 0) { self.vm.throwType("A count argument with value 0 was given."); }
+        let c = self.idbCursors[t];
+        self.needActive(c.store.tx, false);
+        self.needSource(c);
+        self.needValue(c);
+        self.move(c, o, n, "", "");
+    }
+    pub override safe func IDBCursor_continue(t: int, o: int, key: int): void {
+        let c = self.idbCursors[t];
+        self.needActive(c.store.tx, false);
+        self.needSource(c);
+        self.needValue(c);
+        var to = "";
+        if (key != UNDEF) {
+            to = self.needKey(key);
+            if (!c.place.isFurther(to, "")) { self.fail("DataError", "The parameter is not further than the cursor's position."); }
+        }
+        self.move(c, o, 1, to, "");
+    }
+    pub override safe func IDBCursor_continuePrimaryKey(t: int, o: int, key: int, primaryKey: int): void {
+        let c = self.idbCursors[t];
+        self.needActive(c.store.tx, false);
+        self.needSource(c);
+        if (c.index.is_none()) { self.fail("InvalidAccessError", "The cursor's source is not an index."); }
+        if (c.place.isUnique()) { self.fail("InvalidAccessError", "The cursor's direction is not 'next' or 'prev'."); }
+        self.needValue(c);
+        let to = self.needKey(key);
+        let primary = self.needKey(primaryKey);
+        if (!c.place.isFurther(to, primary)) { self.fail("DataError", "The parameters are not further than the cursor's position."); }
+        self.move(c, o, 1, to, primary);
+    }
+    # For a change of its record.
+    safe func cursorToChange(t: int): CursorState {
+        let c = self.idbCursors[t];
+        self.needActive(c.store.tx, true);
+        self.needSource(c);
+        self.needValue(c);
+        if (c.place.keysOnly) { self.fail("InvalidStateError", "The cursor has only keys."); }
+        return c;
+    }
+    pub override safe func IDBCursor_update(t: int, o: int, value: int): int {
+        let c = self.cursorToChange(t);
+        return self.store_(c.store, o, value, UNDEF, c.primaryKey, false);
+    }
+    pub override safe func IDBCursor_delete(t: int, o: int): int {
+        let c = self.cursorToChange(t);
+        let step = StepState(STEP_DELETE, c.store.tx, c.place.store, 0);
+        step.range = Some(onlyKey(c.primaryKey));
+        return self.place(step, o, 0);
+    }
+
+    # ---------------------------------------------------------------- garbage
+
+    pub override safe func traceLayers(): void {
+        super.traceLayers();
+        self.vm.keep(self.idbFactory);
+    }
+    pub override safe func traceData(i: int, t: int): void {
+        if (i == IF_IDBTransaction) {
+            let there = self.txs.get(t);
+            match (there) {
+                Some(x) => { for (o in x.handles.values()) { self.vm.keep(o); } }
+                None => {}
+            }
+            return;
+        }
+        super.traceData(i, t);
+    }
+    pub override safe func releaseData(i: int, t: int): void {
+        match (i) {
+            IF_IDBTransaction => { self.txs.remove(t); }
+            IF_IDBDatabase => { self.dbs.remove(t); }
+            IF_IDBObjectStore => {
+                self.idbStores.remove(t);
+                return;
+            }
+            IF_IDBIndex => {
+                self.idbIndexes.remove(t);
+                return;
+            }
+            IF_IDBCursor => {
+                self.idbCursors.remove(t);
+                return;
+            }
+            IF_IDBCursorWithValue => {
+                self.idbCursors.remove(t);
+                return;
+            }
+            IF_IDBKeyRange => {
+                self.idbRanges.remove(t);
+                return;
+            }
+            _ => {}
+        }
+        super.releaseData(i, t);
+    }
+}
+
+func namesOfIndexes(s: IdbStore): list[string] {
+    var out: list[string] = [];
+    for (x in s.indexes) { out.push(x.name); }
+    out.sort(func(a: string, b: string): int { return if (a < b) { -1 } else { 1 }; });
+    return out;
+}

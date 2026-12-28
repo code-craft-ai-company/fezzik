@@ -4,14 +4,14 @@
 # BSD-2-Clause; see LICENSES/ladybird.txt.
 #
 # The databases of one origin, as https://w3c.github.io/IndexedDB/ describes them, without a script language: values are bytes, and the caller
-# works out keys from key paths. Everything answers at once; what the caller must tell its pages comes from `takeEvents`.
+# works out keys from key paths. Everything answers at once; what comes later, or concerns another page, is told to an `IdbListener`.
 
 from fezzik.storage.backend import (StorageBackend);
-from fezzik.storage.codec import (Packer, Unpacker);
-from fezzik.storage.keys import (AFTER, Bounds, IdbKey, KeyRange, bounds, packKey, packedEnd, unpackKey);
+from fezzik.storage.codec import (Packer);
+from fezzik.storage.indexed_store import (IdbDatabase, IdbError, IdbIndex, IdbStore, IndexKeys, KeyPath, SavedStore, unpackDatabase);
+from fezzik.storage.keys import (AFTER, KeyRange, keyEnd, numberKey);
 from fezzik.storage.quota import (OriginUsage);
-from fezzik.storage.rows import (IndexRef, RowPage, Row, RowMap);
-from fezzik.tls.wire import (utf8Bytes);
+from fezzik.storage.rows import (IndexRef, Row, RowMap);
 
 pub const MODE_READ: int = 0;
 pub const MODE_WRITE: int = 1;
@@ -22,205 +22,69 @@ pub const DIRECTION_NEXT_UNIQUE: int = 1;
 pub const DIRECTION_PREV: int = 2;
 pub const DIRECTION_PREV_UNIQUE: int = 3;
 
-## `name` is that of the DOMException.
-pub struct IdbError {
-    pub let name: string;
-    pub let message: string;
+## `versionchange` for a connection; newVersion -1 when the database is to be deleted. Then call `delivered(request, connection)`.
+pub const IDB_VERSION_CHANGE: int = 1;
+## `blocked` for a request.
+pub const IDB_BLOCKED: int = 2;
+## `upgradeneeded`: the transaction is there.
+pub const IDB_UPGRADE_NEEDED: int = 3;
+pub const IDB_OPENED: int = 4;
+## `oldVersion` is what it had, 0 for none.
+pub const IDB_DELETED: int = 5;
+## A request, with the error.
+pub const IDB_FAILED: int = 6;
+## A transaction that had to wait may be used from now on.
+pub const IDB_STARTED: int = 7;
+pub const IDB_COMPLETED: int = 8;
+## With the error, whose name is "" when `abort` got none.
+pub const IDB_ABORTED: int = 9;
+## `close`: the data was cleared under the connection.
+pub const IDB_LOST: int = 10;
+
+## `kind` is IDB_*.
+pub final class IdbEvent {
+    pub let kind: int;
+    pub let request: int;
+    pub let connection: int;
+    pub let transaction: int;
+    pub let oldVersion: int;
+    pub let newVersion: int;
+    pub let error: IdbError;
+    pub func constructor(kind: int, request: int, connection: int, transaction: int, oldVersion: int, newVersion: int, error: IdbError) {
+        self.kind = kind;
+        self.request = request;
+        self.connection = connection;
+        self.transaction = transaction;
+        self.oldVersion = oldVersion;
+        self.newVersion = newVersion;
+        self.error = error;
+    }
 }
 
-## One path, or several when the key path is a list.
-pub struct KeyPath {
-    pub let paths: list[string];
-    pub let isList: bool = false;
+## A page's scripts. `happened` may be called in the middle of any method of `IndexedDb`: it notes the event down for later, and calls nothing here.
+pub interface IdbListener {
+    func happened(e: IdbEvent): void;
 }
 
-pub enum IdbEvent {
-    ## `versionchange` for a connection; newVersion -1 when the database is to be deleted. Then call `delivered(request)`.
-    VersionChange(request: int, connection: int, oldVersion: int, newVersion: int),
-    ## `blocked` for a request.
-    Blocked(request: int, oldVersion: int, newVersion: int),
-    ## `upgradeneeded`: the transaction is active.
-    UpgradeNeeded(request: int, connection: int, transaction: int, oldVersion: int, newVersion: int),
-    Opened(request: int, connection: int),
-    Deleted(request: int, oldVersion: int),
-    Failed(request: int, error: IdbError),
-    ## A transaction may be used from now on.
-    Started(transaction: int),
-    Completed(transaction: int),
-    Aborted(transaction: int, error: IdbError),
-    ## `close`: the data was cleared under the connection.
-    Lost(connection: int),
-}
-
-pub struct IndexInfo {
-    pub let name: string;
-    pub let path: KeyPath;
-    pub let onlyOnce: bool;
-    pub let multiEntry: bool;
-}
-
-pub struct StoreInfo {
-    pub let name: string;
-    pub let path: Option[KeyPath];
-    pub let autoIncrement: bool;
-    pub let indexes: list[IndexInfo];
-}
-
-pub struct DatabaseInfo {
+pub final class DatabaseInfo {
     pub let name: string;
     pub let version: int;
+    pub func constructor(name: string, version: int) {
+        self.name = name;
+        self.version = version;
+    }
 }
 
-## The keys that a value has for an index.
-pub struct IndexKeys {
-    pub let index: string;
-    pub let keys: list[IdbKey];
-}
-
-pub struct IdbRecord {
+pub final class IdbRecord {
     ## In an index: the index's key.
-    pub let key: IdbKey;
-    pub let primaryKey: IdbKey;
+    pub let key: string;
+    pub let primaryKey: string;
     ## Empty when only keys were asked for.
     pub let value: bytes;
-}
-
-class StoredIndex {
-    pub let id: int;
-    pub var name: string;
-    pub let path: KeyPath;
-    pub let onlyOnce: bool;
-    pub let multi: bool;
-    pub let rows: RowMap;
-
-    func constructor(id: int, name: string, path: KeyPath, onlyOnce: bool, multi: bool, rows: RowMap) {
-        self.id = id;
-        self.name = name;
-        self.path = path;
-        self.onlyOnce = onlyOnce;
-        self.multi = multi;
-        self.rows = rows;
-    }
-
-    pub safe func rename(name: string): void { let me = self; me.name = name; }
-}
-
-class Store {
-    pub let id: int;
-    pub var name: string;
-    pub let path: Option[KeyPath];
-    pub let auto: bool;
-    pub let rows: RowMap;
-    pub var next: int = 1;
-    pub var indexes: list[StoredIndex] = [];
-
-    func constructor(id: int, name: string, path: Option[KeyPath], auto: bool, rows: RowMap) {
-        self.id = id;
-        self.name = name;
-        self.path = path;
-        self.auto = auto;
-        self.rows = rows;
-        self.next = 1;
-        self.indexes = [];
-    }
-
-    pub func index(name: string): Option[StoredIndex] {
-        for (x in self.indexes) { if (x.name == name) { return Some(x); } }
-        return None;
-    }
-
-    pub func indexOf(id: int): Option[StoredIndex] {
-        for (x in self.indexes) { if (x.id == id) { return Some(x); } }
-        return None;
-    }
-
-    pub func size(): int {
-        var n = self.rows.size;
-        for (x in self.indexes) { n = n + x.rows.size; }
-        return n;
-    }
-
-    pub safe func rename(name: string): void { let me = self; me.name = name; }
-    pub safe func setNext(n: int): void { let me = self; me.next = n; }
-    pub safe func setIndexes(l: list[StoredIndex]): void { let me = self; me.indexes = l; }
-}
-
-class Database {
-    pub let id: int;
-    pub let name: string;
-    pub var version: int = 0;
-    pub var stores: list[Store] = [];
-    # The next number for a store, index or page.
-    pub var next: int = 1;
-
-    func constructor(id: int, name: string) {
-        self.id = id;
-        self.name = name;
-        self.version = 0;
-        self.stores = [];
-        self.next = 1;
-    }
-
-    pub func store(name: string): Option[Store] {
-        for (s in self.stores) { if (s.name == name) { return Some(s); } }
-        return None;
-    }
-
-    pub safe func setVersion(v: int): void { let me = self; me.version = v; }
-    pub safe func setStores(l: list[Store]): void { let me = self; me.stores = l; }
-    pub safe func setNext(n: int): void { let me = self; me.next = n; }
-    pub safe func number(): int {
-        let me = self;
-        me.next = self.next + 1;
-        return self.next - 1;
-    }
-
-    pub func pages(): list[int] {
-        var out: list[int] = [];
-        for (s in self.stores) {
-            out = out + s.rows.numbers();
-            for (x in s.indexes) { out = out + x.rows.numbers(); }
-        }
-        return out;
-    }
-}
-
-# What a store was when a transaction began.
-class SavedStore {
-    pub let store: Store;
-    pub let name: string;
-    pub let next: int;
-    pub let rows: list[RowPage];
-    pub let indexes: list[StoredIndex];
-    pub let indexNames: list[string];
-    pub let indexRows: list[list[RowPage]];
-
-    func constructor(s: Store) {
-        self.store = s;
-        self.name = s.name;
-        self.next = s.next;
-        self.rows = s.rows.pages;
-        self.indexes = s.indexes;
-        var names: list[string] = [];
-        var rows: list[list[RowPage]] = [];
-        for (x in s.indexes) {
-            names.push(x.name);
-            rows.push(x.rows.pages);
-        }
-        self.indexNames = names;
-        self.indexRows = rows;
-    }
-
-    pub safe func restore(): void {
-        let s = self.store;
-        s.rename(self.name);
-        s.setNext(self.next);
-        s.rows.restore(self.rows);
-        s.setIndexes(self.indexes);
-        for (i in 0..self.indexes.len()) {
-            self.indexes[i].rename(self.indexNames[i]);
-            self.indexes[i].rows.restore(self.indexRows[i]);
-        }
+    pub func constructor(key: string, primaryKey: string, value: bytes) {
+        self.key = key;
+        self.primaryKey = primaryKey;
+        self.value = value;
     }
 }
 
@@ -228,49 +92,69 @@ const WAITING: int = 0;
 const ACTIVE: int = 1;
 const DONE: int = 2;
 
-class Transaction {
+final class IdbTransaction {
     pub let id: int;
+    pub let client: int;
     pub let connection: int;
-    pub let database: Database;
+    pub let database: IdbDatabase;
     pub let mode: int;
-    pub var state: int = 0;
-    ## Ids of stores; for an upgrade it holds all.
+    pub var state: int;
+    ## Ids of stores; an upgrade has all.
     pub let scope: list[int];
-    pub var saved: list[SavedStore] = [];
-    pub var savedStores: list[Store] = [];
-    pub var savedVersion: int = 0;
-    pub var savedPages: list[int] = [];
-    # The request of an upgrade.
+    pub var saved: list[SavedStore];
+    pub var savedVersion: int;
+    ## Of an upgrade.
     pub let request: int;
 
-    func constructor(id: int, connection: int, database: Database, mode: int, scope: list[int], request: int) {
+    pub func constructor(id: int, client: int, connection: int, database: IdbDatabase, mode: int, scope: list[int], request: int) {
         self.id = id;
+        self.client = client;
         self.connection = connection;
         self.database = database;
         self.mode = mode;
-        self.scope = scope;
-        self.request = request;
         self.state = WAITING;
+        self.scope = scope;
+        self.saved = [];
+        self.savedVersion = 0;
+        self.request = request;
     }
 
     pub safe func start(): void {
         let me = self;
+        let d = self.database;
         me.state = ACTIVE;
+        me.savedVersion = d.version;
         if (self.mode == MODE_READ) { return; }
-        me.savedVersion = self.database.version;
-        me.savedStores = self.database.stores;
-        me.savedPages = self.database.pages();
-        for (s in self.database.stores) { if (self.mode == MODE_UPGRADE or self.scope.contains(s.id)) { self.saved.push(SavedStore(s)); } }
+        for (s in d.stores) { if (self.mode == MODE_UPGRADE or self.scope.contains(s.id)) { self.saved.push(SavedStore(s)); } }
+    }
+
+    pub safe func undo(): void {
+        let d = self.database;
+        d.setVersion(self.savedVersion);
+        if (self.mode == MODE_UPGRADE) {
+            while (d.stores.length() > 0) {
+                let s = d.stores[d.stores.length() - 1];
+                # One that this transaction made has no indexes any more.
+                while (s.indexes.length() > 0) {
+                    let x = s.indexes[s.indexes.length() - 1];
+                    s.removeIndex(x.id);
+                }
+                d.removeStore(s.id);
+            }
+        }
+        for (x in self.saved) {
+            x.restore();
+            if (self.mode == MODE_UPGRADE) { d.addStore(x.store); }
+        }
     }
 
     pub safe func finish(): void {
         let me = self;
         me.state = DONE;
         me.saved = [];
-        me.savedStores = [];
     }
 
-    pub func reaches(other: Transaction): bool {
+    pub func reaches(other: IdbTransaction): bool {
         if (self.mode == MODE_UPGRADE or other.mode == MODE_UPGRADE) { return true; }
         if (self.mode == MODE_READ and other.mode == MODE_READ) { return false; }
         for (id in self.scope) { if (other.scope.contains(id)) { return true; } }
@@ -278,13 +162,15 @@ class Transaction {
     }
 }
 
-class StoreConnection {
+final class IdbConnection {
     pub let id: int;
-    pub let database: Database;
-    pub var closing: bool = false;
+    pub let client: int;
+    pub let database: IdbDatabase;
+    pub var closing: bool;
 
-    func constructor(id: int, database: Database) {
+    pub func constructor(id: int, client: int, database: IdbDatabase) {
         self.id = id;
+        self.client = client;
         self.database = database;
         self.closing = false;
     }
@@ -292,40 +178,78 @@ class StoreConnection {
     pub safe func close(): void { let me = self; me.closing = true; }
 }
 
-struct AskedStore {
-    pub let request: int;
+# A request to open or delete, in the queue for the database's name.
+final class IdbAsked {
+    pub let id: int;
+    pub let client: int;
     ## 0: any; -1: delete.
     pub let version: int;
-    pub var waiting: bool = false;
-    pub var upgrading: bool = false;
+    ## The other connections were told.
+    pub var waiting: bool;
+    pub var upgrading: bool;
+    pub var blocked: bool;
+    ## The connections whose `versionchange` was not delivered yet.
+    pub var telling: list[int];
+
+    pub func constructor(id: int, client: int, version: int) {
+        self.id = id;
+        self.client = client;
+        self.version = version;
+        self.waiting = false;
+        self.upgrading = false;
+        self.blocked = false;
+        self.telling = [];
+    }
+
+    pub safe func wait(): void { let me = self; me.waiting = true; }
+    pub safe func upgrade(): void { let me = self; me.upgrading = true; }
+    pub safe func block(): void { let me = self; me.blocked = true; }
+    pub safe func told(connection: int): void {
+        let i = self.telling.indexOf(connection);
+        if (i >= 0) { let gone = self.telling.remove(i); }
+    }
 }
 
-func fail(name: string, message: string): IdbError { return IdbError(name = name, message = message); }
-
-# A number of digits; 0 for something else.
-func numberOf(s: string): int {
-    if (s.byteLength() == 0 or s.byteLength() > 17) { return 0; }
-    var n = 0;
-    for (c in utf8Bytes(s)) {
-        if (c < 48 or c > 57) { return 0; }
-        n = n * 10 + c - 48;
+final class AskedQueue {
+    pub let name: string;
+    pub var all: list[IdbAsked];
+    pub func constructor(name: string) {
+        self.name = name;
+        self.all = [];
     }
-    return n;
+    pub func size(): int { return self.all.length(); }
+    pub func head(): IdbAsked? {
+        if (self.all.length() == 0) { return None; }
+        let a = self.all[0];
+        return Some(a);
+    }
+    pub safe func add(a: IdbAsked): void { self.all.push(a); }
+    pub safe func pop(): void { if (self.all.length() > 0) { let gone = self.all.remove(0); } }
+    ## Takes away what a client asked for, unless its upgrade runs.
+    pub safe func leave(client: int): void {
+        var i = 0;
+        while (i < self.all.length()) {
+            let a = self.all[i];
+            if (a.client == client and !a.upgrading) { let gone = self.all.remove(i); } else { i = i + 1; }
+        }
+    }
 }
 
 const MAX_GENERATED: int = 9007199254740992;
+# Bytes of a database's records that stay in memory while nothing uses them.
+const KEPT_PAGES: int = 16777216;
 
 pub class IndexedDb {
     let backend: StorageBackend;
     let prefix: string;
     let usage: OriginUsage;
-    var databases: list[Database] = [];
-    var connections: dict[int, StoreConnection] = {};
+    var databases: list[IdbDatabase] = [];
+    var clients: dict[int, IdbListener] = {};
+    var connections: list[IdbConnection] = [];
     # Waiting and active, in the order in which they were made.
-    var transactions: list[Transaction] = [];
-    var queues: dict[string, list[AskedStore]] = {};
-    var events: list[IdbEvent] = [];
-    # The next number of a request, connection or transaction; and of a database.
+    var transactions: list[IdbTransaction] = [];
+    var queues: list[AskedQueue] = [];
+    # The next number of a client, request, connection or transaction; and of a database.
     var next: int = 1;
     var nextDatabase: int = 1;
     var clearing: bool = false;
@@ -335,11 +259,6 @@ pub class IndexedDb {
         self.backend = backend;
         self.prefix = prefix;
         self.usage = usage;
-        self.databases = [];
-        self.connections = {};
-        self.transactions = [];
-        self.queues = {};
-        self.events = [];
         self.readAll();
     }
 
@@ -347,189 +266,155 @@ pub class IndexedDb {
 
     safe func readAll(): void {
         let me = self;
-        var pages: dict[int, list[int]] = {};
+        var pageDatabase: list[int] = [];
+        var pageNumber: list[int] = [];
         var known: list[int] = [];
-        for (key in self.backend.list_(self.prefix)) {
-            let parts = key.slice(self.prefix.len()).split("/");
-            if (parts.len() != 2) { continue; }
-            let id = numberOf(parts[0]);
+        for (key in self.backend.valueKeys(self.prefix)) {
+            let rest = key.slice(self.prefix.length());
+            let cut = rest.indexOf("/");
+            if (cut <= 0) { continue; }
+            let id = numberOf(rest.slice(0, cut));
             if (id <= 0) { continue; }
             if (id >= self.nextDatabase) { me.nextDatabase = id + 1; }
-            if (parts[1] == "m") { known.push(id); } else {
-                var l = pages.get(id) ?? [];
-                l.push(numberOf(parts[1]));
-                pages[id] = l;
+            let what = rest.slice(cut + 1);
+            if (what == "m") { known.push(id); } else {
+                pageDatabase.push(id);
+                pageNumber.push(numberOf(what));
             }
         }
         known.sort(func(a: int, b: int): int { return a - b; });
+        # A list of pages that is there and cannot be read now: its pages stay.
+        var unread: dict[int, bool] = {};
         for (id in known) {
-            match self.backend.read(self.place(id) + "m") {
-                Some(data) => {
-                    match self.readDatabase(id, Unpacker(data)) {
+            let list_ = self.place(id) + "m";
+            let found = self.backend.loadValue(list_);
+            match (found) {
+                Some(h) => {
+                    let made = unpackDatabase(id, self.backend, self.place(id), h.data);
+                    match (made) {
                         Some(d) => { self.databases.push(d); }
-                        None => {}
+                        None => { unread[id] = true; }
                     }
                 }
-                None => {}
+                None => { unread[id] = true; }
             }
         }
         # Pages of a transaction that did not reach its end.
-        for ((id, l) in pages.entries()) {
-            var used: list[int] = [];
-            for (d in self.databases) { if (d.id == id) { used = d.pages(); } }
-            var inUse: dict[int, bool] = {};
-            for (n in used) { inUse[n] = true; }
-            for (n in l) { if (!inUse.contains(n)) { self.backend.delete(self.place(id) + n.to_string()); } }
+        for ((i, id) in pageDatabase.enumerate()) {
+            var used = unread.containsKey(id);
+            for (d in self.databases) { if (d.id == id and d.written.containsKey(pageNumber[i])) { used = true; } }
+            if (!used) { self.drop_(self.place(id), pageNumber[i]); }
         }
         self.measure();
     }
 
     func place(id: int): string { return self.prefix + id.to_string() + "/"; }
 
-    safe func readDatabase(id: int, u: Unpacker): Option[Database] {
-        let d = Database(id, u.text());
-        d.setVersion(u.number());
-        d.setNext(u.number());
-        var stores: list[Store] = [];
-        let n = u.count();
-        for (i in 0..n) {
-            let storeId = u.number();
-            let name = u.text();
-            let path = readPath(u);
-            let auto = u.flag();
-            let s = Store(storeId, name, path, auto, RowMap(self.backend, self.place(id)));
-            s.setNext(u.number());
-            s.rows.unpack(u);
-            var indexes: list[StoredIndex] = [];
-            let k = u.count();
-            for (j in 0..k) {
-                let indexId = u.number();
-                let indexName = u.text();
-                let indexPath = readPath(u) ?? KeyPath(paths = []);
-                let onlyOnce = u.flag();
-                let x = StoredIndex(indexId, indexName, indexPath, onlyOnce, u.flag(), RowMap(self.backend, self.place(id)));
-                x.rows.unpack(u);
-                indexes.push(x);
-            }
-            s.setIndexes(indexes);
-            stores.push(s);
-        }
-        d.setStores(stores);
-        return if (u.bad) { None } else { Some(d) };
+    # A page. The key has a name: a native build loses a text that is put together for a call through an interface.
+    safe func drop_(at: string, number: int): void {
+        let key = at + number.to_string();
+        self.backend.dropValue(key);
     }
 
-    # Writes what is new in a database; false when the backend refused, and then nothing has changed there.
-    safe func writeDatabase(d: Database, oldPages: list[int]): bool {
+    # Writes what a transaction changed; false when the backend refused, and then nothing has changed there.
+    safe func write(t: IdbTransaction): bool {
+        let d = t.database;
         let at = self.place(d.id);
+        var states: list[SavedStore] = [];
+        for (s in d.stores) {
+            var other = false;
+            # What another transaction does to its own stores is not to be kept yet.
+            for (o in self.transactions) {
+                if (o.id == t.id or o.state != ACTIVE or o.database.id != d.id) { continue; }
+                for (x in o.saved) {
+                    let of = x.store;
+                    if (of.id == s.id) {
+                        states.push(x);
+                        other = true;
+                    }
+                }
+            }
+            if (!other) { states.push(SavedStore(s)); }
+        }
         var written: list[int] = [];
         var ok = true;
         for (s in d.stores) {
-            var maps: list[RowMap] = [s.rows];
-            for (x in s.indexes) { maps.push(x.rows); }
-            for (rows in maps) {
-                if (!ok) { break; }
-                let n = rows.write(d.next, edits: written);
-                if (n < 0) { ok = false; } else { d.setNext(n); }
-            }
+            if (t.mode != MODE_UPGRADE and !t.scope.contains(s.id)) { continue; }
+            if (ok) { ok = writePages(d, s.rows, edits: written); }
+            for (x in s.indexes) { if (ok) { ok = writePages(d, x.rows, edits: written); } }
         }
         if (ok) {
             let p = Packer();
             p.text(d.name);
             p.number(d.version);
             p.number(d.next);
-            p.number(d.stores.len());
-            for (s in d.stores) {
-                p.number(s.id);
-                p.text(s.name);
-                writePath(p, s.path);
-                p.flag(s.auto);
-                p.number(s.next);
-                s.rows.pack(p);
-                p.number(s.indexes.len());
-                for (x in s.indexes) {
-                    p.number(x.id);
-                    p.text(x.name);
-                    writePath(p, Some(x.path));
-                    p.flag(x.onlyOnce);
-                    p.flag(x.multi);
-                    x.rows.pack(p);
-                }
-            }
-            ok = self.backend.write(at + "m", p.done());
+            p.number(states.length());
+            for (x in states) { x.pack(p); }
+            let data = p.held();
+            let list_ = at + "m";
+            ok = self.backend.keepValue(list_, data);
         }
         if (!ok) {
-            for (n in written) { self.backend.delete(at + n.to_string()); }
+            for (n in written) { self.drop_(at, n); }
             return false;
         }
         var used: dict[int, bool] = {};
-        for (n in d.pages()) { used[n] = true; }
-        for (n in oldPages) { if (!used.contains(n)) { self.backend.delete(at + n.to_string()); } }
+        for (x in states) { x.numbers(edits: used); }
+        for (n in d.written.keys()) { if (!used.containsKey(n)) { self.drop_(at, n); } }
+        d.setWritten(edits: used);
         return true;
     }
 
-    safe func eraseDatabase(d: Database): void {
+    safe func erase(d: IdbDatabase): void {
+        let s = self;
         let at = self.place(d.id);
-        self.backend.delete(at + "m");
-        for (n in d.pages()) { self.backend.delete(at + n.to_string()); }
+        let list_ = at + "m";
+        self.backend.dropValue(list_);
+        for (n in d.written.keys()) { self.drop_(at, n); }
+        s.forget(d);
+        s.measure();
     }
 
     safe func measure(): void {
         var n = 0;
-        for (d in self.databases) { for (s in d.stores) { n = n + s.size(); } }
+        for (d in self.databases) { n = n + d.size(); }
         self.usage.setDatabases(n);
     }
 
-    # ---- Databases and connections ----
+    # ---- Pages and what they hear ----
 
-    ## What happened since the last call.
-    pub safe func takeEvents(): list[IdbEvent] {
-        let s = self;
-        let out = s.events;
-        s.events = [];
-        return out;
+    ## A page's scripts begin to use the databases: their number, for the methods below.
+    pub safe func join(listener: IdbListener): int {
+        let n = self.take();
+        self.clients[n] = listener;
+        return n;
     }
 
-    ## `databases()`
-    pub func list_(): list[DatabaseInfo] {
-        var out: list[DatabaseInfo] = [];
-        for (d in self.databases) { if (d.version > 0 and !self.upgrades(d)) { out.push(DatabaseInfo(name = d.name, version = d.version)); } }
-        return out;
+    ## They end: what they began is undone, and nothing is told to them any more.
+    pub safe func leave(client: int): void {
+        self.clients.remove(client);
+        for (q in self.queues) { q.leave(client); }
+        var mine: list[int] = [];
+        for (c in self.connections) { if (c.client == client) { mine.push(c.id); } }
+        for (id in mine) { self.drop(id); }
+        self.advanceAll();
     }
 
-    func upgrades(d: Database): bool {
-        for (t in self.transactions) { if (t.mode == MODE_UPGRADE and t.database.id == d.id) { return true; } }
-        return false;
-    }
-
-    safe func forget(d: Database): void {
-        let s = self;
-        var kept: list[Database] = [];
-        for (x in s.databases) { if (x.id != d.id) { kept.push(x); } }
-        s.databases = kept;
-    }
-
-    func waitingFor(name: string): list[AskedStore] {
-        match self.queues.get(name) {
-            Some(q) => { return q; }
-            None => { return []; }
-        }
-    }
-
-    # Puts the first request for a database back with a new state, or, with None, removes it.
-    safe func setHead(name: string, head: Option[AskedStore]): void {
-        let s = self;
-        var out: list[AskedStore] = [];
-        match head {
-            Some(a) => { out.push(a); }
+    safe func tell(client: int, e: IdbEvent): void {
+        let there = self.clients.get(client);
+        match (there) {
+            Some(l) => { l.happened(e); }
             None => {}
         }
-        for ((i, a) in s.waitingFor(name).enumerate()) { if (i > 0) { out.push(a); } }
-        s.queues[name] = out;
     }
-
-    func databaseNamed(name: string): Option[Database] {
-        for (d in self.databases) { if (d.name == name) { return Some(d); } }
-        return None;
+    safe func tellPlain(client: int, kind: int, request: int, connection: int, transaction: int): void {
+        self.tell(client, IdbEvent(kind, request, connection, transaction, 0, 0, IdbError("", "")));
+    }
+    safe func tellVersions(client: int, kind: int, request: int, connection: int, transaction: int, oldVersion: int, newVersion: int): void {
+        self.tell(client, IdbEvent(kind, request, connection, transaction, oldVersion, newVersion, IdbError("", "")));
+    }
+    safe func tellFailed(client: int, request: int, name: string, message: string): void {
+        self.tell(client, IdbEvent(IDB_FAILED, request, 0, 0, 0, 0, IdbError(name, message)));
     }
 
     safe func take(): int {
@@ -538,124 +423,212 @@ pub class IndexedDb {
         return self.next - 1;
     }
 
-    ## Asks for a connection; the number of the request. version 0: the present one, or 1.
-    pub safe func open(name: string, version: int): int { return self.ask(name, if (version < 0) { 0 } else { version }); }
+    # ---- Databases and connections ----
 
-    pub safe func deleteDatabase(name: string): int { return self.ask(name, -1); }
-
-    safe func ask(name: string, version: int): int {
-        let s = self;
-        let id = s.take();
-        var queue = s.waitingFor(name);
-        queue.push(AskedStore(request = id, version = version));
-        s.queues[name] = queue;
-        self.advance(name);
-        return id;
+    ## `indexedDB.databases()`
+    pub safe func databaseList(edits out: list[DatabaseInfo]): void {
+        for (d in self.databases) {
+            # One that is being upgraded has its old version.
+            var version = d.version;
+            for (t in self.transactions) { if (t.mode == MODE_UPGRADE and t.database.id == d.id) { version = t.savedVersion; } }
+            if (version > 0) { out.push(DatabaseInfo(d.name, version)); }
+        }
     }
 
-    ## The embedder has given all pages their `versionchange` events for a request.
-    pub safe func delivered(request: int): void {
-        for (name in self.queues.keys()) {
-            let head = self.queues[name][0];
-            if (head.request == request and head.waiting) {
-                self.advance(name);
-                let still = self.waitingFor(name);
-                if (still.len() > 0 and still[0].request == request and still[0].waiting) {
-                    let old = self.versionOf(name);
-                    self.events.push(IdbEvent.Blocked(request = request, oldVersion = old, newVersion = self.wanted(head, old)));
-                }
+    func isUpgrading(database: int): bool {
+        for (t in self.transactions) { if (t.mode == MODE_UPGRADE and t.database.id == database) { return true; } }
+        return false;
+    }
+
+    safe func forget(d: IdbDatabase): void {
+        for (var i = 0; i < self.databases.length(); i = i + 1) {
+            let x = self.databases[i];
+            if (x.id == d.id) {
+                let gone = self.databases.remove(i);
                 return;
             }
         }
     }
 
+    func named(name: string): IdbDatabase? {
+        for (d in self.databases) { if (d.name == name) { return Some(d); } }
+        return None;
+    }
+
+    ## Asks for a connection; the number of the request. version 0: the present one, or 1.
+    pub safe func open(client: int, name: string, version: int): int { return self.ask(client, name, if (version < 0) { 0 } else { version }); }
+
+    pub safe func deleteDatabase(client: int, name: string): int { return self.ask(client, name, -1); }
+
+    safe func ask(client: int, name: string, version: int): int {
+        let id = self.take();
+        let a = IdbAsked(id, client, version);
+        var found = false;
+        for (q in self.queues) {
+            if (q.name == name) {
+                q.add(a);
+                found = true;
+            }
+        }
+        if (!found) {
+            let q = AskedQueue(name);
+            q.add(a);
+            self.queues.push(q);
+        }
+        self.advance(name);
+        return id;
+    }
+
+    ## The `versionchange` event for a connection was fired.
+    pub safe func delivered(request: int, connection: int): void {
+        var name: string? = None;
+        for (q in self.queues) {
+            let head = q.head();
+            match (head) {
+                Some(a) => {
+                    if (a.id == request) {
+                        a.told(connection);
+                        name = Some(q.name);
+                    }
+                }
+                None => {}
+            }
+        }
+        match (name) {
+            Some(n) => { self.advance(n); }
+            None => {}
+        }
+    }
+
     func versionOf(name: string): int {
-        return match self.databaseNamed(name) {
-            Some(d) => d.version,
-            None => 0,
+        let d = self.named(name);
+        return match (d) {
+            Some(x) => x.version,
+            None => 0
         };
     }
 
-    func wanted(a: AskedStore, old: int): int { return if (a.version != 0) { a.version } else if (old == 0) { 1 } else { old }; }
+    func wanted(a: IdbAsked, old: int): int { return if (a.version != 0) { a.version } else if (old == 0) { 1 } else { old }; }
 
-    func connected(name: string): list[int] {
-        var out: list[int] = [];
-        for ((id, c) in self.connections.entries()) { if (c.database.name == name) { out.push(id); } }
-        return out;
+    safe func advanceAll(): void {
+        var names: list[string] = [];
+        for (q in self.queues) { names.push(q.name); }
+        for (name in names) { self.advance(name); }
     }
 
     # Carries out the requests for a database until one has to wait.
     safe func advance(name: string): void {
-        let s = self;
-        if (s.clearing) { return; }
-        while (true) {
-            let queue = s.waitingFor(name);
-            if (queue.len() == 0) {
-                s.queues.remove(name);
-                return;
-            }
-            let a = queue[0];
-            if (a.upgrading) { return; }
-            let old = s.versionOf(name);
-            let want = s.wanted(a, old);
-            if (want >= 0 and want < old) {
-                s.events.push(IdbEvent.Failed(request = a.request, error = fail("VersionError", i"The requested version ({$ want $}) is less than the existing version ({$ old $}).")));
-                s.setHead(name, None);
-                continue;
-            }
-            if (want == old) {
-                let c = StoreConnection(s.take(), s.databaseNamed(name)!);
-                s.connections[c.id] = c;
-                s.events.push(IdbEvent.Opened(request = a.request, connection = c.id));
-                s.setHead(name, None);
-                continue;
-            }
-            let others = s.connected(name);
-            if (others.len() > 0) {
-                if (!a.waiting) {
-                    var tell = 0;
-                    for (id in others) {
-                        if (s.connections[id].closing) { continue; }
-                        s.events.push(IdbEvent.VersionChange(request = a.request, connection = id, oldVersion = old, newVersion = want));
-                        tell = tell + 1;
-                    }
-                    s.setHead(name, Some(AskedStore(request = a.request, version = a.version, waiting = true)));
-                }
-                return;
-            }
-            if (want < 0) {
-                match s.databaseNamed(name) {
-                    Some(d) => {
-                        s.eraseDatabase(d);
-                        s.forget(d);
-                        s.measure();
-                    }
-                    None => {}
-                }
-                s.events.push(IdbEvent.Deleted(request = a.request, oldVersion = old));
-                s.setHead(name, None);
-                continue;
-            }
-            if (old == 0 and s.databaseNamed(name).is_none()) {
-                s.databases.push(Database(s.nextDatabase, name));
-                s.nextDatabase = s.nextDatabase + 1;
-            }
-            let d = s.databaseNamed(name)!;
-            let c = StoreConnection(s.take(), d);
-            s.connections[c.id] = c;
-            let t = Transaction(s.take(), c.id, d, MODE_UPGRADE, [], a.request);
-            t.start();
-            d.setVersion(want);
-            s.transactions.push(t);
-            s.setHead(name, Some(AskedStore(request = a.request, version = a.version, upgrading = true)));
-            s.events.push(IdbEvent.UpgradeNeeded(request = a.request, connection = c.id, transaction = t.id, oldVersion = old, newVersion = want));
+        if (self.clearing) { return; }
+        for (var i = 0; i < self.queues.length(); i = i + 1) {
+            let q = self.queues[i];
+            if (q.name != name) { continue; }
+            while (q.size() > 0) { if (!self.carryOut(q)) { return; } }
+            let gone = self.queues.remove(i);
             return;
+        }
+    }
+
+    # The first request of a queue; false when it has to wait.
+    safe func carryOut(q: AskedQueue): bool {
+        let s = self;
+        let head = q.head();
+        match (head) {
+            Some(a) => {
+                if (a.upgrading) { return false; }
+                let old = self.versionOf(q.name);
+                let want = self.wanted(a, old);
+                if (want >= 0 and want < old) {
+                    q.pop();
+                    self.tellFailed(a.client, a.id, "VersionError", "The requested version (" + want.to_string() + ") is less than the existing version (" + old.to_string() + ").");
+                    return true;
+                }
+                if (want == old) {
+                    q.pop();
+                    let d = self.named(q.name);
+                    match (d) {
+                        Some(x) => {
+                            let c = IdbConnection(self.take(), a.client, x);
+                            self.connections.push(c);
+                            self.tellVersions(a.client, IDB_OPENED, a.id, c.id, 0, old, old);
+                        }
+                        None => {}
+                    }
+                    return true;
+                }
+                var others = 0;
+                for (c in self.connections) {
+                    let d = c.database;
+                    if (d.name != q.name) { continue; }
+                    others = others + 1;
+                    if (a.waiting or c.closing) { continue; }
+                    a.telling.push(c.id);
+                    self.tellVersions(c.client, IDB_VERSION_CHANGE, a.id, c.id, 0, old, want);
+                }
+                if (others > 0) {
+                    a.wait();
+                    if (a.telling.length() == 0 and !a.blocked) {
+                        a.block();
+                        self.tellVersions(a.client, IDB_BLOCKED, a.id, 0, 0, old, want);
+                    }
+                    return false;
+                }
+                let there = self.named(q.name);
+                if (want < 0) {
+                    q.pop();
+                    match (there) {
+                        Some(d) => { self.erase(d); }
+                        None => {}
+                    }
+                    self.tellVersions(a.client, IDB_DELETED, a.id, 0, 0, old, 0);
+                    return true;
+                }
+                match (there) {
+                    Some(d) => { self.startUpgrade(a, d, old, want); }
+                    None => {
+                        let d = IdbDatabase(self.nextDatabase, q.name);
+                        s.nextDatabase = self.nextDatabase + 1;
+                        self.databases.push(d);
+                        self.startUpgrade(a, d, old, want);
+                    }
+                }
+                return false;
+            }
+            None => { return true; }
+        }
+    }
+
+    safe func startUpgrade(a: IdbAsked, d: IdbDatabase, old: int, want: int): void {
+        let c = IdbConnection(self.take(), a.client, d);
+        self.connections.push(c);
+        let t = IdbTransaction(self.take(), a.client, c.id, d, MODE_UPGRADE, [], a.id);
+        t.start();
+        d.setVersion(want);
+        self.transactions.push(t);
+        a.upgrade();
+        self.tellVersions(a.client, IDB_UPGRADE_NEEDED, a.id, c.id, t.id, old, want);
+    }
+
+    func connection(id: int): IdbConnection? {
+        for (c in self.connections) { if (c.id == id) { return Some(c); } }
+        return None;
+    }
+
+    ## What a connection sees, None when it is closed.
+    pub func database(connection: int): IdbDatabase? {
+        let there = self.connection(connection);
+        match (there) {
+            Some(c) => {
+                let d = c.database;
+                return Some(d);
+            }
+            None => { return None; }
         }
     }
 
     ## Closes a connection when its transactions are done; it takes no new ones.
     pub safe func close(connection: int): void {
-        match self.connections.get(connection) {
+        let there = self.connection(connection);
+        match (there) {
             Some(c) => {
                 c.close();
                 self.closeWhenDone(c);
@@ -664,124 +637,130 @@ pub class IndexedDb {
         }
     }
 
-    ## For a page that goes away: aborts what its connection does, and closes it.
+    ## Undoes what a connection does, and closes it.
     pub safe func drop(connection: int): void {
-        for (t in self.transactions) { if (t.connection == connection) { self.abort(t.id, fail("AbortError", "The connection was closed.")); } }
+        var mine: list[int] = [];
+        for (t in self.transactions) { if (t.connection == connection) { mine.push(t.id); } }
+        for (id in mine) { self.abort(id, IdbError("AbortError", "The connection was closed.")); }
         self.close(connection);
     }
 
-    safe func closeWhenDone(c: StoreConnection): void {
-        let s = self;
-        if (!c.closing or !s.connections.contains(c.id)) { return; }
-        for (t in s.transactions) { if (t.connection == c.id) { return; } }
-        s.connections.remove(c.id);
-        s.advance(c.database.name);
+    safe func removeConnection(id: int): void {
+        for (var i = 0; i < self.connections.length(); i = i + 1) {
+            let c = self.connections[i];
+            if (c.id == id) {
+                let gone = self.connections.remove(i);
+                break;
+            }
+        }
+        for (q in self.queues) { for (a in q.all) { a.told(id); } }
     }
 
-    ## Removes all databases. Open connections get Lost; requests that wait then find nothing.
+    safe func closeWhenDone(c: IdbConnection): void {
+        if (!c.closing) { return; }
+        for (t in self.transactions) { if (t.connection == c.id) { return; } }
+        self.removeConnection(c.id);
+        let d = c.database;
+        self.advance(d.name);
+    }
+
+    ## Removes all databases. Open connections get IDB_LOST; requests that wait then find nothing.
     pub safe func clearAll(): void {
         let s = self;
         s.clearing = true;
-        for (t in s.transactions) { s.abort(t.id, fail("AbortError", "The data of the site was cleared.")); }
-        for (id in s.connections.keys()) { s.events.push(IdbEvent.Lost(connection = id)); }
-        s.connections = {};
-        for (d in s.databases) { s.eraseDatabase(d); }
-        s.databases = [];
-        s.measure();
-        s.clearing = false;
-        for (name in s.queues.keys()) { s.advance(name); }
-    }
-
-    ## The version and the stores as a connection sees them.
-    pub func version(connection: int): int {
-        return match self.connections.get(connection) {
-            Some(c) => c.database.version,
-            None => 0,
-        };
-    }
-
-    pub func stores(connection: int): list[StoreInfo] {
-        var out: list[StoreInfo] = [];
-        match self.connections.get(connection) {
-            Some(c) => {
-                for (s in c.database.stores) {
-                    var indexes: list[IndexInfo] = [];
-                    for (x in s.indexes) { indexes.push(IndexInfo(name = x.name, path = x.path, onlyOnce = x.onlyOnce, multiEntry = x.multi)); }
-                    out.push(StoreInfo(name = s.name, path = s.path, autoIncrement = s.auto, indexes = indexes));
-                }
-            }
-            None => {}
+        while (self.transactions.length() > 0) {
+            let t = self.transactions[0];
+            self.abort(t.id, IdbError("AbortError", "The data of the site was cleared."));
         }
-        out.sort(func(a: StoreInfo, b: StoreInfo): int { return if (a.name < b.name) { -1 } else { 1 }; });
-        return out;
+        while (self.connections.length() > 0) {
+            let c = self.connections[0];
+            self.removeConnection(c.id);
+            self.tellPlain(c.client, IDB_LOST, 0, c.id, 0);
+        }
+        while (self.databases.length() > 0) {
+            let d = self.databases[0];
+            self.erase(d);
+        }
+        self.measure();
+        s.clearing = false;
+        self.advanceAll();
     }
 
     # ---- Transactions ----
 
-    ## mode: MODE_READ or MODE_WRITE. Started comes when no transaction before it is in its way.
-    pub safe func transaction(connection: int, stores: list[string], mode: int): Result[int, IdbError] {
-        let s = self;
-        match s.connections.get(connection) {
+    ## stores: their ids. mode: MODE_READ or MODE_WRITE. The number of the transaction; when it is not `isActive` yet, IDB_STARTED comes when no
+    ## transaction before it is in its way.
+    pub safe func transaction(connection: int, stores: list[int], mode: int): Result[int, IdbError] {
+        let there = self.connection(connection);
+        match (there) {
             Some(c) => {
-                if (c.closing) { return Err(fail("InvalidStateError", "The database connection is closing.")); }
-                if (s.upgrades(c.database)) { return Err(fail("InvalidStateError", "A version change transaction is running.")); }
-                if (stores.len() == 0) { return Err(fail("InvalidAccessError", "The storeNames parameter was empty.")); }
+                if (c.closing) { return Err(IdbError("InvalidStateError", "The database connection is closing.")); }
+                let d = c.database;
+                if (self.isUpgrading(d.id)) { return Err(IdbError("InvalidStateError", "A version change transaction is running.")); }
                 var scope: list[int] = [];
-                for (name in stores) {
-                    match c.database.store(name) {
-                        Some(x) => { if (!scope.contains(x.id)) { scope.push(x.id); } }
-                        None => { return Err(fail("NotFoundError", "One of the specified object stores was not found.")); }
-                    }
+                for (id in stores) {
+                    let s = d.store(id);
+                    if (s.is_none()) { return Err(IdbError("NotFoundError", "One of the specified object stores was not found.")); }
+                    if (!scope.contains(id)) { scope.push(id); }
                 }
-                let t = Transaction(s.take(), connection, c.database, if (mode == MODE_READ) { MODE_READ } else { MODE_WRITE }, scope, 0);
-                s.transactions.push(t);
-                s.startReady();
+                let t = IdbTransaction(self.take(), c.client, connection, d, if (mode == MODE_READ) { MODE_READ } else { MODE_WRITE }, scope, 0);
+                self.transactions.push(t);
+                if (self.isFree(self.transactions.length() - 1)) { t.start(); }
                 return Ok(t.id);
             }
-            None => { return Err(fail("InvalidStateError", "The database connection is closed.")); }
+            None => { return Err(IdbError("InvalidStateError", "The database connection is closed.")); }
         }
+    }
+
+    # Whether no transaction before this one is in its way.
+    func isFree(i: int): bool {
+        let t = self.transactions[i];
+        let d = t.database;
+        for (var k = 0; k < i; k = k + 1) {
+            let o = self.transactions[k];
+            let e = o.database;
+            if (e.id == d.id and t.reaches(o)) { return false; }
+        }
+        return true;
     }
 
     safe func startReady(): void {
-        for (i in 0..self.transactions.len()) {
+        for (var i = 0; i < self.transactions.length(); i = i + 1) {
             let t = self.transactions[i];
-            if (t.state != WAITING) { continue; }
-            var free = true;
-            for (k in 0..i) {
-                let o = self.transactions[k];
-                if (o.database.id == t.database.id and t.reaches(o)) { free = false; }
-            }
-            if (free) {
+            if (t.state == WAITING and self.isFree(i)) {
                 t.start();
-                self.events.push(IdbEvent.Started(transaction = t.id));
+                self.tellPlain(t.client, IDB_STARTED, 0, t.connection, t.id);
             }
         }
     }
 
-    func transactionOf(id: int): Option[Transaction] {
+    func transactionOf(id: int): IdbTransaction? {
         for (t in self.transactions) { if (t.id == id) { return Some(t); } }
         return None;
     }
 
     pub func isActive(transaction: int): bool {
-        return match self.transactionOf(transaction) {
+        let there = self.transactionOf(transaction);
+        return match (there) {
             Some(t) => t.state == ACTIVE,
-            None => false,
+            None => false
         };
     }
 
-    ## Ends a transaction and writes what it did; Completed or Aborted follows. A transaction that has not started cannot be committed.
+    ## Ends a transaction and writes what it did; IDB_COMPLETED or IDB_ABORTED follows. One that has not started cannot be committed.
     pub safe func commit(transaction: int): void {
-        let s = self;
-        match s.transactionOf(transaction) {
+        let there = self.transactionOf(transaction);
+        match (there) {
             Some(t) => {
                 if (t.state != ACTIVE) { return; }
-                if (t.mode != MODE_READ and !s.writeDatabase(t.database, t.savedPages)) {
-                    s.abort(transaction, fail("QuotaExceededError", "The data could not be written."));
-                    return;
+                if (t.mode != MODE_READ) {
+                    if (!self.write(t)) {
+                        self.abort(transaction, IdbError("UnknownError", "The data could not be written."));
+                        return;
+                    }
                 }
-                s.events.push(IdbEvent.Completed(transaction = t.id));
-                s.finish(t, true);
+                self.tellPlain(t.client, IDB_COMPLETED, t.request, t.connection, t.id);
+                self.finish(t, true);
             }
             None => {}
         }
@@ -789,443 +768,532 @@ pub class IndexedDb {
 
     ## Undoes a transaction.
     pub safe func abort(transaction: int, error: IdbError): void {
-        let s = self;
-        match s.transactionOf(transaction) {
+        let there = self.transactionOf(transaction);
+        match (there) {
             Some(t) => {
                 if (t.state == ACTIVE and t.mode != MODE_READ) {
-                    t.database.setStores(t.savedStores);
-                    for (x in t.saved) { x.restore(); }
-                    t.database.setVersion(t.savedVersion);
-                    s.measure();
+                    t.undo();
+                    self.measure();
                 }
-                s.events.push(IdbEvent.Aborted(transaction = t.id, error = error));
-                s.finish(t, false);
+                self.tell(t.client, IdbEvent(IDB_ABORTED, t.request, t.connection, t.id, 0, 0, error));
+                self.finish(t, false);
             }
             None => {}
         }
     }
 
-    safe func finish(t: Transaction, committed: bool): void {
-        let s = self;
+    safe func finish(t: IdbTransaction, committed: bool): void {
         t.finish();
-        var others: list[Transaction] = [];
-        for (x in s.transactions) { if (x.id != t.id) { others.push(x); } }
-        s.transactions = others;
-        if (t.mode == MODE_UPGRADE) {
-            let name = t.database.name;
-            let c = s.connections[t.connection];
-            if (committed and !c.closing) {
-                s.events.push(IdbEvent.Opened(request = t.request, connection = c.id));
-            } else {
-                s.events.push(IdbEvent.Failed(request = t.request, error = fail("AbortError", if (committed) { "The connection was closed." } else { "The version change transaction was aborted." })));
-                s.connections.remove(c.id);
+        for (var i = 0; i < self.transactions.length(); i = i + 1) {
+            let x = self.transactions[i];
+            if (x.id == t.id) {
+                let gone = self.transactions.remove(i);
+                break;
             }
-            if (t.database.version == 0) { s.forget(t.database); }
-            s.setHead(name, None);
-            s.advance(name);
-            return;
         }
-        s.startReady();
-        match s.connections.get(t.connection) {
-            Some(c) => { s.closeWhenDone(c); }
-            None => {}
+        let d = t.database;
+        let there = self.connection(t.connection);
+        if (t.mode == MODE_UPGRADE) {
+            var closing = true;
+            match (there) {
+                Some(c) => { closing = c.closing; }
+                None => {}
+            }
+            if (committed and !closing) {
+                self.tellVersions(t.client, IDB_OPENED, t.request, t.connection, 0, d.version, d.version);
+            } else {
+                self.removeConnection(t.connection);
+                self.tellFailed(t.client, t.request, "AbortError", if (committed) { "The connection was closed." } else { "The version change transaction was aborted." });
+            }
+            if (d.version == 0) { self.forget(d); }
+            for (q in self.queues) { if (q.name == d.name) { q.pop(); } }
+            self.advance(d.name);
+        } else {
+            self.startReady();
+            match (there) {
+                Some(c) => { self.closeWhenDone(c); }
+                None => {}
+            }
         }
+        for (x in self.transactions) { if (x.database.id == d.id) { return; } }
+        d.letGo(KEPT_PAGES);
     }
 
-    func active(transaction: int, mode: int): Result[Transaction, IdbError] {
-        match self.transactionOf(transaction) {
+    func active(transaction: int, mode: int): Result[IdbTransaction, IdbError] {
+        let there = self.transactionOf(transaction);
+        match (there) {
             Some(t) => {
-                if (t.state != ACTIVE) { return Err(fail("TransactionInactiveError", "The transaction is not active.")); }
-                if (mode == MODE_UPGRADE and t.mode != MODE_UPGRADE) { return Err(fail("InvalidStateError", "The database is not running a version change transaction.")); }
-                if (mode == MODE_WRITE and t.mode == MODE_READ) { return Err(fail("ReadOnlyError", "The transaction is read-only.")); }
+                if (t.state != ACTIVE) { return Err(IdbError("TransactionInactiveError", "The transaction is not active.")); }
+                if (mode == MODE_UPGRADE and t.mode != MODE_UPGRADE) { return Err(IdbError("InvalidStateError", "The database is not running a version change transaction.")); }
+                if (mode == MODE_WRITE and t.mode == MODE_READ) { return Err(IdbError("ReadOnlyError", "The transaction is read-only.")); }
                 return Ok(t);
             }
-            None => { return Err(fail("TransactionInactiveError", "The transaction has finished.")); }
+            None => { return Err(IdbError("TransactionInactiveError", "The transaction has finished.")); }
         }
     }
 
-    func storeIn(transaction: int, mode: int, name: string): Result[Store, IdbError] {
-        let t = self.active(transaction, mode)?;
-        match t.database.store(name) {
-            Some(s) => { if (t.mode == MODE_UPGRADE or t.scope.contains(s.id)) { return Ok(s); } }
-            None => {}
+    func storeIn(transaction: int, mode: int, store: int): Result[IdbStore, IdbError] {
+        let there = self.active(transaction, mode);
+        match (there) {
+            Ok(t) => {
+                let d = t.database;
+                let s = d.store(store);
+                match (s) {
+                    Some(x) => { if (t.mode == MODE_UPGRADE or t.scope.contains(store)) { return Ok(x); } }
+                    None => {}
+                }
+                return Err(IdbError("InvalidStateError", "The object store has been deleted."));
+            }
+            Err(e) => { return Err(e); }
         }
-        return Err(fail("NotFoundError", "The specified object store was not found."));
     }
 
     # ---- Stores and indexes, in an upgrade ----
 
-    pub safe func createStore(transaction: int, name: string, path: Option[KeyPath], autoIncrement: bool): Result[bool, IdbError] {
-        let t = self.active(transaction, MODE_UPGRADE)?;
-        let d = t.database;
-        if (d.store(name).is_some()) { return Err(fail("ConstraintError", i"An object store with the name '{$ name $}' already exists.")); }
-        var stores = d.stores;
-        stores.push(Store(d.number(), name, path, autoIncrement, RowMap(self.backend, self.place(d.id))));
-        d.setStores(stores);
-        return Ok(true);
-    }
-
-    pub safe func deleteStore(transaction: int, name: string): Result[bool, IdbError] {
-        let t = self.active(transaction, MODE_UPGRADE)?;
-        let d = t.database;
-        let gone = self.storeIn(transaction, MODE_UPGRADE, name)?;
-        var kept: list[Store] = [];
-        for (s in d.stores) { if (s.id != gone.id) { kept.push(s); } }
-        d.setStores(kept);
-        self.measure();
-        return Ok(true);
-    }
-
-    pub safe func renameStore(transaction: int, name: string, newName: string): Result[bool, IdbError] {
-        let t = self.active(transaction, MODE_UPGRADE)?;
-        let d = t.database;
-        let s = self.storeIn(transaction, MODE_UPGRADE, name)?;
-        if (name != newName and d.store(newName).is_some()) { return Err(fail("ConstraintError", i"An object store with the name '{$ newName $}' already exists.")); }
-        s.rename(newName);
-        return Ok(true);
-    }
-
-    ## The index is empty: call `addIndexKeys` for every record that the store has.
-    pub safe func createIndex(transaction: int, store: string, name: string, path: KeyPath, onlyOnce: bool, multiEntry: bool): Result[bool, IdbError] {
-        let t = self.active(transaction, MODE_UPGRADE)?;
-        let d = t.database;
-        let s = self.storeIn(transaction, MODE_UPGRADE, store)?;
-        if (s.index(name).is_some()) { return Err(fail("ConstraintError", i"An index with the name '{$ name $}' already exists.")); }
-        if (multiEntry and path.isList) { return Err(fail("InvalidAccessError", "A multiEntry index cannot have a list as key path.")); }
-        var indexes = s.indexes;
-        indexes.push(StoredIndex(d.number(), name, path, onlyOnce, multiEntry, RowMap(self.backend, self.place(d.id))));
-        s.setIndexes(indexes);
-        return Ok(true);
-    }
-
-    pub safe func deleteIndex(transaction: int, store: string, name: string): Result[bool, IdbError] {
-        let s = self.storeIn(transaction, MODE_UPGRADE, store)?;
-        match s.index(name) {
-            Some(gone) => {
-                var kept: list[StoredIndex] = [];
-                for (x in s.indexes) { if (x.id != gone.id) { kept.push(x); } }
-                s.setIndexes(kept);
+    ## The number of the new store.
+    pub safe func createStore(transaction: int, name: string, path: KeyPath?, autoIncrement: bool): Result[int, IdbError] {
+        let there = self.active(transaction, MODE_UPGRADE);
+        match (there) {
+            Ok(t) => {
+                let d = t.database;
+                if (d.storeNamed(name).is_some()) { return Err(IdbError("ConstraintError", "An object store with the name '" + name + "' already exists.")); }
+                let s = IdbStore(d.number(), name, path, autoIncrement, RowMap(self.backend, self.place(d.id)));
+                d.addStore(s);
+                return Ok(s.id);
             }
-            None => { return Err(fail("NotFoundError", "The specified index was not found.")); }
+            Err(e) => { return Err(e); }
         }
-        self.measure();
-        return Ok(true);
     }
 
-    pub safe func renameIndex(transaction: int, store: string, name: string, newName: string): Result[bool, IdbError] {
-        let s = self.storeIn(transaction, MODE_UPGRADE, store)?;
-        if (name != newName and s.index(newName).is_some()) { return Err(fail("ConstraintError", i"An index with the name '{$ newName $}' already exists.")); }
-        match s.index(name) {
-            Some(x) => { x.rename(newName); }
-            None => { return Err(fail("NotFoundError", "The specified index was not found.")); }
+    pub safe func deleteStore(transaction: int, store: int): IdbError? {
+        let there = self.active(transaction, MODE_UPGRADE);
+        match (there) {
+            Ok(t) => {
+                let d = t.database;
+                if (d.store(store).is_none()) { return Some(IdbError("NotFoundError", "The specified object store was not found.")); }
+                d.removeStore(store);
+                self.measure();
+                return None;
+            }
+            Err(e) => { return Some(e); }
         }
-        return Ok(true);
+    }
+
+    pub safe func renameStore(transaction: int, store: int, name: string): IdbError? {
+        let there = self.active(transaction, MODE_UPGRADE);
+        match (there) {
+            Ok(t) => {
+                let d = t.database;
+                let same = d.storeNamed(name);
+                match (same) {
+                    Some(x) => { return if (x.id == store) { None } else { Some(IdbError("ConstraintError", "An object store with the name '" + name + "' already exists.")) }; }
+                    None => {}
+                }
+                let mine = d.store(store);
+                match (mine) {
+                    Some(s) => { s.rename(name); }
+                    None => { return Some(IdbError("InvalidStateError", "The object store has been deleted.")); }
+                }
+                return None;
+            }
+            Err(e) => { return Some(e); }
+        }
+    }
+
+    ## The number of the new index. It is empty: call `addIndexKeys` for every record that the store has.
+    pub safe func createIndex(transaction: int, store: int, name: string, path: KeyPath, onlyOnce: bool, multiEntry: bool): Result[int, IdbError] {
+        let there = self.storeIn(transaction, MODE_UPGRADE, store);
+        let running = self.transactionOf(transaction);
+        match (there) {
+            Ok(s) => {
+                if (s.indexNamed(name).is_some()) { return Err(IdbError("ConstraintError", "An index with the name '" + name + "' already exists.")); }
+                if (multiEntry and path.isList) { return Err(IdbError("InvalidAccessError", "A multiEntry index cannot have a list as key path.")); }
+                match (running) {
+                    Some(t) => {
+                        let d = t.database;
+                        let x = IdbIndex(d.number(), name, path, onlyOnce, multiEntry, RowMap(self.backend, self.place(d.id)));
+                        s.addIndex(x);
+                        return Ok(x.id);
+                    }
+                    None => { return Err(IdbError("TransactionInactiveError", "The transaction has finished.")); }
+                }
+            }
+            Err(e) => { return Err(e); }
+        }
+    }
+
+    pub safe func deleteIndex(transaction: int, store: int, index: int): IdbError? {
+        let there = self.storeIn(transaction, MODE_UPGRADE, store);
+        match (there) {
+            Ok(s) => {
+                if (s.index(index).is_none()) { return Some(IdbError("NotFoundError", "The specified index was not found.")); }
+                s.removeIndex(index);
+                self.measure();
+                return None;
+            }
+            Err(e) => { return Some(e); }
+        }
+    }
+
+    pub safe func renameIndex(transaction: int, store: int, index: int, name: string): IdbError? {
+        let there = self.storeIn(transaction, MODE_UPGRADE, store);
+        match (there) {
+            Ok(s) => {
+                let same = s.indexNamed(name);
+                match (same) {
+                    Some(x) => { return if (x.id == index) { None } else { Some(IdbError("ConstraintError", "An index with the name '" + name + "' already exists.")) }; }
+                    None => {}
+                }
+                let mine = s.index(index);
+                match (mine) {
+                    Some(x) => { x.rename(name); }
+                    None => { return Some(IdbError("InvalidStateError", "The index has been deleted.")); }
+                }
+                return None;
+            }
+            Err(e) => { return Some(e); }
+        }
     }
 
     ## The keys of a record for a new index. A ConstraintError means that the upgrade has to be aborted.
-    pub safe func addIndexKeys(transaction: int, store: string, index: string, primaryKey: IdbKey, keys: list[IdbKey]): Result[bool, IdbError] {
-        let s = self.storeIn(transaction, MODE_UPGRADE, store)?;
-        let pk = packed(primaryKey)?;
-        match s.rows.get(pk) {
-            Some(r) => {
-                let refs = self.refsFor(s, pk, [IndexKeys(index = index, keys = keys)])?;
-                var all = r.refs;
-                for (x in refs) { all.push(x); }
-                self.place_(s, Row(key = pk, value = r.value, refs = all), refs);
+    pub safe func addIndexKeys(transaction: int, store: int, index: int, primaryKey: string, keys: list[string]): IdbError? {
+        let there = self.storeIn(transaction, MODE_UPGRADE, store);
+        match (there) {
+            Ok(s) => {
+                let row = s.rows.get(primaryKey);
+                match (row) {
+                    Some(r) => {
+                        var fresh: list[IndexRef] = [];
+                        let refused = s.refsFor(primaryKey, [IndexKeys(index, keys)], edits: fresh);
+                        match (refused) {
+                            Some(x) => { return Some(taken(x)); }
+                            None => {}
+                        }
+                        if (fresh.length() == 0) { return damageOf(s); }
+                        var all: list[IndexRef] = [];
+                        for (x in r.refs) { all.push(x); }
+                        for (x in fresh) { all.push(x); }
+                        let before = s.size();
+                        s.place(Row(primaryKey, r.value, all), fresh);
+                        self.usage.setDatabases(self.usage.databases + s.size() - before);
+                        return damageOf(s);
+                    }
+                    None => { return Some(IdbError("NotFoundError", "There is no record with this key.")); }
+                }
             }
-            None => { return Err(fail("NotFoundError", "There is no record with this key.")); }
+            Err(e) => { return Some(e); }
         }
-        return Ok(true);
     }
 
     # ---- Records ----
 
     ## The next key of a store's generator, for a caller that puts it into the value before `put`.
-    pub safe func generateKey(transaction: int, store: string): Result[IdbKey, IdbError] {
-        let s = self.storeIn(transaction, MODE_WRITE, store)?;
-        if (!s.auto) { return Err(fail("DataError", "The object store has no key generator, and no key was given.")); }
-        if (s.next > MAX_GENERATED) { return Err(fail("ConstraintError", "The key generator has reached its limit.")); }
-        s.setNext(s.next + 1);
-        return Ok(IdbKey.Number(value = (s.next - 1) as float));
-    }
-
-    ## Stores a value; its key. key None: from the generator. `add`: a ConstraintError when there is a record with the key.
-    pub safe func put(transaction: int, store: string, key: Option[IdbKey], value: bytes, indexKeys: list[IndexKeys], add: bool): Result[IdbKey, IdbError] {
-        let s = self.storeIn(transaction, MODE_WRITE, store)?;
-        let k = match key {
-            Some(x) => x,
-            None => self.generateKey(transaction, store)?,
-        };
-        let pk = packed(k)?;
-        if (s.auto and key.is_some()) { raiseGenerator(s, k); }
-        let old = s.rows.get(pk);
-        if (add and old.is_some()) { return Err(fail("ConstraintError", "Key already exists in the object store.")); }
-        let refs = self.refsFor(s, pk, indexKeys)?;
-        var more = value.len() + pk.byteLength();
-        for (r in refs) { more = more + 2 * (r.key.byteLength() + pk.byteLength()); }
-        match old {
-            Some(o) => { more = more - o.value.len(); }
-            None => {}
-        }
-        if (more > 0 and more > self.usage.room()) { return Err(fail("QuotaExceededError", "The origin has used its storage.")); }
-        self.removeRow(s, pk);
-        self.place_(s, Row(key = pk, value = value, refs = refs), refs);
-        return Ok(k);
-    }
-
-    safe func place_(s: Store, r: Row, fresh: list[IndexRef]): void {
-        let before = s.size();
-        s.rows.put(r);
-        for (x in fresh) { s.indexOf(x.index)!.rows.put(Row(key = x.key + r.key)); }
-        self.usage.setDatabases(self.usage.databases + s.size() - before);
-    }
-
-    # The entries for the indexes, or an error when a unique index has a key for another record.
-    safe func refsFor(s: Store, pk: string, indexKeys: list[IndexKeys]): Result[list[IndexRef], IdbError] {
-        var out: list[IndexRef] = [];
-        for (k in indexKeys) {
-            match s.index(k.index) {
-                Some(x) => {
-                    var seen: dict[string, bool] = {};
-                    for (key in k.keys) {
-                        match packKey(key) {
-                            Some(p) => {
-                                if (seen.contains(p)) { continue; }
-                                seen[p] = true;
-                                if (x.onlyOnce) {
-                                    match x.rows.first(p) {
-                                        Some(r) => {
-                                            if (r.key < p + AFTER and r.key != p + pk) {
-                                                return Err(fail("ConstraintError", i"The index '{$ x.name $}' already has this key."));
-                                            }
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                out.push(IndexRef(index = x.id, key = p));
-                            }
-                            # Not a key: the record is not in the index.
-                            None => {}
-                        }
-                    }
-                }
-                None => { return Err(fail("NotFoundError", "The specified index was not found.")); }
+    pub safe func generateKey(transaction: int, store: int): Result[string, IdbError] {
+        let there = self.storeIn(transaction, MODE_WRITE, store);
+        match (there) {
+            Ok(s) => {
+                if (!s.autoIncrement) { return Err(IdbError("DataError", "The object store has no key generator, and no key was given.")); }
+                if (s.next > MAX_GENERATED) { return Err(IdbError("ConstraintError", "The key generator has reached its limit.")); }
+                s.setNext(s.next + 1);
+                return Ok(numberKey((s.next - 1) as float));
             }
+            Err(e) => { return Err(e); }
         }
-        return Ok(out);
     }
 
-    safe func removeRow(s: Store, pk: string): void {
-        let before = s.size();
-        match s.rows.remove(pk) {
-            Some(r) => {
-                for (x in r.refs) {
-                    match s.indexOf(x.index) {
-                        Some(index) => { index.rows.remove(x.key + pk); }
+    ## The record with this key of the generator was not stored: the next one gets it.
+    pub safe func takeBackKey(transaction: int, store: int, value: float): void {
+        let there = self.storeIn(transaction, MODE_WRITE, store);
+        match (there) {
+            Ok(s) => { if (s.next as float == value + 1.0) { s.setNext(s.next - 1); } }
+            Err(e) => {}
+        }
+    }
+
+    ## Moves the generator behind a number that was given as key.
+    pub safe func raiseGenerator(transaction: int, store: int, value: float): void {
+        let there = self.storeIn(transaction, MODE_WRITE, store);
+        match (there) {
+            Ok(s) => {
+                if (!s.autoIncrement or !(value >= s.next as float)) { return; }
+                s.setNext(if (value >= MAX_GENERATED as float) { MAX_GENERATED + 1 } else { (value as int) + 1 });
+            }
+            Err(e) => {}
+        }
+    }
+
+    ## Stores a value. `add`: a ConstraintError when there is a record with the key.
+    pub safe func put(transaction: int, store: int, key: string, value: bytes, indexKeys: list[IndexKeys], add: bool): IdbError? {
+        let there = self.storeIn(transaction, MODE_WRITE, store);
+        match (there) {
+            Ok(s) => {
+                if (key == "") { return Some(IdbError("DataError", "The parameter is not a valid key.")); }
+                var more = value.length() + key.byteLength();
+                let old = s.rows.get(key);
+                match (old) {
+                    Some(o) => {
+                        if (add) { return Some(IdbError("ConstraintError", "Key already exists in the object store.")); }
+                        more = more - o.size;
+                    }
+                    None => {}
+                }
+                var refs: list[IndexRef] = [];
+                let refused = s.refsFor(key, indexKeys, edits: refs);
+                match (refused) {
+                    Some(x) => { return Some(taken(x)); }
+                    None => {}
+                }
+                for (r in refs) { more = more + 2 * (r.key.byteLength() + key.byteLength()); }
+                if (more > 0 and more > self.usage.room()) { return Some(IdbError("QuotaExceededError", "The origin has used its storage.")); }
+                let damage = damageOf(s);
+                if (damage.is_some()) { return damage; }
+                let before = s.size();
+                let gone = s.remove(key);
+                s.place(Row(key, value, refs), refs);
+                self.usage.setDatabases(self.usage.databases + s.size() - before);
+                return damageOf(s);
+            }
+            Err(e) => { return Some(e); }
+        }
+    }
+
+    pub safe func delete(transaction: int, store: int, range: KeyRange): IdbError? {
+        let there = self.storeIn(transaction, MODE_WRITE, store);
+        match (there) {
+            Ok(s) => {
+                let before = s.size();
+                while (true) {
+                    let found = s.rows.first(range.first);
+                    var gone = false;
+                    match (found) {
+                        Some(r) => { if (r.key < range.end) { gone = s.remove(r.key); } }
                         None => {}
                     }
+                    if (!gone) { break; }
                 }
                 self.usage.setDatabases(self.usage.databases + s.size() - before);
+                return damageOf(s);
             }
-            None => {}
+            Err(e) => { return Some(e); }
         }
     }
 
-    pub safe func delete(transaction: int, store: string, range: KeyRange): Result[bool, IdbError] {
-        let s = self.storeIn(transaction, MODE_WRITE, store)?;
-        let b = bounds(range);
-        while (true) {
-            match s.rows.first(b.from_) {
-                Some(r) => {
-                    if (r.key >= b.to) { return Ok(true); }
-                    self.removeRow(s, r.key);
+    pub safe func clear(transaction: int, store: int): IdbError? {
+        let there = self.storeIn(transaction, MODE_WRITE, store);
+        match (there) {
+            Ok(s) => {
+                s.clear();
+                self.measure();
+                return None;
+            }
+            Err(e) => { return Some(e); }
+        }
+    }
+
+    ## index 0: the store itself.
+    pub safe func count(transaction: int, store: int, index: int, range: KeyRange): Result[int, IdbError] {
+        let there = self.rowsOf(transaction, store, index);
+        match (there) {
+            Ok(rows) => {
+                let n = rows.countIn(range.first, range.end);
+                if (rows.damaged) { return Err(unreadable()); }
+                return Ok(n);
+            }
+            Err(e) => { return Err(e); }
+        }
+    }
+
+    func rowsOf(transaction: int, store: int, index: int): Result[RowMap, IdbError] {
+        let there = self.storeIn(transaction, MODE_READ, store);
+        match (there) {
+            Ok(s) => {
+                if (index == 0) {
+                    let all = s.rows;
+                    return Ok(all);
                 }
-                None => { return Ok(true); }
+                let one = s.index(index);
+                match (one) {
+                    Some(x) => {
+                        let all = x.rows;
+                        return Ok(all);
+                    }
+                    None => { return Err(IdbError("InvalidStateError", "The index has been deleted.")); }
+                }
             }
-        }
-        return Ok(true);
-    }
-
-    pub safe func clear(transaction: int, store: string): Result[bool, IdbError] {
-        let s = self.storeIn(transaction, MODE_WRITE, store)?;
-        s.rows.clear();
-        for (x in s.indexes) { x.rows.clear(); }
-        self.measure();
-        return Ok(true);
-    }
-
-    ## index "": the store itself.
-    pub safe func count(transaction: int, store: string, index: string, range: KeyRange): Result[int, IdbError] {
-        let b = bounds(range);
-        let rows = self.rowsOf(transaction, store, index)?;
-        return Ok(rows.countIn(b.from_, b.to));
-    }
-
-    func rowsOf(transaction: int, store: string, index: string): Result[RowMap, IdbError] {
-        let s = self.storeIn(transaction, MODE_READ, store)?;
-        if (index == "") { return Ok(s.rows); }
-        match s.index(index) {
-            Some(x) => { return Ok(x.rows); }
-            None => { return Err(fail("NotFoundError", "The specified index was not found.")); }
+            Err(e) => { return Err(e); }
         }
     }
 
-    ## The first record in a range.
-    pub safe func get(transaction: int, store: string, index: string, range: KeyRange): Result[Option[IdbRecord], IdbError] {
-        let found = self.getAll(transaction, store, index, range, DIRECTION_NEXT, 1, false)?;
-        return Ok(if (found.len() == 0) { None } else { Some(found[0]) });
-    }
-
-    ## The records in a range; count 0: all.
-    pub safe func getAll(transaction: int, store: string, index: string, range: KeyRange, direction: int, count: int, keysOnly: bool): Result[list[IdbRecord], IdbError] {
+    ## The records in a range; most 0: all.
+    pub safe func getAll(transaction: int, store: int, index: int, range: KeyRange, direction: int, most: int, keysOnly: bool, edits out: list[IdbRecord]): IdbError? {
         let c = IdbCursor(store, index, range, direction, keysOnly);
-        var out: list[IdbRecord] = [];
-        while (count <= 0 or out.len() < count) {
-            let next = self.advanceCursor(transaction, c, 1)?;
-            match next {
+        while (most <= 0 or out.length() < most) {
+            let error = self.step(transaction, c, "", "", 1);
+            if (error.is_some()) { return error; }
+            match (c.record) {
                 Some(r) => { out.push(r); }
                 None => { break; }
             }
         }
-        return Ok(out);
+        return None;
     }
 
     # ---- Cursors ----
 
-    ## The first record of a cursor, or one `count` records further; None at the end.
-    pub safe func advanceCursor(transaction: int, cursor: IdbCursor, count: int): Result[Option[IdbRecord], IdbError] {
-        return self.step(transaction, cursor, "", "", count);
+    ## Moves a cursor to its first record, or `count` records further. `cursor.record` is None at the end.
+    pub safe func advanceCursor(transaction: int, cursor: IdbCursor, count: int): IdbError? { return self.step(transaction, cursor, "", "", count); }
+
+    ## `continue(key)` and `continuePrimaryKey(key, primaryKey)`: the next record from a key on. Ask `cursor.isFurther` before.
+    pub safe func continueCursor(transaction: int, cursor: IdbCursor, key: string, primaryKey: string): IdbError? {
+        return self.step(transaction, cursor, key, primaryKey, 1);
     }
 
-    ## `continue(key)` and `continuePrimaryKey(key, primaryKey)`: the next record from a key on, which has to be further in the direction.
-    pub safe func continueCursor(transaction: int, cursor: IdbCursor, key: IdbKey, primaryKey: Option[IdbKey]): Result[Option[IdbRecord], IdbError] {
-        let k = packed(key)?;
-        let p = match primaryKey {
-            Some(x) => packed(x)?,
-            None => "",
-        };
-        if (p != "" and (cursor.index == "" or cursor.direction == DIRECTION_NEXT_UNIQUE or cursor.direction == DIRECTION_PREV_UNIQUE)) {
-            return Err(fail("InvalidAccessError", "The cursor's source is not an index, or its direction is unique."));
-        }
-        if (cursor.position != "") {
-            let target = k + p;
-            let here = if (p == "") { cursor.position.slice(0, packedEnd(cursor.position)) } else { cursor.position };
-            if (if (cursor.reverse()) { target >= here } else { target <= here }) {
-                return Err(fail("DataError", "The parameter is not further than the cursor's position."));
-            }
-        }
-        return self.step(transaction, cursor, k, p, 1);
-    }
-
-    safe func step(transaction: int, c: IdbCursor, key: string, primary: string, count: int): Result[Option[IdbRecord], IdbError] {
-        let rows = self.rowsOf(transaction, c.store, c.index)?;
-        if (c.ended) { return Err(fail("InvalidStateError", "The cursor has gone past its end.")); }
-        let onlyOnce = c.direction == DIRECTION_NEXT_UNIQUE or c.direction == DIRECTION_PREV_UNIQUE;
-        var position = c.position;
-        for (i in 0..(if (count < 1) { 1 } else { count })) {
-            var from_ = c.bounds.from_;
-            var to = c.bounds.to;
-            # Without the primary key, for the unique directions.
-            let here = if (position != "" and onlyOnce) { position.slice(0, packedEnd(position)) } else { position };
-            var found: Option[Row] = None;
-            if (c.reverse()) {
-                if (here != "" and here < to) { to = here; }
-                if (key != "" and key + primary + AFTER < to) { to = key + primary + AFTER; }
-                found = rows.last(to);
-            } else {
-                if (here != "" and here + AFTER > from_) { from_ = here + AFTER; }
-                if (key + primary > from_) { from_ = key + primary; }
-                found = rows.first(from_);
-            }
-            match found {
-                Some(r) => {
-                    if (r.key < from_ or r.key >= to) {
+    safe func step(transaction: int, cursor: IdbCursor, key: string, primary: string, count: int): IdbError? {
+        let c = cursor;
+        let there = self.rowsOf(transaction, c.store, c.index);
+        match (there) {
+            Ok(rows) => {
+                if (c.ended) { return Some(IdbError("InvalidStateError", "The cursor has gone past its end.")); }
+                var position = c.position;
+                for (var i = 0; i == 0 or i < count; i = i + 1) {
+                    let next = c.after(rows, position, key, primary);
+                    if (rows.damaged) { return Some(unreadable()); }
+                    if (next == "") {
                         c.end();
-                        return Ok(None);
+                        return None;
                     }
-                    position = r.key;
-                    if (c.direction == DIRECTION_PREV_UNIQUE) { position = rows.first(r.key.slice(0, packedEnd(r.key)))!.key; }
+                    position = next;
                 }
-                None => {
-                    c.end();
-                    return Ok(None);
+                var value = b"";
+                let split = if (c.index == 0) { 0 } else { keyEnd(position) };
+                let primaryKey = position.slice(split);
+                if (!c.keysOnly) {
+                    let base = self.rowsOf(transaction, c.store, 0);
+                    match (base) {
+                        Ok(records) => {
+                            let row = records.get(primaryKey);
+                            match (row) {
+                                Some(r) => { value = r.value; }
+                                None => { if (records.damaged) { return Some(unreadable()); } }
+                            }
+                        }
+                        Err(e) => { return Some(e); }
+                    }
                 }
+                c.moveTo(position, IdbRecord(if (c.index == 0) { position } else { position.slice(0, split) }, primaryKey, value));
+                return None;
             }
+            Err(e) => { return Some(e); }
         }
-        c.moveTo(position);
-        let split = packedEnd(position);
-        let first = position.slice(0, split);
-        let pk = if (c.index == "") { position } else { position.slice(split, position.byteLength()) };
-        var value = b"";
-        if (!c.keysOnly) {
-            let records = self.rowsOf(transaction, c.store, "")?;
-            match records.get(pk) {
-                Some(r) => { value = r.value; }
-                None => {}
-            }
-        }
-        return Ok(Some(IdbRecord(key = unpackKey(first), primaryKey = unpackKey(pk), value = value)));
     }
 }
 
 ## A place in a store or an index; it moves by `advanceCursor` and `continueCursor`.
-pub class IdbCursor {
-    pub let store: string;
-    ## "": the store itself.
-    pub let index: string;
-    pub let bounds: Bounds;
+pub final class IdbCursor {
+    pub let store: int;
+    ## 0: the store itself.
+    pub let index: int;
+    pub let range: KeyRange;
     pub let direction: int;
     pub let keysOnly: bool;
-    # The packed key, in an index with the primary key after it; "" before the first record.
-    pub var position: string = "";
-    pub var ended: bool = false;
+    # The key, in an index with the primary key after it; "" before the first record.
+    pub var position: string;
+    pub var ended: bool;
+    ## Where it is; None before the first record and after the last one.
+    pub var record: IdbRecord?;
 
-    pub func constructor(store: string, index: string, range: KeyRange, direction: int, keysOnly: bool) {
+    pub func constructor(store: int, index: int, range: KeyRange, direction: int, keysOnly: bool) {
         self.store = store;
         self.index = index;
-        self.bounds = bounds(range);
+        self.range = range;
         self.direction = direction;
         self.keysOnly = keysOnly;
         self.position = "";
         self.ended = false;
+        self.record = None;
     }
 
-    pub func reverse(): bool { return self.direction >= DIRECTION_PREV; }
-    pub safe func moveTo(position: string): void { let me = self; me.position = position; }
-    pub safe func end(): void { let me = self; me.ended = true; }
-}
+    pub func isReverse(): bool { return self.direction >= DIRECTION_PREV; }
+    pub func isUnique(): bool { return self.direction == DIRECTION_NEXT_UNIQUE or self.direction == DIRECTION_PREV_UNIQUE; }
 
-func packed(k: IdbKey): Result[string, IdbError] {
-    match packKey(k) {
-        Some(p) => { return Ok(p); }
-        None => { return Err(fail("DataError", "The parameter is not a valid key.")); }
+    ## Whether a key, with a primary key or "", lies further in the direction than the cursor: else a DataError.
+    pub func isFurther(key: string, primaryKey: string): bool {
+        if (self.position == "") { return true; }
+        let target = key + primaryKey;
+        let here = if (primaryKey == "") { self.position.slice(0, keyEnd(self.position)) } else { self.position };
+        return if (self.isReverse()) { target < here } else { target > here };
     }
-}
 
-# A number that is given as key moves the generator on.
-safe func raiseGenerator(s: Store, k: IdbKey): void {
-    match k {
-        Number(value) => {
-            if (value >= s.next as float) {
-                s.setNext(if (value >= MAX_GENERATED as float) { MAX_GENERATED + 1 } else { (value as int) + 1 });
+    # The place after `position`, "" when there is none.
+    safe func after(rows: RowMap, position: string, key: string, primary: string): string {
+        var from_ = self.range.first;
+        var to = self.range.end;
+        # Without the primary key, for the unique directions.
+        let here = if (position != "" and self.isUnique()) { position.slice(0, keyEnd(position)) } else { position };
+        let asked = key + primary;
+        if (self.isReverse()) {
+            if (here != "" and here < to) { to = here; }
+            if (key != "" and asked + AFTER < to) { to = asked + AFTER; }
+            let found = rows.last(to);
+            match (found) {
+                Some(r) => {
+                    if (r.key < from_) { return ""; }
+                    if (self.direction == DIRECTION_PREV_UNIQUE and self.index != 0) {
+                        let start = rows.first(r.key.slice(0, keyEnd(r.key)));
+                        match (start) {
+                            Some(f) => { return f.key; }
+                            None => {}
+                        }
+                    }
+                    return r.key;
+                }
+                None => { return ""; }
             }
         }
-        _ => {}
-    }
-}
-
-safe func writePath(p: Packer, path: Option[KeyPath]): void {
-    match path {
-        Some(x) => {
-            p.number(if (x.isList) { 2 } else { 1 });
-            p.texts(x.paths);
+        if (here != "" and here + AFTER > from_) { from_ = here + AFTER; }
+        if (asked > from_) { from_ = asked; }
+        let found = rows.first(from_);
+        match (found) {
+            Some(r) => { return if (r.key < to) { r.key } else { "" }; }
+            None => { return ""; }
         }
-        None => { p.number(0); }
+    }
+
+    safe func moveTo(position: string, record: IdbRecord): void {
+        let me = self;
+        me.position = position;
+        me.record = Some(record);
+    }
+    safe func end(): void {
+        let me = self;
+        me.ended = true;
+        me.record = None;
     }
 }
 
-safe func readPath(u: Unpacker): Option[KeyPath] {
-    let kind = u.number();
-    if (kind == 0) { return None; }
-    return Some(KeyPath(paths = u.texts(), isList = kind == 2));
+safe func writePages(d: IdbDatabase, rows: RowMap, edits written: list[int]): bool {
+    let n = rows.write(d.next, edits: written);
+    if (n < 0) {
+        # The numbers were used.
+        d.setNext(d.next + written.length());
+        return false;
+    }
+    d.setNext(n);
+    return true;
+}
+
+func taken(x: IdbIndex): IdbError { return IdbError("ConstraintError", "The index '" + x.name + "' already has this key."); }
+func unreadable(): IdbError { return IdbError("UnknownError", "The data could not be read."); }
+func damageOf(s: IdbStore): IdbError? { return if (s.isDamaged()) { Some(unreadable()) } else { None }; }
+
+# A number of digits; 0 for something else.
+func numberOf(s: string): int {
+    if (s.byteLength() == 0 or s.byteLength() > 17) { return 0; }
+    var n = 0;
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i) as int;
+        if (c < 48 or c > 57) { return 0; }
+        n = n * 10 + c - 48;
+    }
+    return n;
 }

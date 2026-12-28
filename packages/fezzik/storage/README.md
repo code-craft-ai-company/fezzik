@@ -5,8 +5,8 @@ Where a page's data lives. No host access: the embedder gives a `StorageBackend`
 
 `fezzik.storage.backend`
 
-- `interface StorageBackend`: `read(key): bytes?`, `write(key, data): bool`, `delete(key)`, `list_(prefix): list[string]`. A key is a relative path of safe
-  characters; `write` must replace a value at once. `MemoryBackend()` keeps all in memory: for private windows and tests.
+- `interface StorageBackend`: `loadValue(key): Held?`, `keepValue(key, value: Held): bool`, `dropValue(key)`, `valueKeys(prefix): list[string]`. A key is a relative
+  path of safe characters; `keepValue` must replace a value at once. `MemoryBackend()` keeps all in memory: for private windows and tests.
 - `StorageKey {origin, topSite, partition}`: who data belongs to. An Electron-like shell gives every session or guest view its own `partition`.
 - `keyPart(text)`, `partitionPrefix(partition)`, `originPrefix(key)`.
 
@@ -22,31 +22,31 @@ Where a page's data lives. No host access: the embedder gives a `StorageBackend`
 
 `fezzik.storage.indexed` — `IndexedDb(backend, prefix, usage)`, the databases of an origin
 
-- Requests: `open(name, version)`, `deleteDatabase(name)` give a number; `takeEvents(): list[IdbEvent]` tells what came of it (`UpgradeNeeded`, `Opened`,
-  `VersionChange`, `Blocked`, `Failed`, `Started`, `Completed`, `Aborted`, `Lost`, …). After `VersionChange` events were given to the pages: `delivered(request)`.
-- `transaction(connection, stores, mode)`: use it after `Started`; `commit`, `abort(transaction, error)`, `isActive`. The caller commits when a transaction has no
-  requests left.
-- In an upgrade: `createStore`, `deleteStore`, `renameStore`, `createIndex` (then `addIndexKeys` for each record), `deleteIndex`, `renameIndex`.
-- `put(transaction, store, key?, value, indexKeys, add)`, `generateKey`, `get`, `getAll`, `count`, `delete`, `clear`. Values are bytes; the caller evaluates key
-  paths and gives the keys for the indexes. `index` "" means the store itself.
-- `IdbCursor(store, index, range, direction, keysOnly)` with `advanceCursor` and `continueCursor`.
-- `list_()`, `version(connection)`, `stores(connection)`, `close(connection)`, `drop(connection)`, `clearAll()`.
+- Who uses it joins: `join(listener): int`, `leave(client)`. An `IdbListener` hears an `IdbEvent` for all that takes time (`IDB_OPENED`,
+  `IDB_UPGRADE_NEEDED`, `IDB_VERSION_CHANGE`, `IDB_BLOCKED`, `IDB_STARTED`, `IDB_COMPLETED`, `IDB_ABORTED`, …). It may only take note of it: a call back
+  into the databases from there is not allowed. After it has told of a version change it calls `delivered(request, connection)`.
+- `databaseList(edits out)`, `open(client, name, version)` (0: any version), `deleteDatabase(client, name)`, `database(connection): IdbDatabase?`, `close`.
+- `transaction(connection, stores, mode): Result[int, IdbError]`; `isActive`: false until those before it are done (`IDB_STARTED`); `commit`, `abort`.
+- In an upgrade: `createStore`, `deleteStore`, `renameStore`, `createIndex`, `deleteIndex`, `renameIndex`, `addIndexKeys`. Stores and indexes are named by
+  their `id`; index 0 means the store itself.
+- `put` (with the keys for the indexes: the caller follows the key paths), `delete`, `clear`, `count`, `getAll`, `generateKey`, `raiseGenerator`,
+  and `IdbCursor(store, index, range, direction, keysOnly)` with `advanceCursor` and `continueCursor`. Values are bytes that are not looked into.
 
-`fezzik.storage.keys` — `IdbKey` (`Number`, `Date`, `Text` in UTF-16 units, `Binary`, `Array`), `textKey(s)`, `compareKeys(a, b)` (`indexedDB.cmp`), `KeyRange`,
-`onlyKey(k)`, `keyInRange(range, k)`, `packKey(k)` (None: no valid key), `unpackKey`.
+`fezzik.storage.indexed_store` — `IdbDatabase`, `IdbStore`, `IdbIndex`, `KeyPath`, `IdbError`
 
-`fezzik.storage.caches` — `CacheStore`: `open`, `has`, `drop`, `names`, `put(cache, request, response)`, `find(cache, request?, query, most)`,
-`requests(cache, request?, query)`, `remove(cache, request, query)`; cache "" in `find` looks into all.
+`fezzik.storage.keys` — a key is a packed text, and `<` is the order of the standard: `KeyWriter`, `KeyReader`, `numberKey`, `textKey`, `compareKeys`
+(`indexedDB.cmp`), `KeyRange`, `allKeys()`, `onlyKey(k)`.
 
 `fezzik.storage.cookies` — `saveCookies(jar, backend, partition)`, `loadCookies(edits: jar, backend, partition, now)`: those that outlive the session.
 
 A transaction of IndexedDB is written with changed pages under new names and then one list of pages, so a crash leaves the state before or after it. Pages are read
-when needed.
+when needed, and let go again above 16 MB. What cannot be read is an UnknownError and is never written over.
+
+Limits: 5 MiB for localStorage, and 1 GiB for an origin with its databases and caches (`StorageLimits`); more is a QuotaExceededError.
 
 ## Not yet
 
-Lone surrogates in localStorage; the bindings to scripts; removal of the origins used least when the disk is full, and `persist()`; letting go of pages that were
-read; localStorage is written as a whole.
+Lone surrogates in localStorage; removal of the origins used least when the disk is full, and `persist()`; localStorage is written as a whole.
 
 ## Sources
 

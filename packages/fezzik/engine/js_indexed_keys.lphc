@@ -1,0 +1,229 @@
+@mode(host.native)
+
+# Ported in part from Ladybird (Libraries/LibWeb/Bindings/Rust/src/indexed_db/internal/algorithms.rs), Copyright (c) 2024-2026, the Ladybird
+# developers. BSD-2-Clause; see LICENSES/ladybird.txt.
+#
+# Key paths of IndexedDB. They are followed in the structured clone of a value and not in the value, so no script runs meanwhile, and what is found
+# is what will be stored.
+
+from fezzik.base.bytes import (byteIn);
+from fezzik.engine.clone import (CLONE_BYTES, CLONE_DATE, CLONE_LIST, CLONE_NUMBER, CLONE_OBJECT, CLONE_REF, CLONE_STRING, CLONE_UNDEFINED, CLONE_VIEW, CloneData);
+from fezzik.js.strings import (unitsOfText);
+from fezzik.storage.indexed_store import (IdbIndex, IndexKeys, KeyPath);
+from fezzik.storage.keys import (LARGEST_KEY, KeyWriter);
+
+const NOTHING: int = -1;
+# A length, which has no node of its own.
+const A_LENGTH: int = -2;
+# Characters of the keys that one record has for an index: its items may all hold the same large text.
+const MOST_OF_KEYS: int = 16 * LARGEST_KEY;
+
+## "" or identifiers with dots between them.
+pub func isKeyPath(path: string): bool {
+    if (path == "") { return true; }
+    let n = path.byteLength();
+    var start = true;
+    for (var i = 0; i < n; i = i + 1) {
+        let c = byteIn(path, i);
+        if (c == 46) {
+            if (start) { return false; }
+            start = true;
+            continue;
+        }
+        let isLetter = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 36 or c == 95 or c >= 128;
+        if (!isLetter and (start or c < 48 or c > 57)) { return false; }
+        # A no-break space and its like: U+00A0, U+1680, U+2000 to U+206F without the joiners, U+3000, U+FEFF.
+        if (c >= 0xC2 and isSpaceAt(path, i, n)) { return false; }
+        start = false;
+    }
+    return !start;
+}
+func isSpaceAt(s: string, i: int, n: int): bool {
+    let a = byteIn(s, i);
+    let b = if (i + 1 < n) { byteIn(s, i + 1) } else { 0 };
+    let c = if (i + 2 < n) { byteIn(s, i + 2) } else { 0 };
+    if (a == 0xC2) { return b < 0xAA; }
+    if (a == 0xE2) { return b == 0x80 and c != 0x8C and c != 0x8D and c != 0xBF; }
+    return (a == 0xE1 and b == 0x9A and c == 0x80) or (a == 0xE3 and b == 0x80 and c == 0x80) or (a == 0xEF and b == 0xBB and c == 0xBF);
+}
+pub func isKeyPathList(p: KeyPath): bool {
+    if (p.isList and p.paths.length() == 0) { return false; }
+    for (x in p.paths) { if (!isKeyPath(x)) { return false; } }
+    return true;
+}
+
+func behind(data: CloneData, node: int): int { return if (node >= 0 and data.kind[node] == CLONE_REF) { data.number[node] as int } else { node }; }
+
+# Where a path leads from a node.
+final class PathEnd {
+    pub var node: int;
+    pub var length: int = 0;
+    pub func constructor(data: CloneData, node: int, path: string) {
+        self.node = behind(data, node);
+        if (path == "") { return; }
+        for (part in path.split(".")) {
+            let at = self.node;
+            if (at < 0) {
+                self.node = NOTHING;
+                return;
+            }
+            let kind = data.kind[at];
+            if (part == "length" and (kind == CLONE_STRING or kind == CLONE_LIST)) {
+                self.node = A_LENGTH;
+                self.length = if (kind == CLONE_STRING) { unitsOfText(data.text[at]).length() } else { data.parts[at].length() };
+            } else {
+                self.node = behind(data, data.get(at, part));
+            }
+        }
+        if (self.node >= 0 and data.kind[self.node] == CLONE_UNDEFINED) { self.node = NOTHING; }
+    }
+    pub func isThere(): bool { return self.node != NOTHING; }
+    # False when it is no key.
+    pub safe func write(data: CloneData, into: KeyWriter): bool {
+        if (self.node == A_LENGTH) {
+            into.number(self.length as float);
+            return true;
+        }
+        var open: list[int] = [];
+        return writeNode(data, self.node, into, edits: open);
+    }
+}
+
+func elementBytes(name: string): int {
+    if (name.startsWith("Uint8") or name == "Int8Array" or name == "DataView") { return 1; }
+    return if (name.contains("16")) { 2 } else if (name.contains("64")) { 8 } else { 4 };
+}
+func digits(s: string): int {
+    var n = 0;
+    for (var i = 0; i < s.byteLength() and i < 15; i = i + 1) {
+        let d = byteIn(s, i) - 48;
+        if (d < 0 or d > 9) { return 0; }
+        n = n * 10 + d;
+    }
+    return n;
+}
+
+# Each value as a key; `open` are the lists around it.
+safe func writeNode(data: CloneData, node: int, into: KeyWriter, edits open: list[int]): bool {
+    let at = behind(data, node);
+    if (at < 0) { return false; }
+    match (data.kind[at]) {
+        CLONE_NUMBER => { into.number(data.number[at]); }
+        CLONE_DATE => { into.date(data.number[at]); }
+        CLONE_STRING => {
+            let units = unitsOfText(data.text[at]);
+            into.text(units);
+        }
+        CLONE_BYTES => {
+            let all = data.dataOf(at);
+            into.binary(all);
+        }
+        CLONE_VIEW => {
+            let buffer = behind(data, data.parts[at][0]);
+            if (buffer < 0 or data.kind[buffer] != CLONE_BYTES) { return false; }
+            let all = data.dataOf(buffer);
+            let from_ = digits(data.names[at][0]);
+            let end = from_ + digits(data.names[at][1]) * elementBytes(data.text[at]);
+            if (end > all.length()) { return false; }
+            let part = all[from_:end];
+            into.binary(part);
+        }
+        CLONE_LIST => {
+            if (open.contains(at)) { return false; }
+            open.push(at);
+            into.startList();
+            for (p in data.parts[at]) { if (into.bad or !writeNode(data, p, into, edits: open)) { return false; } }
+            into.endList();
+            open.pop();
+        }
+        _ => { return false; }
+    }
+    return !into.bad;
+}
+
+pub const PATH_KEY: int = 0;
+## The path leads nowhere.
+pub const PATH_NOTHING: int = 1;
+## What is there is no key.
+pub const PATH_NO_KEY: int = 2;
+
+## The key that a value has by a key path.
+pub final class FoundKey {
+    pub var state: int = 0;
+    ## "" unless `state` is PATH_KEY.
+    pub var key: string = "";
+    pub func constructor(data: CloneData, path: KeyPath) {
+        let w = KeyWriter();
+        if (path.isList) { w.startList(); }
+        for (p in path.paths) {
+            let end = PathEnd(data, data.root, p);
+            if (!end.isThere()) { self.state = PATH_NOTHING; } else if (!end.write(data, w)) { self.state = PATH_NO_KEY; }
+            if (self.state != PATH_KEY) { return; }
+        }
+        if (path.isList) { w.endList(); }
+        self.key = w.done();
+        if (self.key == "") { self.state = PATH_NO_KEY; }
+    }
+}
+
+## The keys of a value for an index: none, one, or with `multiEntry` one for each item of a list that is a key.
+pub safe func indexKeysOf(data: CloneData, x: IdbIndex): IndexKeys {
+    var keys: list[string] = [];
+    if (x.multiEntry) {
+        let end = PathEnd(data, data.root, x.path.paths[0]);
+        if (end.node >= 0 and data.kind[end.node] == CLONE_LIST) {
+            var size = 0;
+            for (p in data.parts[end.node]) {
+                let w = KeyWriter();
+                var open: list[int] = [end.node];
+                if (writeNode(data, p, w, edits: open)) {
+                    let one = w.done();
+                    size = size + one.byteLength();
+                    if (size > MOST_OF_KEYS) {
+                        let none = IndexKeys(x.id, []);
+                        none.isTooLarge = true;
+                        return none;
+                    }
+                    keys.push(one);
+                }
+            }
+            return IndexKeys(x.id, keys);
+        }
+    }
+    let found = FoundKey(data, x.path);
+    if (found.key != "") { keys.push(found.key); }
+    return IndexKeys(x.id, keys);
+}
+
+## Whether a generated key can be put at a path where nothing is.
+pub func canInject(data: CloneData, path: string): bool {
+    var at = behind(data, data.root);
+    let parts = path.split(".");
+    for (i in 0..parts.length()) {
+        if (at < 0 or data.kind[at] != CLONE_OBJECT) { return false; }
+        let next = data.get(at, parts[i]);
+        if (next < 0) { return true; }
+        at = behind(data, next);
+    }
+    return true;
+}
+
+## Puts a generated number at a path; `canInject` said that it can be.
+pub safe func inject(into: CloneData, path: string, number: float): void {
+    let data = into;
+    var at = behind(data, data.root);
+    let parts = path.split(".");
+    for (i in 0..parts.length()) {
+        let isLast = i == parts.length() - 1;
+        let there = data.get(at, parts[i]);
+        if (isLast) {
+            if (there >= 0) { data.replace(at, parts[i], data.number_(number)); } else { data.namedPart(at, parts[i], data.number_(number)); }
+            return;
+        }
+        if (there >= 0) { at = behind(data, there); } else {
+            let made = data.holder(CLONE_OBJECT);
+            data.namedPart(at, parts[i], made);
+            at = made;
+        }
+    }
+}

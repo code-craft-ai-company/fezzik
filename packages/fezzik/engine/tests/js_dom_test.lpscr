@@ -4,27 +4,57 @@
 # the scripts say.
 
 from fezzik.base.glyphs import (FontSource);
-from fezzik.engine.clone import (bytesOf);
+from fezzik.engine.clone import (bytesOf, parseClone);
 from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, PageMessage, PageOptions);
 from fezzik.engine.engine import (Engine);
+from fezzik.engine.js_copy import (CloneErrors, Copier);
 from fezzik.engine.js_sockets import (EventLines);
 from fezzik.engine.js_worker_line import (clockMs);
 from fezzik.engine.js_worker_mail import (WorkerThreads);
 from fezzik.engine.js_worker_threads import (PosixWorkers);
 from fezzik.engine.js_world import (JsLanguage);
 from fezzik.font.fontset import (FontSet);
-from fezzik.js.engine import (JsLimits);
+from fezzik.js.engine import (JsEngine, JsLimits, QuietHost);
+from fezzik.net.connect import (Connection, Connector);
+from fezzik.net.fetch import (NetworkSession);
 from fezzik.engine.page import (Page);
+from fezzik.tls.certs import (TrustStore);
+from fezzik.tls.host import (Clock, Entropy);
 
 # `debug.assert` shows values of any type, and a native build cannot show those of every class that is in this program.
 func expect(good: bool, what: string): void { if (!good) { throw Exception(what); } }
 func expectEq(got: string, wanted: string, what: string): void { if (got != wanted) { throw Exception(what + ": got\n" + got + "\nand not\n" + wanted); } }
 
+# A network that offers streams and has no server.
+class FarConnector implements Connector {
+    pub func constructor() {}
+    pub func connect(host: string, port: int): Connection { throw IoError("There is no server."); }
+    pub func tells(): bool { return true; }
+}
+class FarClock implements Clock {
+    pub func constructor() {}
+    pub func unixMillis(): int { return 1700000000000; }
+}
+class FarChance implements Entropy {
+    pub func constructor() {}
+    pub func random(n: int): list[int] {
+        var out: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { out.push(i); }
+        return out;
+    }
+}
+class NoCloneErrors implements CloneErrors {
+    pub func constructor() {}
+    pub func cloneError(text: string): int { throw Exception(text); }
+}
+
 class Site : Embedder {
     pub let pages: dict[string, string];
     pub let lines: list[string];
     pub let clock: list[float];
-    pub func constructor() {
+    let network: NetworkSession?;
+    pub func constructor(network: NetworkSession?) {
+        self.network = network;
         self.pages = {};
         self.lines = [];
         self.clock = [0.0];
@@ -40,6 +70,7 @@ class Site : Embedder {
         let b = bytesFromInts(out);
         return Some(b);
     }
+    pub override func session(partition: string): NetworkSession? { return self.network; }
     pub override func ownsScheme(scheme: string): bool { return scheme == "app"; }
     pub override func isStandardScheme(scheme: string): bool { return scheme == "app"; }
     pub override safe func serve(request: OutgoingRequest): Answer? {
@@ -60,8 +91,8 @@ class Rig {
     pub let site: Site;
     pub let engine: Engine;
     pub var page: Page;
-    pub func constructor(pages: dict[string, string], workers: WorkerThreads? = None, fonts: FontSource? = None) {
-        self.site = Site();
+    pub func constructor(pages: dict[string, string], workers: WorkerThreads? = None, fonts: FontSource? = None, network: NetworkSession? = None) {
+        self.site = Site(network);
         for (k in pages.keys()) { self.site.pages[if (k.contains(":")) { k } else { "app://x/" + k }] = pages[k]; }
         self.engine = Engine(self.site);
         let o = PageOptions();
@@ -332,6 +363,202 @@ safe func test_js_event_stream(): void {
 }
 
 # Every member whose IDL type is an interface, by that type: what it answers must be one, never the number behind it.
+# What the IndexedDB tests say with: a request's answer, and the end of a transaction.
+func databaseTools(): string { return """
+    const answer = r => new Promise((good, bad) => { r.onsuccess = () => good(r.result); r.onerror = () => bad(r.error); });
+    const ended = t => new Promise(good => { t.oncomplete = () => good('complete'); t.onabort = () => good('abort ' + (t.error && t.error.name)); });
+    const open = (name, version, upgrade) => { const r = indexedDB.open(name, version); r.onupgradeneeded = e => upgrade(r.result, r.transaction, e); return answer(r); };
+"""; }
+
+safe func test_js_databases(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + databaseTools() + """
+        (async () => {
+            const db = await open('books', 2, (db, t, e) => {
+                console.log('upgrade', e.oldVersion, e.newVersion, t.mode, e instanceof IDBVersionChangeEvent);
+                const s = db.createObjectStore('books', { keyPath: 'isbn' });
+                s.createIndex('author', 'author'); s.createIndex('tags', 'tags', { multiEntry: true });
+                db.createObjectStore('notes', { autoIncrement: true });
+            });
+            console.log(db.name, db.version, [...db.objectStoreNames].join());
+            const t = db.transaction(['books', 'notes'], 'readwrite'), books = t.objectStore('books'), end = ended(t);
+            books.put({ isbn: 3, author: 'B', tags: ['x', 'y'], when: new Date(5), more: new Map([[1, new Uint8Array([7, 8])]]) });
+            books.put({ isbn: 1, author: 'A', tags: ['y'] }); books.put({ isbn: 2, author: 'B', tags: [] });
+            console.log(await answer(t.objectStore('notes').add('first')), await answer(t.objectStore('notes').add('second')), await end);
+            const s = db.transaction('books').objectStore('books'), got = await answer(s.get(3));
+            console.log(got.when.getTime(), got.more.get(1)[1], await answer(s.count()), (await answer(s.index('author').getAllKeys('B'))).join(), (await answer(s.index('tags').getAllKeys())).join());
+            const seen = [], c = s.index('author').openCursor(IDBKeyRange.lowerBound('A'), 'prev');
+            await new Promise(good => { c.onsuccess = () => { const at = c.result; if (!at) return good(); seen.push(at.key + at.primaryKey); at.continue(); }; });
+            console.log(seen.join());
+            const w = db.transaction('books', 'readwrite'), wend = ended(w);
+            w.objectStore('books').clear(); w.objectStore('books').add({ isbn: [new Date(1), 'a', new Uint8Array([1])] }); w.abort();
+            console.log(await wend, await answer(db.transaction('books').objectStore('books').count()));
+            const twice = db.transaction('books', 'readwrite'), tend = ended(twice);
+            twice.objectStore('books').add({ isbn: 1 });
+            console.log(await tend);
+            for (const f of [() => db.transaction('none'), () => db.createObjectStore('x'), () => indexedDB.cmp({}, 1), () => w.objectStore('books'), () => indexedDB.open('x', 0),
+                () => db.transaction('books').objectStore('books').put({ isbn: 1 }), () => db.transaction('books', 'readwrite').objectStore('books').put({}), () => db.transaction('books', 'readwrite').objectStore('books').put({ isbn: 1, f() {} })])
+                try { f(); console.log('no error'); } catch (e) { console.log(e.name); }
+            console.log(indexedDB.cmp([1, 'a'], [1, 'b']), indexedDB.cmp(new Date(0), 9), (await indexedDB.databases()).map(d => d.name + d.version).join());
+            db.onversionchange = e => { console.log('versionchange', e.newVersion); db.close(); };
+            const bad = open('books', 3, (d, t) => { d.deleteObjectStore('notes'); t.objectStore('books').createIndex('no', 'author', { unique: true }); });
+            console.log(await bad.catch(e => e.name));
+            location.href = 'b';
+        })();
+    </script>""", "b": "<!DOCTYPE html><title>T</title><script>" + databaseTools() + """
+        (async () => {
+            const db = await open('books');
+            console.log(db.version, [...db.objectStoreNames].join(), (await answer(db.transaction('notes').objectStore('notes').getAll())).join());
+            db.close();
+            const r = indexedDB.deleteDatabase('books');
+            r.onsuccess = async e => console.log('deleted', e.oldVersion, e.newVersion, (await indexedDB.databases()).length);
+        })();
+    </script>"""});
+    r.open("a");
+    r.wait(400.0);
+    expectEq(r.said(), "upgrade 0 2 versionchange true|books 2 books,notes|1 2 complete|5 8 3 2,3 3,1,3|B3,B2,A1|abort null 3|abort ConstraintError|" +
+        "NotFoundError|InvalidStateError|DataError|InvalidStateError|TypeError|ReadOnlyError|DataError|DataCloneError|-1 1 books2|versionchange 3|AbortError|2 books,notes first,second|deleted 2 null 0", "databases");
+}
+
+# Keys, key paths and names of stores whose reading runs the page's own code; dates as keys.
+safe func test_js_keys_of_pages(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + databaseTools() + """
+        const churn = () => { for (let i = 0; i < 12; i++) new Array(300000).fill(i); };
+        const own = Date, date = new own(7);
+        own.prototype.getTime = () => 99; window.Date = 5;
+        (async () => {
+            const db = await open('k', 1, db => {
+                const s = db.createObjectStore('one', { get keyPath() { return ['is', 'bn'].join(''); }, get autoIncrement() { churn(); return false; } });
+                console.log(s.keyPath);
+                db.createObjectStore('two');
+            });
+            const list = [];
+            const inner = ['a', 0, 'c'];
+            Object.defineProperty(inner, 1, { get() { list.length = 0; churn(); return 'b'; } });
+            list.push(inner);
+            console.log(indexedDB.cmp(list, [['a', 'b', 'c']]), list.length);
+            const names = [{ toString() { names.length = 0; churn(); return 'two'; } }, ['o', 'ne'].join('')];
+            console.log([...db.transaction(names).objectStoreNames].join());
+            const back = IDBKeyRange.only(date).lower;
+            console.log(back instanceof own, +back, indexedDB.cmp(date, new own(8)));
+            const t = db.transaction('two'), key = [0];
+            Object.defineProperty(key, 0, { get() { t.abort(); return 1; } });
+            try { t.objectStore('two').get(key); console.log('no error'); } catch (e) { console.log(e.name); }
+        })();
+    </script>"""});
+    r.open("a");
+    r.wait(400.0);
+    expectEq(r.said(), "isbn|0 0|one,two|true 7 -1|TransactionInactiveError", "keys of pages");
+}
+
+safe func test_js_sizes_of_keys(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + databaseTools() + """
+        const tell = f => { try { return String(f()); } catch (e) { return e.name; } };
+        const churn = () => { for (let i = 0; i < 12; i++) new Array(300000).fill(i); };
+        (async () => {
+            console.log([-1e300, 1e300, -1, 2 ** 53, NaN, -Infinity, -0.5, 0].map(n => tell(() => indexedDB.open('n', n))).join());
+            let twice = [1];
+            for (let i = 0; i < 40; i++) twice = [twice, twice];
+            console.log(tell(() => indexedDB.cmp(twice, twice)), tell(() => indexedDB.cmp('x'.repeat(2000000), 1)));
+            const db = await open('n', 1, db => {
+                db.createObjectStore('in', { keyPath: 'k' });
+                db.createObjectStore('two', { keyPath: ['k', 'k'] });
+                db.createObjectStore('out', { autoIncrement: true }).createIndex('each', 'k', { multiEntry: true });
+            });
+            let t = db.transaction(['in', 'two', 'out'], 'readwrite');
+            const out = t.objectStore('out'), text = 'a'.repeat(700000), item = [text];
+            console.log(tell(() => t.objectStore('in').put({ k: twice })), tell(() => t.objectStore('two').put({ k: text })));
+            const many = out.put({ k: Array.from({ length: 40 }, (x, i) => [item, i]) });
+            many.onerror = e => { e.preventDefault(); e.stopPropagation(); console.log('many', many.error.name); };
+            out.put(1, -1e300); out.put(2, 5);
+            console.log([-1e300, 1e300, 2 ** 32, -0.5, 2 ** 32 - 0.5].map(n => tell(() => out.getAll(null, n))).join());
+            console.log(await answer(out.put(new Map([['a', { deep: ['v', 1].join('') }], ['b', 2]]))));
+            await ended(t);
+            t = db.transaction('out');
+            const cursor = await answer(t.objectStore('out').openCursor());
+            console.log(cursor.key, [-1e300, 1e300, 0, -0.5, 2 ** 32].map(n => tell(() => cursor.advance(n))).join());
+            await ended(t);
+            const real = Map.prototype.set;
+            Map.prototype.set = function (k, v) { churn(); return real.call(this, k, v); };
+            t = db.transaction('out');
+            t.objectStore('out').get(6).onsuccess = e => { churn(); console.log('get', e.target.result.get('a').deep, e.target.readyState); };
+            t.objectStore('out').openCursor(6).onsuccess = e => { churn(); console.log('cursor', e.target.result.key, e.target.result.value.get('b')); };
+            console.log(await ended(t));
+            Map.prototype.set = real;
+            let calls = 0;
+            const every = (...all) => {
+                for (const o of all) for (let p = Object.getPrototypeOf(o); p !== EventTarget.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) {
+                    if (['constructor', 'close', 'abort', 'commit'].includes(k)) continue;
+                    const d = Object.getOwnPropertyDescriptor(p, k);
+                    for (const x of [1e300, -1e300, 1e19, -1e19, NaN, Infinity, -Infinity, 2 ** 63, 2 ** 53, -1, 0.5]) {
+                        if (d.set) { calls++; tell(() => { o[k] = x; }); }
+                        if (d.value) for (const a of [[x], [x, x], [0, x], [null, x], [{ count: x }]]) { calls++; try { const r = d.value.apply(o, a); if (r instanceof IDBRequest) r.onerror = e => e.preventDefault(); if (r instanceof Promise) r.catch(() => {}); } catch (e) {} }
+                    }
+                }
+            };
+            await open('every', 1, async (db, t) => {
+                const s = db.createObjectStore('s', { autoIncrement: true }), i = s.createIndex('i', 'x');
+                s.put({ x: 1 });
+                const c = await answer(i.openCursor());
+                every(indexedDB, db, t, s, i, c, IDBKeyRange.bound(1, 2));
+                s.put(1);
+            }).catch(e => {});
+            console.log('every', calls > 1000);
+        })();
+    </script>"""});
+    r.open("a");
+    r.wait(400.0);
+    expectEq(r.said(), "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|DataError DataError|DataError DataError|" +
+        "TypeError,TypeError,TypeError,[object IDBRequest],[object IDBRequest]|many QuotaExceededError|6|-1e+300 TypeError,TypeError,TypeError,TypeError,TypeError|" +
+        "get v1 done|cursor 6 2|complete|every true", "sizes of keys");
+}
+
+# A script goes on after its frame was taken away. Its console is silent then and its lists are empty, but it can
+# still store.
+safe func test_js_after_the_frame(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>setTimeout(() => console.log(['a', 'b', 'c', 'd'].map(k => localStorage.getItem(k)).join('|')), 300);</script><iframe src=f></iframe><iframe src=g></iframe><iframe src=h></iframe>",
+        "f": "<script>" + databaseTools() + """
+        const kept = localStorage, say = (key, ...all) => kept.setItem(key, all.join(' ')), me = frameElement, name = f => { try { return String(f()); } catch (e) { return e.name; } };
+        (async () => {
+            const db = await open('f', 1, db => { db.createObjectStore('s').createIndex('i', 'x').objectStore.put({ x: 7 }, 1); });
+            const t = db.transaction('s', 'readwrite'), s = t.objectStore('s'), i = s.index('i'), r = i.openCursor(), c = await answer(r);
+            me.remove();
+            say('a', name(() => [db.name, db.version, [...db.objectStoreNames], t.mode, [...t.objectStoreNames], s.name, [...s.indexNames], i.name, c.key, c.primaryKey, c.value.x, r.readyState].join()));
+            say('b', [() => db.transaction('s'), () => t.objectStore('s'), () => t.commit(), () => t.abort(), () => s.put(1, 2), () => s.get(1), () => s.index('i'), () => i.count(), () => c.continue(), () => c.update(3), () => c.delete(), () => db.createObjectStore('z'), () => db.close(), () => indexedDB.open('y')].map(name).join());
+        })();
+    </script>""", "g": "<script>" + databaseTools() + """
+        const kept = localStorage, say = (key, ...all) => kept.setItem(key, all.join(' ')), me = frameElement;
+        open('g', 1, db => {
+            let error = '';
+            try { db.createObjectStore('s', { get keyPath() { me.remove(); return 'k'; } }); } catch (e) { error = e.name; }
+            say('c', error, db.name);
+        });
+    </script>""", "h": """<script>
+        const kept = localStorage, say = (key, ...all) => kept.setItem(key, all.join(' ')), s = new WebSocket('ws://a.test/'), e = new EventSource('http://a.test/');
+        frameElement.remove();
+        s.close(); e.close();
+        say('d', s.url, s.readyState, s.bufferedAmount, s.protocol, s.binaryType, e.url, e.readyState, e.withCredentials);
+    </script>"""}, None, None, Some(NetworkSession(FarConnector(), TrustStore(), FarClock(), FarChance())));
+    r.open("a");
+    r.wait(400.0);
+    expectEq(r.said(), "f,1,,readwrite,,s,,i,7,1,7,done|InvalidStateError,InvalidStateError,InvalidStateError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,undefined,InvalidStateError|" +
+        "TransactionInactiveError g|ws://a.test/ 2 0  blob http://a.test/ 2 false", "after the frame");
+}
+
+# A clone that another process or a file gives may be any text.
+safe func test_js_foreign_clones(): void {
+    let vm = JsEngine(QuietHost(), JsLimits());
+    let realm = vm.newRealm();
+    let c = Copier(vm, vm.globalOf(0), NoCloneErrors());
+    var out: list[string] = [];
+    for (x in ["{\"$\":\"date\",\"v\":{\"$\":\"number\",\"v\":\"NaN\"}}", "[{\"$\":\"ref\",\"v\":1e300}]", "[{\"$\":\"ref\",\"v\":{\"$\":\"number\",\"v\":\"NaN\"}}]",
+        "{\"$\":\"error\",\"name\":\"Function\",\"message\":\"1\"}", "{\"$\":\"error\",\"name\":\"RangeError\",\"message\":\"1\"}",
+        "{\"$\":\"view\",\"type\":\"Array\",\"v\":{\"$\":\"bytes\",\"v\":\"\"},\"offset\":0,\"length\":0}"]) {
+        let r = vm.attempt_(0, func(): int { return c.valueFrom(x); });
+        out.push(vm.show(r.value));
+    }
+    expectEq(out.join("|"), "#<Object>|undefined|undefined|undefined|#<Object>|undefined", "clones");
+}
+
 safe func test_js_answers(): void {
     let r = Rig({"a": """<!DOCTYPE html><title>T</title><style>p { color: red } @media all { b { color: red } } @font-face { font-family: f; src: url(x) } @keyframes k { from { top: 0 } } #w { &:hover { top: 0 } color: red }</style>
 <p id=p>text</p><div id=w><b>1</b><i id=w2>a<b>c</b></i><b>2</b></div><svg width=9 height=9><g></g></svg><a href=x>a</a><map name=m><area></map><datalist id=d><option></datalist>
@@ -393,6 +620,16 @@ HTMLTableRowElement HTMLTableElement.insertRow HTMLTableSectionElement.insertRow
 HTMLTableSectionElement HTMLTableElement.tHead HTMLTableElement.createTHead HTMLTableElement.tFoot HTMLTableElement.createTFoot
 HTMLTableSectionElement HTMLTableElement.createTBody
 History Window.history
+DOMException IDBRequest.error IDBTransaction.error
+DOMStringList IDBDatabase.objectStoreNames IDBTransaction.objectStoreNames IDBObjectStore.indexNames
+IDBFactory Window.indexedDB
+IDBIndex IDBObjectStore.index IDBObjectStore.createIndex
+IDBKeyRange IDBKeyRange.only IDBKeyRange.lowerBound IDBKeyRange.upperBound IDBKeyRange.bound
+IDBObjectStore IDBDatabase.createObjectStore IDBTransaction.objectStore
+IDBOpenDBRequest IDBFactory.open IDBFactory.deleteDatabase
+IDBRequest IDBObjectStore.get IDBObjectStore.getKey IDBObjectStore.getAll IDBObjectStore.getAllKeys IDBObjectStore.getAllRecords IDBObjectStore.count IDBObjectStore.openCursor IDBObjectStore.openKeyCursor
+IDBRequest IDBIndex.get IDBIndex.getKey IDBIndex.getAll IDBIndex.getAllKeys IDBIndex.getAllRecords IDBIndex.count IDBIndex.openCursor IDBIndex.openKeyCursor IDBObjectStore.put IDBObjectStore.add IDBObjectStore.delete IDBObjectStore.clear IDBCursor.update IDBCursor.delete
+IDBTransaction IDBRequest.transaction
 ImageData CanvasRenderingContext2D.createImageData CanvasRenderingContext2D.getImageData
 Location Document.location Window.location
 MediaError HTMLMediaElement.error
@@ -449,8 +686,10 @@ const at = {
   CSSRule: () => rule(1).cssRules[0], CSSGroupingRule: () => rule(1), CSSStyleRule: () => rule(0), CSSMediaRule: () => rule(1), CSSFontFaceRule: () => rule(2), CSSKeyframesRule: () => rule(3), CSSKeyframeRule: () => rule(3).cssRules[0],
   CSSNestedDeclarations: () => rule(4).cssRules[1], Window: () => window, Navigator: () => navigator, Performance: () => performance, Crypto: () => crypto, Blob: () => new Blob(['a']), URL: () => new URL('https://x.test/?a=1'), Body: () => new Response('a'), Request: () => new Request('a'), Response: () => new Response('a'),
   XMLHttpRequest: () => xhr, CanvasRenderingContext2D: () => ctx, HTMLTableElement: table, HTMLTableRowElement: () => table().rows[0], HTMLTableSectionElement: () => table().tBodies[0], HTMLMediaElement: () => q('audio'),
+  IDBFactory: () => indexedDB, IDBDatabase: () => cursor.transaction.db, IDBTransaction: () => cursor.transaction, IDBObjectStore: () => cursor.source, IDBIndex: () => cursor.source.index('i'), IDBRequest: () => cursor, IDBCursor: () => cursor.result,
 };
-const statics = 'AbortSignal.abort AbortSignal.timeout URL.parse Response.error Response.redirect Response.json DOMRect.fromRect DOMRectReadOnly.fromRect'.split(' ');
+let cursor;
+const statics = 'AbortSignal.abort AbortSignal.timeout URL.parse Response.error Response.redirect Response.json DOMRect.fromRect DOMRectReadOnly.fromRect IDBKeyRange.only IDBKeyRange.lowerBound IDBKeyRange.upperBound IDBKeyRange.bound'.split(' ');
 const made = () => { const e = el('p', 'text'); e.id = 'x'; return e; }, w2 = () => q('#w2'), args = {
   'AbortSignal.timeout': [1000], '.querySelector': ['b'], '.querySelectorAll': ['b'], '.getElementById': ['w'], '.insertBefore': () => [el('i'), w2().firstChild], '.appendChild': () => [el('i')], '.replaceChild': () => [el('i'), w2().firstChild],
   '.removeChild': () => [w2().firstChild], '.splitText': [1], '.elementFromPoint': [2, 2], '.getElementsByTagName': ['b'], '.getElementsByTagNameNS': ['*', 'b'], '.getElementsByClassName': ['b'], '.getElementsByName': ['b'], '.createElement': ['b'],
@@ -460,8 +699,11 @@ const made = () => { const e = el('p', 'text'); e.id = 'x'; return e; }, w2 = ()
   'HTMLSelectElement.namedItem': ['o'], '.getNamedItemNS': [null, 'id'], '.setNamedItem': () => [attr('id')], '.setNamedItemNS': () => [attr('id')], '.removeNamedItem': ['id'], '.createContextualFragment': ['<b>'], '.getRangeAt': [0], '.parseFromString': ['<p>', 'text/html'],
   '.getComputedStyle': () => [q('p')], '.matchMedia': ['print'], '.mark': ['a'], '.measure': ['a'], 'URL.parse': ['https://x.test/'], 'Response.redirect': ['https://x.test/'], 'Response.json': [1], '.createLinearGradient': [0, 0, 1, 1],
   '.createRadialGradient': [0, 0, 1, 1, 1, 1], '.createConicGradient': [0, 0, 0], '.createPattern': () => [pic, 'repeat'], '.measureText': ['a'], '.createImageData': [1, 1], '.getImageData': [0, 0, 1, 1],
+  'IDBObjectStore.index': ['i'], 'IDBObjectStore.createIndex': ['j', 'a'], 'IDBKeyRange.only': [1], '.lowerBound': [1], '.upperBound': [1], '.bound': [1, 2], '.createObjectStore': ['made'], 'IDBTransaction.objectStore': ['s'], 'IDBFactory.open': ['u'],
+  'IDBFactory.deleteDatabase': ['u'], 'IDBObjectStore.get': [1], 'IDBIndex.get': [1], '.getKey': [1], 'IDBObjectStore.put': [1, 1], 'IDBObjectStore.add': [1, 5], 'IDBObjectStore.delete': [7], 'IDBCursor.update': [2],
 };
-xhr.onload = () => {
+xhr.onload = () => { const r = indexedDB.open('answers'); r.onupgradeneeded = () => { const s = r.result.createObjectStore('s'); s.createIndex('i', 'a'); s.add(1, 1); cursor = s.openCursor(); cursor.onsuccess = () => { cursor.onsuccess = null; check(); }; }; };
+const check = () => {
 const none = [], bad = []; let count = 0;
 for (const line of TABLE.trim().split('\\n')) {
   const [type, ...all] = line.trim().split(' ');
@@ -480,7 +722,7 @@ addEventListener('load', () => { xhr.open('GET', 'a.xml'); xhr.send(); });
 """}, None, Some(FontSet(None)));
     r.open("a");
     r.wait(400.0);
-    expectEq(r.said(), "223 none: StyleSheet.parentStyleSheet ShadowRoot.activeElement Window.frameElement HTMLInputElement.files HTMLOptionElement.form HTMLMediaElement.error Element.shadowRoot|bad: ", "answers");
+    expectEq(r.said(), "262 none: StyleSheet.parentStyleSheet ShadowRoot.activeElement Window.frameElement HTMLInputElement.files HTMLOptionElement.form IDBRequest.error IDBTransaction.error HTMLMediaElement.error Element.shadowRoot|bad: ", "answers");
 }
 
 # An ImageData has an array of the engine's own, whatever a page has made of the name.
@@ -492,10 +734,11 @@ safe func test_js_pixels(): void {
             window.Uint8ClampedArray = other;
             tell(() => { const d = x.getImageData(0, 0, 8, 8).data; return d.constructor === real && d.length + ' ' + d.slice(0, 4).join(); });
             tell(() => x.createImageData(3, 2).data.length + new ImageData(2, 2).data.length);
+            tell(() => { x.arc(0, 0, -1e300, 0, 1); });
             tell(() => { const d = x.createImageData(4, 4); d.data.fill(255); x.putImageData(d, 0, 0); return x.getImageData(3, 3, 1, 1).data.join(); });
         }""" + "</script>"}, None, Some(FontSet(None)));
     r.open("a");
-    expectEq(r.said(), "256 18,52,86,255|40|255,255,255,255|256 255,255,255,255|40|255,255,255,255", "pixels");
+    expectEq(r.said(), "256 18,52,86,255|40|IndexSizeError|255,255,255,255|256 255,255,255,255|40|IndexSizeError|255,255,255,255", "pixels");
 }
 
 # Values that only the engine holds while scripts run between them.

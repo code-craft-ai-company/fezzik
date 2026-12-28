@@ -18,7 +18,7 @@ access: the data, the clock and the sound device come from the caller through in
 | | `VideoFrame`: `time`, `width`, `height`, `planes: list[VideoPlane]`, `toBitmap(): Bitmap` | |
 | `fezzik.media.player` | `Player(source, clock: MediaClock, sink: Option[AudioSink])` | call `tick()` regularly; `takeEvents(): list[string]` gives the events to fire, `currentFrame(): Option[Bitmap]` the picture |
 | | `play()`, `pause()`, `seek(s)`, `setRate(r)`, `setVolume(v)`, `setMuted(b)`, `setLoop(b)`; `readyState`, `networkState`, `paused`, `ended`, `seeking`, `error`, `currentTime()`, `duration()`, `buffered()`, `videoWidth`, `videoHeight` | |
-| | `interface MediaClock { now(): int }`, `interface AudioSink { rate(); channels(); room(); write(samples); waiting(); flush(); setPaused(on) }` | sound is the master clock |
+| | `interface MediaClock { now(): int }`, `interface AudioSink { rate(); channels(); room(); playSamples(samples); waiting(); flush(); setPaused(on) }` | sound is the master clock |
 | `fezzik.media.canplay` | `canPlayType(kind: string): string` | `""`, `"maybe"` or `"probably"` |
 
 A `MediaSource.read` that answers `None` is a request: the source may start a range request there. Decoders keep state: one for each

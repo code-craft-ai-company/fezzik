@@ -27,6 +27,8 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
 - `access`: the page in a tree of `fezzik.access`, for screen readers: `page.setAccess(tree)`, `updateAccess(x, y)`. Without a tree it costs nothing.
 - `HostEmbedder.hosts()`: the hosts that its sessions may ask, none unless overridden. `NetworkSession` holds to it at every hop.
 - `streams`: web sockets and answers in parts, looked at every 25 ms by a timer of the document, ended with it.
+- `js_indexed`, `js_indexed_state`, `js_indexed_keys`: IndexedDB for scripts over `fezzik.storage.indexed`; workers do not have it yet, and a `Blob` or `File` in a
+  value is a DataCloneError.
 - `zone`: `TimeZone` from the system's zone files (`zone_posix`) or Windows (`zone_windows`), for scripts and the embedder.
 - For an embedder with several engines for one user: `storageArea`, `historyLength`, `onHistoryGo`; `page.historyAt()`.
 - `content` (a document and its loading), `frame` (going from one to another, input), `rendering` (styles, layout, list, picture; each only when what
