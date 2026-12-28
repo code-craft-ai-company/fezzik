@@ -1,6 +1,6 @@
 # fezzik.sandbox
 
-Shuts a helper process in, so that a hostile page that takes it over reaches nothing. Loup source only; needs no other package.
+Shuts a helper process in, so that a hostile page that takes it over is meant to reach nothing. macOS and Windows have never run. Loup source only; needs no other package.
 
 `fezzik.sandbox.profile` — `pageProfile()`, `decoderProfile()`, `networkProfile(readPaths, writePaths)`.
 
@@ -31,11 +31,11 @@ On Windows `startSandboxed(profile, arguments, channel): Result[WindowsHelper, s
 
 | | Always, or Err | Where the system has it |
 |---|---|---|
-| Linux, x86-64 and arm64 | no new privileges; no capabilities; a system call filter that names what is allowed; not traceable; no core file; for the network process Landlock | namespaces of its own (page, decoder); Landlock (page, decoder) |
-| macOS | Seatbelt, nothing allowed by default | |
-| Windows | AppContainer without capabilities; a job of one process; no child processes | no new code; strict handle checks |
+| Linux, x86-64 and arm64 | no new privileges; no capabilities; a system call filter that names what is allowed; not traceable; no core file; 1024 descriptors; 8 GB of address space (page, decoder); for the network process Landlock | namespaces of its own (page, decoder); Landlock (page, decoder) |
+| macOS | Seatbelt, nothing allowed by default; no limit on memory | |
+| Windows | an AppContainer of its own without capabilities; nothing of the environment but `SystemRoot`; a job of one process, with 8 GB of memory (page, decoder); no child processes | no new code; strict handle checks |
 
-**Checked:** Linux x86-64, kernel 6.18, as root with and without capabilities. `tools/hostile` tries 38 things in each profile: files, sockets, processes, tracing,
+**Checked:** Linux x86-64, kernel 6.18, as root with and without capabilities. `tools/hostile` tries 40 things in each profile: files, sockets, processes, tracing,
 devices, memory that runs. It first does those that are harmless without a sandbox, to show that they work there. The refusals of the system
 were tried too, with `strace` faults: without Landlock, filter, capabilities call or closed descriptors the answer is an error, as it should be.
 arm64: the filter's rules by `tests/`, not on a machine. **macOS and Windows have never run**: they type-check.

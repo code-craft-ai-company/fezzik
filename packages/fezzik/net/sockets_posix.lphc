@@ -3,20 +3,30 @@
 # TCP of Linux and macOS by the system's calls, for native programs: with time limits, and able to tell whether data is there, which
 # `runtime.net()` cannot.
 
-from fezzik.base.bytes import (copiedBytes);
 from fezzik.compress.held import (Held);
 from fezzik.net.connect import (Connection, Connector);
+from fezzik.net.near import (AddressRule, barredIp);
 from fezzik.sandbox.memory import (freeBlock, get32, get64, get8, getSigned32, newBlock, newCText, put32, put64, put8);
 
-@symbol("getaddrinfo") extern native "c" func c_getaddrinfo(host: int, service: int, hints: int, out: int): int32;
-@symbol("freeaddrinfo") extern native "c" func c_freeaddrinfo(list_: int): void;
-@symbol("socket") extern native "c" func c_socket(family: int32, type_: int32, protocol: int32): int32;
-@symbol("setsockopt") extern native "c" func c_setsockopt(fd: int32, level: int32, name: int32, value: int, size: uint32): int32;
-@symbol("connect") extern native "c" func c_connect(fd: int32, address: int, size: uint32): int32;
-@symbol("send") extern native "c" func c_send(fd: int32, data: int, size: int, flags: int32): int;
-@symbol("recv") extern native "c" func c_recv(fd: int32, data: int, size: int, flags: int32): int;
-@symbol("poll") extern native "c" func c_poll(fds: int, n: uint64, ms: int32): int32;
-@symbol("close") extern native "c" func c_close(fd: int32): int32;
+# Loup's bootstrap compiler never frees the strings and objects of a function that calls a system function itself (loup#2124): these stand between.
+@symbol("getaddrinfo") extern native "c" func raw_getaddrinfo(host: int, service: int, hints: int, out: int): int32;
+func c_getaddrinfo(host: int, service: int, hints: int, out: int): int32 { return raw_getaddrinfo(host, service, hints, out); }
+@symbol("freeaddrinfo") extern native "c" func raw_freeaddrinfo(list_: int): void;
+func c_freeaddrinfo(list_: int): void { raw_freeaddrinfo(list_); }
+@symbol("socket") extern native "c" func raw_socket(family: int32, type_: int32, protocol: int32): int32;
+func c_socket(family: int32, type_: int32, protocol: int32): int32 { return raw_socket(family, type_, protocol); }
+@symbol("setsockopt") extern native "c" func raw_setsockopt(fd: int32, level: int32, name: int32, value: int, size: uint32): int32;
+func c_setsockopt(fd: int32, level: int32, name: int32, value: int, size: uint32): int32 { return raw_setsockopt(fd, level, name, value, size); }
+@symbol("connect") extern native "c" func raw_connect(fd: int32, address: int, size: uint32): int32;
+func c_connect(fd: int32, address: int, size: uint32): int32 { return raw_connect(fd, address, size); }
+@symbol("send") extern native "c" func raw_send(fd: int32, data: int, size: int, flags: int32): int;
+func c_send(fd: int32, data: int, size: int, flags: int32): int { return raw_send(fd, data, size, flags); }
+@symbol("recv") extern native "c" func raw_recv(fd: int32, data: int, size: int, flags: int32): int;
+func c_recv(fd: int32, data: int, size: int, flags: int32): int { return raw_recv(fd, data, size, flags); }
+@symbol("poll") extern native "c" func raw_poll(fds: int, n: uint64, ms: int32): int32;
+func c_poll(fds: int, n: uint64, ms: int32): int32 { return raw_poll(fds, n, ms); }
+@symbol("close") extern native "c" func raw_close(fd: int32): int32;
+func c_close(fd: int32): int32 { return raw_close(fd); }
 
 const CHUNK: int = 65536;
 const MOST_ADDRESSES: int = 8;
@@ -29,6 +39,13 @@ const SILENCE: int = 120000;
 final class Descriptor {
     pub var fd: int;
     pub func constructor(fd: int) { self.fd = fd; }
+}
+
+# In a function of its own: a native build of the bootstrap compiler loses the list when it is made in `receive`.
+func bytesAt(room: int, n: int): bytes {
+    var out: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { out.push(get8(room + i)); }
+    return bytesFromInts(out);
 }
 
 class PosixConnection implements Connection {
@@ -65,11 +82,10 @@ class PosixConnection implements Connection {
         }
         let room = newBlock(CHUNK);
         let n = c_recv(self.held.fd as int32, room, CHUNK, 0 as int32);
-        var out: list[int] = [];
-        for (var i = 0; i < n; i = i + 1) { out.push(get8(room + i)); }
+        let made = Held(bytesAt(room, n));
         freeBlock(room);
         if (n < 0) { throw IoError("The server broke the connection."); }
-        return Held(copiedBytes(out));
+        return made;
     }
 
     pub func send(data: bytes): void {
@@ -114,12 +130,25 @@ func setSeconds(fd: int, level: int, name: int, seconds: int): void {
     freeBlock(p);
 }
 
+# The 4 or 16 bytes of a struct sockaddr_in or sockaddr_in6; none for another family.
+func ipAt(address: int, mac: bool): list[int] {
+    # macOS has the length in the first byte, Linux the family in the first two.
+    let family = if (mac) { get8(address + 1) } else { get8(address) + get8(address + 1) * 256 };
+    var out: list[int] = [];
+    if (family == 2) { for (i in 4..8) { out.push(get8(address + i)); } }
+    if (family == (if (mac) { 30 } else { 10 })) { for (i in 8..24) { out.push(get8(address + i)); } }
+    return out;
+}
+
 pub class PosixConnector implements Connector {
     pub func constructor() { }
 
     pub func tells(): bool { return true; }
 
-    pub func connect(host: string, port: int): Connection {
+    pub func connect(host: string, port: int): Connection { return self.open(host, port, None); }
+    pub override func connectBy(host: string, port: int, rule: AddressRule): Connection { return self.open(host, port, Some(rule)); }
+
+    func open(host: string, port: int, rule: Option[AddressRule]): Connection {
         let name = newCText(host);
         let service = newCText(port.to_string());
         # struct addrinfo: 48 bytes, all 0 but SOCK_STREAM.
@@ -136,12 +165,24 @@ pub class PosixConnector implements Connector {
         var at = first;
         var fd = -1;
         var mac = false;
+        var barred: list[int] = [];
         for (k in 0..MOST_ADDRESSES) {
             if (at == 0) { break; }
             # macOS has the name (none here) before the address, Linux after it.
             let here = get64(at + 24);
             mac = here == 0;
             let address = if (mac) { get64(at + 32) } else { here };
+            # What is looked at here is what the call below goes to: nobody can change it in between.
+            let ip = ipAt(address, mac);
+            let good = match rule {
+                Some(r) => ip.length() > 0 and r.mayReach(ip, port),
+                None => true,
+            };
+            if (not good) {
+                barred = ip;
+                at = get64(at + 40);
+                continue;
+            }
             let s = c_socket(getSigned32(at + 4) as int32, getSigned32(at + 8) as int32, getSigned32(at + 12) as int32) as int;
             if (s >= 0) {
                 let level = if (mac) { 65535 } else { 1 };
@@ -159,6 +200,9 @@ pub class PosixConnector implements Connector {
             at = get64(at + 40);
         }
         c_freeaddrinfo(first);
+        if (fd < 0 and barred.length() > 0) {
+            throw IoError(barredIp(barred));
+        }
         if (fd < 0) { throw IoError("the server does not answer"); }
         return PosixConnection(fd, mac);
     }

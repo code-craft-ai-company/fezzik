@@ -4,19 +4,48 @@
 
 from fezzik.engine.embed import (Embedder);
 from fezzik.engine.area import (StorageArea);
-from fezzik.engine.storage import (Storage);
+from fezzik.engine.storage import (PageStorage);
 from fezzik.font.fontset import (FaceEntry, FontProvider);
 from fezzik.ipc.messages import (FontData, IpcFace);
+from fezzik.ipc.packed import (Packed, packed);
+from fezzik.ipc.shared import (SharedBytes);
 from fezzik.ipc.transport import (MemorySource);
 from fezzik.net.cookies import (CookieJar);
 from fezzik.net.fetch import (NetworkSession);
 from fezzik.storage.backend import (MemoryBackend, StorageBackend);
 from .allowed import (HostRules);
-from .convert import (shareOut);
+from .convert import (closeShared, shareOut);
 
 const MOST_FACES: int = 100000;
+## Font files, and their bytes, that stay in shared memory: every page that asks for one gets the same. They are never exchanged for others, since a
+## page can keep what it got; others are sent.
+const MOST_SHARED: int = 64;
+const MOST_SHARED_BYTES: int = 268435456;
+## What the pages of one origin may keep, with its keys. `fezzik.storage` in the page's process has a lower limit of its own, and says so to scripts.
+const MOST_KEPT: int = 1207959552;
+const KEY_COST: int = 64;
 
-# Lends `Storage` the one backend that the home has already.
+# The sizes of what one origin keeps.
+class KeptSizes {
+    var sizes: dict[string, int];
+    pub var total: int;
+    pub func constructor() {
+        self.sizes = {};
+        self.total = 0;
+    }
+    pub safe modifier func put(key: string, n: int): void {
+        self.drop(key);
+        self.sizes[key] = n;
+        self.total = self.total + n;
+    }
+    pub safe modifier func drop(key: string): void {
+        self.total = self.total - self.of(key);
+        self.sizes.remove(key);
+    }
+    pub func of(key: string): int { return self.sizes.get(key) ?? 0; }
+}
+
+# Lends `PageStorage` the one backend that the home has already.
 class LentBackend : Embedder {
     let backend: StorageBackend;
     let above: Embedder;
@@ -33,18 +62,22 @@ class LentBackend : Embedder {
 pub class PartitionHome {
     pub let name: string;
     pub let backend: StorageBackend;
-    pub let storage: Storage;
+    pub let storage: PageStorage;
     ## None: nothing comes from the network.
     pub let session: NetworkSession?;
     let noCookies: CookieJar;
+    var kept: dict[string, KeptSizes];
+    var most: int;
 
     pub func constructor(name: string, embedder: Embedder, rules: HostRules) {
         self.name = name;
         let kept = if (name.startsWith("memory:")) { None } else { embedder.storage(name) };
         self.backend = kept ?? MemoryBackend();
-        self.storage = Storage(name, LentBackend(self.backend, embedder));
+        self.storage = PageStorage(name, LentBackend(self.backend, embedder));
         self.session = embedder.session(name);
         self.noCookies = CookieJar();
+        self.kept = {};
+        self.most = MOST_KEPT;
         safe { self.setHosts(rules); }
         self.storage.loadCookies(self.jar(), embedder.now());
     }
@@ -57,6 +90,42 @@ pub class PartitionHome {
         }
     }
 
+    ## Another limit for an origin.
+    pub safe modifier func setMostKept(n: int): void { self.most = n; }
+
+    # What is there is read once: a backend does not tell sizes.
+    safe modifier func sizesOf(prefix: string): KeptSizes {
+        match (self.kept.get(prefix)) {
+            Some(k) => { return k; }
+            None => {}
+        }
+        let k = KeptSizes();
+        for (key in self.backend.list_(prefix)) { k.put(key, self.sizeAt(key)); }
+        self.kept[prefix] = k;
+        return k;
+    }
+    func sizeAt(key: string): int {
+        let held = self.backend.read(key);
+        return key.byteLength() + KEY_COST + match held {
+            Some(b) => b.len(),
+            None => 0,
+        };
+    }
+    ## Keeps a value of the origin whose keys begin with `prefix`. False: it was not kept, or the origin has too much.
+    pub safe modifier func keep(prefix: string, key: string, data: bytes): bool {
+        let k = self.sizesOf(prefix);
+        let n = key.byteLength() + KEY_COST + data.len();
+        if (k.total - k.of(key) + n > self.most) { return false; }
+        let mine = data;
+        if (!self.backend.write(key, mine)) { return false; }
+        k.put(key, n);
+        return true;
+    }
+    pub safe modifier func delete(prefix: string, key: string): void {
+        self.backend.delete(key);
+        self.sizesOf(prefix).drop(key);
+    }
+
     pub func jar(): CookieJar {
         match (self.session) {
             Some(s) => { return s.cookies; }
@@ -64,7 +133,8 @@ pub class PartitionHome {
         }
     }
     pub safe func save(): void { self.storage.save(self.jar()); }
-    pub safe func clear(): void {
+    pub safe modifier func clear(): void {
+        self.kept = {};
         let jar = self.jar();
         jar.clear("");
         match (self.session) {
@@ -80,11 +150,17 @@ pub class FontHome {
     let provider: FontProvider;
     var faces: list[FaceEntry];
     var numbers: dict[string, int];
+    var shared_: dict[int, SharedBytes?];
+    var names: dict[int, int];
+    var sharedBytes: int;
 
     pub func constructor(provider: FontProvider) {
         self.provider = provider;
         self.faces = [];
         self.numbers = {};
+        self.shared_ = {};
+        self.names = {};
+        self.sharedBytes = 0;
     }
 
     safe modifier func told(entries: list[FaceEntry]): list[IpcFace] {
@@ -110,17 +186,42 @@ pub class FontHome {
     pub safe modifier func family(name: string): list[IpcFace] { return self.told(self.provider.family(name)); }
     pub safe modifier func covering(codePoint: int): list[IpcFace] { return self.told(self.provider.covering(codePoint)); }
 
-    ## The file of a face, for one message; the sender closes it.
-    pub func data(source: MemorySource, id: int): FontData {
+    ## The file of a face: in memory that stays this home's, or to be sent.
+    pub safe modifier func data(source: MemorySource, id: int): (FontData, Packed) {
+        let nothing = Packed();
+        if (self.shared_.containsKey(id)) {
+            let known = FontData(names = self.names[id], file = self.shared_[id], length = 0);
+            return (known, nothing);
+        }
         if (id < self.faces.length()) {
             match (self.faces[id].get()) {
                 Some(f) => {
                     let whole = f.file.data;
-                    return FontData(names = f.file.table("name"), file = shareOut(source, whole));
+                    let table = f.file.table("name");
+                    if (self.shared_.len() < MOST_SHARED and self.sharedBytes + whole.len() <= MOST_SHARED_BYTES) {
+                        let sent = shareOut(source, whole);
+                        if (sent != None) {
+                            self.shared_[id] = sent;
+                            self.names[id] = table;
+                            self.sharedBytes = self.sharedBytes + whole.len();
+                            let first = FontData(names = table, file = sent, length = 0);
+                            return (first, nothing);
+                        }
+                    }
+                    let body = packed(whole);
+                    let later = FontData(names = table, file = None, length = body.length());
+                    return (later, body);
                 }
                 None => {}
             }
         }
-        return FontData(names = 0, file = None);
+        let none = FontData(names = 0, file = None, length = 0);
+        return (none, nothing);
+    }
+    pub safe modifier func close(): void {
+        for (b in self.shared_.values()) { closeShared(b); }
+        self.shared_ = {};
+        self.names = {};
+        self.sharedBytes = 0;
     }
 }

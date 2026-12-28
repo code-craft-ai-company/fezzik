@@ -45,7 +45,7 @@ REFLECT = {"str": 0, "str?": 1, "nstr": 2, "bool": 3, "int": 4, "uint": 5, "nonn
 
 
 # Where the names in expressions come from.
-MODULES = ["js.value", "media.player", "engine.js_tables", "engine.js_base", "engine.js_data_types", "engine.scripting", "dom.collections", "dom.document", "dom.events", "dom.ranges", "dom.selection", "dom.traverse", "dom.syntax", "dom.text", "dom.view", "base.path", "css.sheet", "paint.canvas",
+MODULES = ["js.value", "media.player", "engine.js_tables", "engine.js_base", "engine.js_data_types", "engine.scripting", "dom.collections", "dom.document", "dom.events", "dom.ranges", "dom.selection", "dom.traverse", "dom.syntax", "dom.text", "dom.view", "engine.area", "base.path", "css.sheet", "paint.canvas",
            "url.form", "url.setters", "url.url"]
 
 HEAD = """@mode(host.native)
@@ -240,7 +240,7 @@ class Generator:
             if i.node:
                 code.append("self.host.runReactions();")
             s = self.arm(i, code + ["return UNDEF;"])
-        flag = "u" if how.startswith("own") else "r" if how == "rep" else "p" + put if put else "-"
+        flag = ("q" if how.startswith("own") else "p") + put if put else "u" if how.startswith("own") else "r" if how == "rep" else "-"
         return f"a {name} {g} {s} {flag}"
 
     def parameters(self, params):
@@ -479,7 +479,7 @@ class Generator:
                 own = {f"IF_{i.name}" for i in self.order}
             else:
                 text = (PACKAGES / (name.replace(".", "/") + ".lphc")).read_text()
-                own = set(re.findall(r"^pub (?:safe |abstract )*(?:func|class|struct|enum|interface|const) (\w+)", text, re.M))
+                own = set(re.findall(r"^pub (?:safe |abstract |final )*(?:func|class|struct|enum|interface|const) (\w+)", text, re.M))
             names = sorted((used & own) - {n for _, ns in out for n in ns})
             if names:
                 out.append((name, names))

@@ -1,0 +1,331 @@
+@mode(host.native)
+
+# `Worker` for a page: dedicated workers, each with an engine of its own beside the page's. Only texts go between the two.
+
+from fezzik.dom.syntax import (asciiLower);
+from fezzik.encoding.decode import (decodeText);
+from fezzik.engine.clone import (quoted);
+from fezzik.engine.embed import (LOG_ERROR);
+from fezzik.engine.js_events import (HostCallback);
+from fezzik.engine.js_net import (FetchCallback, joinedHeader);
+from fezzik.engine.js_sockets import (JsSockets);
+from fezzik.engine.js_tables import (IF_ErrorEvent, IF_Worker, SLOT_ErrorEvent_colno, SLOT_ErrorEvent_filename, SLOT_ErrorEvent_lineno,
+    SLOT_ErrorEvent_message);
+from fezzik.engine.js_worker_mail import (MAIL_ASK_MODULE, MAIL_ASK_SCRIPT, MAIL_ASK_ZONE, MAIL_CONSOLE, MAIL_ERROR, MAIL_MESSAGE, MAIL_REPLY,
+    MAIL_RUN, MAIL_RUN_MODULE, MAIL_SEED, MAIL_SETTINGS, WorkerLine, WorkerMail, WorkerThreads);
+from fezzik.engine.scripting import (ScriptHost, ScriptRequest, ScriptResponse);
+from fezzik.js.engine import (JsLimits);
+from fezzik.js.objects import (D1, O_ARRAY, O_BUFFER);
+from fezzik.js.value import (NULL, UNDEF, isObj, ofInt);
+from fezzik.net.types import (trimHttp);
+from fezzik.url.url import (Url, hostOf);
+
+# How long the page sleeps between two looks at its workers, ms: short after a message, then longer.
+const SOON: float = 1.0;
+const SELDOM: float = 100.0;
+
+class PageWorkerState {
+    pub let object: int;
+    pub let target: int;
+    pub let isModule: bool;
+    pub var line: WorkerLine? = None;
+    ## Messages to a worker whose script is still loading.
+    pub var early: list[string] = [];
+    pub var ended: bool = false;
+    pub func constructor(object: int, target: int, isModule: bool) {
+        self.object = object;
+        self.target = target;
+        self.isModule = isModule;
+    }
+}
+
+pub abstract class JsWorkers : JsSockets {
+    ## Of the language; None: no workers.
+    var threads: WorkerThreads? = None;
+    var workerStates: dict[int, PageWorkerState] = {};
+    # Stopped, but their threads have not ended yet.
+    var leaving: list[WorkerLine] = [];
+    var lookTimer: int = 0;
+    var lookWait: float = SOON;
+
+    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }
+
+    # The threads end before the page does, and so before the process: what modules hold is released with it.
+    pub override safe modifier func shut(): void {
+        let all = self.workerStates;
+        for ((t, s) in all.entries()) {
+            match (s.line) {
+                Some(l) => { l.stop(); }
+                None => {}
+            }
+        }
+        for ((t, s) in all.entries()) {
+            match (s.line) {
+                Some(l) => { l.join(); }
+                None => {}
+            }
+        }
+        for (l in self.leaving) { l.join(); }
+        self.workerStates = {};
+        self.leaving = [];
+        super.shut();
+    }
+
+    pub safe func hideWorkers(): void {
+        let offered = match (self.threads) {
+            Some(x) => x.offered(),
+            None => false
+        };
+        if (!offered) { let gone = self.vm.deleteOwn(self.window, self.vm.key("Worker")); }
+    }
+
+    # ---------------------------------------------------------------- Worker
+
+    pub override safe func Worker_new(url: string, options: int): int {
+        let w = self;
+        var most = 0;
+        match (self.threads) {
+            Some(x) => { most = x.mostWorkers(); }
+            None => {}
+        }
+        if (self.workerStates.length() + self.leaving.length() >= most) { self.fail("QuotaExceededError", "The page has too many workers."); }
+        var address = "";
+        match (self.urlFrom(url)) {
+            Some(u) => {
+                address = u.href();
+                # The host's origin is "null" for an opaque one, which no address has here, and that of an embedder's own scheme.
+                if (u.scheme != "data" and u.tupleOrigin() != self.host.origin()) { self.fail("SecurityError", "Script at '" + address + "' cannot be accessed from origin '" + self.host.origin() + "'."); }
+            }
+            None => { self.fail("SyntaxError", "The URL '" + url + "' is invalid."); }
+        }
+        var name = "";
+        var kind = "classic";
+        if (isObj(options)) {
+            let n = self.vm.get(options, self.vm.key("name"));
+            if (n != UNDEF) { name = self.vm.toText(n); }
+            let k = self.vm.get(options, self.vm.key("type"));
+            if (k != UNDEF) { kind = self.vm.toText(k); }
+        }
+        if (kind != "classic" and kind != "module") { self.vm.throwType("The provided value '" + kind + "' is not a valid enum value of type WorkerType."); }
+        let o = self.newTargetObject(IF_Worker);
+        let t = self.vm.word(o, D1);
+        let s = PageWorkerState(o, t, kind == "module");
+        self.workerStates[t] = s;
+        self.hold(o);
+        let asked = self.host.fetch(ScriptRequest(url = address, mode = "same-origin"), FetchCallback(func(r: ScriptResponse): void {
+            w.enter(func(): int {
+                if (s.ended) { return UNDEF; }
+                let why = refusal(r, true);
+                if (why != "") {
+                    w.host.console(LOG_ERROR, "The worker '" + address + "' did not start: " + why, w.host.url(), 0, 0);
+                    w.endWorker(s);
+                    w.tellPlain(o, "error");
+                    return UNDEF;
+                }
+                w.startWorker(s, r, name);
+                return UNDEF;
+            });
+        }));
+        return o;
+    }
+
+    safe func startWorker(worker: PageWorkerState, r: ScriptResponse, name: string): void {
+        let s = worker;
+        match (self.threads) {
+            Some(x) => {
+                let l = x.start();
+                s.line = Some(l);
+                let seed = self.host.entropy(16);
+                match (seed) {
+                    Some(b) => {
+                        var text = "";
+                        for (v in b) { text = text + v.to_string() + ","; }
+                        let sent = l.post(MAIL_SEED, text);
+                    }
+                    None => {}
+                }
+                var good = l.post(MAIL_SETTINGS, self.settingsOf(s, r.url, name));
+                good = l.post(if (s.isModule) { MAIL_RUN_MODULE } else { MAIL_RUN }, decodeText(r.body, "utf-8"));
+                for (m in s.early) { good = l.post(MAIL_MESSAGE, m); }
+                s.early.clear();
+                self.lookSoon();
+            }
+            None => {}
+        }
+    }
+
+    safe func settingsOf(s: PageWorkerState, url: string, name: string): string {
+        let u = self.urlFrom(url) ?? Url();
+        var languages: list[string] = [];
+        for (x in self.host.languages()) { languages.push(quoted(x)); }
+        if (languages.length() == 0) { languages.push(quoted("en")); }
+        let port = if (u.port >= 0) { u.port.to_string() } else { "" };
+        let places = [("href", u.href()), ("origin", if (u.scheme == "data") { "null" } else { self.host.origin() }), ("protocol", u.protocol()), ("host", u.hostAndPort()), ("hostname", hostOf(u)), ("port", port),
+            ("pathname", u.path), ("search", u.search()), ("hash", u.hash())];
+        var location: list[string] = [];
+        for ((k, v) in places) { location.push(quoted(k) + ":" + quoted(v)); }
+        return "{\"name\":" + quoted(name) + ",\"module\":" + s.isModule.to_string() + ",\"secure\":" + self.host.isSecure().to_string() + ",\"origin\":" + quoted(if (u.scheme == "data") { "null" } else { self.host.origin() })
+            + ",\"agent\":" + quoted(self.host.userAgent()) + ",\"languages\":[" + languages.join(",") + "],\"location\":{" + location.join(",") + "}}";
+    }
+
+    pub override safe func Worker_postMessage(t: int, o: int, message: int, transfer: int): void {
+        let vm = self.vm;
+        var moved = transfer;
+        if (isObj(transfer) and !vm.isKind(transfer, O_ARRAY)) { moved = vm.get(transfer, vm.key("transfer")); }
+        var buffers: list[int] = [];
+        if (isObj(moved)) { buffers = vm.listOf(moved); }
+        for (b in buffers) { if (!vm.isKind(b, O_BUFFER)) { self.fail("DataCloneError", "Only an ArrayBuffer can be transferred to or from a worker."); } }
+        let text = self.cloneOf(message);
+        for (b in buffers) { vm.detachBuffer(b); }
+        let s = self.workerStates.get(t);
+        match (s) {
+            Some(x) => {
+                match (x.line) {
+                    Some(l) => {
+                        if (!l.post(MAIL_MESSAGE, text)) { vm.throwRange("Too many messages wait for the worker"); }
+                        self.lookSoon();
+                    }
+                    None => { x.early.push(text); }
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub override safe func Worker_terminate(t: int, o: int): void {
+        match (self.workerStates.get(t)) {
+            Some(s) => { self.endWorker(s); }
+            None => {}
+        }
+    }
+
+    # Its thread is joined when it has ended, or when the page closes.
+    safe func endWorker(worker: PageWorkerState): void {
+        let s = worker;
+        if (s.ended) { return; }
+        s.ended = true;
+        self.workerStates.remove(s.target);
+        match (s.line) {
+            Some(l) => {
+                l.stop();
+                self.leaving.push(l);
+                self.lookSoon();
+            }
+            None => {}
+        }
+        s.line = None;
+        self.letGo(s.object);
+    }
+
+    # ---------------------------------------------------------------- what workers send
+
+    safe func lookSoon(): void {
+        let m = self;
+        if (self.lookTimer != 0 and self.lookWait <= SOON) { return; }
+        if (self.lookTimer != 0) { self.host.clearTimer(self.lookTimer); }
+        m.lookWait = SOON;
+        self.lookLater();
+    }
+    safe func lookLater(): void {
+        let w = self;
+        safe {
+            w.lookTimer = self.host.setTimer(self.lookWait, false, HostCallback(func(time: float): void {
+                safe { w.lookTimer = 0; }
+                w.look();
+            }));
+        }
+    }
+    safe func look(): void {
+        let m = self;
+        var any = false;
+        for (s in self.workerStates.values()) {
+            match (s.line) {
+                Some(l) => {
+                    # The end is asked for first: then nothing comes after the last message taken.
+                    let done = l.isDone();
+                    var came = false;
+                    let until = self.host.now() + 8.0;
+                    while (!s.ended and !self.isClosed()) {
+                        let mail = WorkerMail(0, "");
+                        if (!l.takeInto(mail)) { break; }
+                        any = true;
+                        came = true;
+                        self.workerMail(s, mail);
+                        if (self.host.now() > until) { break; }
+                    }
+                    if (self.isClosed()) { return; }
+                    if (done and !came) { self.endWorker(s); }
+                }
+                None => {}
+            }
+        }
+        var still: list[WorkerLine] = [];
+        for (l in self.leaving) { if (l.isDone()) { l.join(); } else { still.push(l); } }
+        m.leaving = still;
+        if (self.lookTimer != 0 or (self.workerStates.length() == 0 and still.length() == 0)) { return; }
+        let longer = self.lookWait * 1.5;
+        m.lookWait = if (any) { SOON } else if (longer > SELDOM) { SELDOM } else { longer };
+        self.lookLater();
+    }
+
+    safe func workerMail(s: PageWorkerState, x: WorkerMail): void {
+        let w = self;
+        match (x.kind) {
+            MAIL_MESSAGE => {
+                self.enter(func(): int {
+                    w.deliverMessage(s.target, x.text, "", NULL);
+                    return UNDEF;
+                });
+            }
+            MAIL_ERROR => {
+                let parts = x.text.split("\n");
+                if (parts.length() < 4) { return; }
+                let message = x.text.substring(parts[0].byteLength() + parts[1].byteLength() + parts[2].byteLength() + 3, x.text.byteLength());
+                self.enter(func(): int {
+                    let e = w.newEvent(IF_ErrorEvent, "error", false, true);
+                    w.setSlotText(e, SLOT_ErrorEvent_message, message);
+                    w.setSlotText(e, SLOT_ErrorEvent_filename, parts[2]);
+                    w.putSlot(e, SLOT_ErrorEvent_lineno, ofInt(int.parse(parts[0])));
+                    w.putSlot(e, SLOT_ErrorEvent_colno, ofInt(int.parse(parts[1])));
+                    if (w.dispatchObject(s.target, e)) { w.host.console(LOG_ERROR, message, parts[2], int.parse(parts[0]), int.parse(parts[1])); }
+                    return UNDEF;
+                });
+            }
+            MAIL_CONSOLE => {
+                let end = x.text.indexOf("\n");
+                self.logged(x.text.substring(0, end), x.text.substring(end + 1, x.text.byteLength()));
+            }
+            MAIL_ASK_ZONE => { self.replyTo(s, "+" + self.host.zoneOffset((int.parse(x.text) as float) * 900000.0).to_string()); }
+            MAIL_ASK_SCRIPT => { self.fetchFor(s, x.text, "no-cors"); }
+            MAIL_ASK_MODULE => { self.fetchFor(s, x.text, "cors"); }
+            _ => {}
+        }
+    }
+    safe func replyTo(s: PageWorkerState, text: string): void {
+        match (s.line) {
+            Some(l) => {
+                let sent = l.post(MAIL_REPLY, text);
+                self.lookSoon();
+            }
+            None => {}
+        }
+    }
+    safe func fetchFor(s: PageWorkerState, url: string, mode: string): void {
+        let w = self;
+        let asked = self.host.fetch(ScriptRequest(url = url, mode = mode), FetchCallback(func(r: ScriptResponse): void {
+            if (s.ended or w.isClosed()) { return; }
+            let why = refusal(r, mode == "cors");
+            w.replyTo(s, if (why != "") { "-The script '" + url + "' failed to load: " + why } else { "+" + decodeText(r.body, "utf-8") });
+        }));
+    }
+}
+
+# Why an answer is no script, or "".
+func refusal(r: ScriptResponse, readable: bool): string {
+    if (r.kind == "error" or (readable and r.kind == "opaque")) { return "it could not be fetched."; }
+    if (r.kind == "opaque") { return "a script of another origin needs CORS here."; }
+    if (r.status < 200 or r.status > 299) { return "the server answered " + r.status.to_string() + "."; }
+    let kind = trimHttp(asciiLower(joinedHeader(r.headers, "content-type") ?? "").split(";")[0]);
+    if (["text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript"].contains(kind)) { return ""; }
+    return "its type '" + kind + "' is not that of a script.";
+}

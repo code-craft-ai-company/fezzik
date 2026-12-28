@@ -3,30 +3,47 @@
 # The network processes, as the browser process sees them. The jar, and the promises of https, are here; a network process gets the cookies
 # of the address that it asks, and what it says of cookies counts for that address alone.
 
-from fezzik.ipc.messages import (AllowHosts, AskHop, CancelFetch, Fetch, Fetched, FromWorker, HopVerdict, IpcCookie, ToWorker, WorkerHost, WorkerSetup);
+from fezzik.ipc.messages import (AllowHosts, AskHop, CancelFetch, Fetch, Fetched, FromWorker, HopVerdict, IpcCookie, LineClose, LineOpened, LineSend, LineTaken, OpenLine, ToWorker, WorkerHost, WorkerSetup);
+from fezzik.ipc.packed import (Packed);
 from fezzik.ipc.transport import (MemorySource);
 from fezzik.net.connect import (ProxySettings);
 from fezzik.net.cookies import (Cookie);
 from fezzik.net.host_machine import (HostClock);
+from fezzik.net.policy import (mixedContent);
+from fezzik.net.sites import (originOf);
 from fezzik.net.types import (InterceptAction, Request, Response, headerValues);
 from fezzik.sandbox.profile import (networkProfile);
 from fezzik.url.suffix import (publicSuffix);
 from fezzik.url.url import (hostOf, parseUrl);
 from system.time import (monotonicNs);
 from .allowed import (HostRules);
-from .convert import (LABEL, closeShared, cookieIn, cookieOut, cutText, headersIn, headersOut, shareOut);
+from .convert import (LABEL, closeShared, cookieIn, cookieOut, cutText, headersIn, headersOut, shareOut, sharePacked);
 from .fetching import (Fetcher);
+from .lines import (PageLine, ServerLine);
 from .home import (PartitionHome);
 from .site_load import (SiteLoad);
+from .sites import (isSameDocument, placeOf);
 from .system import (ProcessSystem, ROLE_NETWORK, StartedHelper);
+from .watch import (HelperWatch);
+from .one_request import (OneRequest);
 
 const MOST_COOKIES: int = 1000;
-const MOST_BYTES: int = 536870912;
+## Bytes of one answer, and of all that are on their way.
+const MOST_BYTES: int = 134217728;
+const MOST_ARRIVING: int = 268435456;
+## Bytes of request bodies that a process was lent in shared memory. It could keep them: beyond that it ends.
+const MOST_CARRIED: int = 67108864;
+## Bytes for a web socket whose server does not take them: of one, and of all.
+const MOST_UNSENT: int = 16777216;
+const MOST_UNSENT_BY_ALL: int = 67108864;
+const LOOK_MS: int = 1000;
 ## After so many requests, or so long without one, a process ends and its memory with it.
 const MOST_REQUESTS: int = 200;
 const IDLE_MS: int = 60000;
 ## A request that was given up has to end in this time.
 const CANCEL_MS: int = 3000;
+## Processes that are taken by an open stream, besides those that fetch.
+const MOST_LINES: int = 128;
 
 func nowMs(): int { return monotonicNs() / 1000000; }
 
@@ -36,6 +53,10 @@ pub struct NetSettings {
     pub let proxy: ProxySettings;
     ## Root certificates in PEM besides those of the system.
     pub let certificates: string = "";
+    ## Whether its connections can tell when data is there (`Connector.tells`): without that no socket or stream is kept open.
+    pub let streams: bool = true;
+    ## Bytes of memory for one process.
+    pub let memory: int = 2147483648;
 }
 
 func hostOfUrl(url: string): string {
@@ -47,11 +68,36 @@ func hostOfUrl(url: string): string {
 
 func belongs(host: string, domain: string): bool { return host == domain or host.endsWith("." + domain); }
 
-class NetProcess {
+# Of the headers that were sent those that are still wanted.
+func heldBy(sent: list[Header], wanted: list[Header]): list[Header] {
+    var out: list[Header] = [];
+    for (h in sent) {
+        var stays = false;
+        for (w in wanted) { if (w.name == h.name and w.value == h.value) { stays = true; } }
+        if (stays) { out.push(h); }
+    }
+    return out;
+}
+
+# Who gets a request that a server sends on to another site.
+interface Onward {
+    func onward(load: SiteLoad, home: PartitionHome, request: Request): void;
+    ## The bytes that wait for all servers of web sockets.
+    func unsent(): int;
+}
+
+class NetProcess implements ServerLine {
     pub let serial: int;
     pub let helper: StartedHelper;
     pub let host: WorkerHost;
     pub let partition: PartitionHome;
+    ## It asks servers of this site alone: whoever takes it over gets the cookies of no other.
+    pub let place: string;
+    let next: Onward;
+    # The request as it is at this hop.
+    var sent: Request;
+    ## The site of the page that it works for.
+    pub var worksFor: string;
     pub var load: SiteLoad?;
     pub var number: int;
     pub var requests: int;
@@ -59,11 +105,22 @@ class NetProcess {
     pub var lastHost: string;
     # Where its request is now: cookies that it brings are of this host.
     var at: string;
-    var body: list[int];
+    var body: Packed;
+    var carried: int;
+    var why: string;
     ## The request was given up then; -1: it was not.
     pub var cancelled: int;
+    ## A stream is open; and who hears it, once the page has its number.
+    pub var isLive: bool;
+    var hears: PageLine?;
+    ## Where the stream goes.
+    pub var liveUrl: string;
 
-    pub func constructor(serial: int, helper: StartedHelper, partition: PartitionHome) {
+    pub func constructor(serial: int, helper: StartedHelper, partition: PartitionHome, place: string, next: Onward) {
+        self.place = place;
+        self.next = next;
+        self.sent = Request(url = "");
+        self.worksFor = "";
         self.serial = serial;
         self.helper = helper;
         self.host = WorkerHost(helper.channel());
@@ -74,8 +131,13 @@ class NetProcess {
         self.idleSince = nowMs();
         self.lastHost = "";
         self.at = "";
-        self.body = [];
+        self.body = Packed();
+        self.carried = 0;
+        self.why = "The network process has ended.";
         self.cancelled = -1;
+        self.isLive = false;
+        self.hears = None;
+        self.liveUrl = "";
     }
 
     func cookiesFor(r: Request): list[IpcCookie] {
@@ -88,14 +150,14 @@ class NetProcess {
         return out;
     }
 
-    # Https for hosts that have promised it.
+    # Https for hosts that have promised it, and for pictures and films in a page that has it. Done here, so that the address is known here.
     func secured(r: Request): Request {
         if (!r.url.startsWith("http://")) { return r; }
         match (self.partition.session) {
             Some(s) => {
                 match (parseUrl(r.url, None)) {
                     Some(u) => {
-                        if (!s.hsts.covers(hostOf(u), HostClock().unixMillis())) { return r; }
+                        if (mixedContent(r, u) != "upgrade" and !s.hsts.covers(hostOf(u), HostClock().unixMillis())) { return r; }
                         safe {
                             u.scheme = "https";
                             if (u.port == 80 or u.port == 443) { u.port = -1; }
@@ -114,16 +176,27 @@ class NetProcess {
     pub safe modifier func send(load: SiteLoad, asked: Request, number: int, memory: MemorySource): bool {
         let r = self.secured(asked);
         self.load = Some(load);
+        self.sent = r;
+        self.worksFor = load.site();
         self.number = number;
         self.requests = self.requests + 1;
         self.cancelled = -1;
-        self.body = [];
+        self.body = Packed();
         self.at = hostOfUrl(r.url);
         self.lastHost = self.at;
-        let body = shareOut(memory, r.body);
-        let sent = self.host.tell(ToWorker.Fetch(Fetch(number = number, method = r.method, url = r.url, headers = headersOut(r.headers), body = body, mode = r.mode,
+        self.liveUrl = r.url;
+        if (load.isSocket) {
+            let protocols = load.protocols;
+            let note = OpenLine(number = number, url = r.url, origin = r.origin, topLevelUrl = r.topLevelUrl, credentials = r.credentials,
+                protocols = protocols, cookies = self.cookiesFor(r));
+            return self.host.tell(ToWorker.OpenLine(note)).is_ok();
+        }
+        let body = sharePacked(memory, load.body);
+        self.carried = self.carried + load.body.length();
+        let note = Fetch(number = number, method = r.method, url = r.url, headers = headersOut(r.headers), body = body, mode = r.mode,
             credentials = r.credentials, cache = r.cache, redirect = r.redirect, destination = r.destination, origin = r.origin, topLevelUrl = r.topLevelUrl, referrer = r.referrer,
-            referrerPolicy = r.referrerPolicy, topNavigation = r.topNavigation, cookies = self.cookiesFor(r)))).is_ok();
+            referrerPolicy = r.referrerPolicy, topNavigation = r.topNavigation, inParts = r.inParts, cookies = self.cookiesFor(r));
+        let sent = self.host.tell(ToWorker.Fetch(note)).is_ok();
         closeShared(body);
         return sent;
     }
@@ -131,7 +204,8 @@ class NetProcess {
     pub safe modifier func allow(rules: HostRules): void {
         let entries = rules.entries;
         # One that does not get the new list must not go on with the old one.
-        if (self.host.tell(ToWorker.AllowHosts(AllowHosts(hosts = entries, hint = cutText(rules.hint, LABEL)))).is_err()) { self.host.close(); }
+        let note = AllowHosts(hosts = entries, hint = cutText(rules.hint, LABEL));
+        if (self.host.tell(ToWorker.AllowHosts(note)).is_err()) { self.host.close(); }
     }
 
     # What the server at `at` has set. A process that was taken over could name any domain; only that host's own count.
@@ -155,32 +229,63 @@ class NetProcess {
         return belongs(self.at, c.domain) and (c.domain == self.at or (publicSuffix(c.domain) ?? "") != c.domain);
     }
 
+    # Of the host that was asked, and only when that was by https.
+    safe modifier func keepPromise(header: string): void {
+        if (header == "" or !self.sent.url.startsWith("https:")) { return; }
+        match (self.partition.session) {
+            Some(s) => { s.hsts.note(self.at, header, HostClock().unixMillis()); }
+            None => {}
+        }
+    }
+
     ## The server sends the request on. The page's policy is asked first, which may take a while.
     safe modifier func hop(id: int, m: AskHop): void {
+        # A redirect keeps the method or makes it a GET, and takes headers away. A process that was taken over cannot send another request than the page's.
+        if (m.method != self.sent.method and m.method != "GET") {
+            self.host.close();
+            return;
+        }
         self.learn(m.cookies, m.gone);
+        self.keepPromise(m.promise);
         let me = self;
         match (self.load) {
             Some(l) => {
                 let given = m.headers;
-                var next = l.request;
+                var next = l.request();
                 next.method = m.method;
                 next.url = m.url;
-                next.headers = headersIn(given);
+                next.headers = heldBy(self.sent.headers, headersIn(given));
+                if (m.method != self.sent.method) { l.dropBody(); }
                 l.lookAt(next, func(what: InterceptAction): void { safe { me.verdict(id, l, what); } });
             }
             None => { self.refuse(id, "Stopped."); }
         }
     }
     safe modifier func refuse(id: int, why: string): void {
-        self.host.answer(id, ToWorker.HopVerdict(HopVerdict(yes = false, reason = cutText(why, LABEL), credentials = "omit", method = "GET", url = "", headers = [], cookies = [])));
+        let note = HopVerdict(yes = false, reason = cutText(why, LABEL), credentials = "omit", method = "GET", url = "", headers = [], cookies = []);
+        self.host.answer(id, ToWorker.HopVerdict(note));
     }
     safe modifier func verdict(id: int, load: SiteLoad, what: InterceptAction): void {
         match (what) {
             InterceptAction.Change(asked) => {
-                let r = self.secured(asked);
+                var r = self.secured(asked);
+                # As `NetworkSession.follow` does it in the network process: a request that came to a third origin is nobody's.
+                let from_ = originOf(self.sent.url);
+                r.origin = self.sent.origin;
+                if (r.mode != "navigate" and r.origin != "" and from_ != r.origin and originOf(r.url) != from_) { r.origin = "null"; }
+                if (placeOf(r.url) != self.place) {
+                    self.load = None;
+                    self.cancelled = nowMs();
+                    self.refuse(id, "Another process goes on.");
+                    self.next.onward(load, self.partition, r);
+                    return;
+                }
+                self.sent = r;
                 self.at = hostOfUrl(r.url);
-                self.host.answer(id, ToWorker.HopVerdict(HopVerdict(yes = true, reason = "", credentials = r.credentials, method = r.method, url = r.url, headers = headersOut(r.headers),
-                    cookies = self.cookiesFor(r))));
+                self.liveUrl = r.url;
+                let note = HopVerdict(yes = true, reason = "", credentials = r.credentials, method = r.method, url = r.url, headers = headersOut(r.headers),
+                    cookies = self.cookiesFor(r));
+                self.host.answer(id, ToWorker.HopVerdict(note));
             }
             InterceptAction.Refuse(why) => { self.refuse(id, why); }
             InterceptAction.Answer(a) => {
@@ -193,63 +298,160 @@ class NetProcess {
         }
     }
 
+    # ---- an open stream: the process belongs to it until it ends
+
+    pub safe modifier func sendOn(isText: bool, more: bool, data: bytes): void {
+        if (!self.isLive) { return; }
+        let note = LineSend(isText = isText, more = more, data = data);
+        self.host.tell(ToWorker.LineSend(note));
+        if (self.unsent() > MOST_UNSENT or self.next.unsent() > MOST_UNSENT_BY_ALL) { self.stop("The server does not take what the page sends."); }
+    }
+    pub func unsent(): int { return self.helper.channel().unsent(); }
+    pub func arriving(): int { return self.body.length(); }
+    ## Ends it at the next look.
+    pub safe modifier func stop(why: string): void {
+        self.why = why;
+        self.host.close();
+    }
+    pub safe modifier func taken(count: int): void { if (self.isLive) { self.host.tell(ToWorker.LineTaken(LineTaken(count = count))); } }
+    pub safe modifier func close(code: int, reason: string, now: bool): void {
+        if (!self.isLive) { return; }
+        let note = LineClose(code = code, reason = reason, now = now);
+        self.host.tell(ToWorker.LineClose(note));
+        if (now) {
+            self.hears = None;
+            self.cancelled = nowMs();
+        }
+    }
+    safe modifier func lineOver(code: int, reason: string, clean: bool): void {
+        let h = self.hears;
+        self.hears = None;
+        self.isLive = false;
+        self.cancelled = -1;
+        self.idleSince = nowMs();
+        match (h) {
+            Some(page) => { page.over(code, reason, clean); }
+            None => {}
+        }
+    }
+    safe modifier func begin(load: SiteLoad, answer: Response): void {
+        self.isLive = true;
+        load.opened(answer, self);
+        # Closed at once: the page is gone, or may not have it.
+        if (self.cancelled < 0) { self.hears = load.stream(); }
+    }
+    safe modifier func lineOpened(m: LineOpened): void {
+        self.learn(m.cookies, m.gone);
+        let load = self.load;
+        self.load = None;
+        self.idleSince = nowMs();
+        self.cancelled = -1;
+        match (load) {
+            Some(l) => { if (m.error != "") { l.fail(m.error); } else { self.begin(l, Response(status = 101, statusText = m.protocol, url = self.liveUrl)); } }
+            None => {
+                if (m.error == "") {
+                    self.isLive = true;
+                    self.close(1001, "", true);
+                }
+            }
+        }
+    }
+
+    # It says what cannot be: it ends.
+    safe modifier func fails(load: SiteLoad?): void {
+        self.host.close();
+        match (load) {
+            Some(l) => { l.fail("The network process failed."); }
+            None => {}
+        }
+    }
+
     safe modifier func fetched(m: Fetched): void {
         let whole = self.body;
-        self.body = [];
+        self.body = Packed();
         let load = self.load;
         self.load = None;
         self.idleSince = nowMs();
         self.cancelled = -1;
         if (m.length != whole.length()) {
-            self.host.close();
-            match (load) {
-                Some(l) => { l.fail("The network process failed."); }
-                None => {}
-            }
+            self.fails(load);
+            return;
+        }
+        # The address is the browser's own knowledge: by it the answer gets its site, its cookies and its storage.
+        if (m.kind != "error" and !isSameDocument(m.url, self.sent.url)) {
+            self.fails(load);
             return;
         }
         self.learn(m.cookies, m.gone);
         let given = m.headers;
         let headers = headersIn(given);
-        if (m.url.startsWith("https:") and hostOfUrl(m.url) == self.at) {
-            match (self.partition.session) {
-                Some(s) => { for (v in headerValues(headers, "strict-transport-security")) { s.hsts.note(self.at, v, HostClock().unixMillis()); } }
-                None => {}
-            }
-        }
+        for (v in headerValues(headers, "strict-transport-security")) { self.keepPromise(v); }
         match (load) {
             Some(l) => {
-                l.done(Response(status = m.status, statusText = m.statusText, url = m.url, headers = headers, body = bytesFromInts(whole), kind = m.kind, error = m.error,
-                    redirected = m.redirected, fromCache = m.fromCache, protocol = m.protocol));
+                let r = Response(status = m.status, statusText = m.statusText, url = self.sent.url, headers = headers, body = b"", kind = m.kind, error = m.error,
+                    redirected = m.redirected or l.hops > 1, fromCache = m.fromCache, protocol = m.protocol);
+                if (m.live and l.request().inParts) {
+                    self.begin(l, r);
+                } else {
+                    l.setWhole(whole);
+                    l.done(r);
+                }
             }
-            None => {}
+            None => {
+                if (m.live) {
+                    self.isLive = true;
+                    self.close(1001, "", true);
+                }
+            }
         }
     }
 
     ## Handles what has come. False: the process is of no more use.
     pub safe modifier func pump(): bool {
-        while (self.host.ended() == "") {
-            match (self.host.receive()) {
-                Some(got) => {
-                    match (got.message) {
-                        FromWorker.AnswerPart(p) => {
-                            let data = p.data;
-                            if (self.body.length() + data.len() > MOST_BYTES) {
-                                self.host.close();
-                                break;
-                            }
-                            for (b in data) { self.body.push(b as int); }
-                        }
-                        FromWorker.AskHop(m) => { self.hop(got.id, m); }
-                        FromWorker.Fetched(m) => { self.fetched(m); }
-                    }
-                }
-                None => { break; }
-            }
-        }
+        while (self.host.ended() == "") { if (!self.step()) { break; } }
         if (self.host.ended() == "") { let some = self.host.wait(0); }
         let isLate = self.cancelled >= 0 and nowMs() - self.cancelled > CANCEL_MS;
         return self.host.ended() == "" and self.helper.ending() == None and !isLate;
+    }
+
+    # One message; false: there is none.
+    safe modifier func step(): bool {
+        match (self.host.receive()) {
+            Some(got) => {
+                self.take(got.id, got.message);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    safe modifier func take(id: int, m: FromWorker): void {
+        match (m) {
+            FromWorker.AnswerPart(p) => {
+                let data = p.data;
+                self.add(data);
+            }
+            FromWorker.AskHop(q) => { self.hop(id, q); }
+            FromWorker.Fetched(q) => { self.fetched(q); }
+            FromWorker.LineOpened(q) => { self.lineOpened(q); }
+            FromWorker.LineData(q) => {
+                let data = q.data;
+                self.hear(q.isText, q.more, data);
+            }
+            FromWorker.LineOver(q) => { self.lineOver(q.code, q.reason, q.clean); }
+        }
+    }
+    safe modifier func add(data: bytes): void {
+        if (self.body.length() + data.len() > MOST_BYTES) { self.stop("The answer is too large."); } else { self.body.add(data); }
+    }
+    safe func hear(isText: bool, more: bool, data: bytes): void {
+        match (self.hears) {
+            Some(page) => {
+                # Not the parameter itself: the bootstrap compiler would never free it.
+                let mine = data;
+                page.cameIn(isText, more, mine);
+            }
+            None => {}
+        }
     }
 
     pub safe modifier func cancel(): void {
@@ -257,16 +459,17 @@ class NetProcess {
         self.cancelled = nowMs();
         self.host.tell(ToWorker.CancelFetch(CancelFetch(number = self.number)));
     }
-    pub func isBusy(): bool { return self.load != None or self.cancelled >= 0; }
-    pub func isWorn(): bool { return !self.isBusy() and (self.requests >= MOST_REQUESTS or nowMs() - self.idleSince > IDLE_MS); }
+    pub func isBusy(): bool { return self.load != None or self.isLive or self.cancelled >= 0; }
+    pub func isWorn(): bool { return !self.isBusy() and (self.requests >= MOST_REQUESTS or self.carried >= MOST_CARRIED or nowMs() - self.idleSince > IDLE_MS); }
 
     pub safe modifier func end(): void {
         let left = self.load;
         self.load = None;
         self.host.close();
         self.helper.kill();
+        if (self.isLive) { self.lineOver(1006, self.why, false); }
         match (left) {
-            Some(l) => { l.fail("The network process has ended."); }
+            Some(l) => { l.fail(self.why); }
             None => {}
         }
     }
@@ -275,16 +478,17 @@ class NetProcess {
 class Waiting {
     pub let load: SiteLoad;
     pub let home: PartitionHome;
-    pub let request: Request;
+    let request_: OneRequest;
     pub func constructor(load: SiteLoad, home: PartitionHome, request: Request) {
         self.load = load;
         self.home = home;
-        self.request = request;
+        self.request_ = OneRequest(request);
     }
+    pub func request(): Request { return self.request_.value(); }
 }
 
 ## Requests in processes of their own, so many at once.
-pub class PoolFetcher implements Fetcher {
+pub class PoolFetcher implements Fetcher, Onward {
     let system: ProcessSystem;
     let settings: NetSettings;
     let most: int;
@@ -293,8 +497,11 @@ pub class PoolFetcher implements Fetcher {
     var last: int;
     var opened: int;
     var rules: HostRules;
+    var watch: HelperWatch?;
+    var looked: int;
 
     pub func constructor(system: ProcessSystem, settings: NetSettings, most: int) {
+        self.looked = 0;
         self.system = system;
         self.settings = settings;
         self.most = if (most < 1) { 1 } else { most };
@@ -303,15 +510,16 @@ pub class PoolFetcher implements Fetcher {
         self.last = 0;
         self.opened = 0;
         self.rules = HostRules([], "");
+        self.watch = None;
     }
 
     pub safe modifier func start(load: SiteLoad, home: PartitionHome): void {
         let l = load;
-        match (l.look(l.request, "")) {
+        match (l.look(l.request(), "")) {
             InterceptAction.Refuse(why) => { l.fail(why); }
             InterceptAction.Answer(a) => {
                 let answer = a;
-                if (answer.url == "") { answer.url = l.request.url; }
+                if (answer.url == "") { answer.url = l.request().url; }
                 l.done(answer);
             }
             InterceptAction.Change(r) => {
@@ -320,6 +528,11 @@ pub class PoolFetcher implements Fetcher {
             }
             InterceptAction.Proceed => {}
         }
+    }
+
+    pub safe modifier func onward(load: SiteLoad, home: PartitionHome, request: Request): void {
+        self.queue.push(Waiting(load, home, request));
+        self.next();
     }
 
     # Gives what waits to processes that are free: best one that has talked to the host before.
@@ -333,21 +546,29 @@ pub class PoolFetcher implements Fetcher {
     }
 
     safe modifier func give(w: Waiting): bool {
-        let host = hostOfUrl(w.request.url);
+        let host = hostOfUrl(w.request().url);
+        let place = placeOf(w.request().url);
         var found: NetProcess? = None;
         for (p in self.processes) {
-            if (!p.isBusy() and p.partition.name == w.home.name and (found == None or p.lastHost == host)) { found = Some(p); }
+            if (!p.isBusy() and p.partition.name == w.home.name and p.place == place and (found == None or p.lastHost == host)) { found = Some(p); }
         }
         if (found == None) {
-            if (self.processes.length() >= self.most) {
-                # One of another partition that has nothing to do makes room.
+            var lines = 0;
+            var own = 0;
+            for (p in self.processes) {
+                if (p.isLive) { lines = lines + 1; } else if (p.isBusy() and p.worksFor == w.load.site()) { own = own + 1; }
+            }
+            # With many processes one site leaves some for the pages of others.
+            if (own >= self.most - self.most // 4) { return false; }
+            if (self.processes.length() - lines >= self.most or lines >= MOST_LINES) {
+                # One of another partition or site that has nothing to do makes room.
                 for (p in self.processes) { if (!p.isBusy()) { found = Some(p); } }
                 match (found) {
                     Some(p) => { self.drop(p); }
                     None => { return false; }
                 }
             }
-            match (self.open(w.home)) {
+            match (self.open(w.home, place)) {
                 Ok(p) => { found = Some(p); }
                 Err(e) => {
                     let l = w.load;
@@ -358,28 +579,33 @@ pub class PoolFetcher implements Fetcher {
         }
         self.last = if (self.last >= 2147483647) { 1 } else { self.last + 1 };
         let p = found!;
-        if (!p.send(w.load, w.request, self.last, self.system.memory())) {
+        if (!p.send(w.load, w.request(), self.last, self.system.memory())) {
             self.drop(p);
         }
         return true;
     }
 
-    safe modifier func open(home: PartitionHome): Result[NetProcess, string] {
+    safe modifier func open(home: PartitionHome, place: string): Result[NetProcess, string] {
         match (self.system.start(ROLE_NETWORK, networkProfile(self.system.resolverFiles(), []))) {
             Ok(h) => {
                 self.opened = self.opened + 1;
-                let p = NetProcess(self.opened, h, home);
+                let p = NetProcess(self.opened, h, home, place, self);
                 let s = self.settings;
                 var pem: list[int] = [];
                 for (i in 0..s.certificates.byteLength()) { pem.push(s.certificates.byteAt(i)); }
                 let certificates = shareOut(self.system.memory(), bytesFromInts(pem));
                 var direct: list[string] = [];
                 for (d in s.proxy.direct) { if (direct.length() < 1000) { direct.push(d); } }
-                p.host.tell(ToWorker.WorkerSetup(WorkerSetup(userAgent = s.userAgent, languages = s.languages, certificates = certificates, httpProxy = s.proxy.http,
-                    httpsProxy = s.proxy.https, direct = direct)));
+                let note = WorkerSetup(userAgent = s.userAgent, languages = s.languages, certificates = certificates, httpProxy = s.proxy.http,
+                    httpsProxy = s.proxy.https, direct = direct);
+                p.host.tell(ToWorker.WorkerSetup(note));
                 closeShared(certificates);
                 p.allow(self.rules);
                 self.processes.push(p);
+                match (self.watch) {
+                    Some(w) => { w.began(i"net {$ p.serial $}", h); }
+                    None => {}
+                }
                 return Ok(p);
             }
             Err(e) => { return Err("No network process could be started: " + e); }
@@ -390,13 +616,22 @@ pub class PoolFetcher implements Fetcher {
         var left: list[NetProcess] = [];
         for (p in self.processes) { if (p.serial != process.serial) { left.push(p); } }
         self.processes = left;
+        match (self.watch) {
+            Some(w) => { w.ending(i"net {$ process.serial $}"); }
+            None => {}
+        }
         let gone = process;
         gone.end();
     }
 
     pub safe modifier func setHosts(rules: HostRules): void {
         self.rules = rules;
-        for (p in self.processes) { p.allow(rules); }
+        let all = self.processes;
+        for (p in all) {
+            p.allow(rules);
+            # What is open to a host that is allowed no more ends now.
+            if (p.isLive and rules.fault(p.liveUrl) != "") { self.drop(p); }
+        }
     }
 
     pub safe modifier func forget(load: SiteLoad): void {
@@ -413,9 +648,43 @@ pub class PoolFetcher implements Fetcher {
 
     pub safe modifier func pump(): void {
         let all = self.processes;
-        for (p in all) { if (!p.pump() or p.isWorn()) { self.drop(p); } }
+        for (p in all) {
+            if (!p.pump() or p.isWorn()) { self.drop(p); } else if (p.arriving() > 0) { self.makeRoom(); }
+        }
+        if (nowMs() - self.looked > LOOK_MS) {
+            self.looked = nowMs();
+            for (p in all) { if (p.helper.memory() > self.settings.memory) { p.stop("The network process used too much memory."); } }
+        }
         if (self.queue.length() > 0) { self.next(); }
     }
+    # The largest answer goes when all that come are too much together.
+    safe modifier func makeRoom(): void {
+        var n = 0;
+        var worst: NetProcess? = None;
+        var most = 0;
+        for (p in self.processes) {
+            n = n + p.arriving();
+            if (p.arriving() > most) {
+                most = p.arriving();
+                worst = Some(p);
+            }
+        }
+        if (n <= MOST_ARRIVING) { return; }
+        match (worst) {
+            Some(p) => {
+                p.stop("Too much comes at once.");
+                self.drop(p);
+            }
+            None => {}
+        }
+    }
+    pub func unsent(): int {
+        var n = 0;
+        for (p in self.processes) { if (p.isLive) { n = n + p.unsent(); } }
+        return n;
+    }
+    pub func offersStreams(): bool { return self.settings.streams; }
+    pub safe modifier func setWatch(watch: HelperWatch): void { self.watch = Some(watch); }
     pub func isBusy(): bool {
         if (self.queue.length() > 0) { return true; }
         for (p in self.processes) { if (p.isBusy()) { return true; } }
@@ -430,6 +699,6 @@ pub class PoolFetcher implements Fetcher {
         let all = self.processes;
         self.processes = [];
         self.queue = [];
-        for (p in all) { p.end(); }
+        for (p in all) { self.drop(p); }
     }
 }

@@ -1,0 +1,918 @@
+@mode(host.native)
+
+# Temporal's objects, and how values, options, zones and calendars become what they hold.
+#
+# An O_TEMPORAL: D0 which class (T_*), D1 days since 1970 and D2 nanoseconds of the day, D3 its calendar and D4 its zone as strings; a duration has
+# its ten numbers in D1 and on. Local times are as if in UTC. Calendars: ISO 8601 and those that only count years otherwise.
+
+from fezzik.js.strings import (strIn, textIn, throwRangeIn, throwTypeIn);
+from fezzik.js.objects import (keyIn, showIn, toTextIn);
+from fezzik.js.value import (UNDEF, byteIn, isNum, isObj, isStr, numOf, ofFloat);
+from fezzik.js.objects import (D0, D1, D2, D3, D4, HINT_STRING, I_TEMPORAL_FIRST, O_TEMPORAL);
+from fezzik.js.interp import (Interp);
+from fezzik.js.builtins_intl import (zoneAt);
+from fezzik.js.temporal_math import (DAY_NS, MODES, UNITS, Wide, clampedDay, compareWide, dateOf, dayOf, daysInMonth, floorDiv, floorMod, minus, plus, sizeOf,
+    spanOf, wide);
+from fezzik.js.temporal_text import (G_DATE, G_MONTH_DAY, G_TIME, G_YEAR_MONTH, NO_OFFSET, P_AUTO, P_MINUTE, Stamp, isZoneText, offsetIn, offsetText, readDuration, readStamp, two);
+
+pub const T_INSTANT: int = 1;
+pub const T_ZONED: int = 2;
+pub const T_DATE: int = 3;
+pub const T_TIME: int = 4;
+pub const T_DATETIME: int = 5;
+pub const T_YEAR_MONTH: int = 6;
+pub const T_MONTH_DAY: int = 7;
+pub const T_DURATION: int = 8;
+pub const CLASSES: list[string] = ["", "Instant", "ZonedDateTime", "PlainDate", "PlainTime", "PlainDateTime", "PlainYearMonth", "PlainMonthDay", "Duration"];
+
+pub func kindOf(vm: Interp, v: int): int { return if (vm.isKind(v, O_TEMPORAL)) { vm.word(v, D0) } else { 0 }; }
+
+pub func whenIn(vm: Interp, o: int): Wide { return Wide(day = numOf(vm.word(o, D1)) as int, ns = numOf(vm.word(o, D2)) as int); }
+pub func calendarIn(vm: Interp, o: int): string { return textIn(vm, vm.word(o, D3)); }
+pub func zoneIn(vm: Interp, o: int): string { return textIn(vm, vm.word(o, D4)); }
+
+# The prototype: of `target`, else the class's own.
+func newOf(vm: Interp, what: int, target: int): int {
+    let proto = if (target == UNDEF) { vm.intrinsic(I_TEMPORAL_FIRST + what) } else { vm.protoFor(target, I_TEMPORAL_FIRST + what) };
+    let o = vm.newKind(O_TEMPORAL, if (what == T_DURATION) { 16 } else { 10 }, vm.rootShape(proto));
+    vm.writeWord(o, D0, what);
+    for (var i = D1; i <= D4; i = i + 1) { vm.writeWord(o, i, UNDEF); }
+    vm.keepTemp(o);
+    return o;
+}
+
+## An object of a class other than Duration; a RangeError when it lies outside of what Temporal reaches.
+pub func made(vm: Interp, what: int, w: Wide, calendar: string, zone: string, target: int): int {
+    if (what == T_INSTANT or what == T_ZONED) {
+        needInstant(vm, w);
+    } else if (what == T_DATETIME) {
+        needLocal(vm, w);
+    } else if (what == T_DATE) {
+        needDate(vm, w.day);
+    } else if (what == T_YEAR_MONTH) {
+        let d = dateOf(w.day);
+        if (w.day < -200000000 or w.day > 200000000 or d.year * 12 + d.month < -271821 * 12 + 4 or d.year * 12 + d.month > 275760 * 12 + 9) { tooFar(vm); }
+    } else if (what == T_MONTH_DAY) {
+        needDate(vm, w.day);
+    }
+    let o = newOf(vm, what, target);
+    vm.writeWord(o, D1, ofFloat(w.day as float));
+    vm.writeWord(o, D2, ofFloat(w.ns as float));
+    vm.writeWord(o, D3, strIn(vm, calendar));
+    vm.writeWord(o, D4, strIn(vm, zone));
+    return o;
+}
+
+func tooFar(vm: Interp): void { throwRangeIn(vm, "Invalid time value"); }
+
+pub func needInstant(vm: Interp, w: Wide): void {
+    if (w.day < -100000000 or w.day > 100000000 or (w.day == 100000000 and w.ns > 0)) { tooFar(vm); }
+}
+
+pub func needLocal(vm: Interp, w: Wide): void {
+    if (w.day < -100000001 or w.day > 100000000 or (w.day == -100000001 and w.ns == 0)) { tooFar(vm); }
+}
+
+pub func needDate(vm: Interp, day: int): void {
+    if (day < -100000001 or day > 100000000) { tooFar(vm); }
+}
+
+## `this` as an object of a class.
+pub func needKind(vm: Interp, t: int, what: int): int {
+    if (kindOf(vm, t) != what) { throwTypeIn(vm, "Receiver is not a Temporal." + CLASSES[what]); }
+    return t;
+}
+
+# ---- Numbers ----
+
+# As an int; what is far outside of every limit stays outside of it.
+func clamped(f: float): int { return if (f > 9.0e15) { 9000000000000000 } else if (f < -9.0e15) { -9000000000000000 } else { f as int }; }
+
+## ToIntegerWithTruncation
+pub func truncated(vm: Interp, v: int): int {
+    let f = vm.toFloat(v);
+    if (f - f != 0.0) { throwRangeIn(vm, "Number must be finite"); }
+    return clamped(f);
+}
+
+func positive(vm: Interp, v: int): int {
+    let i = truncated(vm, v);
+    if (i <= 0) { throwRangeIn(vm, "Number must be positive"); }
+    return i;
+}
+
+## ToIntegerIfIntegral
+pub func integral(vm: Interp, v: int): float {
+    let f = vm.toFloat(v);
+    if (f - f != 0.0 or f % 1.0 != 0.0) { throwRangeIn(vm, "Number must be an integer"); }
+    return if (f == 0.0) { 0.0 } else { f };
+}
+
+# ---- Options ----
+
+## GetOptionsObject; UNDEF stands for one without options.
+pub func options(vm: Interp, v: int): int {
+    if (v != UNDEF and !isObj(v)) { throwTypeIn(vm, "Options must be an object"); }
+    return v;
+}
+
+## One of several words; the place of the one that is given, else of `missing`.
+pub func choice(vm: Interp, o: int, name: string, allowed: list[string], missing: int): int {
+    if (o == UNDEF) { return missing; }
+    let v = vm.get(o, keyIn(vm, name));
+    if (v == UNDEF) { return missing; }
+    let s = toTextIn(vm, v);
+    for ((i, x) in allowed.enumerate()) {
+        if (x == s) { return i; }
+    }
+    throwRangeIn(vm, "Value " + s + " out of range for Temporal options property " + name);
+    return missing;
+}
+
+## Whether `overflow` is "reject".
+pub func rejects(vm: Interp, o: int): bool { return choice(vm, o, "overflow", ["constrain", "reject"], 0) == 1; }
+pub func roundingMode(vm: Interp, o: int, missing: int): int { return choice(vm, o, "roundingMode", MODES, missing); }
+
+pub func increment(vm: Interp, o: int): int {
+    if (o == UNDEF) { return 1; }
+    let v = vm.get(o, keyIn(vm, "roundingIncrement"));
+    if (v == UNDEF) { return 1; }
+    let i = truncated(vm, v);
+    if (i < 1 or i > 1000000000) { throwRangeIn(vm, "roundingIncrement value is out of range."); }
+    return i;
+}
+
+## The place in UNITS, singular or plural; AUTO for "auto", NONE when it is not given.
+pub const NONE: int = -1;
+pub const AUTO: int = -2;
+pub func unitOption(vm: Interp, o: int, name: string): int {
+    if (o == UNDEF) { return NONE; }
+    let v = vm.get(o, keyIn(vm, name));
+    return if (v == UNDEF) { NONE } else { unitNamed(vm, toTextIn(vm, v), name) };
+}
+
+pub func unitNamed(vm: Interp, s: string, name: string): int {
+    if (s == "auto") { return AUTO; }
+    for ((i, u) in UNITS.enumerate()) {
+        if (s == u or s == u + "s") { return i; }
+    }
+    throwRangeIn(vm, "Value " + s + " out of range for Temporal options property " + name);
+    return NONE;
+}
+
+## A unit from `first` (the larger) to `last`, "auto" only when `auto`.
+pub func needUnit(vm: Interp, u: int, first: int, last: int, auto: bool, name: string): void {
+    if (u == NONE or (u == AUTO and auto)) { return; }
+    if (u < first or u > last) { throwRangeIn(vm, "Invalid unit for " + name); }
+}
+
+## An increment has to divide the next larger unit.
+pub func needDivisor(vm: Interp, step: int, most: int, whole: bool): void {
+    if (step > (if (whole) { most } else { most - 1 }) or most % step != 0) { throwRangeIn(vm, "roundingIncrement value is out of range."); }
+}
+
+## How many of a unit make the next one; 0 for dates.
+pub func mostOf(unit: int): int { return if (unit < 4) { 0 } else if (unit == 4) { 24 } else if (unit < 7) { 60 } else { 1000 }; }
+
+## fractionalSecondDigits: P_AUTO or 0 to 9.
+pub func digitsOption(vm: Interp, o: int): int {
+    if (o == UNDEF) { return P_AUTO; }
+    let v = vm.get(o, keyIn(vm, "fractionalSecondDigits"));
+    if (v == UNDEF) { return P_AUTO; }
+    if (!isNum(v)) {
+        if (toTextIn(vm, v) != "auto") { throwRangeIn(vm, "fractionalSecondDigits value is out of range."); }
+        return P_AUTO;
+    }
+    let f = numOf(v);
+    if (f != f or f < 0.0 or f >= 10.0) { throwRangeIn(vm, "fractionalSecondDigits value is out of range."); }
+    return f as int;
+}
+
+## What a text shows of a time, by smallestUnit (when given) and the digits.
+pub struct Shown {
+    pub let precision: int;
+    # Nanoseconds.
+    pub let step: int;
+}
+
+pub func shownBy(unit: int, digits: int): Shown {
+    if (unit == 5) { return Shown(precision = P_MINUTE, step = 60000000000); }
+    if (unit >= 6) { return shownBy(NONE, (unit - 6) * 3); }
+    if (digits == P_AUTO) { return Shown(precision = P_AUTO, step = 1); }
+    var step = 1000000000;
+    for (i in 0..digits) { step = step / 10; }
+    return Shown(precision = digits, step = step);
+}
+
+# ---- Zones ----
+
+func isUtc(zone: string): bool { return zone == "UTC" or zone == "Etc/UTC" or zone == "GMT" or zone == "Etc/GMT"; }
+
+pub func milliseconds(t: Wide): float { return (t.day * 86400000 + t.ns / 1000000) as float; }
+
+## The nanoseconds that a zone is ahead of UTC at an instant.
+pub func offsetAt(vm: Interp, zone: string, t: Wide): int {
+    if (zone.startsWith("+") or zone.startsWith("-")) { return offsetIn(zone, false); }
+    if (zone == vm.zoneName()) { return vm.zoneOffset(milliseconds(t)) * 60000000000; }
+    if (isUtc(zone)) { return 0; }
+    let i = zoneAt(vm, zone);
+    return if (i < 0) { 0 } else { vm.zones_[i].offsetAt(milliseconds(t)) * 60000000000 };
+}
+
+## The local time of an instant.
+pub func localOf(vm: Interp, zone: string, t: Wide): Wide { return wide(t.day, t.ns + offsetAt(vm, zone, t)); }
+
+# The instants of a local time, the earlier first: none, one or two.
+func instantsOf(vm: Interp, zone: string, local: Wide): list[Wide] {
+    var out: list[Wide] = [];
+    let before = offsetAt(vm, zone, wide(local.day - 1, local.ns));
+    let after = offsetAt(vm, zone, wide(local.day + 1, local.ns));
+    let x = wide(local.day, local.ns - before);
+    if (offsetAt(vm, zone, x) == before) {
+        needInstant(vm, x);
+        out.push(x);
+    }
+    if (after != before) {
+        let y = wide(local.day, local.ns - after);
+        if (offsetAt(vm, zone, y) == after) {
+            needInstant(vm, y);
+            if (out.length() > 0 and compareWide(y, x) < 0) {
+                out[0] = y;
+                out.push(x);
+            } else {
+                out.push(y);
+            }
+        }
+    }
+    return out;
+}
+
+pub const COMPATIBLE: int = 0;
+pub const EARLIER: int = 1;
+pub const LATER: int = 2;
+pub const REJECT: int = 3;
+pub const DISAMBIGUATIONS: list[string] = ["compatible", "earlier", "later", "reject"];
+
+## The instant of a local time.
+pub func instantOf(vm: Interp, zone: string, local: Wide, how: int): Wide {
+    needLocal(vm, local);
+    let all = instantsOf(vm, zone, local);
+    if (all.length() == 1) { return all[0]; }
+    if (how == REJECT) { throwRangeIn(vm, "The local time does not stand for one instant"); }
+    if (all.length() == 2) { return all[if (how == LATER) { 1 } else { 0 }]; }
+    # The clock was put forward over it.
+    let before = offsetAt(vm, zone, wide(local.day - 1, local.ns));
+    let after = offsetAt(vm, zone, wide(local.day + 1, local.ns));
+    let t = wide(local.day, local.ns - (if (how == EARLIER) { after } else { before }));
+    needInstant(vm, t);
+    return t;
+}
+
+## The first instant of a day.
+pub func startOfDay(vm: Interp, zone: string, day: int): Wide {
+    let local = Wide(day = day, ns = 0);
+    needLocal(vm, wide(day, DAY_NS / 2));
+    let all = instantsOf(vm, zone, local);
+    if (all.length() > 0) { return all[0]; }
+    # The change itself: between the instants that both offsets give, to the second.
+    var low = wide(day, -offsetAt(vm, zone, wide(day + 1, 0)));
+    let before = offsetAt(vm, zone, wide(day - 1, 0));
+    var high = wide(day, -before);
+    while (compareWide(minus(high, low), Wide(day = 0, ns = 1000000000)) > 0) {
+        let half = minus(high, low);
+        let middle = wide(low.day, low.ns + (half.ns / 2000000000 * 1000000000));
+        if (compareWide(middle, low) == 0) { break; }
+        if (offsetAt(vm, zone, middle) == before) { low = middle; } else { high = middle; }
+    }
+    needInstant(vm, high);
+    return high;
+}
+
+## The next change of a zone's offset, or the one before; UNDEF when there is none.
+pub func changeOf(vm: Interp, zone: string, t: Wide, forward: bool): list[Wide] {
+    var out: list[Wide] = [];
+    if (zone.startsWith("+") or zone.startsWith("-") or isUtc(zone)) { return out; }
+    let i = zoneAt(vm, zone);
+    if (i < 0) { return out; }
+    # Changes are at whole seconds: before one means before the next second when nanoseconds are left.
+    let s = t.day * 86400 + t.ns / 1000000000;
+    let found = vm.zones_[i].changeNear(if (forward or t.ns % 1000000000 == 0) { s } else { s + 1 }, forward);
+    for (c in found) { out.push(wide(floorDiv(c, 86400), floorMod(c, 86400) * 1000000000)); }
+    return out;
+}
+
+## A zone's identifier from a text: its name, an offset, or a date that says one.
+pub func zoneText(vm: Interp, s: string): string {
+    if (isZoneText(s)) { return zoneNamed(vm, s); }
+    let x = readStamp(s, G_DATE);
+    var name = if (!x.ok) { "" } else if (x.zone != "") { x.zone } else if (x.utc) { "UTC" } else if (x.hasOffset and !x.exact) { offsetText(x.offset) } else { "" };
+    if (name == "") {
+        let y = readStamp(s, G_TIME);
+        name = if (!y.ok) { "" } else if (y.zone != "") { y.zone } else if (y.hasOffset and !y.exact) { offsetText(y.offset) } else { "" };
+    }
+    if (name == "") { throwRangeIn(vm, "Invalid time zone specified: " + s); }
+    return zoneNamed(vm, name);
+}
+
+func zoneNamed(vm: Interp, s: string): string {
+    if (s.startsWith("+") or s.startsWith("-")) {
+        let ns = offsetIn(s, false);
+        if (ns == NO_OFFSET) { throwRangeIn(vm, "Invalid time zone specified: " + s); }
+        return offsetText(ns);
+    }
+    let low = s.toUpperCase();
+    if (low == "UTC") { return "UTC"; }
+    if (low == vm.zoneName().toUpperCase()) { return vm.zoneName(); }
+    let i = zoneAt(vm, s);
+    if (i < 0) { throwRangeIn(vm, "Invalid time zone specified: " + s); }
+    return vm.zones_[i].name;
+}
+
+## ToTemporalTimeZoneIdentifier
+pub func zoneOf(vm: Interp, v: int): string {
+    if (kindOf(vm, v) == T_ZONED) { return zoneIn(vm, v); }
+    if (!isStr(v)) { throwTypeIn(vm, "Time zone must be a string"); }
+    return zoneText(vm, textIn(vm, v));
+}
+
+pub func sameZone(x: string, y: string): bool { return x == y or (isUtc(x) and isUtc(y)); }
+
+# ---- Calendars ----
+
+const CALENDARS: list[string] = ["iso8601", "gregory", "buddhist", "roc", "japanese"];
+
+## A calendar's identifier from a text: its name, or a date that says one.
+pub func calendarText(vm: Interp, s: string): string {
+    let low = s.toLowerCase();
+    if (CALENDARS.contains(low)) { return low; }
+    for (goal in [G_DATE, G_TIME, G_YEAR_MONTH, G_MONTH_DAY]) {
+        let x = readStamp(s, goal);
+        if (x.ok) { return calendarNamed(vm, x.calendar); }
+    }
+    throwRangeIn(vm, "Invalid calendar specified: " + s);
+    return "";
+}
+
+## Of a date's text, where "" says ISO.
+pub func calendarNamed(vm: Interp, s: string): string {
+    if (s == "") { return "iso8601"; }
+    let low = s.toLowerCase();
+    if (!CALENDARS.contains(low)) { throwRangeIn(vm, "Invalid calendar specified: " + s); }
+    return low;
+}
+
+func hasCalendar(kind: int): bool { return kind == T_ZONED or kind == T_DATE or kind == T_DATETIME or kind == T_YEAR_MONTH or kind == T_MONTH_DAY; }
+
+## ToTemporalCalendarIdentifier
+pub func calendarOf(vm: Interp, v: int): string {
+    if (hasCalendar(kindOf(vm, v))) { return calendarIn(vm, v); }
+    if (!isStr(v)) { throwTypeIn(vm, "Calendar must be a string"); }
+    return calendarText(vm, textIn(vm, v));
+}
+
+# Of an object with fields.
+func calendarFor(vm: Interp, o: int): string {
+    if (hasCalendar(kindOf(vm, o))) { return calendarIn(vm, o); }
+    let c = vm.get(o, keyIn(vm, "calendar"));
+    return if (c == UNDEF) { "iso8601" } else { calendarOf(vm, c) };
+}
+
+# What a calendar's years are ahead of ISO's.
+func aheadBy(calendar: string): int { return if (calendar == "buddhist") { 543 } else if (calendar == "roc") { -1911 } else { 0 }; }
+pub func calendarYear(calendar: string, isoYear: int): int { return isoYear + aheadBy(calendar); }
+
+const JAPANESE: list[string] = ["reiwa", "heisei", "showa", "taisho", "meiji"];
+# The day on which each begins, and the year before its first.
+const JAPANESE_FROM: list[int] = [18017, 6947, -15713, -20974, -35428];
+const JAPANESE_BASE: list[int] = [2018, 1988, 1925, 1911, 1867];
+
+## The era of a day, "" in ISO's calendar.
+pub func eraOf(calendar: string, day: int): string {
+    let y = dateOf(day).year;
+    if (calendar == "gregory") { return if (y > 0) { "ce" } else { "bce" }; }
+    if (calendar == "buddhist") { return "be"; }
+    if (calendar == "roc") { return if (y > 1911) { "roc" } else { "broc" }; }
+    if (calendar != "japanese") { return ""; }
+    for ((i, from_) in JAPANESE_FROM.enumerate()) {
+        # Meiji counts from 1873 on, when Japan took over this calendar.
+        if (day >= from_) { return JAPANESE[i]; }
+    }
+    return if (y > 0) { "ce" } else { "bce" };
+}
+
+pub func eraYearOf(calendar: string, day: int): int {
+    let y = dateOf(day).year;
+    let era = eraOf(calendar, day);
+    if (era == "bce") { return 1 - y; }
+    if (era == "broc") { return 1912 - y; }
+    if (calendar == "japanese") {
+        for ((i, name) in JAPANESE.enumerate()) {
+            if (name == era) { return y - JAPANESE_BASE[i]; }
+        }
+    }
+    return calendarYear(calendar, y);
+}
+
+# The calendar's year of an era's year; a RangeError for an era that it does not have.
+func yearInEra(vm: Interp, calendar: string, era: string, n: int): int {
+    if (calendar == "gregory" or calendar == "japanese") {
+        if (era == "ce" or era == "ad") { return n; }
+        if (era == "bce" or era == "bc") { return 1 - n; }
+    }
+    if (calendar == "buddhist" and era == "be") { return n; }
+    if (calendar == "roc") {
+        if (era == "roc" or era == "minguo") { return n; }
+        if (era == "broc" or era == "before-roc") { return 1 - n; }
+    }
+    if (calendar == "japanese") {
+        for ((i, name) in JAPANESE.enumerate()) {
+            if (name == era) { return n + JAPANESE_BASE[i]; }
+        }
+    }
+    throwRangeIn(vm, "Invalid era: " + era);
+    return 0;
+}
+
+# ---- Fields ----
+
+# In the order in which they are read.
+pub const F_DAY: int = 0;
+pub const F_ERA: int = 1;
+pub const F_ERA_YEAR: int = 2;
+pub const F_HOUR: int = 3;
+pub const F_US: int = 4;
+pub const F_MS: int = 5;
+pub const F_MINUTE: int = 6;
+pub const F_MONTH: int = 7;
+pub const F_CODE: int = 8;
+pub const F_NS: int = 9;
+pub const F_OFFSET: int = 10;
+pub const F_SECOND: int = 11;
+pub const F_ZONE: int = 12;
+pub const F_YEAR: int = 13;
+const FIELDS: list[string] = ["day", "era", "eraYear", "hour", "microsecond", "millisecond", "minute", "month", "monthCode", "nanosecond", "offset", "second", "timeZone", "year"];
+# Bits of several.
+pub const DATE_FIELDS: int = 0x2181;
+pub const TIME_FIELDS: int = 0xA78;
+
+## What an object says of a date and a time.
+pub class Bag {
+    # Bits of the fields that are there.
+    pub var has: int = 0;
+    pub var n: list[int] = [];
+    pub var code: string = "";
+    pub var era: string = "";
+    pub var offset: string = "";
+    pub var zone: string = "";
+    pub func constructor() {
+        for (i in 0..14) { self.n.push(0); }
+    }
+    pub func said(i: int): bool { return self.has >> i & 1 == 1; }
+    pub func number(i: int): int { return self.n[i]; }
+    pub modifier func say(i: int, v: int): void {
+        self.n[i] = v;
+        self.has = self.has | 1 << i;
+    }
+    pub modifier func sayText(i: int, s: string): void {
+        if (i == F_CODE) { self.code = s; } else if (i == F_ERA) { self.era = s; } else if (i == F_OFFSET) { self.offset = s; } else { self.zone = s; }
+        self.has = self.has | 1 << i;
+    }
+    pub modifier func forget(i: int): void { self.has = self.has & bnot (1 << i); }
+}
+
+func monthCode(m: int): string { return "M" + two(m); }
+pub func monthCodeOf(day: int): string { return monthCode(dateOf(day).month); }
+
+## Reads the fields `wanted` of an object; those in `needed` must be there; when `some`, one at least.
+pub func readBag(vm: Interp, o: int, calendar: string, wanted: int, needed: int, some: bool): Bag {
+    let b = Bag();
+    let eras = calendar != "iso8601" and (wanted >> F_YEAR & 1) == 1;
+    let all = if (eras) { wanted | 6 } else { wanted };
+    for (i in 0..14) {
+        if (all >> i & 1 == 0) { continue; }
+        let v = vm.get(o, keyIn(vm, FIELDS[i]));
+        if (v == UNDEF) {
+            if (needed >> i & 1 == 1) { throwTypeIn(vm, "Missing field: " + FIELDS[i]); }
+            continue;
+        }
+        if (i == F_ZONE) {
+            let z = zoneOf(vm, v);
+            safe { b.sayText(i, z); }
+        } else if (i == F_CODE or i == F_OFFSET) {
+            let p = vm.toPrimitive(v, HINT_STRING);
+            if (!isStr(p)) { throwTypeIn(vm, FIELDS[i] + " must be a string"); }
+            let s = textIn(vm, p);
+            if (i == F_OFFSET and offsetIn(s, true) == NO_OFFSET) { throwRangeIn(vm, "Invalid offset: " + s); }
+            if (i == F_CODE and !isMonthCode(s)) { throwRangeIn(vm, "Invalid monthCode: " + s); }
+            safe { b.sayText(i, s); }
+        } else if (i == F_ERA) {
+            let s = toTextIn(vm, v);
+            safe { b.sayText(i, s); }
+        } else {
+            let n = if (i == F_DAY or i == F_MONTH) { positive(vm, v) } else { truncated(vm, v) };
+            safe { b.say(i, n); }
+        }
+    }
+    if (some and b.has == 0) { throwTypeIn(vm, "Invalid Temporal field"); }
+    return b;
+}
+
+func isMonthCode(s: string): bool {
+    let n = s.byteLength();
+    if ((n != 3 and n != 4) or byteIn(s, 0) != 77 or byteIn(s, 1) < 48 or byteIn(s, 1) > 57 or byteIn(s, 2) < 48 or byteIn(s, 2) > 57) { return false; }
+    return if (n == 4) { byteIn(s, 3) == 76 } else { s != "M00" };
+}
+
+# Fills in month and year by what stands for them; `year`: whether a year is needed.
+func settle(vm: Interp, given: Bag, calendar: string, year: bool): void {
+    let b = given;
+    if (calendar != "iso8601") {
+        if (b.said(F_ERA) != b.said(F_ERA_YEAR)) { throwTypeIn(vm, "era and eraYear must be given together"); }
+        if (b.said(F_ERA)) {
+            let y = yearInEra(vm, calendar, b.era, b.number(F_ERA_YEAR));
+            if (b.said(F_YEAR) and b.number(F_YEAR) != y) { throwRangeIn(vm, "year does not fit era and eraYear"); }
+            safe { b.say(F_YEAR, y); }
+        }
+    }
+    if (year and !b.said(F_YEAR)) { throwTypeIn(vm, "Missing field: year"); }
+    if (!b.said(F_MONTH) and !b.said(F_CODE)) { throwTypeIn(vm, "Missing field: month"); }
+}
+
+func settleMonth(vm: Interp, given: Bag): void {
+    let b = given;
+    if (!b.said(F_CODE)) { return; }
+    let m = (byteIn(b.code, 1) - 48) * 10 + byteIn(b.code, 2) - 48;
+    if (b.code.byteLength() == 4 or m > 12) { throwRangeIn(vm, "Invalid monthCode: " + b.code); }
+    if (b.said(F_MONTH) and b.number(F_MONTH) != m) { throwRangeIn(vm, "month does not fit monthCode"); }
+    safe { b.say(F_MONTH, m); }
+}
+
+# The day of a year, month and day that may be too large.
+func regulated(vm: Interp, year: int, month: int, day: int, reject: bool): int {
+    if (reject and (month < 1 or month > 12 or day < 1 or day > daysInMonth(year, month))) { throwRangeIn(vm, "Invalid date"); }
+    let m = if (month < 1) { 1 } else if (month > 12) { 12 } else { month };
+    if (year > 1000000 or year < -1000000) { tooFar(vm); }
+    return clampedDay(year, m, if (day < 1) { 1 } else { day });
+}
+
+## CalendarDateFromFields
+pub func dateIn(vm: Interp, b: Bag, calendar: string, reject: bool): int {
+    settle(vm, b, calendar, true);
+    if (!b.said(F_DAY)) { throwTypeIn(vm, "Missing field: day"); }
+    settleMonth(vm, b);
+    let day = regulated(vm, b.number(F_YEAR) - aheadBy(calendar), b.number(F_MONTH), b.number(F_DAY), reject);
+    needDate(vm, day);
+    return day;
+}
+
+## The first of the month.
+pub func yearMonthIn(vm: Interp, b: Bag, calendar: string, reject: bool): int {
+    settle(vm, b, calendar, true);
+    settleMonth(vm, b);
+    return regulated(vm, b.number(F_YEAR) - aheadBy(calendar), b.number(F_MONTH), 1, reject);
+}
+
+## The day in 1972.
+pub func monthDayIn(vm: Interp, b: Bag, calendar: string, reject: bool): int {
+    settle(vm, b, calendar, calendar != "iso8601" and !b.said(F_CODE));
+    if (!b.said(F_DAY)) { throwTypeIn(vm, "Missing field: day"); }
+    settleMonth(vm, b);
+    # Of the year only its leap day counts.
+    let day = regulated(vm, if (b.said(F_YEAR)) { floorMod(b.number(F_YEAR) - aheadBy(calendar), 400) + 2000 } else { 1972 }, b.number(F_MONTH), b.number(F_DAY), reject);
+    let d = dateOf(day);
+    return dayOf(1972, d.month, d.day);
+}
+
+## The nanoseconds of the day; what is not said is 0.
+pub func timeIn(vm: Interp, b: Bag, reject: bool): int {
+    var ns = 0;
+    let fields = [F_HOUR, F_MINUTE, F_SECOND, F_MS, F_US, F_NS];
+    let sizes = [24, 60, 60, 1000, 1000, 1000];
+    for ((k, i) in fields.enumerate()) {
+        var v = b.number(i);
+        if (v < 0 or v >= sizes[k]) {
+            if (reject) { throwRangeIn(vm, "Invalid time"); }
+            v = if (v < 0) { 0 } else { sizes[k] - 1 };
+        }
+        ns = ns * sizes[k] + v;
+    }
+    return ns;
+}
+
+## What an object of a class says, to be changed by `with`.
+pub func bagOf(w: Wide, calendar: string, wanted: int): Bag {
+    let b = Bag();
+    let d = dateOf(w.day);
+    let parts = [w.ns / 3600000000000, w.ns / 60000000000 % 60, w.ns / 1000000000 % 60, w.ns / 1000000 % 1000, w.ns / 1000 % 1000, w.ns % 1000];
+    safe {
+        for ((k, i) in [F_HOUR, F_MINUTE, F_SECOND, F_MS, F_US, F_NS].enumerate()) {
+            if (wanted >> i & 1 == 1) { b.say(i, parts[k]); }
+        }
+        if (wanted >> F_YEAR & 1 == 1) { b.say(F_YEAR, calendarYear(calendar, d.year)); }
+        if (wanted >> F_CODE & 1 == 1) { b.sayText(F_CODE, monthCode(d.month)); }
+        if (wanted >> F_DAY & 1 == 1) { b.say(F_DAY, d.day); }
+    }
+    return b;
+}
+
+## CalendarMergeFields: what `new_` says goes into `b`.
+pub func merge(old: Bag, new_: Bag): void {
+    let b = old;
+    safe {
+        if (new_.said(F_MONTH) or new_.said(F_CODE)) {
+            b.forget(F_MONTH);
+            b.forget(F_CODE);
+        }
+        if (new_.said(F_YEAR) or new_.said(F_ERA) or new_.said(F_ERA_YEAR)) { b.forget(F_YEAR); }
+        for (i in 0..14) {
+            if (!new_.said(i)) { continue; }
+            if (i == F_CODE) { b.sayText(i, new_.code); } else if (i == F_ERA) { b.sayText(i, new_.era); } else if (i == F_OFFSET) { b.sayText(i, new_.offset); } else if (i != F_ZONE) { b.say(i, new_.number(i)); }
+        }
+    }
+}
+
+## An object for `with`: no Temporal object, and without a calendar or a zone.
+pub func needPartial(vm: Interp, v: int): void {
+    let k = kindOf(vm, v);
+    if (!isObj(v) or hasCalendar(k) or k == T_TIME) { throwTypeIn(vm, "Argument must be a plain object of Temporal fields"); }
+    if (vm.get(v, keyIn(vm, "calendar")) != UNDEF or vm.get(v, keyIn(vm, "timeZone")) != UNDEF) { throwTypeIn(vm, "calendar and timeZone cannot be changed here"); }
+}
+
+# ---- Values ----
+
+## What a value stands for: a place in time, a calendar and a zone.
+pub class Meant {
+    pub var day: int = 0;
+    pub var ns: int = 0;
+    pub var calendar: string = "iso8601";
+    pub var zone: string = "";
+    pub func constructor(w: Wide, calendar: string, zone: string) {
+        self.day = w.day;
+        self.ns = w.ns;
+        self.calendar = calendar;
+        self.zone = zone;
+    }
+    pub func when(): Wide { return Wide(day = self.day, ns = self.ns); }
+}
+
+func midnight(day: int): Wide { return Wide(day = day, ns = 0); }
+
+# The text of a value that is no object, or a TypeError.
+func needText(vm: Interp, v: int, what: int): string {
+    if (!isStr(v)) { throwTypeIn(vm, showIn(vm, v) + " is not a string for Temporal." + CLASSES[what]); }
+    return textIn(vm, v);
+}
+
+func stampOf(vm: Interp, s: string, goal: int): Stamp {
+    let x = readStamp(s, goal);
+    if (!x.ok) { throwRangeIn(vm, "Invalid time value: " + s); }
+    if (x.zone != "" and goal != G_TIME) { zoneNamed(vm, x.zone); }
+    return x;
+}
+
+## The local time of a Temporal object.
+pub func localIn(vm: Interp, o: int): Wide {
+    let w = whenIn(vm, o);
+    if (kindOf(vm, o) == T_ZONED) { return localOf(vm, zoneIn(vm, o), w); }
+    return w;
+}
+
+## ToTemporalInstant
+pub func toInstant(vm: Interp, v: int): Wide {
+    let k = kindOf(vm, v);
+    if (k == T_INSTANT or k == T_ZONED) { return whenIn(vm, v); }
+    let s = needText(vm, if (isObj(v)) { vm.toPrimitive(v, HINT_STRING) } else { v }, T_INSTANT);
+    let x = stampOf(vm, s, G_DATE);
+    if (!x.hasTime or !(x.utc or x.hasOffset)) { throwRangeIn(vm, "Invalid time value: " + s); }
+    let t = wide(dayOf(x.year, x.month, x.day), x.time - x.offset);
+    needInstant(vm, t);
+    return t;
+}
+
+## ToTemporalDate, ToTemporalDateTime, ToTemporalYearMonth and ToTemporalMonthDay; `o`: the options, of which it reads `overflow`.
+pub func toPlain(vm: Interp, what: int, v: int, o: int): Meant {
+    let k = kindOf(vm, v);
+    if (k == what or ((what == T_DATE or what == T_DATETIME) and (k == T_ZONED or k == T_DATE or k == T_DATETIME))) {
+        let w = localIn(vm, v);
+        rejects(vm, options(vm, o));
+        return Meant(Wide(day = w.day, ns = if (what == T_DATE) { 0 } else { w.ns }), calendarIn(vm, v), "");
+    }
+    if (isObj(v)) {
+        let c = calendarFor(vm, v);
+        let wanted = if (what == T_DATETIME) { DATE_FIELDS | TIME_FIELDS } else if (what == T_YEAR_MONTH) { DATE_FIELDS & bnot 1 } else { DATE_FIELDS };
+        let b = readBag(vm, v, c, wanted, 0, false);
+        let reject = rejects(vm, options(vm, o));
+        if (what == T_YEAR_MONTH) { return Meant(midnight(yearMonthIn(vm, b, c, reject)), c, ""); }
+        if (what == T_MONTH_DAY) { return Meant(midnight(monthDayIn(vm, b, c, reject)), c, ""); }
+        let day = dateIn(vm, b, c, reject);
+        return Meant(Wide(day = day, ns = timeIn(vm, b, reject)), c, "");
+    }
+    let s = needText(vm, v, what);
+    let x = stampOf(vm, s, if (what == T_YEAR_MONTH) { G_YEAR_MONTH } else if (what == T_MONTH_DAY) { G_MONTH_DAY } else { G_DATE });
+    if (x.utc) { throwRangeIn(vm, "Z designator not supported for Temporal." + CLASSES[what]); }
+    let c = calendarNamed(vm, x.calendar);
+    if (x.short and c != "iso8601") { throwRangeIn(vm, "Invalid time value: " + s); }
+    rejects(vm, options(vm, o));
+    var day = dayOf(x.year, x.month, x.day);
+    if (what == T_YEAR_MONTH) { day = dayOf(x.year, x.month, 1); } else if (what == T_MONTH_DAY) {
+        if (!x.short) { needDate(vm, day); }
+        day = dayOf(1972, x.month, x.day);
+    } else if (what == T_DATE) { needDate(vm, day); }
+    let w = Wide(day = day, ns = if (what == T_DATETIME) { x.time } else { 0 });
+    if (what == T_DATETIME) { needLocal(vm, w); }
+    return Meant(w, c, "");
+}
+
+## ToTemporalTime
+pub func toTime(vm: Interp, v: int, o: int): int {
+    let k = kindOf(vm, v);
+    if (k == T_TIME or k == T_DATETIME or k == T_ZONED) {
+        let ns = localIn(vm, v).ns;
+        rejects(vm, options(vm, o));
+        return ns;
+    }
+    if (isObj(v)) {
+        let b = readBag(vm, v, "iso8601", TIME_FIELDS, 0, true);
+        return timeIn(vm, b, rejects(vm, options(vm, o)));
+    }
+    let s = needText(vm, v, T_TIME);
+    let x = stampOf(vm, s, G_TIME);
+    if (!x.hasTime or x.utc) { throwRangeIn(vm, "Invalid time value: " + s); }
+    rejects(vm, options(vm, o));
+    return x.time;
+}
+
+pub const OFFSETS: list[string] = ["prefer", "use", "ignore", "reject"];
+pub const O_PREFER: int = 0;
+pub const O_USE: int = 1;
+pub const O_IGNORE: int = 2;
+pub const O_REJECT: int = 3;
+
+## InterpretISODateTimeOffset. offset: NO_OFFSET when nothing says it; nearly: an offset that is right to the minute will do.
+pub func interpret(vm: Interp, local: Wide, offset: int, zone: string, disambiguation: int, how: int, nearly: bool): Wide {
+    if (offset == NO_OFFSET or how == O_IGNORE) { return instantOf(vm, zone, local, disambiguation); }
+    let t = wide(local.day, local.ns - offset);
+    if (how == O_USE) {
+        needInstant(vm, t);
+        return t;
+    }
+    needLocal(vm, local);
+    for (x in instantsOf(vm, zone, local)) {
+        let d = minus(local, x);
+        let ns = d.day * DAY_NS + d.ns;
+        if (ns == offset or (nearly and floorDiv(ns + 30000000000, 60000000000) * 60000000000 == offset)) { return x; }
+    }
+    if (how == O_REJECT) { throwRangeIn(vm, "Offset is invalid for the time zone"); }
+    return instantOf(vm, zone, local, disambiguation);
+}
+
+## ToTemporalZonedDateTime
+pub func toZoned(vm: Interp, v: int, given: int): Meant {
+    if (kindOf(vm, v) == T_ZONED) {
+        let o = options(vm, given);
+        choice(vm, o, "disambiguation", DISAMBIGUATIONS, 0);
+        choice(vm, o, "offset", OFFSETS, O_REJECT);
+        rejects(vm, o);
+        return Meant(whenIn(vm, v), calendarIn(vm, v), zoneIn(vm, v));
+    }
+    if (isObj(v)) {
+        let c = calendarFor(vm, v);
+        let b = readBag(vm, v, c, DATE_FIELDS | TIME_FIELDS | 1 << F_OFFSET | 1 << F_ZONE, 1 << F_ZONE, false);
+        let o = options(vm, given);
+        let disambiguation = choice(vm, o, "disambiguation", DISAMBIGUATIONS, 0);
+        let how = choice(vm, o, "offset", OFFSETS, O_REJECT);
+        let reject = rejects(vm, o);
+        let day = dateIn(vm, b, c, reject);
+        let ns = timeIn(vm, b, reject);
+        let offset = if (b.said(F_OFFSET)) { offsetIn(b.offset, true) } else { NO_OFFSET };
+        return Meant(interpret(vm, Wide(day = day, ns = ns), offset, b.zone, disambiguation, how, false), c, b.zone);
+    }
+    let s = needText(vm, v, T_ZONED);
+    let x = stampOf(vm, s, G_DATE);
+    if (x.zone == "") { throwRangeIn(vm, "Missing time zone: " + s); }
+    let zone = zoneNamed(vm, x.zone);
+    let c = calendarNamed(vm, x.calendar);
+    let o = options(vm, given);
+    let disambiguation = choice(vm, o, "disambiguation", DISAMBIGUATIONS, 0);
+    let how = choice(vm, o, "offset", OFFSETS, O_REJECT);
+    rejects(vm, o);
+    return Meant(zonedOf(vm, x, zone, disambiguation, how), c, zone);
+}
+
+func zonedOf(vm: Interp, x: Stamp, zone: string, disambiguation: int, how: int): Wide {
+    let day = dayOf(x.year, x.month, x.day);
+    if (!x.hasTime) { return startOfDay(vm, zone, day); }
+    let local = Wide(day = day, ns = x.time);
+    if (x.utc) {
+        needInstant(vm, local);
+        return local;
+    }
+    return interpret(vm, local, if (x.hasOffset) { x.offset } else { NO_OFFSET }, zone, disambiguation, how, !x.exact);
+}
+
+## GetTemporalRelativeToOption: what durations are measured from. The zone is "" for a plain date; None of it: `calendar` is "".
+pub func relativeTo(vm: Interp, o: int): Meant {
+    let v = if (o == UNDEF) { UNDEF } else { vm.get(o, keyIn(vm, "relativeTo")) };
+    if (v == UNDEF) { return Meant(midnight(0), "", ""); }
+    let k = kindOf(vm, v);
+    if (k == T_ZONED) { return Meant(whenIn(vm, v), calendarIn(vm, v), zoneIn(vm, v)); }
+    if (k == T_DATE or k == T_DATETIME) { return Meant(midnight(whenIn(vm, v).day), calendarIn(vm, v), ""); }
+    if (isObj(v)) {
+        let c = calendarFor(vm, v);
+        let b = readBag(vm, v, c, DATE_FIELDS | TIME_FIELDS | 1 << F_OFFSET | 1 << F_ZONE, 0, false);
+        let day = dateIn(vm, b, c, false);
+        let ns = timeIn(vm, b, false);
+        if (!b.said(F_ZONE)) { return Meant(midnight(day), c, ""); }
+        let offset = if (b.said(F_OFFSET)) { offsetIn(b.offset, true) } else { NO_OFFSET };
+        return Meant(interpret(vm, Wide(day = day, ns = ns), offset, b.zone, COMPATIBLE, O_REJECT, false), c, b.zone);
+    }
+    if (!isStr(v)) { throwTypeIn(vm, "relativeTo must be an object or a string"); }
+    let x = stampOf(vm, textIn(vm, v), G_DATE);
+    let c = calendarNamed(vm, x.calendar);
+    if (x.zone == "") {
+        if (x.utc) { throwRangeIn(vm, "Z designator not supported without a time zone"); }
+        let day = dayOf(x.year, x.month, x.day);
+        needDate(vm, day);
+        return Meant(midnight(day), c, "");
+    }
+    let zone = zoneNamed(vm, x.zone);
+    return Meant(zonedOf(vm, x, zone, COMPATIBLE, O_REJECT), c, zone);
+}
+
+# ---- Durations: lists of ten whole numbers ----
+
+const PARTS: list[string] = ["years", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"];
+const PARTS_ORDER: list[int] = [3, 4, 8, 7, 5, 1, 9, 6, 2, 0];
+
+pub func durationIn(vm: Interp, o: int): list[float] {
+    var out: list[float] = [];
+    for (i in 0..10) { out.push(numOf(vm.word(o, D1 + i))); }
+    return out;
+}
+
+pub func signOfDuration(d: list[float]): int {
+    for (x in d) {
+        if (x < 0.0) { return -1; }
+        if (x > 0.0) { return 1; }
+    }
+    return 0;
+}
+
+## Of the parts from `first` on.
+pub func timeOfDuration(d: list[float], first: int): Wide {
+    var out = Wide(day = 0, ns = 0);
+    for (i in first..10) { out = plus(out, spanOf(d[i], i)); }
+    return out;
+}
+
+pub func isDuration(d: list[float]): bool {
+    let sign = signOfDuration(d);
+    for ((i, x) in d.enumerate()) {
+        if (x - x != 0.0 or (x < 0.0 and sign > 0) or (x > 0.0 and sign < 0)) { return false; }
+        let a = if (x < 0.0) { -x } else { x };
+        if (i < 3 and a >= 4294967296.0) { return false; }
+        if (i >= 3 and a > [1.1e11, 2.6e12, 1.6e14, 9.1e15, 9.1e18, 9.1e21, 9.1e24][i - 3]) { return false; }
+    }
+    let t = timeOfDuration(d, 3);
+    let a = sizeOf(t);
+    return a.day < 104249991374 or (a.day == 104249991374 and a.ns < 27392000000000);
+}
+
+pub func madeDuration(vm: Interp, d: list[float], target: int): int {
+    if (!isDuration(d)) { throwRangeIn(vm, "Invalid time value"); }
+    let o = newOf(vm, T_DURATION, target);
+    for (i in 0..10) { vm.writeWord(o, D1 + i, ofFloat(if (d[i] == 0.0) { 0.0 } else { d[i] })); }
+    return o;
+}
+
+## The parts that an object gives; those that it does not are of `missing`.
+pub func partsIn(vm: Interp, o: int, missing: list[float]): list[float] {
+    var out: list[float] = [];
+    for (x in missing) { out.push(x); }
+    var any = false;
+    for (i in PARTS_ORDER) {
+        let v = vm.get(o, keyIn(vm, PARTS[i]));
+        if (v == UNDEF) { continue; }
+        out[i] = integral(vm, v);
+        any = true;
+    }
+    if (!any) { throwTypeIn(vm, "Invalid duration-like object"); }
+    return out;
+}
+
+pub func noDuration(): list[float] { return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; }
+
+## ToTemporalDuration
+pub func toDuration(vm: Interp, v: int): list[float] {
+    if (kindOf(vm, v) == T_DURATION) { return durationIn(vm, v); }
+    var d: list[float] = [];
+    if (isObj(v)) {
+        d = partsIn(vm, v, noDuration());
+    } else {
+        let s = needText(vm, v, T_DURATION);
+        d = readDuration(s);
+        if (d.length() == 0) { throwRangeIn(vm, "Invalid time value: " + s); }
+    }
+    if (!isDuration(d)) { throwRangeIn(vm, "Invalid time value"); }
+    return d;
+}

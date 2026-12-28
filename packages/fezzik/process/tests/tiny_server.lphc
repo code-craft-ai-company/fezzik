@@ -3,6 +3,8 @@
 # Servers behind a connector, for a network process without a network: a.example and b.example.
 
 from fezzik.compress.held import (Held);
+from fezzik.net.sha1 import (sha1);
+from fezzik.url.base64 import (encodeBase64);
 from fezzik.net.connect import (Connection, Connector);
 from fezzik.sandbox.memory import (freeBlock, newBlock, put64);
 
@@ -10,36 +12,170 @@ from fezzik.sandbox.memory import (freeBlock, newBlock, put64);
 
 class TinyConnection implements Connection {
     let host: string;
+    var whole: string;
     var asked: string;
+    # A web socket is open; what it, or an answer in parts, has still to say.
+    var isSocket: bool;
+    var isDeaf: bool;
+    var ready_: list[list[int]];
+    var isFlood: bool;
+    var frames: list[int];
 
     pub func constructor(host: string) {
         self.host = host;
+        self.whole = "";
         self.asked = "";
+        self.isSocket = false;
+        self.isDeaf = false;
+        self.ready_ = [];
+        self.isFlood = false;
+        self.frames = [];
     }
-    pub safe modifier func send(data: bytes): void { self.asked = self.asked + data.decode(); }
+    pub func ready(): int { return if (self.isFlood or self.ready_.length() > 0 or self.asked != "") { 1 } else { 0 }; }
+    pub safe modifier func send(data: bytes): void {
+        if (!self.isSocket) {
+            self.asked = self.asked + data.decode();
+            return;
+        }
+        # A server that takes nothing for a while.
+        if (self.isDeaf) {
+            for (i in 0..10) { napMs(900); }
+            return;
+        }
+        for (b in data) { self.frames.push(b as int); }
+        while (self.echoed()) {}
+    }
+    # Answers one whole frame of the client with the same, unmasked; "bye" with a close.
+    safe modifier func echoed(): bool {
+        let f = self.frames;
+        if (f.length() < 6) { return false; }
+        var n = f[1] & 127;
+        var at = 2;
+        if (n == 126) {
+            n = f[2] * 256 + f[3];
+            at = 4;
+        } else if (n == 127) {
+            if (f.length() < 14) { return false; }
+            n = 0;
+            for (i in 2..10) { n = n * 256 + f[i]; }
+            at = 10;
+        }
+        if (f.length() < at + 4 + n) { return false; }
+        var said: list[int] = [];
+        for (i in 0..n) { said.push(f[at + 4 + i] ^ f[at + i % 4]); }
+        self.frames = f.slice(at + 4 + n, f.length());
+        if (n == 3 and said[0] == 98 and said[1] == 121) {
+            self.ready_.push([136, 5, 15, 160, 98, 121, 101]);
+            return true;
+        }
+        var out: list[int] = [f[0]];
+        if (n < 126) { out.push(n); } else if (n < 65536) {
+            out.push(126);
+            out.push(n // 256);
+            out.push(n % 256);
+        } else {
+            out.push(127);
+            for (i in 0..8) { out.push((n >> (56 - 8 * i)) & 255); }
+        }
+        for (b in said) { out.push(b); }
+        self.ready_.push(out);
+        return true;
+    }
     pub func close(): void {}
     pub safe modifier func receive(): Held {
-        let lines = self.asked.split("\r\n");
+        if (self.ready_.length() > 0) {
+            let first = self.ready_[0];
+            self.ready_ = self.ready_.slice(1, self.ready_.length());
+            return Held(bytesFromInts(first));
+        }
+        if (self.isFlood) {
+            return flood();
+        }
+        let whole_ = self.asked;
+        let lines = whole_.split("\r\n");
+        self.whole = whole_;
         self.asked = "";
         if (lines.length() < 2) { return Held(b""); }
         let path = lines[0].split(" ")[1];
         var cookie = "none";
         for (l in lines) { if (l.toLowerCase().startsWith("cookie: ")) { cookie = l.slice(8); } }
+        if (path.startsWith("/ws")) {
+            var key = "";
+            for (l in lines) { if (l.toLowerCase().startsWith("sec-websocket-key: ")) { key = l.slice(19); } }
+            self.isSocket = true;
+            self.isDeaf = path == "/wsdeaf";
+            self.ready_.push(textFrame(cookie));
+            return Held(bytesOf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Accept: " + acceptOf(key) + "\r\n\r\n"));
+        }
+        if (path == "/parts") {
+            self.ready_ = [intsOf("5\r\npart1\r\n"), intsOf("5\r\npart2\r\n"), intsOf("0\r\n\r\n")];
+            return Held(bytesOf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"));
+        }
+        if (path == "/flood") {
+            self.isFlood = true;
+            return Held(bytesOf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"));
+        }
         if (path == "/slow") {
             let time = newBlock(16);
             put64(time, 20);
             c_nanosleep(time, 0);
             freeBlock(time);
         }
+        if (path == "/empty") { return answerOf("204 No Content", "X-Account: 12345\r\n", ""); }
+        if (path == "/late") { napMs(700); }
+        if (path == "/a-to-b") { return answerOf("307 Temporary Redirect", "Location: http://b.example/echo\r\n" + openTo(lines), ""); }
+        if (path == "/a-to-b-to-a") { return answerOf("302 Found", "Location: http://b.example/to-a\r\n" + openTo(lines), ""); }
+        if (path == "/to-a") { return answerOf("302 Found", "Location: http://a.example/echo\r\n" + openTo(lines), ""); }
+        if (path == "/round") { return answerOf("302 Found", if (self.host == "a.example") { "Location: http://b.example/round\r\n" } else { "Location: http://a.example/round\r\n" } + openTo(lines), ""); }
+        if (path == "/echo") {
+            # What came, and the process that asked: each has its own number.
+            var said = lines[0].split(" ")[0] + " " + self.host + " cookie=" + cookie;
+            for (l in lines) {
+                let low = l.toLowerCase();
+                if (low.startsWith("content-type: ") or low.startsWith("x-own: ") or low.startsWith("origin: ") or low.startsWith("range: ")) { said = said + " " + low; }
+            }
+            let end_ = self.whole.indexOf("\r\n\r\n");
+            return answerOf("200 OK", "Content-Type: image/png\r\n" + openTo(lines), said + " body=" + self.whole.slice(end_ + 4));
+        }
         if (path == "/to-b") { return answerOf("302 Found", "Location: http://b.example/\r\nSet-Cookie: passed=1\r\n", ""); }
         if (path == "/to-c") { return answerOf("302 Found", "Location: http://c.example/\r\n", ""); }
         let set = if (path == "/set") { "Set-Cookie: seen=1\r\nSet-Cookie: secret=2; HttpOnly\r\nSet-Cookie: wide=3; Domain=b.example\r\n" } else { "" };
-        return answerOf("200 OK", set, self.host + path + " cookie=" + cookie);
+        return answerOf("200 OK", if (path == "/icon") { "Content-Type: image/png\r\nCache-Control: max-age=1\r\n" } else { "Content-Type: text/html\r\n" } + set, (if (lines[0].startsWith("POST")) { "POST " } else { "" }) + self.host + path + " cookie=" + cookie);
     }
 }
 
+func originIn(lines: list[string]): string {
+    for (l in lines) { if (l.toLowerCase().startsWith("origin: ")) { return l.slice(8); } }
+    return "*";
+}
+func openTo(lines: list[string]): string { return "Access-Control-Allow-Origin: " + originIn(lines) + "\r\nAccess-Control-Allow-Credentials: true\r\n"; }
+func napMs(ms: int): void {
+    let time = newBlock(16);
+    put64(time + 8, ms * 1000000);
+    c_nanosleep(time, 0);
+    freeBlock(time);
+}
+pub func manyBytes(n: int): bytes {
+    var much: list[int] = [];
+    for (i in 0..n) { much.push(120); }
+    return bytesFromInts(much);
+}
+func flood(): Held { return Held(manyBytes(65536)); }
+func intsOf(text: string): list[int] {
+    var out: list[int] = [];
+    for (i in 0..text.byteLength()) { out.push(text.byteAt(i)); }
+    return out;
+}
+func bytesOf(text: string): bytes { return bytesFromInts(intsOf(text)); }
+func textFrame(text: string): list[int] {
+    var out: list[int] = [129, text.byteLength()];
+    for (b in intsOf(text)) { out.push(b); }
+    return out;
+}
+func acceptOf(key: string): string { return encodeBase64(bytesFromInts(sha1(intsOf(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))); }
+
 func answerOf(status: string, headers: string, body: string): Held {
-    let text = "HTTP/1.1 " + status + "\r\nContent-Type: text/html\r\n" + headers + "Content-Length: " + body.byteLength().to_string() + "\r\n\r\n" + body;
+    let text = "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " + body.byteLength().to_string() + "\r\n\r\n" + body;
     var out: list[int] = [];
     for (i in 0..text.byteLength()) { out.push(text.byteAt(i)); }
     return Held(bytesFromInts(out));
@@ -47,5 +183,6 @@ func answerOf(status: string, headers: string, body: string): Held {
 
 pub class TinyConnector implements Connector {
     pub func constructor() {}
+    pub func tells(): bool { return true; }
     pub func connect(host: string, port: int): Connection { return TinyConnection(host); }
 }

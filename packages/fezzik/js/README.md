@@ -95,10 +95,9 @@ Limits: `JsLimits`, 2000 levels of JSON, 1500 of an expression, 500 MB of source
 ## Not yet
 
 - Proper tail calls.
-- `Iterator.concat`, `zip` and `zipKeyed`; `JSON.rawJSON` and the source texts for the reviver of `JSON.parse`; `Math.sumPrecise`; `caller` and `arguments` of functions.
-- SharedArrayBuffer (Atomics work on plain buffers; nothing can wait), Temporal, `using`, decorators.
-- Intl knows English as written in the US, UTC and the host's own zone. No DisplayNames or DurationFormat. Collation is by letters, accents and case, without the tables of
-  the Unicode Collation Algorithm.
+- `caller` and `arguments` of functions.
+- SharedArrayBuffer (Atomics work on plain buffers; nothing can wait), decorators.
+- Intl has 60 locales (CLDR 48), collation, and time zones since 1970. No DisplayNames or DurationFormat.
 
 Sources of the runtime: written from ECMAScript 2025 and ECMA-402, not ported from LibJS. `normalize_data.lphc` is made by `tooling/gen_normalize.py` from the Unicode
 Character Database (Unicode License V3).

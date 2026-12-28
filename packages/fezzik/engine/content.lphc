@@ -3,14 +3,15 @@
 # A document on its way into a frame and in it: parsing, scripts in their order, style sheets, imports, web fonts, pictures, the events of
 # loading. `step` does one piece of this at a time; a load waits for its answer, so a piece is at most one answer.
 
+from fezzik.base.bytes import (byteIn);
 from fezzik.base.bitmap import (Bitmap);
 from fezzik.base.glyphs import (FontSource);
 from fezzik.css.media import (mediaMatches, parseMediaList);
-from fezzik.css.sheet import (CssRule, Declaration, RULE_IMPORT, StyleSheet, ORIGIN_AUTHOR, declarationText, parseStyleSheet);
+from fezzik.css.sheet import (CssRule, Declaration, ORIGIN_AUTHOR, RULE_IMPORT, Sheets, StyleSheet, declarationText, parseStyleSheet);
 from fezzik.css.tokens import (tokenize);
 from fezzik.dom.custom import (CustomElements, customElementsFor);
 from fezzik.dom.document import (Document, DomHook, S_CONNECTED, S_PARSING, S_SCRIPT_DONE, S_TARGET);
-from fezzik.dom.editing import (Editor, editorFor);
+from fezzik.dom.editing import (CopyGuard, Editor, editorFor);
 from fezzik.dom.events import (DefaultAction, EventDetail, Events, WINDOW);
 from fezzik.dom.forms import (Forms, TYPE_IMAGE, formsFor);
 from fezzik.dom.input import (PageInput);
@@ -33,6 +34,7 @@ from fezzik.engine.tasks import (Tasks);
 from fezzik.media.canplay import (canPlayType);
 from fezzik.media.player import (MediaClock);
 from fezzik.net.types import (LoadObserver, QuietObserver, Response, headerOf, isError);
+from fezzik.style.engine import (BrowserSheets);
 from fezzik.url.data import (parseDataUrl);
 from fezzik.url.mime import (MimeType, sniffMimeType);
 from fezzik.url.url import (Url, parseUrl, parseUrlIn);
@@ -51,6 +53,8 @@ pub interface ContentOwner {
     func embedder(): Embedder;
     ## Whether the user has pressed something in the page.
     func hasActed(): bool;
+    ## Whether a script may fill the clipboard now, which it does with this.
+    func mayCopy(): bool;
     func options(): PageOptions;
     func partition(): Partition;
     func languages(): list[ScriptLanguage];
@@ -61,6 +65,8 @@ pub interface ContentOwner {
     func frameWanted(node: int): void;
     func frameGone(node: int): void;
     func framesBusy(): bool;
+    ## Shared by all documents.
+    func browserSheets(): BrowserSheets;
     func frameBitmap(node: int, width: float, height: float): Bitmap?;
     func refresh(seconds: float, url: string): void;
     func loaded(): void;
@@ -116,7 +122,7 @@ class FontJob {
 }
 
 # Of the players of a document.
-class EmbedderClock implements MediaClock {
+class EmbedderMediaClock implements MediaClock {
     let embedder: Embedder;
     pub func constructor(embedder: Embedder) { self.embedder = embedder; }
     pub func now(): int { return (self.embedder.monotonic() * 1000.0) as int; }
@@ -163,6 +169,8 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     # Style elements whose text is new.
     var staleStyles: dict[int, bool];
     var sheetsStale: bool;
+    # A `style` that the parser had not closed when the sheets were last looked at, or -1.
+    var openStyle: int;
     var sheetJobs: list[SheetJob];
     # The address that a link's sheet was loaded from.
     var linkUrl: dict[int, string];
@@ -195,6 +203,8 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     var pictureUrls: dict[int, string];
     # Elements that wait for a load or error event of their picture.
     var waitingImages: list[int];
+    # When `sweep` may look again, in the time of the frames, ms.
+    var nextSweep: float;
     # Elements of sound and film that came or changed.
     var newMedia: list[int];
     var baseText: string;
@@ -216,6 +226,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.events = Events(d, self.forms);
         self.view = LayoutView(d);
         self.editor = editorFor(edits: self.events, self.view);
+        safe { self.editor.setCopyGuard(CopyByUser(owner)); }
         self.input = PageInput(self.events, self.editor, self.view);
         self.custom = customElementsFor(edits: d);
         self.mutations = mutationObserversFor(edits: d);
@@ -239,6 +250,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.sheetOf = {};
         self.staleStyles = {};
         self.sheetsStale = true;
+        self.openStyle = -1;
         self.sheetJobs = [];
         self.linkUrl = {};
         self.adopted = [];
@@ -263,11 +275,12 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.knownFonts = {};
         self.pictureUrls = {};
         self.waitingImages = [];
+        self.nextSweep = 0.0;
         self.newMedia = [];
         self.baseText = "";
         self.base = policy.url;
         self.iconUrl = "";
-        self.rendering = Rendering(d, self.forms, self.editor, self.view, self.fonts, Controls(d, self.forms, self.fonts, self, EmbedderClock(owner.embedder())), self, width, height, scale, dark);
+        self.rendering = Rendering(d, self.forms, self.editor, self.view, self.fonts, Controls(d, self.forms, self.fonts, self, EmbedderMediaClock(owner.embedder())), self, width, height, scale, dark, owner.browserSheets());
         safe {
             for (l in self.languages) { self.worlds.push(None); }
             self.view.setMeasured(Some(self.rendering));
@@ -279,7 +292,8 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     pub safe modifier func start(text: string): void {
         let p = DocumentParser(self.doc, 0);
         self.parser = Some(p);
-        for (s in self.owner.options().preload) {
+        let options = self.owner.options();
+        for (s in options.preload) {
             for (l in self.languages) {
                 if (l.language() != s.language) { continue; }
                 let w = l.newWorld(self.owner.hostFor(self), true, self.owner.grantsFor(self));
@@ -314,6 +328,11 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.parser = None;
         self.sheetJobs = [];
         self.rendering.close();
+        self.events.close();
+        self.forms.close();
+        self.mutations.close();
+        self.resizes.close();
+        self.intersections.close();
         self.doc.close();
     }
 
@@ -595,16 +614,25 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             self.oldFrames = [];
             for (n in all) { if (!self.doc.isConnected(n)) { self.owner.frameGone(n); } }
         }
-        if (self.newFrames.length() > 0) {
-            let all = self.newFrames;
-            self.newFrames = [];
-            for (n in all) { if (self.doc.isConnected(n)) { self.owner.frameWanted(n); } }
-        }
+        self.makeFrames();
         while (self.newScripts.length() > 0 and !self.closed) {
             let n = self.newScripts[0];
             self.newScripts = self.newScripts.slice(1);
             self.prepareScript(n, false);
         }
+    }
+
+    ## Makes the frames of new elements, which wait for the next step otherwise.
+    pub safe modifier func makeFrames(): void {
+        if (self.closed or self.newFrames.length() == 0) { return; }
+        let all = self.newFrames;
+        self.newFrames = [];
+        for (n in all) { if (self.doc.isConnected(n)) { self.owner.frameWanted(n); } }
+    }
+
+    ## Makes the elements of an empty document at once.
+    pub safe modifier func parseEmpty(): void {
+        for (i in 0..8) { if (self.closed or self.parser == None or !self.parse(SLICE)) { return; } }
     }
 
     safe modifier func handler(i: int, n: int, name: string): void {
@@ -639,7 +667,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
                 var text = trimSpaces(content);
                 var i = 0;
                 while (i < text.byteLength()) {
-                    let c = text.byteAt(i) as int;
+                    let c = byteIn(text, i);
                     if ((c < 48 or c > 57) and c != 46) { break; }
                     i = i + 1;
                 }
@@ -1000,6 +1028,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             self.interactive = true;
             self.setReady("interactive");
             let done = self.events.fire(0, "DOMContentLoaded", true, false);
+            if (!self.closed and (self.policy.url.fragment ?? "") == "") { self.input.focusFirst(); }
             return true;
         }
         if (self.loose.length() > 0) {
@@ -1051,8 +1080,11 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     # ---------------------------------------------------------------- style sheets
 
     ## The sheets of the document in order. Loads of `link` and @import are put on the list of jobs.
-    pub safe modifier func currentSheets(): list[StyleSheet] {
+    pub safe modifier func currentSheets(): Sheets {
+        # Whoever asks takes the mark away, so the rendering has to hear of it here.
+        if (self.sheetsStale) { self.rendering.sheetsChanged(); }
         self.sheetsStale = false;
+        self.openStyle = -1;
         var out: list[StyleSheet] = [];
         let doc = self.doc;
         var n = doc.following(0, 0);
@@ -1061,6 +1093,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
                 if (doc.hasState(n, S_PARSING)) {
                     # Not closed yet: it is looked at again.
                     self.sheetsStale = true;
+                    self.openStyle = n;
                 } else {
                     if (self.staleStyles.containsKey(n) or !self.sheetOf.containsKey(n)) { self.readStyle(n); }
                     match (self.sheetOf.get(n)) {
@@ -1097,7 +1130,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             n = doc.following(n, 0);
         }
         for (s in self.adopted) { out.push(s); }
-        return out;
+        return Sheets(all = out);
     }
 
     safe modifier func readStyle(n: int): void {
@@ -1179,11 +1212,15 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     }
 
     ## To be asked before anything that needs styles: a sheet may have come or changed.
-    pub safe modifier func refreshSheets(): void { if (self.sheetsStale) { self.rendering.sheetsChanged(); } }
+    pub safe modifier func refreshSheets(): void {
+        if (!self.sheetsStale or (self.openStyle >= 0 and self.doc.hasState(self.openStyle, S_PARSING))) { return; }
+        self.rendering.sheetsChanged();
+    }
 
     ## Finds the web fonts that are in use.
     pub safe modifier func stylesMade(): void {
-        let faces = self.rendering.engine.rules().fontFaces;
+        let rules = self.rendering.engine.rules();
+        let faces = rules.fontFaces;
         if (faces.length() == 0) { return; }
         var used: dict[string, bool] = {};
         match (self.rendering.freshStyles()) {
@@ -1310,7 +1347,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     }
 
     pub safe modifier func frameBitmap(node: int, width: float, height: float): Bitmap? { return self.owner.frameBitmap(node, width, height); }
-    pub safe modifier func svgSheets(): list[StyleSheet] { return self.currentSheets(); }
+    pub safe modifier func svgSheets(): Sheets { return self.currentSheets(); }
 
     # Pictures of `img` are loaded though they are not shown.
     safe modifier func askImages(): void {
@@ -1342,7 +1379,8 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
                 } else {
                     let mime = sniffMimeType(answer.body, headerOf(answer.headers, "content-type"), false);
                     let foreign = u.scheme != "data" and u.origin() != self.policy.origin;
-                    let good = p.read(answer.body, mime.essence(), foreign);
+                    let room = self.rendering.controls.pictures.room(self.now() as int);
+                    let good = p.read(answer.body, mime.essence(), foreign, room);
                 }
             }
             None => { p.fail(); }
@@ -1352,8 +1390,10 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.askImages();
     }
 
-    ## Lets go of removed nodes that nothing holds.
-    pub safe modifier func sweep(): void {
+    ## Lets go of removed nodes that nothing holds. It looks at the whole document, so it does so once a second at most.
+    pub safe modifier func sweep(time: float): void {
+        if (time < self.nextSweep) { return; }
+        self.nextSweep = time + 1000.0;
         var held: list[int] = [];
         for (w in self.allWorlds()) { for (n in w.held()) { held.push(n); } }
         for (n in self.events.held()) { held.push(n); }
@@ -1469,6 +1509,12 @@ func hexNumber(s: string): int {
 }
 
 # The languages that the page's options allow.
+class CopyByUser implements CopyGuard {
+    let owner: ContentOwner;
+    pub func constructor(owner: ContentOwner) { self.owner = owner; }
+    pub safe func mayCopy(): bool { return self.owner.mayCopy(); }
+}
+
 func allowed(owner: ContentOwner): list[ScriptLanguage] {
     var out: list[ScriptLanguage] = [];
     if (!owner.scriptsAllowed()) { return out; }

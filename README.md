@@ -3,8 +3,8 @@
 A web browser for Linux, macOS and Windows, written in [Loup](https://github.com/code-craft-ai-company/loup), down to the
 libraries it depends on.
 
-**Status:** early work. The engine draws simple pages natively on Linux; the browser window does not show them yet. macOS and Windows
-have not run.
+**Status:** early work, not for everyday use, and not for sites where you have an account. On Linux the window shows real pages with
+their scripts, from local files and the hosts that you list ([app](app/README.md)). macOS and Windows have not run.
 
 The plan is to port [Ladybird](https://github.com/LadybirdBrowser/ladybird), at a pinned commit, subsystem by subsystem onto
 the packages Loup already has for HTML, UI, graphics, fonts and cryptography.

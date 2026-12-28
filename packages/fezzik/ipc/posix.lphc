@@ -6,6 +6,7 @@
 from fezzik.base.bytes import (copiedBytes);
 from fezzik.base.bitmap import (Bitmap);
 from fezzik.sandbox.memory import (freeBlock, get32, get64, get8, getSigned32, newBlock, put16, put32, put64, put8);
+from .packed import (Leaving);
 from .transport import (Handle, Packet, SharedMemory, Transport, closeAll, isInside);
 from .wire import (IpcFramer, frame);
 
@@ -20,7 +21,9 @@ from .wire import (IpcFramer, frame);
 const EINTR: int = 4;
 const CHUNK: int = 65536;
 # What lies here because the other end does not read: beyond it, it is taken for dead.
-const MOST_KEPT: int = 67108864;
+const MOST_KEPT: int = 33554432;
+## Handles that wait to be sent: each is a descriptor of this process.
+const MOST_HANDLES_KEPT: int = 32;
 const MOST_LOOSE: int = 64;
 const CONTROL: int = 512;
 
@@ -118,7 +121,7 @@ class PosixMemory implements SharedMemory {
 
     pub func size(): int { return self.bytes_; }
 
-    pub func store(at: int, data: bytes): bool {
+    pub func putBytes(at: int, data: bytes): bool {
         let n = data.len();
         if (self.base == 0 or self.frozen or at < 0 or n > self.bytes_ - at) { return false; }
         let to = self.base + at;
@@ -199,27 +202,16 @@ class PosixMemory implements SharedMemory {
     }
 }
 
-# A packet on its way out: its bytes, how many are gone, and the descriptors that go with the first of them.
-class Leaving {
-    pub let data: list[int];
-    pub let handles: list[Handle];
-    pub var at: int;
-    pub func constructor(data: list[int], handles: list[Handle]) {
-        self.data = data;
-        self.handles = handles;
-        self.at = 0;
-    }
-    pub safe modifier func gone(n: int): void { self.at = self.at + n; }
-}
-
 pub class PosixTransport implements Transport {
     let system: PosixSystem;
     let mac: bool;
     var fd: int;
     let framer: IpcFramer;
+    var fault_: string;
     var leaving: list[Leaving];
     var first: int;
     var kept: int;
+    var handlesKept: int;
     # Descriptors that came and belong to packets that are not whole yet.
     var loose: list[int];
     # A chunk, a msghdr, an iovec, a control buffer and room for small things: one block.
@@ -231,15 +223,20 @@ pub class PosixTransport implements Transport {
         self.mac = system.isMac();
         self.fd = fd;
         self.framer = IpcFramer();
+        self.fault_ = "";
         self.leaving = [];
         self.first = 0;
         self.kept = 0;
+        self.handlesKept = 0;
         self.loose = [];
         self.room = newBlock(CHUNK + 56 + 16 + CONTROL + 32);
     }
 
     ## For an event loop: when it can be read, `receive` has something to say. -1 after the end.
     pub func descriptor(): int { return self.fd; }
+    ## Something waits until the other end reads: look for room to write too, or call `wait` soon.
+    pub func hasUnsent(): bool { return self.kept > 0; }
+    pub func unsent(): int { return self.kept; }
 
     pub safe modifier func expect(limits: list[int]): void { self.framer.expect(limits); }
 
@@ -256,10 +253,13 @@ pub class PosixTransport implements Transport {
         }
         let data = frame(p);
         self.kept = self.kept + data.length();
-        self.leaving.push(Leaving(data, p.handles));
+        self.handlesKept = self.handlesKept + p.handles.length();
+        let one = Leaving(data, p.handles);
+        self.leaving.push(one);
         let fault = self.flush();
         if (fault != "") { return Err(fault); }
-        return if (self.kept > MOST_KEPT) { Err("the other end does not read") } else { Ok() };
+        if (one.at < one.length) { one.pack(); }
+        return if (self.kept > MOST_KEPT or self.handlesKept > MOST_HANDLES_KEPT) { Err("the other end does not read") } else { Ok() };
     }
 
     # Fills the msghdr for `n` bytes of the chunk.
@@ -279,18 +279,23 @@ pub class PosixTransport implements Transport {
         return m;
     }
 
+    # Else a queue that never runs empty keeps all that ever went through it. A method of its own, and by hand: natively a slice or a list that is
+    # made in the loop that sends never lets its packets go.
+    safe modifier func shorten(): void {
+        var rest: list[Leaving] = [];
+        for (k in self.first..self.leaving.length()) { rest.push(self.leaving[k]); }
+        self.leaving = rest;
+        self.first = 0;
+    }
+
     # Sends what the socket takes now; "" or what is wrong.
     safe modifier func flush(): string {
         while (self.first < self.leaving.length()) {
             let one = self.leaving[self.first];
             let start = one.at;
-            let left = one.data.length() - start;
+            let left = one.length - start;
             let n = if (left > CHUNK) { CHUNK } else { left };
-            var i = 0;
-            while (i < n) {
-                put8(self.room + i, one.data[start + i]);
-                i = i + 1;
-            }
+            one.copy(n, self.room);
             var control = 0;
             let many = one.handles.length();
             if (start == 0 and many > 0) {
@@ -303,40 +308,47 @@ pub class PosixTransport implements Transport {
                 if (e == EINTR) { continue; }
                 return if (e == (if (self.mac) { 35 } else { 11 })) { "" } else { i"the other end is gone (error {$ e $})" };
             }
-            if (start == 0) { closeAll(one.handles); }
+            if (start == 0) {
+                closeAll(one.handles);
+                self.handlesKept = self.handlesKept - many;
+            }
             one.gone(sent);
             self.kept = self.kept - sent;
-            if (one.at == one.data.length()) {
+            if (one.at == one.length) {
                 self.first = self.first + 1;
                 if (self.first == self.leaving.length()) {
                     self.leaving = [];
                     self.first = 0;
+                } else if (self.first >= 16 and self.first * 2 > self.leaving.length()) {
+                    self.shorten();
                 }
             }
         }
         return "";
     }
 
-    pub safe modifier func receive(): Result[Packet?, string] {
-        if (self.fd < 0) { return Err("the connection is closed"); }
+    pub func fault(): string { return if (self.fault_ == "" and self.fd < 0) { "the connection is closed" } else { self.fault_ }; }
+    safe modifier func wrong(why: string): Packet? {
+        self.fault_ = why;
+        return None;
+    }
+
+    pub safe modifier func receive(): Packet? {
+        if (self.fd < 0 or self.fault_ != "") { return None; }
         while (true) {
             match (self.framer.next()) {
-                Ok(found) => {
-                    match (found) {
-                        Some((p, many)) => {
-                            if (many > self.loose.length()) { return Err("a packet has fewer handles than it says"); }
-                            var handles: list[Handle] = [];
-                            for (k in 0..many) { handles.push(PosixHandle(self.system, self.loose[k])); }
-                            let rest = self.loose[many:self.loose.length()];
-                            self.loose = rest;
-                            # Named first: a field at the last use of what came out of a Result would be freed twice in a native build.
-                            let body = p.body;
-                            return Ok(Some(Packet(p.kind, p.id, p.isAnswer, body, handles)));
-                        }
-                        None => {}
-                    }
+                Some(p) => {
+                    let many = self.framer.handles;
+                    if (many > self.loose.length()) { return self.wrong("a packet has fewer handles than it says"); }
+                    if (many == 0) { return Some(p); }
+                    var handles: list[Handle] = [];
+                    for (k in 0..many) { handles.push(PosixHandle(self.system, self.loose[k])); }
+                    let rest = self.loose[many:self.loose.length()];
+                    self.loose = rest;
+                    let whole = p.with_(handles);
+                    return Some(whole);
                 }
-                Err(e) => { return Err(e); }
+                None => { if (self.framer.fault != "") { return self.wrong(self.framer.fault); } }
             }
             let m = self.message(CHUNK, CONTROL);
             # MSG_DONTWAIT; MSG_CMSG_CLOEXEC on Linux.
@@ -345,20 +357,20 @@ pub class PosixTransport implements Transport {
                 let e = self.system.errno();
                 if (e == EINTR) { continue; }
                 # ECONNRESET: it ended with something of ours unread.
-                if (e == (if (self.mac) { 54 } else { 104 })) { return Err("the other end is gone"); }
-                return if (e == (if (self.mac) { 35 } else { 11 })) { Ok(None) } else { Err(i"the connection failed: error {$ e $}") };
+                if (e == (if (self.mac) { 54 } else { 104 })) { return self.wrong("the other end is gone"); }
+                return if (e == (if (self.mac) { 35 } else { 11 })) { None } else { self.wrong(i"the connection failed: error {$ e $}") };
             }
-            if (n == 0) { return Err("the other end is gone"); }
+            if (n == 0) { return self.wrong("the other end is gone"); }
             self.collect(get32(m + 40));
             # MSG_CTRUNC: descriptors were lost.
-            if ((get32(m + (if (self.mac) { 44 } else { 48 })) & (if (self.mac) { 32 } else { 8 })) != 0 or self.loose.length() > MOST_LOOSE) { return Err("too many handles came"); }
+            if ((get32(m + (if (self.mac) { 44 } else { 48 })) & (if (self.mac) { 32 } else { 8 })) != 0 or self.loose.length() > MOST_LOOSE) { return self.wrong("too many handles came"); }
             var i = 0;
             while (i < n) {
                 self.framer.push(get8(self.room + i));
                 i = i + 1;
             }
         }
-        return Ok(None);
+        return None;
     }
 
     # A cmsghdr: the length (4 bytes on macOS, else 8), SOL_SOCKET, SCM_RIGHTS, the descriptors. Answers the bytes that it takes.

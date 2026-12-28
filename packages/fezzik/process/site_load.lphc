@@ -5,10 +5,26 @@
 
 from fezzik.engine.embed import (Embedder, OutgoingRequest, RequestDecision);
 from fezzik.ipc.messages import (IpcRequest);
+from fezzik.ipc.packed import (bytesOfPacked, packed, Packed);
+from fezzik.net.cors import (isSafelistedHeader);
+from fezzik.net.policy import (mixedContent);
 from fezzik.net.sites import (originOf, siteOf);
 from fezzik.net.types import (Header, InterceptAction, Request, RequestInterceptor, Response, headerOf, isFieldValue, isToken, networkError);
+from fezzik.url.url import (parseUrl);
 from .convert import (headersIn, pairsOut);
-from .documents import (Documents);
+from .lines import (PageLine, ServerLine);
+from .documents import (Documents, SENT_AGAIN, SENT_BY_USER);
+from .one_request import (OneRequest);
+
+## An answer and its bytes, which are not in it.
+pub class WholeAnswer {
+    pub let response: Response;
+    pub let body: Packed;
+    pub func constructor(response: Response, body: Packed) {
+        self.response = response;
+        self.body = body;
+    }
+}
 
 ## What a load needs of the process that asked for it.
 pub interface LoadOwner {
@@ -18,11 +34,15 @@ pub interface LoadOwner {
     func embedder(): Embedder;
     ## Why the user's list of hosts forbids this address, or "".
     func hostFault(url: string): string;
+    func offersStreams(): bool;
+    ## The page's end of the stream that a load has become.
+    func streamOf(load: SiteLoad): PageLine?;
     ## The page's own policy about an address that a server sends the request on to: "" or why not. Waits, but not for long.
     func judgeNow(url: string, method: string): string;
     ## The same without waiting.
     func judge(url: string, method: string, done: fn(string): void): void;
-    func finished(load: SiteLoad, answer: Response): void;
+    ## `line` brings the body, or is the web socket.
+    func finished(load: SiteLoad, answer: Response, line: ServerLine?): void;
 }
 
 func isForbiddenHeader(name: string): bool {
@@ -31,6 +51,11 @@ func isForbiddenHeader(name: string): bool {
     return ["cookie", "cookie2", "set-cookie", "host", "connection", "content-length", "transfer-encoding", "origin", "referer", "te", "trailer", "upgrade", "via",
         "keep-alive", "date", "dnt", "expect", "accept-charset", "accept-encoding"].contains(n);
 }
+
+const MOST_HOPS: int = 21;
+
+# What a form may send.
+func isFormType(value: string): bool { return isSafelistedHeader(Header(name = "content-type", value = value)); }
 
 func pairsOf(headers: list[Header]): list[(string, string)] {
     var out: list[(string, string)] = [];
@@ -48,20 +73,34 @@ pub class SiteLoad implements RequestInterceptor {
     ## The document of the tab itself, or one in a frame of it.
     pub let isTop: bool;
     pub let isFrame: bool;
+    ## A web socket, with these protocols to choose from.
+    pub let isSocket: bool;
+    pub let protocols: list[string];
     let owner: LoadOwner;
-    ## As it goes out.
-    pub var request: Request;
+    let request_: OneRequest;
+    pub var body: Packed;
+    # The bytes of the answer, when they are not in it.
+    var whole: Packed;
     # What the page wished for; each hop gets it or not.
     let credentials: string;
     # Whether the origin was one that the page has.
     let isTrue: bool;
     pub var hops: int;
 
-    pub func constructor(id: int, page: int, m: IpcRequest, body: bytes, owner: LoadOwner) {
+    ## `sender`: who sent the page to this address, SENT_*. The user's own request has no origin, and one that a page of another site brought the
+    ## user to is nobody's, also when the user loads it again.
+    ## Sent out as the user's own request: where servers send that on to is the user's way as well.
+    pub let isUsers: bool;
+    pub func constructor(id: int, page: int, m: IpcRequest, body: Packed, owner: LoadOwner, sender: int, isSocket: bool = false, protocols: list[string] = []) {
+        self.isUsers = sender == SENT_BY_USER;
+        self.body = body;
+        self.whole = Packed();
         self.id = id;
         self.page = page;
         self.owner = owner;
-        self.isTop = m.destination == "document" or m.topNavigation;
+        self.isSocket = isSocket;
+        self.protocols = protocols;
+        self.isTop = !isSocket and (m.destination == "document" or m.topNavigation);
         self.isFrame = !self.isTop and (m.destination == "iframe" or m.destination == "frame" or m.destination == "embed" or m.destination == "object");
         self.credentials = isOneOf(m.credentials, ["omit", "same-origin", "include"], "omit");
         self.hops = 0;
@@ -69,16 +108,20 @@ pub class SiteLoad implements RequestInterceptor {
         var headers: list[Header] = [];
         for (h in headersIn(given)) { if (isToken(h.name) and isFieldValue(h.value) and !isForbiddenHeader(h.name)) { headers.push(h); } }
         var origin = "null";
-        var top = "";
+        # Without an address of its own, or without a page, what is around it is nobody's: an empty one would stand for the target itself, with its
+        # cache and cookies.
+        var top = if (self.isTop) { "" } else { i"opaque://process{$ owner.serialNumber() $}/" };
         var isTrue = false;
         var referrer = "";
         match (owner.documents(page)) {
             Some(d) => {
-                top = if (self.isTop) { "" } else { d.topUrl() };
-                if (d.has(m.origin)) {
+                if (!self.isTop and d.topUrl() != "") { top = d.topUrl(); }
+                if (self.isTop and sender == SENT_AGAIN) {
+                    origin = "null";
+                } else if (d.has(m.origin)) {
                     origin = m.origin;
                     isTrue = m.origin != "null";
-                } else if (m.origin == "" and self.isTop and d.sent) {
+                } else if (m.origin == "" and self.isTop and sender == SENT_BY_USER) {
                     origin = "";
                     isTrue = true;
                 } else if (m.origin != "null") { origin = d.topOrigin(); }
@@ -87,20 +130,51 @@ pub class SiteLoad implements RequestInterceptor {
             None => {}
         }
         self.isTrue = isTrue;
-        self.request = Request(method = m.method, url = m.url, headers = headers, body = body,
-            mode = if (self.isTop or self.isFrame) { "navigate" } else { isOneOf(m.mode, ["same-origin", "no-cors", "cors"], "no-cors") }, credentials = "omit",
+        let mode = if (self.isTop or self.isFrame) { "navigate" } else { isOneOf(m.mode, ["same-origin", "no-cors", "cors"], "no-cors") };
+        # Fetch's rules for what goes to a server that is not asked first: a navigation has the headers of a form, `no-cors` those that every page may send.
+        let all = headers;
+        headers = [];
+        for (h in all) {
+            let good = if (mode == "navigate") { h.name.toLowerCase() == "content-type" } else { mode != "no-cors" or isSafelistedHeader(h) };
+            if (good) { headers.push(h); }
+        }
+        var asked = Request(method = m.method, url = m.url, headers = headers, body = b"",
+            mode = mode, credentials = "omit",
             cache = isOneOf(m.cache, ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"], "default"),
             redirect = isOneOf(m.redirect, ["follow", "error", "manual"], "follow"), destination = if (self.isTop) { "document" } else { m.destination }, origin = origin,
-            topLevelUrl = top, referrer = referrer, referrerPolicy = m.referrerPolicy, topNavigation = self.isTop);
+            topLevelUrl = top, referrer = referrer, referrerPolicy = m.referrerPolicy, topNavigation = self.isTop,
+            inParts = m.inParts and owner.offersStreams() and !self.isTop and !self.isFrame);
+        if (asked.inParts) { asked.cache = "no-store"; }
+        self.request_ = OneRequest(asked);
     }
 
+    ## As it goes out, but without its body.
+    pub func request(): Request { return self.request_.value(); }
+
+    pub func site(): string { return self.owner.site(); }
     pub func isSame(other: SiteLoad): bool { return self.id == other.id and self.owner.serialNumber() == other.owner.serialNumber(); }
+
+    ## A redirect has made a GET of it.
+    pub safe modifier func dropBody(): void { self.body = Packed(); }
+    ## The bytes of the answer that comes next.
+    pub safe modifier func setWhole(body: Packed): void { self.whole = body; }
+    ## The bytes that belong to an answer, once.
+    pub safe modifier func wholeOf(answer: Response): Packed {
+        let w = self.whole;
+        self.whole = Packed();
+        return if (answer.body.len() > 0) { packed(answer.body) } else if (answer.kind == "error") { Packed() } else { w };
+    }
 
     ## Why it cannot go out at all; "" for nothing.
     pub func fault(): string {
-        let r = self.request;
+        let r = self.request();
         if (!r.url.startsWith("http://") and !r.url.startsWith("https://")) { return "This address is not on the web."; }
         if (!isToken(r.method) or ["CONNECT", "TRACE", "TRACK"].contains(r.method.toUpperCase())) { return "This method is not allowed."; }
+        if (r.mode == "navigate") {
+            if (r.method != "GET" and r.method != "POST") { return "A page is loaded with GET or POST."; }
+            if (r.method == "POST" and !isFormType(headerOf(r.headers, "content-type") ?? "text/plain")) { return "This is not what a form sends."; }
+        }
+        if (r.mode == "no-cors" and !["GET", "HEAD", "POST"].contains(r.method)) { return "This method needs the consent of the server."; }
         if (self.isTop and self.page < 0) { return "There is no such page."; }
         return "";
     }
@@ -110,19 +184,23 @@ pub class SiteLoad implements RequestInterceptor {
     func mayUse(url: string): bool {
         if (self.isTop) { return true; }
         let own = self.owner.site();
-        if (own == "" or !self.isTrue or siteOf(self.request.origin) != own) { return false; }
-        return siteOf(url) == own or self.request.mode == "cors";
+        if (own == "" or !self.isTrue or siteOf(self.request().origin) != own) { return false; }
+        return siteOf(url) == own or self.request().mode == "cors";
     }
 
-    ## Looks at a hop: the page's policy (for the first the page has done that itself), and the embedder's wishes.
+    ## Looks at a hop, whose body is `body` of this load: the page's policy (for the first the page has done that itself), and the embedder's wishes.
     pub safe modifier func look(asked: Request, why: string): InterceptAction {
         if (why != "") { return InterceptAction.Refuse(reason = why); }
         self.hops = self.hops + 1;
-        let out = OutgoingRequest(self.page, asked.origin, asked.destination, asked.method, asked.url, pairsOf(asked.headers), asked.body);
+        if (self.hops > MOST_HOPS) { return InterceptAction.Refuse(reason = "The server redirects too many times."); }
+        # The embedder sees a socket's own address; the rest of the way it is a request like any other.
+        let shown = if (self.isSocket) { "ws" + asked.url.slice(4) } else { asked.url };
+        let out = OutgoingRequest(self.page, asked.origin, asked.destination, asked.method, shown, pairsOf(asked.headers), bytesOfPacked(self.body));
         try {
             match (self.owner.embedder().onRequest(out)) {
                 RequestDecision.Proceed => {}
                 RequestDecision.AnswerWith(a) => {
+                    if (self.isSocket) { return InterceptAction.Refuse(reason = "Answered without a server."); }
                     let headers = a.headers;
                     return InterceptAction.Answer(response = Response(status = a.status, statusText = if (a.status == 200) { "OK" } else { "" }, headers = headersIn(pairsOut(headers)),
                         body = a.body, kind = "basic"));
@@ -133,12 +211,21 @@ pub class SiteLoad implements RequestInterceptor {
             return InterceptAction.Refuse(reason = "The application failed: " + e.message);
         }
         # The embedder may have changed the address.
+        if (self.isSocket) {
+            if (!out.url.startsWith("ws://") and !out.url.startsWith("wss://")) { return InterceptAction.Refuse(reason = "The address is not one of a web socket."); }
+            out.url = "http" + out.url.slice(2);
+            match (parseUrl(out.url, None)) {
+                Some(u) => { if (mixedContent(asked, u) != "") { return InterceptAction.Refuse(reason = "The page is encrypted, but this address is not."); } }
+                None => { return InterceptAction.Refuse(reason = "The address is not valid."); }
+            }
+        }
         let forbidden = self.owner.hostFault(out.url);
         if (forbidden != "") { return InterceptAction.Refuse(reason = forbidden); }
         var next = asked;
         next.url = out.url;
         next.method = out.method;
-        next.body = out.body;
+        if (!self.body.isSame(out.body)) { self.body = packed(out.body); }
+        next.body = b"";
         let pairs = out.headers;
         next.headers = headersIn(pairsOut(pairs));
         next.credentials = if (self.mayUse(next.url)) { self.credentials } else { "omit" };
@@ -147,9 +234,30 @@ pub class SiteLoad implements RequestInterceptor {
 
     pub safe modifier func intercept(asked: Request): InterceptAction {
         let why = self.owner.judgeNow(asked.url, asked.method);
-        return self.look(asked, why);
+        if (asked.body.len() == 0) { self.dropBody(); }
+        return self.withBody(self.look(asked, why));
+    }
+    ## For a session, which wants the body in the request.
+    pub safe func withBody(what: InterceptAction): InterceptAction {
+        match (what) {
+            InterceptAction.Change(r) => {
+                var whole = r;
+                whole.body = bytesOfPacked(self.body);
+                return InterceptAction.Change(request = whole);
+            }
+            _ => { return what; }
+        }
     }
     pub func received(request: Request, response: Response): Response { return response; }
+
+    ## Whether the body is one that the process must not see: scripts may not look into it, and it is nothing that a page can show or run. The kind of
+    ## an answer that the embedder gave says nothing, so the address decides.
+    pub func hides(r: Response): bool {
+        let isOther = r.kind == "opaque" or (self.request().mode == "no-cors" and originOf(r.url) != self.request().origin);
+        if (!isOther or self.isTop or self.isFrame) { return false; }
+        let type_ = (headerOf(r.headers, "content-type") ?? "").split(";")[0].trim().toLowerCase();
+        return type_ == "text/html" or type_ == "text/plain" or type_ == "application/json" or type_.endsWith("+json") or (type_.endsWith("xml") and type_ != "image/svg+xml");
+    }
 
     ## Without what the process must not see.
     pub safe func cleaned(answer: Response): Response {
@@ -157,15 +265,7 @@ pub class SiteLoad implements RequestInterceptor {
         var headers: list[Header] = [];
         for (h in r.headers) { if (h.name.toLowerCase() != "set-cookie" and h.name.toLowerCase() != "set-cookie2") { headers.push(h); } }
         r.headers = headers;
-        # Scripts may not look into it, and it is nothing that a page can show or run: the process has no use for it. The kind of an answer that
-        # the embedder gave says nothing, so the address decides.
-        let isOther = r.kind == "opaque" or (self.request.mode == "no-cors" and originOf(r.url) != self.request.origin);
-        if (isOther and !self.isTop and !self.isFrame) {
-            let type_ = (headerOf(headers, "content-type") ?? "").split(";")[0].trim().toLowerCase();
-            if (type_ == "text/html" or type_ == "text/plain" or type_ == "application/json" or type_.endsWith("+json") or (type_.endsWith("xml") and type_ != "image/svg+xml")) {
-                r.body = b"";
-            }
-        }
+        if (self.hides(r)) { r.body = b""; }
         return r;
     }
 
@@ -175,6 +275,9 @@ pub class SiteLoad implements RequestInterceptor {
         self.owner.judge(asked.url, asked.method, func(why: string): void { safe { done(me.look(asked, why)); } });
     }
 
-    pub func done(answer: Response): void { self.owner.finished(self, answer); }
+    pub func done(answer: Response): void { self.owner.finished(self, answer, None); }
+    ## The head of the answer is there, or the socket is open.
+    pub func opened(answer: Response, line: ServerLine): void { self.owner.finished(self, answer, Some(line)); }
+    pub func stream(): PageLine? { return self.owner.streamOf(self); }
     pub func fail(why: string): void { self.done(networkError(why)); }
 }

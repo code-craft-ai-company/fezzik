@@ -1,9 +1,11 @@
 @mode(host.scripted)
 
-# Page processes with a stand-in engine in them. The program starts itself again for each, so the first function looks for that.
+# Page processes with a stand-in engine in them. The program starts itself again for each: see `childRole`.
 
 from debug.assert import (expect);
 from fezzik.engine.embed import (PageOptions);
+from fezzik.ipc.linux import (linuxPair);
+from fezzik.ipc.messages import (FromWorker, LineData, WorkerGuest, WorkerHost);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.net.fetch import (NetworkSession);
 from fezzik.process.fetching import (DirectFetcher, Fetcher);
@@ -16,18 +18,39 @@ from fezzik.process.linux import (LinuxProcesses);
 from fezzik.process.page_role import (runPageProcess);
 from fezzik.process.page_services import (closedSession);
 from fezzik.process.remote import (RemoteEngine, RemoteSettings);
-from fezzik.process.system import (ROLE_NETWORK, ROLE_PAGE, Watcher);
+from fezzik.process.system import (ProcessSystem, ROLE_NETWORK, ROLE_PAGE, StartedHelper, Watcher);
 from fezzik.storage.backend import (MemoryBackend);
 from fezzik.url.url import (parseUrl);
-from fezzik.shell.view import (KeyInput, MOUSE_DOWN, MouseInput, WheelInput);
+from fezzik.shell.view import (KeyInput, MOD_CTRL, MOD_SHIFT, MOUSE_DOWN, MouseInput, WheelInput);
+from fezzik.files.linux import (linuxFiles);
+from fezzik.files.tests.scratch import (inScratch, link);
+from fezzik.ipc.messages import (AskHop, Fetch, Fetched, IpcHeader, ToWorker);
+from fezzik.ipc.transport import (MemorySource, SharedMemory, Transport);
+from fezzik.sandbox.memory import (freeBlock, newCText);
+from fezzik.sandbox.profile import (SandboxProfile);
 from .browser_side import (NoFonts, WebEmbedder, Window, clockMs, until);
 from .stand_in import (TinyMaker);
-from .tiny_server import (TinyConnector);
+from .tiny_server import (TinyConnector, manyBytes);
 
-func test_page_role() {
+# `tools/native_test.py` calls this, and no test, in a process that it did not start itself.
+func childRole() {
     let arguments = runtime.args();
     if (arguments.contains(ROLE_PAGE)) { exit(runPageProcess(LinuxProcesses(true), TinyMaker(), arguments)); }
     if (arguments.contains(ROLE_NETWORK)) { exit(runNetworkProcess(LinuxProcesses(true), TinyConnector(), SystemEntropy(), arguments)); }
+}
+
+# What starts helpers. A helper that gets here, with some other runner, ends: it would start its own, and those theirs.
+func testProcesses(): LinuxProcesses {
+    if (!runtime.args().contains("--tests")) { exit(97); }
+    return LinuxProcesses(true);
+}
+
+## The open descriptors of this process, the browser's.
+func descriptors(): int {
+    let s = runtime.fs();
+    var n = 0;
+    for (i in 0..1024) { if (s.exists(i"/proc/self/fd/{$ i $}")) { n = n + 1; } }
+    return n;
 }
 
 const RED: int = 16711680;
@@ -40,7 +63,8 @@ class Setup {
     pub let store: MemoryBackend;
     pub let session: NetworkSession;
     pub let fetcher: Fetcher;
-    pub func constructor(most: int, spare: bool, fetcher: Fetcher = DirectFetcher(), hosts: list[string] = []) {
+    pub let settings: RemoteSettings;
+    pub func constructor(most: int, spare: bool, fetcher: Fetcher = DirectFetcher(), hosts: list[string] = [], memory: int = 4294967296, home: string = "", system: ProcessSystem? = None) {
         self.fetcher = fetcher;
         self.session = closedSession();
         self.store = MemoryBackend();
@@ -49,11 +73,14 @@ class Setup {
         safe {
             s.most = most;
             s.spare = spare;
+            s.memory = memory;
+            s.home = home;
             s.hosts = hosts;
             s.hostHint = "Allow %s.";
             for (u in ["https://a.example/", "https://a.example/2", "https://b.example/", "https://sub.a.example/"]) { self.web.put(u, "page " + u); }
         }
-        self.engine = RemoteEngine(LinuxProcesses(true), self.web, NoFonts(), fetcher, s);
+        self.settings = s;
+        self.engine = RemoteEngine(system ?? testProcesses(), self.web, NoFonts(), fetcher, s);
     }
     pub safe func window(url: string): Window {
         let w = Window(self.engine, self.engine.open(PageOptions()), 60, 40);
@@ -182,7 +209,7 @@ safe func test_dialog_waits_in_the_page_alone() {
     # It paints and takes input still.
     w.page.view().mouse(MouseInput(kind = MOUSE_DOWN, x = 5, y = 5));
     expect(w.shows(5, 30, GREEN) and got.length() == 0, "dialog waits in the page alone 3");
-    w.page.answer(8, ["yes"]);
+    w.page.answer(s.web.asked, ["yes"]);
     expect(until(s.engine, 5000, func(): bool { return got.length() == 1; }) and got[0] == "8:yes", "dialog waits in the page alone 4");
     s.engine.close();
 }
@@ -206,7 +233,7 @@ safe func test_limit_and_memory() {
 }
 
 safe func test_network_process() {
-    let pool = PoolFetcher(LinuxProcesses(true), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 2);
+    let pool = PoolFetcher(testProcesses(), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 2);
     let s = Setup(8, false, pool, ["a.example", "b.example"]);
     s.web.open();
     let w = s.window("http://a.example/set");
@@ -234,6 +261,1062 @@ safe func test_network_process() {
     for (h in all) { h.kill(); }
     expect(until(s.engine, 5000, func(): bool { return s.web.has("The network process has ended."); }), "network 11");
     expect(w.run("text") == "b.example/ cookie=none", "network 12");
+    s.engine.close();
+}
+
+safe func test_streams() {
+    let pool = PoolFetcher(testProcesses(), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 1);
+    let s = Setup(8, false, pool, ["a.example"]);
+    s.web.open();
+    let w = s.window("http://a.example/set");
+    expect(w.shows(5, 30, RED), "streams 1");
+    # A false claim: the server hears the true origin, and gets no cookies.
+    let forged = w.run("ws ws://a.example/ws http://b.example");
+    expect(forged == "chat none", "streams 2: " + forged);
+    expect(s.web.seen.contains("http://a.example > ws://a.example/ws") and !s.web.seen.contains("http://b.example > ws://a.example/ws"), "streams 3: " + s.web.seen.join("|"));
+    # An honest page has the user's cookies on it, those too that no script sees.
+    let first = w.run("ws ws://a.example/ws http://a.example");
+    expect(first == "chat seen=1; secret=2", "streams 3b: " + first);
+    expect(w.run("say hello") == "hello", "streams 4");
+    let asked = clockMs();
+    let much = w.run("saymuch 1200000");
+    println(i"        1.2 MB to a web socket's server and back: {$ clockMs() - asked $} ms");
+    expect(much == "1200000 1200000", "streams 5: " + much);
+    # While it is open other requests go on, though there is one process for them.
+    expect(w.run("fetch http://a.example/x http://a.example").startsWith("200"), "streams 6");
+    let parts = w.run("parts http://a.example/parts http://a.example");
+    expect(parts == "200 part1 part2 end" or parts == "200 part1part2 end", "streams 7: " + parts);
+    let bye = w.run("say bye");
+    expect(bye == "over 4000 bye true", "streams 8: " + bye);
+    # Nobody reads: the server is held back, and no process fills up. The server could send some hundred MB in this time.
+    let page = w.page.processes()[0].helper;
+    let before = page.memory();
+    expect(w.run("flood http://a.example/flood http://a.example") == "true", "streams 9");
+    let rest = clockMs() + 1000;
+    let never = until(s.engine, 2000, func(): bool { return clockMs() > rest; });
+    let filled = page.memory();
+    let more = clockMs() + 1500;
+    let never2 = until(s.engine, 2500, func(): bool { return clockMs() > more; });
+    println(i"        a stream that nobody reads: {$ (filled - before) / 1048576 $} MB more in the page's process, then {$ (page.memory() - filled) / 1048576 $}");
+    expect(filled - before < 250000000 and page.memory() - filled < 20000000, "streams 10");
+    var held: list[int] = [];
+    for (i in 0..14) {
+        let t = clockMs();
+        let said = w.run("drain 5000000");
+        var all = 0;
+        for (h in s.fetcher.helpers()) { all = all + h.memory(); }
+        held.push(all);
+        print(i"        {$ said $} {$ clockMs() - t $} ms, page {$ page.memory() / 1048576 $} MB, network");
+        for (h in s.fetcher.helpers()) { print(i" {$ h.memory() / 1048576 $}"); }
+        println("");
+    }
+    # What has gone through is gone. What is on its way comes and goes by some 15 MB, so the lowest of the first rounds and of the last ones count.
+    let grown = lowest(held.slice(10, 14)) - lowest(held.slice(0, 4));
+    expect(grown < 15000000, i"streams 11: the network processes grew by {$ grown $}");
+    # The user takes the host from the list: what is open to it ends.
+    expect(w.run("ws ws://a.example/ws http://a.example").startsWith("chat"), "streams 12");
+    s.engine.setHosts([], "");
+    let gone = w.run("wsheard");
+    expect(gone == "over 1006 The network process has ended. false" or gone.startsWith("over 1006"), "streams 13: " + gone);
+    # A closed page takes its streams along.
+    s.engine.setHosts(["a.example"], "");
+    expect(w.run("ws ws://a.example/ws http://a.example").startsWith("chat"), "streams 14");
+    w.page.close();
+    expect(until(s.engine, 5000, func(): bool { return !s.fetcher.isBusy(); }), "streams 15");
+    s.engine.close();
+}
+
+func lowest(all: list[int]): int {
+    var least = all[0];
+    for (n in all) { if (n < least) { least = n; } }
+    return least;
+}
+safe func sendAhead(g0: WorkerGuest, h0: WorkerHost, data: bytes): void {
+    let g = g0;
+    let h = h0;
+    for (i in 0..50) {
+        let note = LineData(isText = false, more = false, data = data);
+        expect(g.tell(FromWorker.LineData(note)).is_ok(), "slow 1");
+    }
+    var got = 0;
+    while (got < 50) {
+        let some = g.wait(0);
+        if (heardOne(h)) { got = got + 1; }
+    }
+}
+safe func heardOne(h0: WorkerHost): bool {
+    let h = h0;
+    match (h.receive()) {
+        Some(m) => { return true; }
+        None => { return false; }
+    }
+}
+## The other end reads late: what waited for it is let go once it is sent. 130 MB go through.
+safe func test_slow_reader() {
+    let (a, b) = linuxPair().unwrap();
+    let h = WorkerHost(a);
+    let g = WorkerGuest(b);
+    let data = manyBytes(65536);
+    for (i in 0..5) { sendAhead(g, h, data); }
+    let before = residentBytes();
+    for (i in 0..40) { sendAhead(g, h, data); }
+    let more = residentBytes() - before;
+    expect(more < 40000000, i"slow 2: {$ more $} bytes more");
+}
+@symbol("malloc_trim") extern native "c" func c_trim(pad: int): int32;
+# After what is free has gone back to the system.
+func residentBytes(): int {
+    let some = c_trim(0);
+    return readText("/proc/self/statm").split(" ")[1].toInt() * 4096;
+}
+
+## The document of this address is there, and not only on its way.
+func isAt(w: Window, url: string): bool { return w.page.url() == url and w.page.historyLength() > 0 and !w.page.isLoading(); }
+
+safe func pooled(hosts: list[string]): Setup {
+    let s = Setup(8, false, PoolFetcher(testProcesses(), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 2), hosts);
+    s.web.open();
+    s.session.cookies.store("sid=STRICT; HttpOnly; SameSite=Strict", parseUrl("http://b.example/", None)!, 1700000000000, CookieContext());
+    return s;
+}
+safe func pressIn(w: Window, key: string, mods: int): void { let used = w.page.view().key(KeyInput(down = true, key = key, code = "", mods = mods)); }
+safe func clickIn(w: Window): void { w.page.view().mouse(MouseInput(kind = MOUSE_DOWN, x = 5, y = 5)); }
+
+# What goes to a server without asking it first is what any page could always send.
+safe func test_rules_of_fetch() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "rules 1");
+    for (bad in ["PUT,no-cors,text/plain", "DELETE,no-cors,text/plain", "post,no-cors,text/plain", "PUT,navigate,text/plain", "HEAD,navigate,text/plain", "POST,navigate,application/json"]) {
+        # Of its own site: a failed navigation elsewhere is told by another process.
+        let said = w.run("raw " + bad + (if (bad.contains("navigate")) { " http://a.example/echo" } else { " http://b.example/echo" }));
+        expect(said.startsWith("0 "), "rules 2: " + bad + " " + said);
+    }
+    expect(w.page.url() == "http://a.example/", "rules 3: " + w.page.url());
+    let plain = w.run("raw POST,no-cors,application/json http://b.example/echo");
+    expect(plain.startsWith("200 POST b.example") and !plain.contains("json") and !plain.contains("x-own") and plain.contains("range: bytes=0-") and plain.contains("body=sent"), "rules 4: " + plain);
+    # To its own server a page may send anything.
+    let own = w.run("raw PUT,same-origin,application/json http://a.example/echo");
+    expect(own.startsWith("200 PUT a.example") and own.contains("content-type: application/json") and own.contains("x-own: 1"), "rules 5: " + own);
+    # A form, to another site.
+    w.run("raw POST,navigate,application/x-www-form-urlencoded http://b.example/echo");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://b.example/echo"); }), "rules 6: " + w.page.url());
+    let sent = w.run("text");
+    expect(sent.startsWith("POST b.example cookie=none") and sent.contains("urlencoded") and !sent.contains("x-own") and !sent.contains("range"), "rules 7: " + sent);
+    s.engine.close();
+}
+
+# A redirect to another site goes on in another network process, with all that belongs to the request.
+safe func test_network_process_for_each_site() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "each site 1");
+    let first = s.fetcher.helpers();
+    expect(first.length() == 1, "each site 2");
+    # Method, body and origin come along.
+    let there = w.run("raw POST,cors,text/plain http://a.example/a-to-b");
+    expect(there.startsWith("200 POST b.example cookie=sid=STRICT") == false and there.contains("body=sent") and there.contains("origin: http://a.example"), "each site 3: " + there);
+    expect(s.fetcher.helpers().length() == 2, "each site 4");
+    # By way of another site and back: the answer is nobody's own any more.
+    let back = w.run("raw GET,cors,text/plain http://a.example/a-to-b-to-a");
+    expect(back.startsWith("200 GET a.example") and back.contains("origin: null"), "each site 5: " + back);
+    let round = w.run("raw GET,cors,text/plain http://a.example/round");
+    expect(round.startsWith("0 ") and round.contains("too many times"), "each site 6: " + round);
+    expect(until(s.engine, 5000, func(): bool { return !s.fetcher.isBusy(); }), "each site 7");
+    # Two at most, though it takes a new one for each site.
+    expect(s.fetcher.helpers().length() <= 2, "each site 8");
+    s.engine.close();
+}
+
+# Where the user goes, no page keeps the tab.
+safe func test_user_leaves() {
+    let s = pooled(["a.example", "b.example", "c.example"]);
+    let w = s.window("http://c.example/");
+    expect(w.shows(5, 30, 0) or w.page.url() == "http://c.example/", "leaves 1");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://c.example/"); }), "leaves 2");
+    w.page.navigate("http://a.example/");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://a.example/"); }), "leaves 3");
+    w.page.navigate("http://b.example/late");
+    w.run("go -1");
+    w.run("force GET http://c.example/");
+    expect(until(s.engine, 6000, func(): bool { return isAt(w, "http://b.example/late"); }), "leaves 4: " + w.page.url());
+    # Without the user's wish in the way the page may do both.
+    w.run("go -1");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://a.example/"); }), "leaves 5: " + w.page.url());
+    s.engine.close();
+}
+
+safe func test_share_of_streams() {
+    let s = pooled(["a.example", "b.example"]);
+    s.settings.limits.streams = 4;
+    let w = s.window("http://a.example/");
+    let v = s.window("http://a.example/two");
+    let u = s.window("http://b.example/");
+    expect(w.shows(5, 30, RED) and v.shows(5, 30, RED) and u.shows(5, 30, BLUE), "share 1");
+    expect(v.page.processes()[0].serial != w.page.processes()[0].serial, "share 2");
+    let some = w.run("wsmany ws://a.example/ws 3");
+    let rest = v.run("wsmany ws://a.example/ws 3");
+    expect(some == "3" and rest == "1", "share 3: " + some + " " + rest);
+    let other = u.run("wsmany ws://b.example/ws 3");
+    expect(other == "3", "share 4: " + other);
+    # What closes makes room.
+    w.page.close();
+    expect(until(s.engine, 5000, func(): bool { return s.engine.running().length() == 2; }), "share 5");
+    expect(v.run("wsmany ws://a.example/ws 2") == "3", "share 6");
+    s.engine.close();
+}
+
+func textOf(n: int): string {
+    var s = "0123456789";
+    while (s.byteLength() < n) { s = s + s; }
+    return s.slice(0, n);
+}
+
+# Answers wait in the browser process while the page's does not read, and then all of them come.
+safe func test_waiting_answers() {
+    let s = Setup(8, false);
+    s.web.put("https://a.example/big", textOf(3000000));
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "waiting 1");
+    let p = w.page.processes()[0];
+    let got: list[string] = [];
+    w.page.evaluate(0, "hoard https://a.example/big 10,5000,https://a.example", func(r: Result[string, string]): void { safe { got.push(match (r) { Ok(v) => v, Err(e) => "error " + e }); } });
+    let most: list[int] = [0, 0];
+    let look = func(): bool {
+        safe {
+            if (p.waiting() > most[0]) { most[0] = p.waiting(); }
+            if (p.held() > most[1]) { most[1] = p.held(); }
+        }
+        return got.length() > 0;
+    };
+    expect(until(s.engine, 25000, look), "waiting 2");
+    expect(got[0] == "10 30000000", "waiting 3: " + got[0]);
+    expect(most[0] >= 8 and most[1] > 25000000 and most[1] < 31000000, i"waiting 4: {$ most[0] $} {$ most[1] $}");
+    expect(p.waiting() == 0 and p.held() == 0 and p.helper.ending() == None, "waiting 5");
+    s.engine.close();
+}
+
+# One that never reads them is ended when too much waits.
+safe func test_too_much_waits() {
+    let s = Setup(8, false);
+    s.settings.limits.held = 10000000;
+    s.web.put("https://a.example/big", textOf(3000000));
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "too much 1");
+    let helper = w.page.processes()[0].helper;
+    w.page.evaluate(0, "hoard https://a.example/big 10,0,https://a.example", func(r: Result[string, string]): void {});
+    expect(until(s.engine, 5000, func(): bool { return helper.ending() != None; }) and s.web.has("asks for more than it takes"), "too much 2: " + s.web.notes.join("|"));
+    s.engine.close();
+}
+
+# Beyond the limit for all together the one that has the most is ended, and nobody else.
+safe func test_limit_of_all() {
+    let s = Setup(8, false);
+    s.settings.limits.heldByAll = 10000000;
+    let good = s.window("https://b.example/");
+    let w = s.window("https://a.example/");
+    expect(good.shows(5, 30, BLUE) and w.shows(5, 30, RED), "limit of all 1");
+    let theirs = "p/%/o/https%3A%2F%2Fa.example/%/db";
+    let mine = "p/%/o/https%3A%2F%2Fb.example/%/db";
+    expect(w.run("writemuch " + theirs + " 3000000") == "true" and good.run("writemuch " + mine + " 3000000") == "true", "limit of all 2");
+    let bad = w.page.processes()[0];
+    w.page.evaluate(0, "readmuch " + theirs + " 3", func(r: Result[string, string]): void {});
+    expect(until(s.engine, 5000, func(): bool { return bad.held() > 8000000; }), i"limit of all 3: {$ bad.held() $}");
+    # An honest page reads more than is left, and gets it.
+    let read = good.run("readmany " + mine + " 5");
+    expect(read == "15000000", "limit of all 4: " + read + " " + s.web.notes.join("|"));
+    expect(bad.helper.ending() != None and s.engine.held() == 0 and good.page.processes()[0].helper.ending() == None, "limit of all 5: " + s.web.notes.join("|"));
+    s.engine.close();
+}
+
+# What a page reads and keeps is its own memory, and the system counts it there.
+safe func test_answers_that_are_kept() {
+    let s = Setup(8, false, DirectFetcher(), [], 200000000);
+    let good = s.window("https://b.example/");
+    let w = s.window("https://a.example/");
+    expect(good.shows(5, 30, BLUE) and w.shows(5, 30, RED), "kept 1");
+    let theirs = "p/%/o/https%3A%2F%2Fa.example/%/db";
+    expect(w.run("writemuch " + theirs + " 3000000") == "true", "kept 2");
+    let helper = w.page.processes()[0].helper;
+    w.page.evaluate(0, "keep " + theirs + " 60", func(r: Result[string, string]): void {});
+    expect(until(s.engine, 20000, func(): bool { return helper.ending() != None; }) and s.web.has("used too much memory"), "kept 3: " + s.web.notes.join("|"));
+    expect(good.shows(5, 30, BLUE), "kept 4");
+    s.engine.close();
+}
+
+# Pages that ask and never read, all together: the browser has descriptors left for others.
+safe func test_descriptors_of_all() {
+    let s = Setup(14, false);
+    var all: list[Window] = [];
+    for (i in 0..10) { all.push(s.window("https://a.example/")); }
+    for (w in all) { expect(w.shows(5, 30, RED), "descriptors 1"); }
+    let theirs = "p/%/o/https%3A%2F%2Fa.example/%/db";
+    expect(all[0].run("write " + theirs) == "true", "descriptors 2");
+    let before = descriptors();
+    let most: list[int] = [0];
+    for (w in all) { w.page.evaluate(0, "greedy " + theirs, func(r: Result[string, string]): void {}); }
+    let end_ = clockMs() + 3000;
+    let never = until(s.engine, 5000, func(): bool {
+        safe { if (descriptors() > most[0]) { most[0] = descriptors(); } }
+        return clockMs() > end_;
+    });
+    expect(most[0] <= before + 20, i"descriptors 3: {$ before $} {$ most[0] $}");
+    let v = s.window("https://b.example/");
+    expect(v.shows(5, 30, BLUE), "descriptors 4");
+    # As many as the system gives.
+    for (l in readText("/proc/self/limits").split("\n")) {
+        if (l.startsWith("Max open files")) {
+            var words: list[string] = [];
+            for (x in l.split(" ")) { if (x != "") { words.push(x); } }
+            expect(words[3] == words[4] or words[3].toInt() >= 65536, "descriptors 5: " + l);
+        }
+    }
+    s.engine.close();
+}
+
+# The body of a request takes as much memory as it has bytes, and has an end.
+safe func test_large_bodies() {
+    let s = pooled(["a.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "large bodies 1");
+    let before = residentBytes();
+    let got: list[string] = [];
+    w.page.evaluate(0, "bigpost http://a.example/late 32", func(r: Result[string, string]): void { safe { got.push(match (r) { Ok(v) => v, Err(e) => "error " + e }); } });
+    let p = w.page.processes()[0];
+    expect(until(s.engine, 30000, func(): bool { return p.bodies() == 32000000; }), "large bodies 2");
+    s.engine.pump();
+    let more = residentBytes() - before;
+    println(i"        a request of 32 MB: {$ more / 1048576 $} MB more in the browser");
+    expect(more < 60000000, i"large bodies 3: {$ more $}");
+    let most: list[int] = [0];
+    let answered = until(s.engine, 30000, func(): bool {
+        for (h in s.fetcher.helpers()) { safe { if (h.memory() > most[0]) { most[0] = h.memory(); } } }
+        return got.length() > 0;
+    });
+    println(i"        its network process held {$ most[0] / 1048576 $} MB");
+    expect(answered and got[0] == "200", "large bodies 4: " + got.join("|"));
+    expect(p.bodies() == 0 and p.held() == 0, "large bodies 5");
+    expect(w.run("bigpost http://a.example/echo 34").contains("too large"), "large bodies 6");
+    let raw = w.run("rawpost http://a.example/echo 34");
+    expect(raw.contains("The request is too large."), "large bodies 7: " + raw);
+    s.engine.close();
+}
+
+# What a page sends to a web socket whose server does not take it.
+safe func test_deaf_server() {
+    let s = pooled(["a.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "deaf 1");
+    expect(w.run("ws ws://a.example/wsdeaf http://a.example").startsWith("chat"), "deaf 2");
+    let before = residentBytes();
+    let most: list[int] = [0];
+    let done: list[bool] = [];
+    w.page.evaluate(0, "sayall 60", func(r: Result[string, string]): void { safe { done.push(r.is_ok()); } });
+    let ended = until(s.engine, 40000, func(): bool {
+        safe { if (residentBytes() > most[0]) { most[0] = residentBytes(); } }
+        return !s.fetcher.isBusy();
+    });
+    expect(ended, "deaf 3");
+    expect(most[0] - before < 60000000, i"deaf 4: {$ most[0] - before $}");
+    expect(until(s.engine, 40000, func(): bool { return done.length() > 0; }) and done[0], "deaf 5");
+    let said = w.run("wsheard");
+    expect(said.contains("The server does not take what the page sends."), "deaf 6: " + said);
+    s.engine.close();
+}
+
+class CountedMemory implements MemorySource {
+    let real: MemorySource;
+    pub var made: int;
+    pub func constructor(real: MemorySource) {
+        self.real = real;
+        self.made = 0;
+    }
+    pub safe modifier func make(size: int): Result[SharedMemory, string] {
+        self.made = self.made + 1;
+        return self.real.make(size);
+    }
+}
+
+# A page can keep the memory of every picture that it had: a window that changes its size a hundred times gives it only a few.
+safe func test_pictures_are_used_again() {
+    let played = CountedSystem();
+    let s = Setup(8, false, DirectFetcher(), [], 4294967296, "", Some(played));
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "pictures 1");
+    for (i in 0..50) {
+        w.page.view().resize(60 + 4 * i, 40 + 4 * i, 64);
+        s.engine.pump();
+    }
+    let v = Window(s.engine, w.page, 256, 236);
+    expect(v.shows(250, 230, RED), "pictures 2");
+    for (i in 0..50) {
+        w.page.view().resize(256 - 4 * i, 236 - 4 * i, 64);
+        s.engine.pump();
+    }
+    let u = Window(s.engine, w.page, 60, 40);
+    expect(u.shows(5, 30, RED) and u.pixel(5, 12) == 0, "pictures 3");
+    expect(played.counted.made <= 30, i"pictures 4: {$ played.counted.made $}");
+    s.engine.close();
+}
+
+safe func test_open_bodies() {
+    let s = pooled(["a.example"]);
+    s.settings.limits.bodies = 1000000;
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "bodies 1");
+    let said = w.run("pile http://a.example/slow 4");
+    expect(said == "2 0|The page sends too much at once.|The page sends too much at once.", "bodies 2: " + said);
+    s.engine.close();
+}
+
+# A page that opens a window of another partition is not the user.
+safe func test_window_of_another_partition() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "partition 1");
+    expect(w.run("window http://b.example/other") == "false", "partition 2");
+    let page = s.engine.page(s.web.opened)!;
+    expect(until(s.engine, 5000, func(): bool { return page.url() == "http://b.example/other" and !page.isLoading() and page.historyLength() > 0; }), "partition 3: " + page.url());
+    let got: list[string] = [];
+    page.evaluate(0, "text", func(r: Result[string, string]): void { safe { got.push(match (r) { Ok(v) => v, Err(e) => "error " + e }); } });
+    expect(until(s.engine, 5000, func(): bool { return got.length() > 0; }) and got[0] == "b.example/other cookie=none", "partition 4: " + got.join("|"));
+    s.engine.close();
+}
+
+# A process that has no site gets none by what it asks for or says.
+safe func test_no_site_is_none() {
+    let s = pooled(["a.example", "b.example", "c.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "no site 1");
+    # An address without a site does not get into the history by a page's word.
+    w.run("addspoof data:text/html,evil");
+    w.run("typed");
+    expect(w.page.url() == "http://a.example/", "no site 2: " + w.page.url());
+    w.run("link http://c.example/ http://a.example");
+    expect(until(s.engine, 5000, func(): bool { return w.page.url() == "http://c.example/"; }), "no site 3");
+    w.run("go -1");
+    expect(until(s.engine, 5000, func(): bool { return w.page.url() == "http://a.example/" and !w.page.isLoading(); }) and w.page.processes()[0].site() == "http://a.example", "no site 4: " + w.page.url());
+    # A text of the browser's own has no site; what it asks for from the bank goes to another process.
+    w.page.loadHtml("evil", "about:blank");
+    expect(until(s.engine, 5000, func(): bool { return w.page.url() == "about:blank"; }), "no site 5: " + w.page.url());
+    let p = w.page.processes()[0];
+    # What the bank's own page has in the cache is not there for it.
+    let bank = s.window("http://b.example/");
+    expect(bank.shows(5, 30, BLUE), "no site 5b");
+    let mine = bank.run("fetch http://b.example/icon http://b.example");
+    expect(mine.contains("sid=STRICT"), "no site 5c: " + mine);
+    let pageless = w.run("cached http://b.example/icon font");
+    expect(!pageless.contains("STRICT"), "no site 5d: " + pageless);
+    let theirs = w.run("cached http://b.example/icon image");
+    expect(theirs == "200 b.example/icon cookie=none", "no site 5e: " + theirs);
+    let got = w.run("force GET http://b.example/account");
+    expect(got == "204 " and p.site() == "", "no site 6: " + got);
+    expect(until(s.engine, 5000, func(): bool { return w.page.url() == "http://b.example/account"; }), "no site 7: " + w.page.url());
+    expect(w.page.processes()[0].serial != p.serial and w.run("text") == "b.example/account cookie=none", "no site 8: " + w.run("text"));
+    s.engine.close();
+}
+
+# A file's place is for the one who was asked for a file, once.
+safe func test_questions_once() {
+    let s = Setup(8, false);
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "questions 1");
+    # A chooser that was answered, then a prompt under the same number: its text opens no file.
+    w.run("askfiles https://a.example");
+    w.page.answer(s.web.asked, []);
+    w.run("askprompt https://a.example");
+    w.page.answer(s.web.asked, ["/etc/passwd"]);
+    expect(w.run("answers") == "7:/etc/passwd" and w.run("file /etc/passwd").startsWith("refused"), "questions 2: " + w.run("answers"));
+    # Two under one number: the second is not asked.
+    w.run("askfiles https://a.example");
+    let first = s.web.asked;
+    w.run("askprompt https://a.example");
+    expect(s.web.asked == first, "questions 3");
+    w.page.answer(first, ["/home/x/a.txt"]);
+    let chosen = w.run("answers");
+    expect(chosen == "7:/fezzik-chosen/0/a.txt" and w.run("file " + chosen.slice(2)) == "the user's file", "questions 4: " + chosen);
+    # An answer that comes twice, and one for another page's question.
+    w.page.answer(first, ["/etc/passwd"]);
+    expect(w.run("answers") == chosen and w.run("file /fezzik-chosen/1/passwd").startsWith("refused"), "questions 5: " + w.run("answers"));
+    let v = s.window("https://b.example/");
+    expect(v.shows(5, 30, BLUE), "questions 6");
+    w.run("askfiles https://a.example");
+    v.page.answer(s.web.asked, ["/etc/passwd"]);
+    expect(v.run("answers") == "" and w.run("answers") == chosen, "questions 7");
+    s.web.forget();
+    w.page.close();
+    expect(s.web.notes.contains("ask over true"), "questions 8: " + s.web.notes.join("|"));
+    s.engine.close();
+}
+
+# SameSite=Strict: only for what the user does.
+safe func test_users_own_requests() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "own requests 1");
+    w.run("force POST http://b.example/pay1");
+    expect(until(s.engine, 5000, func(): bool { return w.page.url() == "http://b.example/pay1"; }) and w.run("text") == "POST b.example/pay1 cookie=none", "own requests 2: " + w.run("text"));
+    # The page has itself reloaded, and does something else instead.
+    let v = s.window("http://a.example/");
+    expect(v.shows(5, 30, RED), "own requests 3");
+    v.run("deafreload");
+    v.run("typed");
+    v.run("force GET http://b.example/pay2");
+    expect(until(s.engine, 5000, func(): bool { return v.page.url() == "http://b.example/pay2"; }) and v.run("text") == "b.example/pay2 cookie=none", "own requests 4: " + v.run("text"));
+    # The same after a reload by the user: that is for one address and by GET.
+    let u = s.window("http://a.example/");
+    expect(u.shows(5, 30, RED), "own requests 5");
+    u.run("deafreload");
+    u.page.reload();
+    u.run("force POST http://b.example/pay3");
+    expect(until(s.engine, 5000, func(): bool { return u.page.url() == "http://b.example/pay3"; }) and u.run("text") == "POST b.example/pay3 cookie=none", "own requests 6: " + u.run("text"));
+    # What the user does has them: an address, and a reload.
+    let g = s.window("http://b.example/");
+    expect(g.shows(5, 30, BLUE) and g.run("text") == "b.example/ cookie=sid=STRICT", "own requests 7: " + g.run("text"));
+    g.page.reload();
+    expect(until(s.engine, 5000, func(): bool { return !g.page.isLoading(); }) and g.run("text") == "b.example/ cookie=sid=STRICT", "own requests 8: " + g.run("text"));
+    s.engine.close();
+}
+
+safe func test_clipboard_after_input() {
+    let s = Setup(8, false);
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "clipboard 1");
+    w.run("paste");
+    w.run("copy x1");
+    expect(w.run("typed") == "" and s.web.copied.length() == 0, "clipboard 2: " + w.run("typed"));
+    # A click lets it copy once, and paste not at all: only the key for that does, once.
+    clickIn(w);
+    w.run("paste");
+    pressIn(w, "v", 0);
+    pressIn(w, "c", MOD_CTRL);
+    w.run("paste");
+    expect(w.run("typed") == "", "clipboard 2b: " + w.run("typed"));
+    pressIn(w, "v", MOD_CTRL);
+    w.run("paste");
+    w.run("paste");
+    w.run("copy x2");
+    w.run("copy x3");
+    expect(w.run("typed") == "clip" and s.web.copied.join(",") == "x2", "clipboard 3: " + w.run("typed") + " " + s.web.copied.join(","));
+    pressIn(w, "Insert", MOD_SHIFT);
+    w.run("paste");
+    expect(w.run("typed") == "clipclip", "clipboard 3b: " + w.run("typed"));
+    # A menu of the embedder has its own way, and gives the page nothing for later.
+    w.page.paste("!");
+    w.run("paste");
+    expect(w.run("typed") == "clipclip!", "clipboard 3c: " + w.run("typed"));
+    # It is over after a while, and a key in one page is none in another.
+    let v = s.window("https://b.example/");
+    expect(v.shows(5, 30, BLUE), "clipboard 4");
+    clickIn(v);
+    pressIn(v, "v", MOD_CTRL);
+    w.run("paste");
+    expect(w.run("typed") == "clipclip!", "clipboard 5");
+    let end_ = clockMs() + 3100;
+    let never = until(s.engine, 3500, func(): bool { return clockMs() > end_; });
+    v.run("paste");
+    v.run("copy x4");
+    expect(v.run("typed") == "" and s.web.copied.length() == 1, "clipboard 6");
+    s.engine.close();
+}
+
+# The application trusts the page's own origin, as long as nobody else is in the process; the user reads that origin on every question.
+safe func test_trust_by_the_tab() {
+    let s = Setup(8, false);
+    let o = PageOptions();
+    o.trustedOrigins = ["https://a.example", "https://b.example"];
+    let w = Window(s.engine, s.engine.open(o), 60, 40);
+    w.page.navigate("https://a.example/");
+    expect(w.shows(5, 30, RED), "trust 1");
+    expect(w.run("message https://a.example") == "done for https://a.example" and w.run("message https://b.example") == "refused", "trust 2");
+    expect(w.run("maycamera https://a.example") == "true" and w.run("maycamera https://b.example") == "false", "trust 3");
+    # So is one of its own origin; a frame of another origin of the same site ends it.
+    expect(w.run("frame https://a.example/2 https://a.example") == "200" and w.run("message https://a.example") == "done for https://a.example", "trust 4");
+    let u = Window(s.engine, s.engine.open(o), 60, 40);
+    u.page.navigate("https://a.example/");
+    expect(u.shows(5, 30, RED) and u.run("frame https://sub.a.example/ https://a.example") == "200", "trust 5");
+    expect(u.run("message https://a.example") == "refused" and u.run("message https://sub.a.example") == "refused" and u.run("maycamera https://a.example") == "false", "trust 5b");
+    pressIn(u, "v", MOD_CTRL);
+    let before2 = s.web.asked;
+    u.run("askcamera https://a.example");
+    expect(s.web.asked == before2, "trust 5c");
+    u.page.close();
+    # One of another site, which the application would trust in a tab: neither speaks any more.
+    expect(w.run("frame https://b.example/ https://a.example") == "200", "trust 6");
+    expect(w.run("message https://b.example") == "refused" and w.run("message https://a.example") == "refused", "trust 7");
+    expect(w.run("maycamera https://b.example") == "false", "trust 8");
+    s.web.forget();
+    w.run("ask https://b.example");
+    expect(s.web.notes.contains("ask https://a.example Really?"), "trust 9: " + s.web.notes.join("|"));
+    let before = s.web.asked;
+    w.run("askcamera https://b.example");
+    expect(s.web.asked == before and w.run("answers") == "9:", "trust 10: " + w.run("answers"));
+    # The user's next address gets a process where nobody else was.
+    let old = w.page.processes()[0].serial;
+    w.page.navigate("https://a.example/2");
+    expect(until(s.engine, 5000, func(): bool { return w.page.url() == "https://a.example/2"; }) and w.page.processes()[0].serial != old, "trust 11");
+    expect(w.run("message https://a.example") == "done for https://a.example", "trust 12");
+    s.engine.close();
+}
+
+# An origin of the same site in the tab is another origin: it gets its own process, and nothing of what the first one is trusted with. Beyond the
+# limit nobody is put into a process that others were in, or to one's own earlier documents.
+safe func test_trust_is_for_one_origin() {
+    let s = Setup(8, false);
+    s.web.put("https://sub.a.example/trusted", "x");
+    s.web.trust(["https://a.example"]);
+    let o = PageOptions();
+    o.trustedOrigins = ["https://a.example"];
+    let w = Window(s.engine, s.engine.open(o), 60, 40);
+    w.page.navigate("https://sub.a.example/");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "https://sub.a.example/"); }), "one origin 1");
+    let old = w.page.processes()[0].serial;
+    # It goes to the origin that is trusted, and claims to be there itself.
+    w.run("link https://a.example/ https://sub.a.example");
+    w.run("spoof https://a.example/");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "https://a.example/"); }) and w.page.processes()[0].serial != old, "one origin 2");
+    expect(w.run("message https://a.example") == "done for https://a.example", "one origin 3");
+    # A window with trust that a page without any opens is not in the opener's process.
+    let v = s.window("https://sub.a.example/");
+    expect(until(s.engine, 5000, func(): bool { return isAt(v, "https://sub.a.example/"); }), "one origin 4");
+    expect(v.run("window https://sub.a.example/trusted") == "false" and s.engine.running().length() == 3, "one origin 5");
+    s.engine.close();
+
+    let t = Setup(1, false);
+    let a = Window(t.engine, t.engine.open(o), 60, 40);
+    a.page.navigate("https://a.example/");
+    expect(a.shows(5, 30, RED) and a.run("frame https://b.example/ https://a.example") == "200" and a.run("message https://a.example") == "refused", "one origin 6");
+    let mixed = a.page.processes()[0].serial;
+    a.page.navigate("https://a.example/2");
+    expect(until(t.engine, 5000, func(): bool { return isAt(a, "https://a.example/2"); }) and a.page.processes()[0].serial != mixed, "one origin 7");
+    a.run("frame https://b.example/ https://a.example");
+    let b = Window(t.engine, t.engine.open(o), 60, 40);
+    b.page.navigate("https://a.example/");
+    expect(b.shows(5, 30, RED) and b.page.processes()[0].serial != a.page.processes()[0].serial, "one origin 8");
+    expect(b.run("message https://a.example") == "done for https://a.example", "one origin 9");
+    # Without trust and without others a process is shared, by another page alone.
+    let c = Window(t.engine, t.engine.open(o), 60, 40);
+    c.page.navigate("https://a.example/2");
+    expect(c.shows(5, 30, RED) and c.page.processes()[0].serial == b.page.processes()[0].serial, "one origin 10");
+    t.engine.close();
+}
+
+# A network process that was taken over, played by the test.
+class PlayedHelper implements StartedHelper {
+    let mine: Transport;
+    pub let guest: WorkerGuest;
+    pub var isKilled: bool;
+    pub func constructor(mine: Transport, theirs: Transport) {
+        self.mine = mine;
+        self.guest = WorkerGuest(theirs);
+        self.isKilled = false;
+    }
+    pub func ending(): int? { return if (self.isKilled) { Some(265) } else { None }; }
+    pub safe modifier func kill(): void { self.isKilled = true; }
+    pub func memory(): int { return 1000000; }
+    pub func channel(): Transport { return self.mine; }
+    pub func descriptor(): int { return -1; }
+    pub func hasUnsent(): bool { return false; }
+}
+class CountedSystem implements ProcessSystem {
+    let real: LinuxProcesses;
+    pub let counted: CountedMemory;
+    pub func constructor() {
+        self.real = testProcesses();
+        self.counted = CountedMemory(self.real.memory());
+    }
+    pub func start(role: string, profile: SandboxProfile): Result[StartedHelper, string] { return self.real.start(role, profile); }
+    pub func memory(): MemorySource { return self.counted; }
+    pub func enter(profile: SandboxProfile): Result[void, string] { return Err("not here"); }
+    pub func parent(arguments: list[string]): Transport { return self.real.parent(arguments); }
+    pub func waitAny(helpers: list[StartedHelper], ms: int): void { self.real.waitAny(helpers, ms); }
+    pub func waitBoth(parent: Transport, descriptor: int, ms: int): void {}
+    pub func moreDescriptors(): void {}
+    pub func home(): string { return ""; }
+    pub func resolverFiles(): list[string] { return []; }
+}
+class PlayedSystem implements ProcessSystem {
+    let real: LinuxProcesses;
+    pub var all: list[PlayedHelper];
+    pub func constructor() {
+        self.real = testProcesses();
+        self.all = [];
+    }
+    pub safe modifier func start(role: string, profile: SandboxProfile): Result[StartedHelper, string] {
+        let (a, b) = linuxPair().unwrap();
+        let h = PlayedHelper(a, b);
+        self.all.push(h);
+        return Ok(h);
+    }
+    pub func memory(): MemorySource { return self.real.memory(); }
+    pub func enter(profile: SandboxProfile): Result[void, string] { return Err("not here"); }
+    pub func parent(arguments: list[string]): Transport { return self.real.parent(arguments); }
+    pub func waitAny(helpers: list[StartedHelper], ms: int): void { self.real.waitAny(helpers, ms); }
+    pub func waitBoth(parent: Transport, descriptor: int, ms: int): void {}
+    pub func moreDescriptors(): void {}
+    pub func home(): string { return ""; }
+    pub func resolverFiles(): list[string] { return []; }
+    ## The next request that the browser gave to the last process.
+    pub safe func asked(): Fetch? {
+        if (self.all.length() == 0) { return None; }
+        let g = self.all[self.all.length() - 1].guest;
+        match (g.receive()) {
+            Some(got) => { return match got.message { ToWorker.Fetch(f) => Some(f), _ => None }; }
+            None => { return None; }
+        }
+    }
+    pub safe func say(number: int, url: string): void {
+        let g = self.all[self.all.length() - 1].guest;
+        let note = Fetched(number = number, status = 200, statusText = "OK", url = url, headers = [], kind = "basic", error = "", redirected = false, fromCache = false,
+            protocol = "", length = 0, cookies = [], gone = [], live = false);
+        g.tell(FromWorker.Fetched(note));
+    }
+    pub safe func sendOn(number: int, method: string, url: string): void {
+        let g = self.all[self.all.length() - 1].guest;
+        let note = AskHop(number = number, promise = "", method = method, url = url, headers = [IpcHeader(name = "X-Put-In", value = "1")], cookies = [], gone = []);
+        g.ask(FromWorker.AskHop(note));
+    }
+}
+
+# Where an answer comes from the browser knows by itself; a network process that says something else ends.
+safe func test_address_of_an_answer() {
+    let played = PlayedSystem();
+    let s = Setup(8, false, PoolFetcher(played, NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 2), ["a.example", "b.example"]);
+    s.web.open();
+    let numbers: list[int] = [];
+    let heard = func(): bool {
+        safe {
+            match (played.asked()) {
+                Some(f) => { numbers.push(f.number); }
+                None => {}
+            }
+        }
+        return numbers.length() > 0;
+    };
+    let w = s.window("http://a.example/x");
+    expect(until(s.engine, 5000, heard), "answer 1");
+    played.say(numbers[0], "http://b.example/x");
+    expect(until(s.engine, 5000, func(): bool { return s.web.has("failed http://a.example/x: The network process failed."); }), "answer 2: " + s.web.notes.join("|"));
+    expect(until(s.engine, 5000, func(): bool { return played.all[0].isKilled; }) and !w.page.url().contains("b.example"), "answer 3: " + w.page.url());
+    # The true one is taken.
+    numbers.clear();
+    w.page.navigate("http://a.example/x");
+    expect(until(s.engine, 5000, heard), "answer 4");
+    played.say(numbers[0], "http://a.example/x");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://a.example/x"); }), "answer 5: " + w.page.url());
+    # A redirect that makes another request of a GET.
+    numbers.clear();
+    s.web.forget();
+    w.page.navigate("http://a.example/y");
+    expect(until(s.engine, 5000, heard), "answer 6");
+    let last = played.all.length() - 1;
+    played.sendOn(numbers[0], "DELETE", "http://a.example/z");
+    expect(until(s.engine, 5000, func(): bool { return s.web.has("failed http://a.example/y"); }) and played.all[last].isKilled, "answer 7: " + s.web.notes.join("|"));
+    s.engine.close();
+}
+
+# One navigation of a page is on its way at a time, whatever it wants, and the processes stay within the limit. The server takes its time, so that
+# all the wishes come while the first one is on its way.
+safe func test_storm_of_navigations() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://b.example/late");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://b.example/late"); }), "storm 1");
+    w.page.navigate("http://a.example/");
+    expect(w.shows(5, 30, RED), "storm 2");
+    let first = w.page.processes()[0].serial;
+    w.page.evaluate(0, "storm 100", func(r: Result[string, string]): void {});
+    let seen: list[int] = [0];
+    let end_ = clockMs() + 600;
+    let came = until(s.engine, 8000, func(): bool {
+        safe { if (s.engine.running().length() > seen[0]) { seen[0] = s.engine.running().length(); } }
+        return clockMs() > end_ and isAt(w, "http://b.example/late");
+    });
+    expect(came and seen[0] <= 3, i"storm 3: {$ seen[0] $} processes, at {$ w.page.url() $}");
+    expect(w.page.processes()[0].serial < first + 5, i"storm 4: {$ first $} {$ w.page.processes()[0].serial $}");
+    # The user goes at once, storm or not.
+    w.page.navigate("http://a.example/");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://a.example/"); }), "storm 5");
+    w.page.evaluate(0, "storm 20", func(r: Result[string, string]): void {});
+    w.page.navigate("http://a.example/mine");
+    expect(until(s.engine, 5000, func(): bool { return w.page.historyLength() > 0 and s.web.seen.contains(" > http://a.example/mine"); }), "storm 6: " + w.page.url());
+    s.engine.close();
+}
+
+# One page's questions leave room for another's.
+safe func test_questions_of_one_page() {
+    let s = Setup(8, false);
+    let w = s.window("https://a.example/");
+    let v = s.window("https://b.example/");
+    expect(w.shows(5, 30, RED) and v.shows(5, 30, BLUE), "many questions 1");
+    s.web.forget();
+    w.run("asks https://a.example 100");
+    w.run("typed");
+    expect(s.web.notes.length() == 8, i"many questions 2: {$ s.web.notes.length() $}");
+    v.run("ask https://b.example");
+    expect(s.web.notes.contains("ask https://b.example Really?"), "many questions 3");
+    s.engine.close();
+}
+
+# Where a page of another site brought the user, the user's reload does not make it the user's own choice.
+safe func test_brought_by_another() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "brought 1");
+    w.run("link http://b.example/pay http://a.example");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://b.example/pay"); }) and w.run("text") == "b.example/pay cookie=none", "brought 2: " + w.run("text"));
+    w.page.reload();
+    expect(until(s.engine, 5000, func(): bool { return !w.page.isLoading(); }) and w.run("text") == "b.example/pay cookie=none", "brought 3: " + w.run("text"));
+    # Back and forward again, by another process.
+    w.page.go(-1);
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://a.example/"); }), "brought 4: " + w.page.url());
+    w.page.go(1);
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://b.example/pay"); }) and w.run("text") == "b.example/pay cookie=none", "brought 5: " + w.run("text"));
+    # A server sends the user's own request on: that stays the user's, as in every browser. A page's request that is sent on is the page's.
+    let v = s.window("http://a.example/to-b");
+    expect(until(s.engine, 5000, func(): bool { return isAt(v, "http://b.example/"); }) and v.run("text") == "b.example/ cookie=sid=STRICT", "brought 6: " + v.run("text"));
+    v.page.reload();
+    expect(until(s.engine, 5000, func(): bool { return !v.page.isLoading(); }) and v.run("text") == "b.example/ cookie=sid=STRICT", "brought 7: " + v.run("text"));
+    let u = s.window("http://a.example/");
+    expect(u.shows(5, 30, RED), "brought 7b");
+    u.run("link http://a.example/to-b http://a.example");
+    expect(until(s.engine, 5000, func(): bool { return isAt(u, "http://b.example/"); }) and u.run("text") == "b.example/ cookie=none", "brought 7c: " + u.run("text"));
+    u.page.reload();
+    expect(until(s.engine, 5000, func(): bool { return !u.page.isLoading(); }) and u.run("text") == "b.example/ cookie=none", "brought 7d: " + u.run("text"));
+    # What the user types is the user's.
+    w.page.navigate("http://b.example/pay");
+    expect(until(s.engine, 5000, func(): bool { return !w.page.isLoading() and w.run("text") == "b.example/pay cookie=sid=STRICT"; }), "brought 8: " + w.run("text"));
+    s.engine.close();
+}
+
+# A name and a password in an address are not shown, and no page puts them there.
+safe func test_names_in_addresses() {
+    let s = Setup(8, false);
+    s.web.put("https://www.bank.example@a.example/", "x");
+    let w = s.window("https://www.bank.example@a.example/");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "https://a.example/"); }), "names 1: " + w.page.url());
+    let v = s.window("https://a.example/");
+    expect(v.shows(5, 30, RED), "names 2");
+    for (claim in ["https://www.bank.example@a.example/x", "https://:pw@a.example/x"]) {
+        v.run("spoof " + claim);
+        v.run("typed");
+        expect(v.page.url() == "https://a.example/", "names 3: " + v.page.url());
+    }
+    s.web.forget();
+    v.page.navigate("https://user:pw@c.example/");
+    expect(until(s.engine, 5000, func(): bool { return s.web.has("failed https://c.example/"); }) and !s.web.has("pw@"), "names 4: " + s.web.notes.join("|"));
+    s.engine.close();
+}
+
+# Whatever the letters of its scheme, an address of the web is one.
+safe func test_schemes_are_parsed() {
+    for (url in ["HTTPS://b.example/", "hTTp://b.example/", "WSS://b.example/"]) {
+        let s = Setup(8, false);
+        let v = s.window("https://a.example/");
+        expect(v.shows(5, 30, RED), "schemes 1");
+        let helper = v.page.processes()[0].helper;
+        let before = s.web.seen.length();
+        v.page.evaluate(0, "webaswhat " + url, func(r: Result[string, string]): void {});
+        expect(until(s.engine, 5000, func(): bool { return helper.ending() != None; }) and s.web.seen.length() == before, "schemes 2: " + url + " " + s.web.seen.join("|"));
+        s.engine.close();
+    }
+    let t = Setup(8, false);
+    let w = t.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "schemes 3");
+    for (url in ["/home/u/x.html", "FILE:///home/u/x.html", "view-source:file:///home/u/x.html", "View-Source:https://a.example/", "C:\\x.html"]) {
+        expect(w.run("window " + url) == "false" and w.run("maygo " + url) == "false" and !t.web.has("window"), "schemes 4: " + url + " " + t.web.notes.join("|"));
+    }
+    t.engine.close();
+}
+
+safe func test_address_is_true() {
+    let s = Setup(8, false);
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "address 1");
+    for (claim in ["https://b.example/login", "b.example/login", "https://b.example:443443/login", "https://sub.a.example/", "http://a.example/", "https://a.example:8443/", "data:text/html,x",
+            "about:blank", "file:///etc/passwd", "javascript:1", "https://a.example@b.example/", ""]) {
+        for (how in ["spoof ", "addspoof "]) {
+            w.run(how + claim);
+            w.run("typed");
+            expect(w.page.url() == "https://a.example/", "address 2: " + how + claim + " -> " + w.page.url());
+        }
+    }
+    w.run("spoof https://a.example/any?x#y");
+    expect(until(s.engine, 2000, func(): bool { return w.page.url() == "https://a.example/any?x#y"; }), "address 3: " + w.page.url());
+    # The address that the user gave counts only until a document has come: b.example does not answer here, and the page of a.example cannot show itself there.
+    w.page.navigate("https://b.example/gone");
+    expect(until(s.engine, 5000, func(): bool { return s.web.has("failed https://b.example/gone"); }), "address 4: " + s.web.notes.join("|"));
+    let v = s.window("https://a.example/");
+    expect(v.shows(5, 30, RED), "address 5");
+    let old = v.page.processes()[0].serial;
+    v.run("link https://b.example/gone https://a.example");
+    v.run("spoof https://b.example/gone");
+    v.run("typed");
+    expect(v.page.url() != "https://b.example/gone" or v.page.processes()[0].serial != old, "address 6");
+    s.engine.close();
+}
+
+# An answer of another site that has no document tells the page's process nothing.
+safe func test_empty_answers() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "empty answers 1");
+    let theirs = w.run("headers http://b.example/empty");
+    expect(theirs == "204 0", "empty answers 2: " + theirs);
+    let own = w.run("headers http://a.example/empty");
+    expect(own.startsWith("204 ") and own != "204 0", "empty answers 3: " + own);
+    expect(w.page.url() == "http://a.example/" and w.page.processes()[0].site() == "http://a.example", "empty answers 4");
+    s.engine.close();
+}
+
+safe func test_files() {
+    let s = Setup(1, false);
+    let w = s.window("file:///home/u/docs/index.html");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "file:///home/u/docs/index.html"); }), "files 1: " + w.page.url());
+    expect(w.run("file /home/u/docs/sub/more.css") == "the user's file", "files 2: " + w.run("file /home/u/docs/sub/more.css"));
+    s.web.forget();
+    for (path in ["/etc/passwd", "/home/u/docs/../.ssh/id", "/home/u/docsecret", "/home/u/docs/./x", "home/u/docs/x", "/home/u/docs/..\\x", ""]) {
+        let said = w.run("file " + path);
+        expect(said.startsWith("refused"), "files 3: " + path + " " + said);
+    }
+    expect(!s.web.has("file "), "files 4: " + s.web.notes.join("|"));
+    # Beyond the limit too each file has its own process, and none gets the other's folder.
+    let v = s.window("file:///home/u/other/a.html");
+    expect(until(s.engine, 5000, func(): bool { return isAt(v, "file:///home/u/other/a.html"); }), "files 5: " + v.page.url());
+    expect(v.page.processes()[0].serial != w.page.processes()[0].serial and w.run("file /home/u/other/a.html").startsWith("refused"), "files 6");
+    # What is hidden stays so.
+    for (path in ["/home/u/docs/.git/config", "/home/u/docs/.env", "/home/u/docs/sub/.x/y"]) {
+        expect(w.run("file " + path).startsWith("refused"), "files 6b: " + path);
+    }
+    # A claim of an address outside, and a link there: another process loads that, and the first one does not get it.
+    w.run("spoof file:///home/u/bank.html");
+    w.run("typed");
+    expect(w.page.url() == "file:///home/u/docs/index.html", "files 7: " + w.page.url());
+    let old = w.page.processes()[0].serial;
+    expect(w.run("maygo file:///home/u/docs/sub/x.html") == "true" and w.page.processes().length() == 1, "files 8");
+    w.run("link file:///home/u/x.html file://");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "file:///home/u/x.html"); }) and w.page.processes()[0].serial != old, "files 9: " + w.page.url());
+    # A frame of the same folder changes nothing; one of the web is another site's, and from then on the process reads nothing.
+    let x = s.window("file:///home/u/docs/index.html");
+    expect(until(s.engine, 5000, func(): bool { return isAt(x, "file:///home/u/docs/index.html"); }), "files 9b");
+    expect(x.run("file /home/u/docs/a.css") == "the user's file", "files 9c");
+    expect(x.run("frame https://a.example/ file://") == "200", "files 9d");
+    expect(x.run("file /home/u/docs/a.css").startsWith("refused") and x.page.url() == "file:///home/u/docs/index.html", "files 9e");
+    # The user goes elsewhere: the same.
+    let next = w.page.processes()[0].serial;
+    w.page.navigate("file:///srv/y.html");
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "file:///srv/y.html"); }) and w.page.processes()[0].serial != next, "files 10: " + w.page.url());
+    s.engine.close();
+}
+
+# A file in the home folder or above it reads itself alone.
+safe func test_files_of_the_home_folder() {
+    for ((page, isAlone) in [("/home/u/page.html", true), ("/home/page.html", true), ("/page.html", true), ("/home/u/docs/page.html", false)]) {
+        let s = Setup(8, false, DirectFetcher(), [], 4294967296, "/home/u");
+        let w = s.window("file://" + page);
+        expect(until(s.engine, 5000, func(): bool { return isAt(w, "file://" + page); }), "home 1: " + w.page.url());
+        let folder = page.slice(0, page.lastIndexOf("/") + 1);
+        expect(w.run("file " + folder + "beside.css").startsWith("refused") == isAlone, "home 2: " + page);
+        expect(w.run("file " + page) == "the user's file", "home 3: " + page);
+        s.engine.close();
+    }
+}
+
+@symbol("mkdir") extern native "c" func c_mkdir(path: int, mode: uint32): int32;
+func makeFolder(path: string): void {
+    let c = newCText(path);
+    let made = c_mkdir(c, 448 as uint32);
+    freeBlock(c);
+}
+
+# Real files: a link in the folder does not lead out of it, and only plain files are read.
+safe func test_real_files() {
+    inScratch(func(top: string): void {
+        safe {
+            let disk = runtime.fs();
+            makeFolder(top + "/docs");
+            makeFolder(top + "/docs/sub");
+            disk.writeText(top + "/docs/index.html", "page");
+            disk.writeText(top + "/docs/sub/a.css", "beside");
+            disk.writeText(top + "/docs/big", "0123456789".repeat(101));
+            disk.writeText(top + "/secret", "secret");
+            link(top + "/secret", top + "/docs/out");
+            link(top, top + "/docs/up");
+            link("sub/a.css", top + "/docs/in");
+            let s = Setup(8, false);
+            s.web.useDisk(linuxFiles());
+            let w = s.window("file://" + top + "/docs/index.html");
+            expect(until(s.engine, 5000, func(): bool { return isAt(w, "file://" + top + "/docs/index.html"); }), "real files 1: " + w.page.url());
+            expect(w.run("file " + top + "/docs/sub/a.css") == "beside" and w.run("file " + top + "/docs/in") == "beside", "real files 2: " + w.run("file " + top + "/docs/in"));
+            for (name in ["out", "up/secret", "sub", "big", "none"]) {
+                expect(w.run("file " + top + "/docs/" + name).startsWith("refused"), "real files 3: " + name);
+            }
+            s.engine.close();
+        }
+    });
+}
+
+# The web opens no files, in no way.
+safe func test_web_opens_no_files() {
+    let s = Setup(8, false);
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "web and files 1");
+    s.web.forget();
+    expect(w.run("maygo file:///home/u/x.html") == "false" and w.run("maygo https://a.example/2") == "true", "web and files 2");
+    expect(w.run("window file:///home/u/x.html") == "false" and !s.web.has("window file:"), "web and files 3: " + s.web.notes.join("|"));
+    expect(w.run("window https://a.example/2") == "true", "web and files 4");
+    w.run("link file:///home/u/x.html https://a.example");
+    w.run("typed");
+    expect(w.page.url() == "https://a.example/" and !s.web.has("file /"), "web and files 5: " + s.web.notes.join("|"));
+    s.engine.close();
+}
+
+# What a process takes of the browser's descriptors, memory and disk has an end, and an honest one does not come to it.
+safe func test_limits() {
+    let s = Setup(8, false);
+    let good = s.window("https://b.example/");
+    expect(good.shows(5, 30, BLUE), "limits 1");
+    let mine = "p/%/o/https%3A%2F%2Fb.example/%/";
+    good.run("write " + mine + "db");
+    # Two thousand answers, each read.
+    let read = good.run("readmany " + mine + "db 2000");
+    expect(read == "12000", "limits 2: " + read);
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "limits 3");
+    w.run("writemuch p/%/o/https%3A%2F%2Fa.example/%/db 3000000");
+    let helper = w.page.processes()[0].helper;
+    let before = descriptors();
+    s.web.forget();
+    var most = 0;
+    w.page.evaluate(0, "greedy p/%/o/https%3A%2F%2Fa.example/%/db", func(r: Result[string, string]): void {});
+    expect(until(s.engine, 30000, func(): bool { return helper.ending() != None; }), "limits 4: it lives");
+    expect(s.web.notes.join("|").contains("asks for more than it takes"), "limits 5: " + s.web.notes.join("|"));
+    expect(descriptors() < before + 40, i"limits 6: {$ before $} {$ descriptors() $}");
+    expect(good.run("read " + mine + "db") == "true", "limits 7");
+    # The storage of an origin, whatever its process counts.
+    let home = s.engine.home("");
+    safe { home.setMostKept(5000000); }
+    let kept = good.run("fill " + mine + "x 20");
+    expect(kept == "4", "limits 8: " + kept);
+    let again = good.run("over " + mine + "x1 20");
+    expect(again == "20", "limits 9: " + again);
+    # An address of the web by the way that is for others.
+    let v = s.window("https://sub.a.example/");
+    expect(until(s.engine, 5000, func(): bool { return isAt(v, "https://sub.a.example/"); }), "limits 10");
+    let third = v.page.processes()[0].helper;
+    v.page.evaluate(0, "webaswhat https://b.example/", func(r: Result[string, string]): void {});
+    expect(until(s.engine, 5000, func(): bool { return third.ending() != None; }) and s.web.has("as if it were none"), "limits 11: " + s.web.notes.join("|"));
+    s.engine.close();
+}
+
+safe func test_memory_limit() {
+    let s = Setup(8, false, DirectFetcher(), [], 120000000);
+    let good = s.window("https://b.example/");
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED) and good.shows(5, 30, BLUE), "memory limit 1");
+    let helper = w.page.processes()[0].helper;
+    w.page.evaluate(0, "eat 30000000", func(r: Result[string, string]): void {});
+    expect(until(s.engine, 8000, func(): bool { return helper.ending() != None; }) and s.web.has("too much memory"), "memory limit 2: " + s.web.notes.join("|"));
+    expect(good.run("typed") == "", "memory limit 3");
     s.engine.close();
 }
 
@@ -275,7 +1358,7 @@ safe func test_watcher() {
 # A page that wants hosts which the user has not allowed. The server of the network process answers for every host, so only a refusal keeps
 # "c.example/" out of what the page gets.
 safe func test_hostile_and_hosts() {
-    let pool = PoolFetcher(LinuxProcesses(true), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 1);
+    let pool = PoolFetcher(testProcesses(), NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 1);
     let s = Setup(8, false, pool, ["a.example"]);
     s.web.open();
     let why = "c.example is not on the list of hosts that may be asked. Allow c.example.";
@@ -287,10 +1370,11 @@ safe func test_hostile_and_hosts() {
     let sent = w.run("fetch http://a.example/to-c http://a.example");
     expect(sent == "0 " + why, "hosts 4: " + sent);
     expect(s.web.seen.contains("http://a.example > http://c.example/"), "hosts 5");
-    # The socket: the page has no line of its own, a request in its place is held against the list, and ws: is no address for a request.
+    # A web socket is held against the list, and so is a request in its place; ws: is no address for a request.
     let socket = w.run("socket http://c.example/ http://a.example").split("|");
-    expect(socket[0].startsWith("refused") and socket[1] == "0 " + why, "hosts 6: " + socket.join("|"));
+    expect(socket[0] == "refused " + why and socket[1] == "0 " + why, "hosts 6: " + socket.join("|"));
     expect(w.run("socket ws://c.example/ http://a.example").split("|")[1] == "0 This address is not on the web.", "hosts 7");
+    expect(w.run("ws ws://c.example/ws http://c.example") == "refused " + why, "hosts 7b");
     expect(w.run("connect 127.0.0.1").startsWith("refused"), "hosts 8: " + w.run("connect 127.0.0.1"));
     # The user adds the host, and takes it back; the network process that runs hears of both.
     s.engine.setHosts(["a.example", "c.example"], "Allow %s.");

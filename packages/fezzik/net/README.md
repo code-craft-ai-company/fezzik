@@ -40,6 +40,8 @@ A load waits until its answer is there; the observer sees the progress and can c
         pub let cookies: CookieJar; cache: HttpCache; hsts: HstsStore
         setProxy(ProxySettings); setUserAgent(string); setLanguages(string); closeIdle()
         setHosts(HostList)                       only these hosts from now on (`fezzik.net.hosts`); without it, all
+                                                 A name that leads to this machine or its networks is refused unless the list has that address, or
+                                                 `localhost` (`fezzik.net.near`)
         offersStreams(): bool                    whether the next two work on this system: Linux and macOS, native
         openSocket(request, protocols, key): Result[WebSocketLine, string]       `fezzik.net.socket`: send, close, poll (never waits), over
         takeLive(): Option[LiveBody]             after a request with `inParts` and `cache` "no-store": the rest of its body, by `take()`
@@ -65,7 +67,9 @@ differs, the rest is `fezzik.net.host_machine`.
 - `sockets_posix`: `PosixConnector`, TCP by the system's calls. `sha1`: for WebSockets only.
 - `websocket`: `openingRequest`, `openingProblem` (its check), `writeFrame`, class `WebSocketParser`.
 - `connect`: `ProxySettings`, `openChannel` (socket, CONNECT tunnel, TLS), class `Channel`.
-- `host_sockets`: class `HostConnector`. `host_trust`: `systemTrust(): Result[TrustStore, string]`.
+- `host_sockets`: class `HostConnector`, for interpreted programs: it cannot see what a name leads to, and
+  asks only names that are on the list of hosts themselves. `host_windows`:
+  `WindowsConnector`, which checks both (UNVERIFIED). `host_trust`: `systemTrust(): Result[TrustStore, string]`.
 
 An https page needs `SSL_CERT_FILE` or the bundle of a Linux system. A proxy with a certificate authority of its own works when that file holds
 the authority. Certificates and host names are always checked.

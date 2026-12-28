@@ -348,6 +348,13 @@ pub class {arrival} {{
     ## Both sides number their asks, so an id alone does not tell.
     pub let isAnswer: bool;
     pub let message: {gets};
+
+    # Without a constructor of its own a native build loses the message with all that is in it.
+    pub func constructor(id: int, isAnswer: bool, message: {gets}) {{
+        self.id = id;
+        self.isAnswer = isAnswer;
+        self.message = message;
+    }}
 }}
 
 ## The {role.lower()}'s end of a {name} connection. A message that is wrong ends the connection, and `ended()` then says why.
@@ -391,7 +398,7 @@ pub class {name}{role} {{
             match (self.end_.receive()) {{
                 Some(p) => {{
                     match (decode{gets}(p)) {{
-                        Ok(message) => {{ return Some({arrival}(id = p.id, isAnswer = p.isAnswer, message = message)); }}
+                        Ok(message) => {{ return Some({arrival}(p.id, p.isAnswer, message)); }}
                         Err(e) => {{
                             self.end_.end(e);
                             return None;

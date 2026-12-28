@@ -12,6 +12,8 @@ pub const REGEXP_NO_MATCH: int = 0;
 pub const REGEXP_MATCH: int = 1;
 ## The limit of steps, or of memory, was reached: nothing is known.
 pub const REGEXP_LIMIT: int = 2;
+## The steps given are done, but the search is not: it can go on.
+pub const REGEXP_PAUSED: int = 3;
 
 pub struct RegExpResult {
     ## REGEXP_*.
@@ -181,20 +183,32 @@ func push(edits stack: list[int], sp: int, sort_: int, x: int, y: int, z: int): 
     stack.push(z);
 }
 
-# Tries to match at one place. The register after the last holds the steps that are left.
+# Tries to match at one place; below 0: goes on. The register after the last holds the steps that are left, the next four where to go
+# on: a place in the code, one in the text, the size of the stack, and whether the last operation failed.
 func runAt(p: RegExpProgram, code: list[int], units: list[int], start: int, edits regs: list[int], edits stack: list[int]): int {
     let size = units.length();
     let stepsAt = p.registers;
     var steps = regs[stepsAt];
-    var sp = 0;
     var pc = 0;
     var pos = start;
+    var sp = 0;
     var failed = false;
+    if (start < 0) {
+        pc = regs[stepsAt + 1];
+        pos = regs[stepsAt + 2];
+        sp = regs[stepsAt + 3];
+        failed = regs[stepsAt + 4] == 1;
+    }
     while (true) {
         steps = steps - 1;
         if (steps < 0 or sp > MAX_STACK) {
-            regs[stepsAt] = 0;
-            return REGEXP_LIMIT;
+            regs[stepsAt] = steps;
+            if (sp > MAX_STACK) { return REGEXP_LIMIT; }
+            regs[stepsAt + 1] = pc;
+            regs[stepsAt + 2] = pos;
+            regs[stepsAt + 3] = sp;
+            regs[stepsAt + 4] = if (failed) { 1 } else { 0 };
+            return REGEXP_PAUSED;
         }
         if (failed) {
             # Back to the last choice.
@@ -470,83 +484,135 @@ func runAt(p: RegExpProgram, code: list[int], units: list[int], start: int, edit
     }
 }
 
-## Looks for a match from the unit `start` on; with the flag `y` only there. No more than about `stepLimit` steps are done.
-pub func runRegExp(p: RegExpProgram, units: list[int], start: int, stepLimit: int): RegExpResult {
+## The registers for a search from the unit `start` on. After the program's own: the steps left, four for `runAt`, the place of the
+## search, and whether it paused within `runAt`.
+pub func searchRegisters(p: RegExpProgram, units: list[int], start: int): list[int] {
     let size = units.length();
-    let nothing = RegExpResult(status = REGEXP_NO_MATCH, groups = []);
     var regs: list[int] = [];
-    for (var i = 0; i < p.registers; i = i + 1) { regs.push(-1); }
-    regs.push(stepLimit);
-    var stack: list[int] = [];
-    let prefixSize = p.prefix.length();
-    let filters = p.firstBits.length() > 0;
-    var skipped = 0;
+    for (var i = 0; i < p.registers + 7; i = i + 1) { regs.push(0); }
     var at = start;
     # From within a pair the search starts with the whole pair.
     if (p.unicode and at > 0 and at < size) {
         if (isTrail(units[at]) and isLead(units[at - 1])) { at = at - 1; }
     }
+    regs[p.registers + 5] = at;
+    return regs;
+}
+
+## Looks for a match, with the flag `y` only where the search starts, for about `slice` steps: REGEXP_*. After REGEXP_PAUSED the same
+## call goes on. The first register after the program's own then says how many of the steps are left, also less than none.
+pub func searchRegExp(p: RegExpProgram, units: list[int], slice: int, edits regs: list[int], edits stack: list[int]): int {
+    let size = units.length();
+    let own = p.registers;
+    let prefixSize = p.prefix.length();
+    let filters = p.firstBits.length() > 0;
+    var at = regs[own + 5];
+    var steps = slice;
+    var within = regs[own + 6] == 1;
     while (at <= size) {
-        if (p.anchored and at > 0) { return nothing; }
-        if (!p.sticky) {
-            let from_ = at;
-            if (prefixSize > 0) {
-                let c = p.prefix[0];
-                while (at < size) {
-                    if (units[at] == c) {
-                        var i = 1;
-                        while (i < prefixSize and at + i < size) {
-                            if (units[at + i] != p.prefix[i]) { break; }
-                            i = i + 1;
+        if (!within) {
+            if (steps < 0) {
+                regs[own] = steps;
+                regs[own + 5] = at;
+                return REGEXP_PAUSED;
+            }
+            if (p.anchored and at > 0) { break; }
+            if (!p.sticky) {
+                let from_ = at;
+                # Skipping is cheap, but not free.
+                let stop = if (size - at > 500000) { at + 500000 } else { size };
+                if (prefixSize > 0) {
+                    let c = p.prefix[0];
+                    var more = 0;
+                    var found = false;
+                    while (at < stop and more < 500000) {
+                        if (units[at] == c) {
+                            var i = 1;
+                            while (i < prefixSize and at + i < size) {
+                                if (units[at + i] != p.prefix[i]) { break; }
+                                i = i + 1;
+                            }
+                            if (i == prefixSize) {
+                                found = true;
+                                break;
+                            }
+                            more = more + i;
                         }
-                        if (i == prefixSize) { break; }
+                        at = at + 1;
                     }
-                    at = at + 1;
-                }
-                if (at >= size) { return nothing; }
-            } else if (filters) {
-                while (at < size) {
-                    let u = units[at];
-                    if (u >= 128) {
-                        if (p.firstOther) { break; }
-                    } else if (((p.firstBits[u / 32] >> (u % 32)) & 1) == 1) {
-                        break;
+                    steps = steps - (at - from_ + more) / 16;
+                    if (!found) {
+                        if (at >= size) { break; }
+                        continue;
                     }
-                    at = at + 1;
+                } else if (filters) {
+                    while (at < stop) {
+                        let u = units[at];
+                        if (u >= 128) {
+                            if (p.firstOther) { break; }
+                        } else if (((p.firstBits[u / 32] >> (u % 32)) & 1) == 1) {
+                            break;
+                        }
+                        at = at + 1;
+                    }
+                    steps = steps - (at - from_) / 16;
+                    if (at >= stop) {
+                        if (at >= size) { break; }
+                        continue;
+                    }
                 }
-                if (at >= size) { return nothing; }
-            }
-            # Skipping is cheap, but not free.
-            skipped = skipped + at - from_;
-            if (skipped / 16 > stepLimit) { return RegExpResult(status = REGEXP_LIMIT, groups = []); }
-            # Not into the middle of a pair.
-            if (p.unicode and at > 0 and at < size) {
-                if (isTrail(units[at]) and isLead(units[at - 1])) {
-                    at = at + 1;
-                    continue;
+                # Not into the middle of a pair.
+                if (p.unicode and at > 0 and at < size) {
+                    if (isTrail(units[at]) and isLead(units[at - 1])) {
+                        at = at + 1;
+                        continue;
+                    }
                 }
             }
+            for (var i = 0; i < own; i = i + 1) { regs[i] = -1; }
+            regs[0] = at;
+            steps = steps - own / 16;
         }
-        for (var i = 0; i < p.registers; i = i + 1) { regs[i] = -1; }
-        regs[0] = at;
-        let status = runAt(p, p.code, units, at, edits: regs, edits: stack);
-        if (status == REGEXP_MATCH) {
-            var groups: list[int] = [];
-            for (var g = 0; g <= p.groupCount; g = g + 1) {
-                let whole = regs[g * 2] >= 0 and regs[g * 2 + 1] >= 0;
-                groups.push(if (whole) { regs[g * 2] } else { -1 });
-                groups.push(if (whole) { regs[g * 2 + 1] } else { -1 });
-            }
-            return RegExpResult(status = REGEXP_MATCH, groups = groups);
+        regs[own] = steps;
+        let status = runAt(p, p.code, units, if (within) { -1 } else { at }, edits: regs, edits: stack);
+        if (status != REGEXP_NO_MATCH) {
+            regs[own + 5] = at;
+            regs[own + 6] = 1;
+            return status;
         }
-        if (status == REGEXP_LIMIT) { return RegExpResult(status = REGEXP_LIMIT, groups = []); }
-        if (p.sticky) { return nothing; }
+        within = false;
+        steps = regs[own];
+        if (p.sticky) { break; }
         if (p.leadingRun and at < size) {
             let run = runOf(p, units, 5, at, size);
-            skipped = skipped + run - at;
+            steps = steps - (run - at) / 16;
             if (run > at + 1) { at = run - 1; }
         }
         at = at + 1;
     }
-    return nothing;
+    regs[own] = steps;
+    return REGEXP_NO_MATCH;
+}
+
+## The groups after REGEXP_MATCH.
+pub func groupsFound(p: RegExpProgram, regs: list[int]): list[int] {
+    var groups: list[int] = [];
+    for (var g = 0; g <= p.groupCount; g = g + 1) {
+        let whole = regs[g * 2] >= 0 and regs[g * 2 + 1] >= 0;
+        groups.push(if (whole) { regs[g * 2] } else { -1 });
+        groups.push(if (whole) { regs[g * 2 + 1] } else { -1 });
+    }
+    return groups;
+}
+
+## The whole search at once. No more than about `stepLimit` steps are done.
+pub func runRegExp(p: RegExpProgram, units: list[int], start: int, stepLimit: int): RegExpResult {
+    var regs = searchRegisters(p, units, start);
+    var stack: list[int] = [];
+    let status = searchRegExp(p, units, stepLimit, edits: regs, edits: stack);
+    if (status == REGEXP_MATCH) {
+        let groups = groupsFound(p, regs);
+        return RegExpResult(status = REGEXP_MATCH, groups = groups);
+    }
+    return RegExpResult(status = if (status == REGEXP_NO_MATCH) { REGEXP_NO_MATCH } else { REGEXP_LIMIT }, groups = []);
 }

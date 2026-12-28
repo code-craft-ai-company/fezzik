@@ -20,7 +20,7 @@ from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, NAN, ZERO, ONE, OBJ
     isInt, isNum, isObj, isStr, isSym, isBig, isCell, isNullish, isBool, ofInt, intOf, ofBool, ofNum, ofFloat, numOf, toInt32f, JsThrow);
 from fezzik.js.heap import (KIND_SHIFT, SIZE_MASK, K_DATA, K_SHAPE, K_TABLE, K_ACCESSOR, K_BIGINT, T_USED);
 from fezzik.js.strings import (Strings);
-from fezzik.js.bigint import (Big, bigCompare, bigCompareFloat, bigIsZero, bigOfFloat, bigOfInt, bigParse, bigText, bigNeg);
+from fezzik.js.bigint import (Big, bigCompare, bigCompareFloat, bigIsZero, bigOfFloat, bigOfInt, bigParse, bigText, bigNeg, MOST_LIMBS);
 
 # Words of an object.
 pub const SHAPE: int = 1;
@@ -81,6 +81,8 @@ pub const O_HOST: int = 41;
 pub const O_INTL: int = 42;
 ## See dispose.lphc.
 pub const O_DISPOSER: int = 43;
+## See temporal.lphc.
+pub const O_TEMPORAL: int = 44;
 
 # Flags in an object's header.
 pub const F_PROTO: int = 0x10000000000;
@@ -215,7 +217,9 @@ pub const I_SUPPRESSED_ERROR: int = 78;
 pub const I_DISPOSABLE: int = 79;
 pub const I_ASYNC_DISPOSABLE: int = 80;
 pub const I_DISPOSE_ASYNC: int = 81;
-pub const INTRINSICS: int = 90;
+## Before the prototypes of Temporal's eight classes.
+pub const I_TEMPORAL_FIRST: int = 82;
+pub const INTRINSICS: int = 91;
 
 ## Keys. (An object, for natively a list that an abstract method answers is lost.)
 pub class KeyList {
@@ -1054,9 +1058,16 @@ pub abstract class Objects : Strings {
         let t = table & ADDR;
         let count = self.mem[s + S_COUNT];
         var symbols: list[int] = [];
+        let first = out.length();
+        var large: list[int] = [];
         for (var i = 0; i < self.tableUsed(t); i = i + 1) {
             let k = self.tableKey(t, i);
             if (k == HOLE or self.tableExtra(t, i) >= count) { continue; }
+            if (!isSym(k) and self.strLen(k) == 10 and self.largeIndex(k) >= 0.0) {
+                # An index beyond what a number as a key holds: before the names, in order.
+                large.push(k);
+                continue;
+            }
             if (isSym(k)) {
                 # A private name is a symbol whose description starts with "#"; no reflection shows it.
                 if (!self.isPrivate(k)) { symbols.push(k); }
@@ -1064,7 +1075,31 @@ pub abstract class Objects : Strings {
                 out.push(k);
             }
         }
+        if (large.length() > 0) {
+            var names: list[int] = [];
+            for (var i = first; i < out.length(); i = i + 1) { names.push(out[i]); }
+            while (out.length() > first) { out.pop(); }
+            # Each index with its place in `large`.
+            var order: list[int] = [];
+            for ((i, k) in large.enumerate()) { order.push(((self.largeIndex(k) as int) << 30) | i); }
+            order.sort(func(x: int, y: int): int { return x - y; });
+            for (x in order) { out.push(large[x & 0x3FFFFFFF]); }
+            for (k in names) { out.push(k); }
+        }
         for (k in symbols) { out.push(k); }
+        self.work(out.length() * 4);
+    }
+
+    # A name that is an array index of ten digits, else -1.
+    func largeIndex(k: int): float {
+        let s = self.flat(k);
+        var v = 0;
+        for (var i = 0; i < 10; i = i + 1) {
+            let c = self.unit(s, i) - 48;
+            if (c < 0 or c > 9 or (i == 0 and c == 0)) { return -1.0; }
+            v = v * 10 + c;
+        }
+        return if (v < 4294967295) { v as float } else { -1.0 };
     }
 
     pub func isPrivate(sym: int): bool { return self.mem[(sym & ADDR)] >> 40 != 0; }
@@ -1082,8 +1117,14 @@ pub abstract class Objects : Strings {
         if (self.protoOf(o) == p) { return true; }
         if (self.has_(o, F_NOEXT) or o == self.intrinsic(I_OBJECT)) { return false; }
         var q = p;
+        var depth = 0;
         while (q != NULL) {
             if (q == o) { return false; }
+            depth = depth + 1;
+            if (depth == 256) {
+                depth = 0;
+                self.spend(16);
+            }
             if (self.kind(q) == O_PROXY) { break; }
             q = self.protoOf(q);
         }
@@ -1142,6 +1183,11 @@ pub abstract class Objects : Strings {
                 return v;
             }
             p = self.mem[(self.mem[(p & ADDR) + SHAPE] & ADDR) + S_PROTO];
+            depth = depth + 1;
+            if (depth == 256) {
+                depth = 0;
+                self.spend(16);
+            }
             if (p == NULL) { return UNDEF; }
         }
         return UNDEF;
@@ -1187,6 +1233,7 @@ pub abstract class Objects : Strings {
     ## [[HasProperty]]
     pub func hasProperty(o: int, key: int): bool {
         var p = o;
+        var depth = 0;
         while (p != NULL) {
             if ((self.mem[p & ADDR] & F_EXOTIC) != 0) {
                 let r = self.exoticHas(p, key);
@@ -1194,6 +1241,11 @@ pub abstract class Objects : Strings {
             }
             if (self.ownValue(p, key) != HOLE) { return true; }
             p = self.mem[(self.mem[(p & ADDR) + SHAPE] & ADDR) + S_PROTO];
+            depth = depth + 1;
+            if (depth == 256) {
+                depth = 0;
+                self.spend(16);
+            }
         }
         return false;
     }
@@ -1201,6 +1253,7 @@ pub abstract class Objects : Strings {
     ## [[Set]]
     pub func setFor(o: int, key: int, v: int, receiver: int): bool {
         var p = o;
+        var depth = 0;
         while (true) {
             if ((self.mem[p & ADDR] & F_EXOTIC) != 0) {
                 let r = self.exoticSet(p, key, v, receiver);
@@ -1224,6 +1277,11 @@ pub abstract class Objects : Strings {
                 break;
             }
             p = self.mem[(self.mem[(p & ADDR) + SHAPE] & ADDR) + S_PROTO];
+            depth = depth + 1;
+            if (depth == 256) {
+                depth = 0;
+                self.spend(16);
+            }
             if (p == NULL) { break; }
         }
         if (!isObj(receiver)) { return false; }
@@ -1364,13 +1422,14 @@ pub abstract class Objects : Strings {
     pub func bigOf(v: int): Big {
         let a = v & ADDR;
         var mag: list[int] = [];
+        self.work(self.sizeOf(a));
         for (var i = 2; i < self.sizeOf(a); i = i + 1) { mag.push(self.mem[a + i]); }
         return Big(neg = self.mem[a + 1] == 1, mag = mag);
     }
 
     pub func ofBig(b: Big): int {
         let n = b.mag.length();
-        if (n > 40000) { return throwRangeIn(self, "Maximum BigInt size exceeded"); }
+        if (n > MOST_LIMBS) { return throwRangeIn(self, "Maximum BigInt size exceeded"); }
         let a = self.alloc(K_BIGINT, 2 + n);
         self.mem[a + 1] = if (b.neg) { 1 } else { 0 };
         for (var i = 0; i < n; i = i + 1) { self.mem[a + 2 + i] = b.mag[i]; }
@@ -1484,7 +1543,7 @@ pub abstract class Objects : Strings {
         if (v == NULL) { return self.strNull; }
         if (v == TRUE) { return self.strTrue; }
         if (v == FALSE) { return self.strFalse; }
-        if (isBig(v)) { return strIn(self, bigText(self.bigOf(v), 10)); }
+        if (isBig(v)) { return strIn(self, bigText(self, self.bigOf(v), 10)); }
         if (isSym(v)) { return throwTypeIn(self, "Cannot convert a Symbol value to a string"); }
         if (isObj(v)) { return self.toStr(self.toPrimitive(v, HINT_STRING)); }
         return self.emptyStr;
@@ -1509,6 +1568,7 @@ pub abstract class Objects : Strings {
     ## The key of an index up to 2^53.
     pub func indexKey(i: int): int {
         if (i < 2147483647) { return i - 2147483648; }
+        self.spend(64);
         return self.intern(self.numStr(ofNum(i)));
     }
 
@@ -1639,7 +1699,7 @@ pub abstract class Objects : Strings {
             if (d >= radix) { return UNDEF; }
         }
         let digits = s.slice(from_);
-        let b = bigParse(digits, radix);
+        let b = bigParse(self, digits, radix);
         return self.ofBig(if (neg) { bigNeg(b) } else { b });
     }
 

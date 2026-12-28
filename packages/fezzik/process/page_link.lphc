@@ -3,12 +3,17 @@
 # A page process's end of its connection to the browser process: questions that wait for their answer, while everything else that comes keeps
 # its order for later.
 
-from fezzik.ipc.messages import (FromPage, IpcPart, Pong, RedirectAnswer, SiteGuest, ToPage, ToPageArrival);
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.ipc.messages import (FromPage, IpcPart, Pong, RedirectAnswer, SiteGuest, StreamTaken, ToPage, ToPageArrival);
+from fezzik.ipc.packed import (Packed, packed, bytesOfPacked);
 from fezzik.ipc.transport import (MemorySource, Transport);
+from .convert import (MOST_BODY_SENT, MOST_REQUEST);
 
 const PART: int = 1048576;
+# So many bytes may wait in the connection before more is sent.
+const MOST_AHEAD: int = 4194304;
 
-func pieceOf(data: bytes, from_: int, to: int): bytes {
+pub func pieceOf(data: bytes, from_: int, to: int): bytes {
     var out: list[int] = [];
     for (i in from_..to) { out.push(data[i] as int); }
     return bytesFromInts(out);
@@ -19,28 +24,126 @@ pub interface RedirectJudge {
     func judge(url: string, method: string): string;
 }
 
+# A message, or a piece of a body.
+class Whole {
+    pub let isText: bool;
+    pub let data: bytes;
+    pub func constructor(isText: bool, data: bytes) {
+        self.isText = isText;
+        self.data = data;
+    }
+}
+
+## What has come over one stream and is not used yet.
+pub class Inbox {
+    pub let number: int;
+    var whole: list[Whole];
+    var open: list[int];
+    pub var isOver: bool;
+    pub var code: int;
+    pub var reason: string;
+    pub var clean: bool;
+
+    pub func constructor(number: int) {
+        self.number = number;
+        self.whole = [];
+        self.open = [];
+        self.isOver = false;
+        self.code = 1006;
+        self.reason = "";
+        self.clean = false;
+    }
+    pub safe modifier func put(isText: bool, more: bool, data: bytes): void {
+        if (!more and self.open.length() == 0) {
+            self.whole.push(Whole(isText, data));
+            return;
+        }
+        for (b in data) { self.open.push(b as int); }
+        if (!more) {
+            let made = self.open;
+            self.open = [];
+            self.whole.push(Whole(isText, copiedBytes(made)));
+        }
+    }
+    pub safe modifier func end(code: int, reason: string, clean: bool): void {
+        self.isOver = true;
+        self.code = code;
+        self.reason = reason;
+        self.clean = clean;
+    }
+    pub safe modifier func takeWhole(): list[Whole] {
+        let out = self.whole;
+        self.whole = [];
+        return out;
+    }
+    pub safe modifier func takeAll(): bytes {
+        var out: list[int] = [];
+        let all = self.takeWhole();
+        for (w in all) { for (b in w.data) { out.push(b as int); } }
+        return bytesFromInts(out);
+    }
+}
+
 pub class PageLink {
     let end_: SiteGuest;
+    let transport: Transport;
     pub let source: MemorySource;
     var kept: list[ToPageArrival];
     var at: int;
     var judge: RedirectJudge?;
     ## The browser's number of the page whose request comes next.
     pub var asker: int?;
+    ## Whether the network can keep streams open.
+    pub var streams: bool;
+    var inboxes: dict[int, Inbox];
+    # The bytes that came for asks, and those of the answer that came last.
+    var bodies: dict[int, Packed];
+    var body: Packed;
 
     pub func constructor(transport: Transport, source: MemorySource) {
         self.end_ = SiteGuest(transport);
+        self.transport = transport;
         self.source = source;
         self.kept = [];
         self.at = 0;
         self.judge = None;
         self.asker = None;
+        self.streams = false;
+        self.inboxes = {};
+        self.bodies = {};
+        self.body = Packed();
     }
 
     ## Who is asked about redirects while a request is on its way.
     pub safe modifier func setJudge(judge: RedirectJudge?): void { self.judge = judge; }
 
     pub safe modifier func setAsker(page: int?): void { self.asker = page; }
+
+    pub safe modifier func setStreams(on: bool): void { self.streams = on; }
+    ## Comes right after the answer that named the stream, before anything of it can have been read.
+    pub safe modifier func inbox(number: int): Inbox {
+        let b = Inbox(number);
+        self.inboxes[number] = b;
+        return b;
+    }
+    pub safe modifier func forget(number: int): void { self.inboxes.remove(number); }
+    pub safe modifier func used(number: int, count: int): void {
+        if (count > 0) { self.tell(FromPage.StreamTaken(StreamTaken(stream = number, count = count))); }
+    }
+    ## Takes in what is there without waiting: a script that works long sees its streams move.
+    pub safe modifier func look(): void {
+        # Sends what the browser did not take before.
+        let some = self.end_.wait(0);
+        for (i in 0..64) {
+            match (self.end_.receive()) {
+                Some(got) => { if (!got.isAnswer and !self.served(got)) { self.kept.push(got); } }
+                None => {
+                    self.over();
+                    return;
+                }
+            }
+        }
+    }
 
     # Without the browser process there is nothing left to do.
     func over(): void {
@@ -53,13 +156,28 @@ pub class PageLink {
         return done;
     }
 
+    ## The same for one of many that carry much. The connection keeps what the browser has not taken, but only up to a bound, where it ends: so this waits.
+    pub safe modifier func tellMuch(m: FromPage): bool {
+        let done = self.tell(m);
+        while (self.transport.unsent() > MOST_AHEAD) {
+            self.look();
+            if (self.transport.unsent() > MOST_AHEAD) { let some = self.end_.wait(5); }
+        }
+        return done;
+    }
+
+    ## Whether the browser process takes as much with one message.
+    pub func fits(data: bytes): bool { return data.len() <= MOST_BODY_SENT; }
+    ## The same for the body of a request.
+    pub func fitsRequest(data: bytes): bool { return data.len() <= MOST_REQUEST; }
     ## Sends the bytes of the message that comes next, and answers how many they are: its `length`.
     pub safe modifier func send(data: bytes): int {
         let n = data.len();
         var at = 0;
         while (at < n) {
             let end_ = if (at + PART < n) { at + PART } else { n };
-            self.tell(FromPage.IpcPart(IpcPart(data = pieceOf(data, at, end_))));
+            let note = IpcPart(data = pieceOf(data, at, end_));
+            self.tellMuch(FromPage.IpcPart(note));
             at = end_;
         }
         return n;
@@ -87,7 +205,11 @@ pub class PageLink {
             match (self.end_.receive()) {
                 Some(got) => {
                     if (got.isAnswer) {
-                        if (got.id == id) { return got.message; }
+                        if (got.id == id) {
+                            self.body = self.bodies.get(id) ?? Packed();
+                            self.bodies.remove(id);
+                            return got.message;
+                        }
                     } else if (!self.served(got)) { self.kept.push(got); }
                 }
                 None => {
@@ -97,6 +219,13 @@ pub class PageLink {
             }
         }
         throw RuntimeError("unreachable");
+    }
+
+    ## The bytes of the answer that `ask` has just returned, once.
+    pub safe modifier func taken(): bytes {
+        let b = self.body;
+        self.body = Packed();
+        return bytesOfPacked(b);
     }
 
     # What has to be answered even while something else is waited for.
@@ -111,10 +240,40 @@ pub class PageLink {
                     Some(j) => j.judge(m.url, m.method),
                     None => "",
                 };
-                let told = self.answer(got.id, FromPage.RedirectAnswer(RedirectAnswer(yes = why == "", reason = why.slice(0, 1000))));
+                let note = RedirectAnswer(yes = why == "", reason = why.slice(0, 1000));
+                let told = self.answer(got.id, FromPage.RedirectAnswer(note));
+                return true;
+            }
+            ToPage.Portion(m) => {
+                let data = m.data;
+                self.gather(m.ask, data);
+                return true;
+            }
+            ToPage.StreamData(m) => {
+                match (self.inboxes.get(m.stream)) {
+                    Some(b) => {
+                        let data = m.data;
+                        b.put(m.isText, m.more, data);
+                    }
+                    None => {}
+                }
+                return true;
+            }
+            ToPage.StreamOver(m) => {
+                match (self.inboxes.get(m.stream)) {
+                    Some(b) => { b.end(m.code, m.reason, m.clean); }
+                    None => {}
+                }
                 return true;
             }
             _ => { return false; }
+        }
+    }
+
+    safe modifier func gather(ask: int, data: bytes): void {
+        match (self.bodies.get(ask)) {
+            Some(p) => { p.add(data); }
+            None => { self.bodies[ask] = packed(data); }
         }
     }
 

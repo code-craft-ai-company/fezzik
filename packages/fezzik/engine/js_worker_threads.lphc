@@ -1,0 +1,104 @@
+@mode(host.native)
+
+# Workers on threads of the system, for Linux and macOS. An embedder that wants them gives `JsLanguage` a `PosixWorkers`.
+
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.engine.js_worker import (runWorker);
+from fezzik.engine.js_worker_line import (WorkerPipe, freeWorkerBlock, newWorkerBlock);
+from fezzik.engine.js_worker_mail import (WorkerLine, WorkerMail, WorkerThreads);
+from fezzik.js.engine import (JsLimits);
+from fezzik.sandbox.memory import (freeBlock, get64, newBlock, newCText);
+
+@symbol("pthread_create") extern native "c" func c_threadCreate(out: int, attributes: int, start: int, argument: int): int32;
+@symbol("pthread_join") extern native "c" func c_threadJoin(thread: int, out: int): int32;
+@symbol("dlsym") extern native "c" func c_dlsym(library: int, name: int): int;
+
+# In a function of its own: a native build of the bootstrap compiler does not find `join` on a field that is an Option.
+func waitForEnd(thread: ThreadHandle[int]): int { return thread.join(); }
+
+class ThreadLine implements WorkerLine {
+    let block: int;
+    let pipe: WorkerPipe;
+    let thread: ThreadHandle[int];
+    var joined: bool = false;
+
+    pub func constructor(limits: JsLimits) {
+        let b = newWorkerBlock(limits.heapWords, limits.stack, limits.nesting);
+        self.block = b;
+        self.pipe = WorkerPipe(b, false);
+        self.thread = Thread.spawnWith(func(): int => runWorker(b));
+    }
+    pub safe func post(kind: int, text: string): bool { return !self.joined and self.pipe.post(kind, text); }
+    pub safe func takeInto(mail: WorkerMail): bool {
+        if (self.joined) { return false; }
+        let next = self.pipe.take();
+        match (next) {
+            Some(x) => {
+                let m = mail;
+                m.kind = x.kind;
+                m.text = x.text;
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    pub safe func isDone(): bool { return self.joined or self.pipe.isDone(); }
+    pub safe func stop(): void { if (!self.joined) { self.pipe.stop(); } }
+    ## Waits for the thread's end.
+    pub safe func join(): void {
+        if (self.joined) { return; }
+        self.pipe.stop();
+        let r = waitForEnd(self.thread);
+        let m = self;
+        safe { m.joined = true; }
+        freeWorkerBlock(self.block);
+    }
+}
+
+const MOST_WORKERS: int = 16;
+
+# The runtime makes the string of each ASCII character, and the empty one, at its first use and keeps it for all threads, without
+# a lock. The page makes them all before its first thread, so that no two threads do.
+func makeCharacters(): bool {
+    var all: list[int] = [];
+    for (var i = 0; i < 128; i = i + 1) { all.push(i); }
+    let text = copiedBytes(all).toString();
+    var length = 0;
+    for (c in text.chars()) { length = length + c.byteLength(); }
+    return length == 128 and text.substring(0, 0) == "";
+}
+
+pub class PosixWorkers implements WorkerThreads {
+    let limits: JsLimits;
+    let most: int;
+    var ready: bool = false;
+
+    ## `limits`: of each worker. `most`: how many a page may have at a time, 16 at the most.
+    pub func constructor(limits: JsLimits = JsLimits(heapWords = 16000000), most: int = 8) {
+        self.limits = limits;
+        self.most = if (most > MOST_WORKERS) { MOST_WORKERS } else { most };
+    }
+    pub func mostWorkers(): int { return self.most; }
+
+    ## Whether this process may start threads: a sandbox can refuse it, and Loup ends a process whose thread does not start.
+    pub safe func offered(): bool {
+        let name = newCText("getpid");
+        # RTLD_DEFAULT is 0 on Linux and -2 on macOS.
+        var start = c_dlsym(0, name);
+        if (start == 0) { start = c_dlsym(-2, name); }
+        freeBlock(name);
+        if (start == 0) { return false; }
+        let t = newBlock(8);
+        let good = (c_threadCreate(t, 0, start, 0) as int) == 0;
+        if (good) { let r = c_threadJoin(get64(t), 0); }
+        freeBlock(t);
+        return good;
+    }
+    pub safe func start(): WorkerLine {
+        if (!self.ready) {
+            let m = self;
+            safe { m.ready = makeCharacters(); }
+        }
+        return ThreadLine(self.limits);
+    }
+}

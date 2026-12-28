@@ -40,7 +40,19 @@ def main():
             sys.exit("\n".join(l[:700] for l in done.stdout.splitlines() if "error" in l or "failed" in l) + "\nThe soak did not build")
     (work / "rounds.txt").write_text((words[0] if words else "2000") + "\n" + (words[1] if len(words) > 1 else "") + "\n")
     if "--valgrind" not in sys.argv:
-        sys.exit(subprocess.run([str(exe)], cwd=work).returncode)
+        # Each part in a process of its own: a later one would take the memory that earlier ones gave back, and hide what it loses.
+        rounds, part = words[0] if words else "2000", words[1] if len(words) > 1 else ""
+        (work / "rounds.txt").write_text("0\n?\n")
+        names = subprocess.run([str(exe)], cwd=work, stdout=subprocess.PIPE, text=True).stdout.split("\n")
+        worst = 0
+        for name in (n for n in names if n and part in n):
+            (work / "rounds.txt").write_text(rounds + "\n" + name + "\n")
+            done = subprocess.run([str(exe)], cwd=work, stdout=subprocess.PIPE, text=True, errors="replace")
+            print(done.stdout.replace("END\n", ""), end="", flush=True)
+            if done.returncode != 0:
+                print("%s: ended with %d" % (name, done.returncode))
+                worst = 1
+        sys.exit(worst)
     done = subprocess.run(["valgrind", "--leak-check=full", "--show-leak-kinds=definite", "--num-callers=30", "--error-limit=no",
                            "--main-stacksize=67108864", str(exe)],
                           cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")

@@ -1,0 +1,189 @@
+@mode(host.native)
+
+# What a page and the thread of one worker share (Linux and macOS): a block of plain memory with two queues of bytes, a lock and a condition.
+#
+# Loup counts lists without a lock, and builds the index of a dictionary at its first read. So nothing of Loup's own may be seen by both threads:
+# the thread gets the block's address, each side has a `WorkerPipe` of its own over it, and a text is copied in and out as UTF-8. Whoever waits
+# sleeps in the system.
+
+from fezzik.engine.js_worker_mail import (WorkerMail);
+from fezzik.sandbox.memory import (freeBlock, get64, get8, newBlock, put64, put8);
+
+@symbol("pthread_mutex_init") extern native "c" func c_mutexInit(m: int, kind: int): int32;
+@symbol("pthread_mutex_lock") extern native "c" func c_mutexLock(m: int): int32;
+@symbol("pthread_mutex_unlock") extern native "c" func c_mutexUnlock(m: int): int32;
+@symbol("pthread_mutex_destroy") extern native "c" func c_mutexDestroy(m: int): int32;
+@symbol("pthread_cond_init") extern native "c" func c_condInit(c: int, kind: int): int32;
+@symbol("pthread_cond_wait") extern native "c" func c_condWait(c: int, m: int): int32;
+@symbol("pthread_cond_timedwait") extern native "c" func c_condTimedWait(c: int, m: int, until: int): int32;
+@symbol("pthread_cond_signal") extern native "c" func c_condSignal(c: int): int32;
+@symbol("pthread_cond_destroy") extern native "c" func c_condDestroy(c: int): int32;
+@symbol("clock_gettime") extern native "c" func c_clockGettime(clock: int32, out: int): int32;
+
+# The block. A mutex takes at most 64 bytes on these systems, a condition 48.
+const COND: int = 64;
+const WHEN: int = 128;
+const TO_WORKER: int = 144;
+const TO_PAGE: int = 168;
+const STOP: int = 192;
+const DONE: int = 200;
+const HEAP: int = 208;
+const STACK: int = 216;
+const NESTING: int = 224;
+const BLOCK: int = 232;
+# A queue: first, last, bytes in it. An entry: next, kind, size, then the text.
+const HEAD: int = 24;
+
+## The most bytes that may wait in one direction.
+pub const MOST_WAITING: int = 268435456;
+
+## Milliseconds of the clock 0 (since 1970) or of one that only goes forward.
+pub func clockMs(clock: int): float {
+    let t = newBlock(16);
+    let r = c_clockGettime(clock as int32, t);
+    let v = (get64(t) as float) * 1000.0 + (get64(t + 8) as float) / 1000000.0;
+    freeBlock(t);
+    return v;
+}
+
+func textAt(p: int, n: int): string {
+    var out: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { out.push(get8(p + i)); }
+    let data = bytesFromInts(out);
+    return data.decode();
+}
+
+## The page makes the block and frees it, after the thread has ended.
+pub func newWorkerBlock(heapWords: int, stack: int, nesting: int): int {
+    let b = newBlock(BLOCK);
+    let m = c_mutexInit(b, 0);
+    let c = c_condInit(b + COND, 0);
+    put64(b + HEAP, heapWords);
+    put64(b + STACK, stack);
+    put64(b + NESTING, nesting);
+    return b;
+}
+pub func freeWorkerBlock(b: int): void {
+    for (q in [TO_WORKER, TO_PAGE]) {
+        var e = get64(b + q);
+        while (e != 0) {
+            let next = get64(e);
+            freeBlock(e);
+            e = next;
+        }
+    }
+    let c = c_condDestroy(b + COND);
+    let m = c_mutexDestroy(b);
+    freeBlock(b);
+}
+
+## One side's end.
+pub final class WorkerPipe {
+    let block: int;
+    let out: int;
+    let in_: int;
+
+    pub func constructor(block: int, isWorker: bool) {
+        self.block = block;
+        self.out = if (isWorker) { TO_PAGE } else { TO_WORKER };
+        self.in_ = if (isWorker) { TO_WORKER } else { TO_PAGE };
+    }
+
+    pub func heapWords(): int { return get64(self.block + HEAP); }
+    pub func stack(): int { return get64(self.block + STACK); }
+    pub func nesting(): int { return get64(self.block + NESTING); }
+
+    ## False when too much waits already.
+    pub func post(kind: int, text: string): bool {
+        let n = text.byteLength();
+        let q = self.block + self.out;
+        let e = newBlock(HEAD + n);
+        put64(e + 8, kind);
+        put64(e + 16, n);
+        for (var i = 0; i < n; i = i + 1) { put8(e + HEAD + i, text.byteAt(i)); }
+        let l = c_mutexLock(self.block);
+        let good = get64(q + 16) + n <= MOST_WAITING;
+        if (good) {
+            put64(q + 16, get64(q + 16) + n + HEAD);
+            let last = get64(q + 8);
+            if (last == 0) { put64(q, e); } else { put64(last, e); }
+            put64(q + 8, e);
+        }
+        let s = c_condSignal(self.block + COND);
+        let u = c_mutexUnlock(self.block);
+        if (!good) { freeBlock(e); }
+        return good;
+    }
+
+    ## The next message, if one is there.
+    pub func take(): WorkerMail? {
+        let l = c_mutexLock(self.block);
+        let e = self.unhooked();
+        let u = c_mutexUnlock(self.block);
+        return mailOf(e);
+    }
+
+    ## The worker's: sleeps until a message comes, the page wants an end (None), or the time of clock 0 comes (None); 0: any time.
+    pub func await_(until: float): WorkerMail? {
+        let l = c_mutexLock(self.block);
+        var e = 0;
+        while (get64(self.block + STOP) == 0) {
+            e = self.unhooked();
+            if (e != 0) { break; }
+            if (until == 0.0) {
+                let w = c_condWait(self.block + COND, self.block);
+            } else {
+                if (clockMs(0) >= until) { break; }
+                let whole = (until / 1000.0) as int;
+                put64(self.block + WHEN, whole);
+                let rest = ((until - (whole as float) * 1000.0) * 1000000.0) as int;
+                put64(self.block + WHEN + 8, if (rest > 999999999) { 999999999 } else { rest });
+                let w = c_condTimedWait(self.block + COND, self.block, self.block + WHEN);
+            }
+        }
+        let u = c_mutexUnlock(self.block);
+        return mailOf(e);
+    }
+
+    # The first entry, out of the queue; the lock is held.
+    func unhooked(): int {
+        let q = self.block + self.in_;
+        let e = get64(q);
+        if (e == 0) { return 0; }
+        put64(q, get64(e));
+        if (get64(e) == 0) { put64(q + 8, 0); }
+        put64(q + 16, get64(q + 16) - get64(e + 16) - HEAD);
+        return e;
+    }
+
+    ## Asks the thread to end: a running script is stopped, and a wait ends.
+    pub func stop(): void {
+        let l = c_mutexLock(self.block);
+        put64(self.block + STOP, 1);
+        let s = c_condSignal(self.block + COND);
+        let u = c_mutexUnlock(self.block);
+    }
+    pub func isStopped(): bool { return get64(self.block + STOP) != 0; }
+
+    ## The thread's last word.
+    pub func finish(): void {
+        let l = c_mutexLock(self.block);
+        put64(self.block + DONE, 1);
+        let u = c_mutexUnlock(self.block);
+    }
+    pub func isDone(): bool {
+        let l = c_mutexLock(self.block);
+        let d = get64(self.block + DONE);
+        let u = c_mutexUnlock(self.block);
+        return d != 0;
+    }
+}
+
+# An entry as a message; the entry is freed.
+func mailOf(e: int): WorkerMail? {
+    if (e == 0) { return None; }
+    let kind = get64(e + 8);
+    let text = textAt(e + HEAD, get64(e + 16));
+    freeBlock(e);
+    return Some(WorkerMail(kind, text));
+}

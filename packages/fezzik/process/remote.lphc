@@ -3,27 +3,30 @@
 # An engine whose pages run in processes of their own, one for each site of each tab. To the application it looks like the engine in this
 # process; it never waits for a page.
 
-from fezzik.engine.embed import (ASK_FILES, DownloadOffer, Embedder, PERMISSION_CLIPBOARD_READ, PageMessage, PageOptions, Question);
+from fezzik.engine.embed import (ASK_FILES, ASK_PERMISSION, DownloadOffer, Embedder, MenuPlace, PERMISSION_CLIPBOARD_READ, PageMessage, PageOptions, Question);
 from fezzik.font.fontset import (FontProvider);
-from fezzik.ipc.messages import (AskDownload, AskNewWindow, CanvasFree, ClipboardText, Create, Dark, Decision, DownloadDecision, Evaluate, Find, Focus, FrameReady, FromPage, Go,
-    HistoryLength, Invoked, IpcAnswer, IpcCanvas, IpcMessage, IpcQuestion, KeyEvent, LoadHtml, MouseEvent, Navigate, NewWindowDecision, Paste, Permitted, PickOption, Preedit, Reload,
-    Resize, SelectAll, Stop, StopDialogs, TextEvent, ToPage, WheelEvent);
-from fezzik.ipc.shared import (SharedPicture, newPicture);
+from fezzik.ipc.packed import (bytesOfPacked);
+from fezzik.ipc.messages import (AskDownload, AskNewWindow, CanvasFree, ClipboardText, Create, Dark, Decision, DownloadDecision, Evaluate, Find, Focus, FrameReady, FromPage, FromPageArrival, Go, HistoryLength, Invoked, IpcAnswer, IpcCanvas, IpcMenuPlace, IpcMessage, IpcQuestion, KeyEvent, LoadHtml, MouseEvent, Navigate, NewWindowDecision, Paste, Permitted, PickOption, Preedit, Reload, Resize, SelectAll, Stop, StopDialogs, TextEvent, ToPage, WheelEvent);
+from fezzik.ipc.shared import (SharedPicture);
 from fezzik.ipc.transport import (MemorySource);
 from fezzik.net.types import (Response);
 from fezzik.paint.surface import (Surface);
 from fezzik.sandbox.profile import (pageProfile);
-from fezzik.shell.view import (KeyInput, MouseInput, PageView, PxRect, WheelInput, pxRect);
+from fezzik.shell.view import (KeyInput, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, MOUSE_DOWN, MOUSE_UP, MouseInput, PageView, PxRect, WheelInput, pxRect);
 from fezzik.url.url import (parseUrl);
 from system.time import (monotonicNs);
 from .allowed import (HostRules);
-from .convert import (LABEL, LONG_TEXT, WHOLE_TEXT, choicesIn, cutText, optionsOut, placeIn);
+from .convert import (LABEL, LONG_TEXT, WHOLE_TEXT, choicesIn, cutText, optionsOut);
+from .documents import (SENT_AGAIN, SENT_BY_USER);
 from .fetching import (Fetcher);
 from .home import (FontHome, PartitionHome);
+from .outbox import (ProcessLimits);
+from .site_load import (WholeAnswer);
 from .port import (EmbeddedPage, PageEngine);
-from .site_process import (ProcessOwner, SiteProcess, pageIn);
-from .sites import (FILE_SITE, processSite);
+from .site_process import (GREEDY, ProcessOwner, SiteProcess, pageIn);
+from .sites import (FILE_SITE, documentOrigin, filePath, isSameDocument, placeOf, processSite, shownUrl);
 from .system import (ProcessSystem, ROLE_PAGE, StartedHelper, Watcher);
+from .watch import (HelperWatch);
 
 const CANVASES: int = 3;
 const MOST_PENDING: int = 256;
@@ -36,8 +39,16 @@ const BUSY_MS: int = 8;
 const IDLE_MS: int = 50;
 ## With an event loop that wakes for the processes: only the watch over hanging ones is left.
 const WATCHED_MS: int = 1000;
+const UNSENT_MS: int = 4;
 const ACTIVE_MS: int = 1000;
 const SAVE_MS: int = 5000;
+## For so long after a click or a key a page may copy and paste.
+const USED_MS: int = 3000;
+## Questions of one page that wait for the user.
+const MOST_QUESTIONS: int = 8;
+## So long a navigation that a page wants has before the page can put another in its place.
+const PATIENCE_MS: int = 1000;
+const LOOK_MS: int = 1000;
 
 func nowMs(): int { return monotonicNs() / 1000000; }
 
@@ -49,14 +60,23 @@ pub class RemoteSettings {
     ## The hosts that may be asked, as `HostList.add` takes them: none, unless they are named. And what follows a refusal.
     pub var hosts: list[string] = [];
     pub var hostHint: string = "";
+    ## The bytes of memory that a page process may hold; with more it is ended.
+    pub var memory: int = 4294967296;
+    ## The user's home folder, by which a page in a file reads less; "": the system tells.
+    pub var home: string = "";
+    pub let limits: ProcessLimits;
+    pub func constructor() { self.limits = ProcessLimits(); }
 }
 
 class HostCanvas {
     pub let id: int;
     pub let picture: SharedPicture;
-    pub func constructor(id: int, picture: SharedPicture) {
+    ## The memory that the picture is in, which may have room for more.
+    pub let whole: SharedPicture;
+    pub func constructor(id: int, picture: SharedPicture, whole: SharedPicture) {
         self.id = id;
         self.picture = picture;
+        self.whole = whole;
     }
 }
 
@@ -73,17 +93,25 @@ class TabGuest {
     ## What it was started for.
     pub let url: string;
     ## The answer that brought it here; its first request gets it.
-    pub var held: Response?;
+    pub var held: WholeAnswer?;
     pub var loading: bool;
     ## Told before it was shown.
     pub var title: string;
     pub var cursor: string;
     var canvases: list[HostCanvas];
     pub var front: HostCanvas?;
+    ## The user or the embedder wants it: no page can put another in its place.
+    pub let isUsers: bool;
     ## Why the page before it died; "" when it did not. This one shows that.
     pub let fault: string;
+    ## A page of another site chose the address.
+    pub var isForeign: bool;
+    pub let since: int;
 
-    pub func constructor(process: SiteProcess, page: int, low: int, isNew: bool, url: string, fault: string) {
+    pub func constructor(process: SiteProcess, page: int, low: int, isNew: bool, url: string, fault: string, isUsers: bool = false) {
+        self.isUsers = isUsers;
+        self.isForeign = false;
+        self.since = nowMs();
         self.process = process;
         self.page = page;
         self.low = low;
@@ -100,7 +128,8 @@ class TabGuest {
         self.front = None;
     }
 
-    pub safe modifier func setHeld(r: Response?): void { self.held = r; }
+    pub safe modifier func setHeld(r: WholeAnswer?): void { self.held = r; }
+    pub safe modifier func setForeign(on: bool): void { self.isForeign = on; }
     pub safe modifier func setLoading(on: bool): void {
         self.loading = on;
     }
@@ -113,20 +142,21 @@ class TabGuest {
     }
 
     ## New pictures of this size to paint in.
-    pub safe modifier func makeCanvases(memory: MemorySource, width: int, height: int, firstId: int): void {
+    pub safe modifier func makeCanvases(width: int, height: int, firstId: int): void {
         self.dropCanvases();
         for (i in 0..CANVASES) {
-            match (newPicture(memory, width, height)) {
-                Ok(p) => {
-                    self.canvases.push(HostCanvas(firstId + i, p));
-                    self.process.tell(ToPage.IpcCanvas(IpcCanvas(page = self.page, canvas = firstId + i, picture = p)));
+            match (self.process.canvas(width, height)) {
+                Some(p) => {
+                    self.canvases.push(HostCanvas(firstId + i, SharedPicture(width, height, p.memory), p));
+                    let note = IpcCanvas(page = self.page, canvas = firstId + i, width = width, height = height, picture = p);
+                    self.process.tell(ToPage.IpcCanvas(note));
                 }
-                Err(e) => {}
+                None => {}
             }
         }
     }
     pub safe modifier func dropCanvases(): void {
-        for (c in self.canvases) { c.picture.close(); }
+        for (c in self.canvases) { self.process.giveBack(c.whole); }
         self.canvases = [];
         self.front = None;
     }
@@ -146,12 +176,69 @@ class TabGuest {
     }
 }
 
+# A question of a page that waits for the user. The embedder knows it by a number of the browser's own.
+class OpenQuestion {
+    pub let process: SiteProcess;
+    pub let page: int;
+    ## The number that the page's process gave it.
+    pub let theirs: int;
+    pub let kind: int;
+    pub func constructor(process: SiteProcess, page: int, theirs: int, kind: int) {
+        self.process = process;
+        self.page = page;
+        self.theirs = theirs;
+        self.kind = kind;
+    }
+    pub func isOf(process: SiteProcess, page: int): bool { return self.page == page and self.process.isSame(process); }
+}
+
 func escaped(s: string): string { return s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;"); }
 
 func errorPage(why: string, url: string): string {
     return "<!doctype html><meta charset=utf-8><title>This page has stopped</title><style>body{font:16px sans-serif;margin:15% auto;max-width:36em;color:#333;background:#fff}"
         + "a{display:inline-block;margin-top:1em;padding:.5em 1.2em;background:#2563c9;color:#fff;text-decoration:none;border-radius:4px}p{overflow-wrap:anywhere}</style>"
         + "<h2>This page has stopped</h2><p>" + escaped(why) + "<p>" + escaped(cutText(url, 2000)) + "<p><a href=\"https://reload.invalid/\">Load it again</a>";
+}
+
+func bytesOf(w: WholeAnswer?): int {
+    return match w {
+        Some(x) => x.body.length(),
+        None => 0,
+    };
+}
+
+func isPasteKey(e: KeyInput): bool {
+    let mods = e.mods & (MOD_ALT + MOD_CTRL + MOD_META + MOD_SHIFT);
+    if (e.key == "Insert") { return mods == MOD_SHIFT; }
+    let word = mods & (MOD_ALT + MOD_CTRL + MOD_META);
+    return e.key.toLowerCase() == "v" and (word == MOD_CTRL or word == MOD_META);
+}
+
+# An entry of a tab's history.
+class TabEntry {
+    pub let url: string;
+    ## A page of another site brought the user there: also when the user loads it again, the request is not the user's own.
+    pub let isForeign: bool;
+    pub func constructor(url: string, isForeign: bool) {
+        self.url = url;
+        self.isForeign = isForeign;
+    }
+}
+
+# Where a page wants the tab to go, while it is on its way to where the page wanted it before.
+class TabWish {
+    pub let url: string;
+    pub let low: int;
+    pub let isNew: bool;
+    pub let held: WholeAnswer?;
+    pub let isForeign: bool;
+    pub func constructor(url: string, low: int, isNew: bool, held: WholeAnswer?, isForeign: bool) {
+        self.url = url;
+        self.low = low;
+        self.isNew = isNew;
+        self.held = held;
+        self.isForeign = isForeign;
+    }
 }
 
 pub class RemotePage implements EmbeddedPage, PageView {
@@ -161,7 +248,9 @@ pub class RemotePage implements EmbeddedPage, PageView {
     var guest: TabGuest?;
     # On its way to another site: shown when it has a document.
     var next: TabGuest?;
-    var entries: list[string];
+    # The last wish of the page that came too soon.
+    var wish: TabWish?;
+    var entries: list[TabEntry];
     var at: int;
     var title_: string;
     var cursor_: string;
@@ -176,6 +265,9 @@ pub class RemotePage implements EmbeddedPage, PageView {
     var active: int;
     var closed: bool;
     var deaths: list[int];
+    var usedAt: int;
+    var mayCopy: bool;
+    var mayPaste: bool;
 
     pub func constructor(engine: RemoteEngine, number: int, options: PageOptions) {
         self.engine = engine;
@@ -183,6 +275,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
         self.options = options;
         self.guest = None;
         self.next = None;
+        self.wish = None;
         self.entries = [];
         self.at = -1;
         self.title_ = "";
@@ -198,16 +291,20 @@ pub class RemotePage implements EmbeddedPage, PageView {
         self.active = nowMs();
         self.closed = false;
         self.deaths = [];
+        self.usedAt = -USED_MS;
+        self.mayCopy = false;
+        self.mayPaste = false;
     }
 
     # ---------------------------------------------------------------- its guests
 
     # A guest in a process, with all that the page was told before.
-    safe modifier func enter(by: SiteProcess, low: int, isNew: bool, url: string, fault: string): TabGuest {
+    safe modifier func enter(by: SiteProcess, low: int, isNew: bool, url: string, fault: string, isUsers: bool = false): TabGuest {
         let process = by;
         process.addPage(self.number_);
-        let g = TabGuest(process, self.number_, low, isNew, url, fault);
-        process.tell(ToPage.Create(Create(page = self.number_, options = optionsOut(self.options))));
+        let g = TabGuest(process, self.number_, low, isNew, url, fault, isUsers);
+        let note = Create(page = self.number_, options = optionsOut(self.options), streams = self.engine.fetcher().offersStreams());
+        process.tell(ToPage.Create(note));
         self.dress(g);
         return g;
     }
@@ -220,7 +317,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
     safe modifier func size(guest: TabGuest): void {
         let g = guest;
         g.process.tell(ToPage.Resize(Resize(page = self.number_, width = self.width, height = self.height, scale = self.scale)));
-        g.makeCanvases(self.engine.memory(), self.width, self.height, self.canvasId);
+        g.makeCanvases(self.width, self.height, self.canvasId);
         self.canvasId = self.canvasId + CANVASES;
     }
 
@@ -228,7 +325,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
     pub safe modifier func adopt(by: SiteProcess): void {
         let process = by;
         process.addPage(self.number_);
-        let g = TabGuest(process, self.number_, 0, true, "", "");
+        let g = TabGuest(process, self.number_, 0, true, "about:blank", "");
         self.guest = Some(g);
     }
     ## Its engine knows of it now.
@@ -239,66 +336,136 @@ pub class RemotePage implements EmbeddedPage, PageView {
         }
     }
 
-    safe modifier func leave(guest: TabGuest): void {
+    # `atOnce`: it has shown nothing, so it has nothing to save.
+    safe modifier func leave(guest: TabGuest, atOnce: bool = false): void {
         let g = guest;
         g.dropCanvases();
+        self.engine.dropQuestions(g.process, self.number_, -1);
         g.process.removePage(self.number_);
+        if (atOnce and g.count == 0 and g.process.count() == 0) { g.process.end(""); }
     }
-    safe modifier func dropNext(): void {
-        match (self.next) {
-            Some(n) => { self.leave(n); }
+    safe modifier func dropNext(atOnce: bool = false): void {
+        let old = self.next;
+        self.next = None;
+        match (old) {
+            Some(n) => { self.leave(n, atOnce); }
             None => {}
         }
-        self.next = None;
     }
 
-    # Starts a guest in another process. `low`: where in the history it goes.
-    safe modifier func away(url: string, low: int, isNew: bool, held: Response?): void {
-        self.dropNext();
+    # Starts a guest in another process. `low`: where in the history it goes. `isUsers`: the user wants it, and not a page; `isKept`: the user wanted
+    # what led to it.
+    safe modifier func away(url: string, low: int, isNew: bool, held: WholeAnswer?, isUsers: bool, isForeign: bool, isKept: bool = false): void {
+        self.wish = None;
+        self.dropNext(true);
         let site = processSite(url);
-        match (self.engine.processFor(self.options.partition, site)) {
+        match (self.engine.processFor(self, site, url)) {
             Ok(process) => {
-                let g = self.enter(process, low, isNew, url, "");
+                let g = self.enter(process, low, isNew, url, "", isUsers or isKept);
                 g.setHeld(held);
-                if (site == FILE_SITE) {
-                    process.setSite(site);
-                }
+                g.setForeign(isForeign);
                 match (process.documents(self.number_)) {
                     Some(d) => {
-                        d.setSent(true);
+                        if (isUsers and held == None) { d.name(url, if (isForeign) { SENT_AGAIN } else { SENT_BY_USER }); }
                         if (site == FILE_SITE) { d.top(url, FILE_SITE); }
                     }
                     None => {}
                 }
-                process.tell(ToPage.Navigate(Navigate(page = self.number_, url = url)));
+                let note = Navigate(page = self.number_, url = url);
+                process.tell(ToPage.Navigate(note));
                 self.next = Some(g);
                 self.wake();
                 self.engine.embedder().onLoading(self.number_, true);
             }
-            Err(e) => { self.engine.embedder().onLoadFailed(self.number_, url, e); }
+            Err(e) => { self.engine.embedder().onLoadFailed(self.number_, shownUrl(url), e); }
         }
     }
 
-    ## The answer to a request of this page came from another site.
-    pub safe modifier func handOver(process: SiteProcess, answer: Response): void {
-        # A page that goes back or forward replaces no entry.
-        var low = self.at + 1;
-        var isNew = true;
+    # The same for a page. One navigation of a page is on its way at a time: each costs a process. The last wish waits until that one has come to
+    # nothing, or has had its time.
+    safe modifier func awayForPage(url: string, low: int, isNew: bool, held: WholeAnswer?, isForeign: bool): void {
         match (self.next) {
             Some(n) => {
-                if (n.process.isSame(process)) {
-                    low = n.low;
-                    isNew = n.isNew;
+                if (nowMs() - n.since < PATIENCE_MS) {
+                    self.wish = Some(TabWish(url, low, isNew, held, isForeign));
+                    return;
                 }
             }
             None => {}
         }
+        self.away(url, low, isNew, held, false, isForeign);
+    }
+    ## The bytes of documents that wait for their process.
+    pub func held(): int {
+        var n = 0;
+        match (self.next) {
+            Some(g) => { n = n + bytesOf(g.held); }
+            None => {}
+        }
+        match (self.wish) {
+            Some(w) => { n = n + bytesOf(w.held); }
+            None => {}
+        }
+        return n;
+    }
+    ## Goes nowhere.
+    pub safe modifier func giveUp(why: string): void {
+        let url = match self.next {
+            Some(g) => g.url,
+            None => self.address(),
+        };
+        self.wish = None;
+        self.dropNext(true);
+        self.engine.embedder().onLoadFailed(self.number_, shownUrl(url), why);
+        self.engine.embedder().onLoading(self.number_, false);
+    }
+    ## Does what the page wished for, when it is time.
+    pub safe modifier func follow(): void {
+        if (self.closed) { return; }
+        match (self.wish) {
+            Some(w) => {
+                match (self.next) {
+                    Some(n) => { if (nowMs() - n.since < PATIENCE_MS) { return; } }
+                    None => {}
+                }
+                self.away(w.url, w.low, w.isNew, w.held, false, w.isForeign);
+            }
+            None => {}
+        }
+    }
+    func isOther(process: SiteProcess, url: string): bool { return placeOf(url) == "" or placeOf(process.site()) != placeOf(url); }
+
+    # Whether the tab is on its way to where the user wants it, and `process` is not the one that goes there.
+    func isLeaving(process: SiteProcess): bool {
+        return match self.next {
+            Some(n) => n.isUsers and !n.process.isSame(process),
+            None => false,
+        };
+    }
+
+    ## For a page: its document goes on to an address that another process has to load.
+    pub safe modifier func goElsewhere(process: SiteProcess, url: string): void { if (!self.isLeaving(process)) { self.awayForPage(url, self.at + 1, true, None, self.isOther(process, url)); } }
+
+    ## The answer to a request of this page came from another site. `isUsers`: the request was the user's own, as the browser knows it.
+    pub safe modifier func handOver(process: SiteProcess, whole: WholeAnswer, isUsers: bool): void {
+        let answer = whole.response;
+        if (self.isLeaving(process)) { return; }
         # The embedder serves its own schemes again.
-        self.away(answer.url, low, isNew, if (answer.url.startsWith("http")) { Some(answer) } else { None });
+        let held = if (answer.url.startsWith("http") or answer.kind == "error") { Some(whole) } else { None };
+        match (self.next) {
+            Some(n) => {
+                if (n.process.isSame(process)) {
+                    self.away(answer.url, n.low, n.isNew, held, false, n.isForeign or (!isUsers and placeOf(n.url) != placeOf(answer.url)), n.isUsers);
+                    return;
+                }
+            }
+            None => {}
+        }
+        self.awayForPage(answer.url, self.at + 1, true, held, !isUsers and self.isOther(process, answer.url));
     }
 
     ## Its first request; None: it has to load by itself.
-    pub safe modifier func takeHeld(process: SiteProcess): Response? {
+    pub safe modifier func takeHeld(process: SiteProcess): WholeAnswer? {
         match (self.next) {
             Some(n) => {
                 if (n.process.isSame(process)) {
@@ -314,14 +481,15 @@ pub class RemotePage implements EmbeddedPage, PageView {
 
     ## The process has ended.
     pub safe modifier func died(process: SiteProcess, why: string): void {
+        self.engine.dropQuestions(process, self.number_, -1);
         match (self.next) {
             Some(n) => {
                 if (n.process.isSame(process)) {
                     n.dropCanvases();
                     self.next = None;
-                    self.engine.embedder().onLoadFailed(self.number_, n.url, why);
+                    self.engine.embedder().onLoadFailed(self.number_, shownUrl(n.url), why);
                     self.engine.embedder().onLoading(self.number_, false);
-                    if (self.guest == None) { self.showFault(why, n.url, n.low, n.isNew, n.fault != ""); }
+                    if (self.guest == None) { self.showFault(why, n.url, n.low, n.isNew, n.fault != "", n.isForeign); }
                     return;
                 }
             }
@@ -332,16 +500,16 @@ pub class RemotePage implements EmbeddedPage, PageView {
                 if (!g.process.isSame(process)) { return; }
                 g.dropCanvases();
                 self.guest = None;
-                let url = self.url();
-                self.engine.embedder().onLoadFailed(self.number_, url, why);
-                if (self.next == None) { self.showFault(why, url, if (self.at < 0) { 0 } else { self.at }, self.at < 0, g.fault != ""); }
+                let url = self.address();
+                self.engine.embedder().onLoadFailed(self.number_, shownUrl(url), why);
+                if (self.next == None) { self.showFault(why, url, if (self.at < 0) { 0 } else { self.at }, self.at < 0, g.fault != "", g.isForeign); }
             }
             None => {}
         }
     }
 
     # The error page has a process of its own like any other; when that dies too, there is none, and `reload` starts again.
-    safe modifier func showFault(why: string, url: string, low: int, isNew: bool, again: bool): void {
+    safe modifier func showFault(why: string, url: string, low: int, isNew: bool, again: bool, isForeign: bool): void {
         let now = nowMs();
         var recent: list[int] = [];
         for (d in self.deaths) { if (now - d < MINUTE) { recent.push(d); } }
@@ -350,11 +518,13 @@ pub class RemotePage implements EmbeddedPage, PageView {
         self.pending = [pxRect(0, 0, self.width, self.height)];
         self.wake();
         if (again or recent.length() > MOST_DEATHS) { return; }
-        match (self.engine.processFor(self.options.partition, "")) {
+        match (self.engine.processFor(self, "", "")) {
             Ok(process) => {
                 let g = self.enter(process, low, isNew, url, why);
+                g.setForeign(isForeign);
                 process.setGiven();
-                process.tell(ToPage.LoadHtml(LoadHtml(page = self.number_, html = errorPage(why, url), baseUrl = "about:blank")));
+                let note = LoadHtml(page = self.number_, html = errorPage(why, shownUrl(url)), baseUrl = "about:blank");
+                process.tell(ToPage.LoadHtml(note));
                 self.next = Some(g);
             }
             Err(e) => {}
@@ -390,49 +560,94 @@ pub class RemotePage implements EmbeddedPage, PageView {
             Some(found) => {
                 let g = found;
                 if (count < 1 or at >= count or count > MOST_ENTRIES) { return; }
+                let isNews = g.count == 0 or at != g.at or count != g.count;
+                let url = if (g.fault != "") { g.url } else { self.believed(g, claimed, isNews) };
+                if (url == "") { return; }
                 if (!self.isShown(process)) { self.commit(g); }
                 self.wake();
-                let url = if (g.fault != "") { g.url } else { self.believed(g, claimed, at) };
                 var all = self.entries;
                 let place = g.low + at;
                 # The page went on from its place: what came after is gone.
-                let known = if (place < all.length()) { all[place] } else { "" };
+                let known = if (place < all.length()) { all[place].url } else { "" };
                 let isPushed = count > g.count or (count < g.count or (at > g.at and at == count - 1 and known != url));
                 if (g.count == 0) {
                     if (g.isNew) { all = all.slice(0, if (g.low < all.length()) { g.low } else { all.length() }); }
                 } else if (isPushed) { all = all.slice(0, if (g.low + at < all.length()) { g.low + at } else { all.length() }); }
-                while (all.length() < g.low + (if (isPushed) { at + 1 } else { count })) { all.push(url); }
-                all[place] = url;
+                # Only the first of its entries can be another site's choice: the others are its own.
+                while (all.length() < g.low + (if (isPushed) { at + 1 } else { count })) { all.push(TabEntry(url, g.count == 0 and all.length() == g.low and g.isForeign)); }
+                all[place] = TabEntry(url, all[place].isForeign);
                 let length = all.length();
                 self.entries = all;
                 g.place(g.low, at, count);
                 self.at = place;
                 process.tell(ToPage.HistoryLength(HistoryLength(page = self.number_, length = if (length > 100000) { 100000 } else { length })));
-                self.engine.embedder().onUrl(self.number_, url);
+                self.engine.embedder().onUrl(self.number_, shownUrl(url));
             }
             None => {}
         }
     }
 
-    # An address of another site is a lie, unless this process could not load it.
-    func believed(g: TabGuest, claimed: string, at: int): string {
-        let site = g.process.site();
-        let theirs = processSite(claimed);
-        if (theirs == "" or theirs == site or claimed == g.url or g.process.given) { return claimed; }
+    # The address to show for the one that the page's process names. Of the document that the browser let it have, a script may change all but the
+    # origin; before there is one, it can only be the address that the browser named. For anything else the true one is shown. "": this is still the
+    # document before, and nothing new.
+    func believed(g: TabGuest, claimed: string, isNews: bool): string {
+        var had = "";
+        var wasBefore = false;
         match (g.process.documents(self.number_)) {
-            Some(d) => { return if (d.topUrl() == "") { g.url } else { d.topUrl() }; }
-            None => { return "about:blank"; }
+            Some(d) => {
+                had = d.topUrl();
+                wasBefore = d.isBefore(claimed);
+            }
+            None => {}
         }
+        let true_ = if (had != "") { had } else { g.url };
+        match (parseUrl(claimed, None)) {
+            Some(u) => {
+                let said = u.href();
+                if (isSameDocument(said, true_)) { return said; }
+                if (g.process.site() == FILE_SITE) { return if (g.process.isInside(said)) { said } else if (wasBefore and !isNews) { "" } else { true_ }; }
+                # A name or a password in it that the browser did not ask with could pass for a host.
+                let isSameUser = match parseUrl(true_, None) {
+                    Some(t) => t.username == u.username and t.password == u.password,
+                    None => false,
+                };
+                if ((had != "" or g.process.given) and isSameUser and self.engine.isSameOrigin(said, true_)) { return said; }
+            }
+            None => {}
+        }
+        return if (wasBefore and !isNews) { "" } else { true_ };
+    }
+
+    ## The user has just clicked or typed in the page that is shown: that lets it copy once. With the key for it, it may paste once.
+    safe modifier func used(): void {
+        self.usedAt = nowMs();
+        self.mayCopy = true;
+    }
+    func isUsed(process: SiteProcess): bool { return self.isShown(process) and nowMs() - self.usedAt < USED_MS; }
+    pub safe modifier func takeCopy(process: SiteProcess): bool {
+        let yes = self.mayCopy and self.isUsed(process);
+        if (yes) { self.mayCopy = false; }
+        return yes;
+    }
+    pub safe modifier func takePaste(process: SiteProcess): bool {
+        let yes = self.mayPaste and self.isUsed(process);
+        if (yes) { self.mayPaste = false; }
+        return yes;
     }
 
     # The next guest has a document: it takes the place of the one before.
     safe modifier func commit(g: TabGuest): void {
-        match (self.guest) {
-            Some(old) => { self.leave(old); }
-            None => {}
-        }
+        let old = self.guest;
         self.guest = Some(g);
         self.next = None;
+        # What the page before wished for, and what the user allowed it.
+        self.wish = None;
+        self.mayCopy = false;
+        self.mayPaste = false;
+        match (old) {
+            Some(o) => { self.leave(o); }
+            None => {}
+        }
         self.title_ = g.title;
         self.caret_ = None;
         self.cursor_ = g.cursor;
@@ -535,36 +750,61 @@ pub class RemotePage implements EmbeddedPage, PageView {
         }
     }
 
+    pub safe modifier func navigateFor(opener: int, url: string): bool {
+        if (self.closed) { return false; }
+        match (parseUrl(url, None)) {
+            Some(u) => {
+                var isForeign = true;
+                match (self.engine.remotePage(opener)) {
+                    Some(o) => {
+                        match (o.guest) {
+                            Some(g) => { isForeign = o.isOther(g.process, u.href()); }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                self.awayForPage(u.href(), self.at + 1, true, None, isForeign);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
     # In the process that is there when it is of the same site, else in another.
     safe modifier func go_(url: string, low: int, isNew: bool): void {
-        let site = processSite(url);
+        self.wish = None;
         if (isNew) {
             match (self.guest) {
                 Some(g) => {
-                    if (g.fault == "" and !g.process.given and !g.process.isOver() and site != "" and g.process.site() == site) {
+                    let isFits = g.process.mayShow(url) and (g.process.site() != FILE_SITE or g.process.mayRead(url));
+                    if (g.fault == "" and !g.process.given and !g.process.isOver() and !g.process.isMixed() and isFits) {
                         self.dropNext();
                         match (g.process.documents(self.number_)) {
-                            Some(d) => { d.setSent(true); }
+                            Some(d) => { d.name(url, SENT_BY_USER); }
                             None => {}
                         }
-                        self.tell(ToPage.Navigate(Navigate(page = self.number_, url = url)));
+                        let note = Navigate(page = self.number_, url = url);
+                        self.tell(ToPage.Navigate(note));
                         return;
                     }
                 }
                 None => {}
             }
         }
-        self.away(url, low, isNew, None);
+        self.away(url, low, isNew, None, true, false);
     }
 
     pub safe modifier func loadHtml(text: string, baseUrl: string): void {
         if (self.closed) { return; }
+        self.wish = None;
         self.dropNext();
-        match (self.engine.processFor(self.options.partition, "")) {
+        match (self.engine.processFor(self, "", "")) {
             Ok(process) => {
-                let g = self.enter(process, self.at + 1, true, if (parseUrl(baseUrl, None) == None) { "about:blank" } else { baseUrl }, "");
+                let g = self.enter(process, self.at + 1, true, if (parseUrl(baseUrl, None) == None) { "about:blank" } else { baseUrl }, "", true);
                 process.setGiven();
-                process.tell(ToPage.LoadHtml(LoadHtml(page = self.number_, html = text, baseUrl = baseUrl)));
+                let note = LoadHtml(page = self.number_, html = text, baseUrl = baseUrl);
+                process.tell(ToPage.LoadHtml(note));
                 self.next = Some(g);
                 self.wake();
             }
@@ -572,13 +812,15 @@ pub class RemotePage implements EmbeddedPage, PageView {
         }
     }
 
-    pub safe modifier func reload(): void {
+    pub safe modifier func reload(): void { self.again(true); }
+    # `isUsers`: not when a script of the page wants it. The user's own requests alone carry the strictest cookies.
+    safe modifier func again(isUsers: bool): void {
         if (self.closed) { return; }
         match (self.guest) {
             Some(g) => {
                 if (g.fault == "") {
                     match (g.process.documents(self.number_)) {
-                        Some(d) => { d.setSent(true); }
+                        Some(d) => { if (isUsers) { d.name(self.address(), self.senderOf(self.at)); } }
                         None => {}
                     }
                     self.tell(ToPage.Reload(Reload(page = self.number_)));
@@ -587,19 +829,30 @@ pub class RemotePage implements EmbeddedPage, PageView {
             }
             None => {}
         }
-        if (self.at >= 0) { self.away(self.entries[self.at], self.at, false, None); }
+        if (self.at >= 0) { self.toEntry(self.at, isUsers); }
+    }
+
+    func senderOf(at: int): int { return if (at >= 0 and at < self.entries.length() and self.entries[at].isForeign) { SENT_AGAIN } else { SENT_BY_USER }; }
+    # An entry that another process loads.
+    safe modifier func toEntry(at: int, isUsers: bool): void {
+        let one = self.entries[at];
+        if (isUsers) { self.away(one.url, at, false, None, true, one.isForeign); } else { self.awayForPage(one.url, at, false, None, one.isForeign); }
     }
 
     pub safe modifier func stop(): void {
+        self.wish = None;
         for (p in self.processes()) { p.stopLoads(self.number_); }
         if (self.guest != None) { self.dropNext(); }
         self.tell(ToPage.Stop(Stop(page = self.number_)));
         self.engine.embedder().onLoading(self.number_, false);
     }
 
-    pub safe modifier func go(delta: int): void {
+    pub safe modifier func go(delta: int): void { self.move(delta, true); }
+    ## For a script of the page.
+    pub safe modifier func goForPage(process: SiteProcess, delta: int): void { if (!self.isLeaving(process)) { self.move(delta, false); } }
+    safe modifier func move(delta: int, isUsers: bool): void {
         if (delta == 0) {
-            self.reload();
+            self.again(isUsers);
             return;
         }
         let to = self.at + delta;
@@ -609,7 +862,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
                 if (g.fault == "" and to >= g.low and to < g.low + g.count) {
                     self.dropNext();
                     match (g.process.documents(self.number_)) {
-                        Some(d) => { d.setSent(true); }
+                        Some(d) => { if (isUsers) { d.name(self.entries[to].url, self.senderOf(to)); } }
                         None => {}
                     }
                     self.tell(ToPage.Go(Go(page = self.number_, delta = to - g.low - g.at)));
@@ -618,11 +871,13 @@ pub class RemotePage implements EmbeddedPage, PageView {
             }
             None => {}
         }
-        self.away(self.entries[to], to, false, None);
+        self.toEntry(to, isUsers);
     }
 
-    pub func url(): string {
-        if (self.at >= 0 and self.at < self.entries.length()) { return self.entries[self.at]; }
+    ## To be shown: without a name and a password.
+    pub func url(): string { return shownUrl(self.address()); }
+    func address(): string {
+        if (self.at >= 0 and self.at < self.entries.length()) { return self.entries[self.at].url; }
         return match self.next {
             Some(n) => n.url,
             None => "",
@@ -659,37 +914,35 @@ pub class RemotePage implements EmbeddedPage, PageView {
         return out;
     }
 
-    ## Files are named to the page by a number; it never learns where they are.
+    ## Answers a question once. Files are named to the page by a number; it never learns where they are.
     pub safe modifier func answer(id: int, values: list[string]): void {
         self.wake();
-        var given: list[string] = [];
-        let isFiles = self.engine.isAboutFiles(self.number_, id);
-        for (v in values) {
-            if (isFiles) {
-                match (self.guest) {
-                    Some(g) => {
-                        match (g.process.documents(self.number_)) {
-                            Some(d) => { given.push(d.choose(v)); }
-                            None => {}
-                        }
-                    }
+        match (self.engine.takeQuestion(self.number_, id)) {
+            Some(q) => {
+                var given: list[string] = [];
+                match (q.process.documents(self.number_)) {
+                    Some(d) => { for (v in values) { given.push(if (q.kind == ASK_FILES) { d.choose(v) } else { cutText(v, LONG_TEXT) }); } }
                     None => {}
                 }
-            } else { given.push(cutText(v, LONG_TEXT)); }
+                let note = IpcAnswer(page = self.number_, question = q.theirs, values = given);
+                q.process.tell(ToPage.IpcAnswer(note));
+            }
+            None => {}
         }
-        self.tell(ToPage.IpcAnswer(IpcAnswer(page = self.number_, question = id, values = given)));
     }
     pub safe modifier func stopDialogs(): void { self.tell(ToPage.StopDialogs(StopDialogs(page = self.number_))); }
     pub safe modifier func pickOption(node: int, index: int): void { self.tell(ToPage.PickOption(PickOption(page = self.number_, node = node, index = index))); }
     pub safe modifier func send(channel: string, data: string): void {
-        self.tell(ToPage.IpcMessage(IpcMessage(page = self.number_, channel = channel, data = data)));
+        let note = IpcMessage(page = self.number_, channel = channel, data = data);
+        self.tell(ToPage.IpcMessage(note));
     }
     pub safe modifier func evaluate(language: int, text: string, done: fn(Result[string, string]): void): void {
         self.wake();
         match (self.guest) {
             Some(g) => {
                 let process = g.process;
-                process.ask(ToPage.Evaluate(Evaluate(page = self.number_, language = language, text = text)), func(r: Result[FromPage, string]): void {
+                let note = Evaluate(page = self.number_, language = language, text = text);
+                process.ask(ToPage.Evaluate(note), func(r: Result[FromPage, string]): void {
                     match (r) {
                         Ok(m) => {
                             match (m) {
@@ -709,7 +962,8 @@ pub class RemotePage implements EmbeddedPage, PageView {
         match (self.guest) {
             Some(g) => {
                 let process = g.process;
-                process.ask(ToPage.Find(Find(page = self.number_, text = cutText(text, LONG_TEXT), forward = forward)), func(r: Result[FromPage, string]): void {
+                let note = Find(page = self.number_, text = cutText(text, LONG_TEXT), forward = forward);
+                process.ask(ToPage.Find(note), func(r: Result[FromPage, string]): void {
                     match (r) {
                         Ok(m) => {
                             match (m) {
@@ -725,17 +979,22 @@ pub class RemotePage implements EmbeddedPage, PageView {
         }
     }
     pub safe modifier func selectAll(): void { self.tell(ToPage.SelectAll(SelectAll(page = self.number_))); }
-    pub safe modifier func paste(text: string): void { self.tell(ToPage.Paste(Paste(page = self.number_, text = text))); }
+    pub safe modifier func paste(text: string): void {
+        let note = Paste(page = self.number_, text = text);
+        self.tell(ToPage.Paste(note));
+    }
     pub func isClosed(): bool { return self.closed; }
     pub safe modifier func close(): void {
         if (self.closed) { return; }
         self.closed = true;
+        self.wish = None;
         self.dropNext();
-        match (self.guest) {
+        let old = self.guest;
+        self.guest = None;
+        match (old) {
             Some(g) => { self.leave(g); }
             None => {}
         }
-        self.guest = None;
         self.engine.forget(self);
     }
 
@@ -787,6 +1046,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
     }
 
     pub safe modifier func mouse(e: MouseInput): void {
+        if (e.kind == MOUSE_DOWN or e.kind == MOUSE_UP) { self.used(); }
         self.tell(ToPage.MouseEvent(MouseEvent(page = self.number_, kind = e.kind, x = e.x, y = e.y, button = e.button, buttons = e.buttons, clicks = if (e.clicks > 100) { 100 } else { e.clicks },
             mods = e.mods)));
     }
@@ -795,25 +1055,53 @@ pub class RemotePage implements EmbeddedPage, PageView {
     }
     ## Whether the page used the key is not known yet; the text goes after it, and the page drops that when it did.
     pub safe modifier func key(e: KeyInput): bool {
-        self.tell(ToPage.KeyEvent(KeyEvent(page = self.number_, down = e.down, key = cutText(e.key, 64), code = cutText(e.code, 64), mods = e.mods, repeated = e.repeat)));
+        if (e.down) {
+            self.used();
+            # The browser sees this itself. A menu of the embedder calls `paste`.
+            if (isPasteKey(e)) { self.mayPaste = true; }
+        }
+        let note = KeyEvent(page = self.number_, down = e.down, key = cutText(e.key, 64), code = cutText(e.code, 64), mods = e.mods, repeated = e.repeat);
+        self.tell(ToPage.KeyEvent(note));
         return false;
     }
-    pub safe modifier func text(s: string): void { self.tell(ToPage.TextEvent(TextEvent(page = self.number_, text = s, ofKey = s.length() == 1))); }
+    pub safe modifier func text(s: string): void {
+        let note = TextEvent(page = self.number_, text = s, ofKey = s.length() == 1);
+        self.tell(ToPage.TextEvent(note));
+    }
     pub safe modifier func focus(on: bool): void {
         self.focused = on;
+        if (!on) { self.mayPaste = false; }
         for (g in self.guests()) { g.process.tell(ToPage.Focus(Focus(page = self.number_, on = on))); }
     }
     pub safe modifier func tick(now: int): int {
         self.engine.pump();
         if (self.closed) { return -1; }
-        if (self.engine.isWatched() and !self.engine.isFetching()) { return now + WATCHED_MS; }
+        if (self.engine.isWatched()) { return now + (if (self.engine.hasUnsent()) { UNSENT_MS } else { WATCHED_MS }); }
         return now + (if (self.isLoading() or nowMs() - self.active < ACTIVE_MS) { BUSY_MS } else { IDLE_MS });
     }
     pub override func cursor(): string { return self.cursor_; }
     pub override safe modifier func preedit(s: string, caret: int): void {
-        self.tell(ToPage.Preedit(Preedit(page = self.number_, text = cutText(s, LONG_TEXT), caret = if (caret < 0) { 0 } else if (caret > 65536) { 65536 } else { caret })));
+        let note = Preedit(page = self.number_, text = cutText(s, LONG_TEXT), caret = if (caret < 0) { 0 } else if (caret > 65536) { 65536 } else { caret });
+        self.tell(ToPage.Preedit(note));
     }
     pub override func caret(): Option[PxRect] { return self.caret_; }
+}
+
+# An address that a page names, written out in full; "" for what is none, for the source of another address, which
+# only the user looks at, and for a path of Windows, whose drive reads as a scheme.
+func wholeUrl(url: string): string {
+    return match parseUrl(url, None) {
+        Some(u) => if (u.scheme == "view-source" or u.scheme.length() < 2) { "" } else { u.href() },
+        None => "",
+    };
+}
+# The same for what the user may open or copy: the web names no files.
+func offered(process: SiteProcess, url: string): string {
+    let whole = wholeUrl(url);
+    return if (processSite(whole) == FILE_SITE and process.site() != FILE_SITE) { "" } else { whole };
+}
+func menuPlace(process: SiteProcess, p: IpcMenuPlace): MenuPlace {
+    return MenuPlace(x = p.x, y = p.y, linkUrl = offered(process, p.linkUrl), imageUrl = offered(process, p.imageUrl), selectedText = p.selectedText, editable = p.editable);
 }
 
 func cut(r: PxRect, by: PxRect): PxRect {
@@ -837,17 +1125,16 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
     var processes: list[SiteProcess];
     var spare: SiteProcess?;
     var homes: dict[string, PartitionHome];
-    # The questions about files that are open: page and id.
-    var files: dict[string, bool];
+    var questions: dict[int, OpenQuestion];
+    var lastQuestion: int;
     var downloads: dict[int, (int, string)];
     var lastDownload: int;
     var pumping: bool;
     var saved: int;
+    var looked: int;
     var isClosing: bool;
     var rules: HostRules;
-    var watcher: Watcher?;
-    # The watched descriptor of each process, by its serial number.
-    var watched: dict[int, int];
+    let watch: HelperWatch;
 
     ## `fonts`: the machine's, `HostFonts` most often. `embedder` is the one that an engine in this process would have.
     pub func constructor(system: ProcessSystem, embedder: Embedder, fonts: FontProvider, fetcher: Fetcher, settings: RemoteSettings) {
@@ -863,17 +1150,21 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         self.processes = [];
         self.spare = None;
         self.homes = {};
-        self.files = {};
+        self.questions = {};
+        self.lastQuestion = 0;
         self.downloads = {};
         self.lastDownload = 0;
         self.pumping = false;
         self.saved = nowMs();
+        self.looked = self.saved;
         self.isClosing = false;
         let hosts = settings.hosts;
         self.rules = HostRules(hosts, settings.hostHint);
         safe { fetcher.setHosts(self.rules); }
-        self.watcher = None;
-        self.watched = {};
+        # Every process takes one, and the usual limit is 1024.
+        system.moreDescriptors();
+        self.watch = HelperWatch();
+        safe { fetcher.setWatch(self.watch); }
     }
 
     pub func embedder(): Embedder { return self.embedder_; }
@@ -887,42 +1178,60 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
     pub func fonts(): FontHome { return self.fonts_; }
     pub func memory(): MemorySource { return self.memory_; }
     pub func fetcher(): Fetcher { return self.fetcher_; }
-    ## The network processes are not watched.
-    pub func isFetching(): bool { return self.fetcher_.isBusy(); }
-
     ## From now on the loop tells when a process has something, and pages ask for a tick only for what they need by the clock.
     pub safe modifier func setWatcher(watcher: Watcher): void {
-        self.watcher = Some(watcher);
-        let all = self.processes;
-        for (p in all) { self.take(p); }
-    }
-    pub func isWatched(): bool { return self.watcher != None; }
-    safe modifier func take(process: SiteProcess): void {
         let me = self;
-        let fd = process.helper.descriptor();
-        match (self.watcher) {
-            Some(w) => {
-                if (fd < 0) { return; }
-                # The number of a connection that has closed by itself can be given out again before that process is seen to have ended.
-                for (serial in self.watched.keys()) { if (self.watched[serial] == fd) { w.unwatch(fd); } }
-                if (w.watch(fd, func(): void { safe { me.pump(); } })) { self.watched[process.serial] = fd; }
-            }
-            None => {}
-        }
+        self.watch.turnOn(watcher, func(): void { safe { me.pump(); } });
     }
-    pub safe modifier func ending(process: SiteProcess): void {
-        match (self.watched.get(process.serial)) {
-            Some(fd) => {
-                self.watched.remove(process.serial);
-                for (other in self.watched.values()) { if (other == fd) { return; } }
-                match (self.watcher) {
-                    Some(w) => { w.unwatch(fd); }
-                    None => {}
+    pub func hasUnsent(): bool { return self.watch.hasUnsent(); }
+    ## The bytes that lie here for all pages.
+    pub func held(): int {
+        var n = 0;
+        for (p in self.processes) { n = n + p.held(); }
+        for (p in self.pages.values()) { n = n + p.held(); }
+        return n;
+    }
+    pub safe modifier func makeRoom(): void {
+        while (self.held() > self.settings.limits.heldByAll) {
+            var worst: SiteProcess? = None;
+            var most = 0;
+            for (p in self.processes) {
+                if (p.held() > most) {
+                    most = p.held();
+                    worst = Some(p);
                 }
             }
-            None => {}
+            var page: RemotePage? = None;
+            for (p in self.pages.values()) {
+                if (p.held() > most) {
+                    most = p.held();
+                    page = Some(p);
+                }
+            }
+            match (page) {
+                Some(p) => { p.giveUp("Too much comes at once."); }
+                None => {
+                    match (worst) {
+                        Some(p) => { p.end(GREEDY); }
+                        None => { return; }
+                    }
+                }
+            }
         }
     }
+    pub func openBodies(): int {
+        var n = 0;
+        for (p in self.processes) { n = n + p.bodies(); }
+        return n;
+    }
+    pub func limits(): ProcessLimits { return self.settings.limits; }
+    pub func streamsOf(site: string): int {
+        var n = 0;
+        for (p in self.processes) { if (p.site() == site) { n = n + p.streamCount(); } }
+        return n;
+    }
+    pub func isWatched(): bool { return self.watch.isOn(); }
+    pub safe func ending(process: SiteProcess): void { self.watch.ending(i"page {$ process.serial $}"); }
 
     # ---------------------------------------------------------------- PageEngine
 
@@ -933,6 +1242,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         self.pages[self.lastPage] = p;
         return p;
     }
+    pub func remotePage(number: int): RemotePage? { return self.pages.get(number); }
     pub func page(number: int): EmbeddedPage? {
         match (self.pages.get(number)) {
             Some(p) => { return Some(p); }
@@ -960,6 +1270,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         let left = self.processes;
         for (p in left) { p.end(""); }
         for (h in self.homes.values()) { h.save(); }
+        self.fonts_.close();
         self.fetcher_.close();
     }
 
@@ -971,6 +1282,11 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         self.fetcher_.pump();
         let all = self.processes;
         for (p in all) { let some = p.pump(); }
+        for (p in self.pages.values()) { p.follow(); }
+        if (nowMs() - self.looked > LOOK_MS) {
+            self.looked = nowMs();
+            for (p in all) { if (!p.isOver() and p.helper.memory() > self.settings.memory) { p.end("The page used too much memory."); } }
+        }
         self.pumping = false;
         if (nowMs() - self.saved > SAVE_MS) {
             self.saved = nowMs();
@@ -1008,11 +1324,24 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         }
     }
 
-    ## A process for a document of a site, "" for one that is not known yet: a new one, or beyond the limit one that has pages of that site.
-    pub safe modifier func processFor(partition: string, site: string): Result[SiteProcess, string] {
-        if (self.processes.length() >= self.settings.most and site != "") {
-            for (p in self.processes) { if (!p.isOver() and !p.given and p.count() > 0 and p.site() == site and p.partition() == partition) { return Ok(p); } }
+    ## A process for a document of a site at `url`, "" for one that has none: a new one, or beyond the limit one that has pages of that site.
+    ## Files have one for each document that the browser opens. A page that the application trusts gets one for its origin alone.
+    pub safe modifier func processFor(page: RemotePage, site: string, url: string): Result[SiteProcess, string] {
+        let partition = page.options.partition;
+        let origin = if (site == "" or page.options.trustedOrigins.length() == 0) { "" } else { documentOrigin(url, self.isStandard(url)) };
+        if (self.processes.length() >= self.settings.most) {
+            # Those that only save still count: there is no more time for them.
+            let all = self.processes;
+            for (p in all) { if (p.count() == 0) { p.end(""); } }
         }
+        if (self.processes.length() >= self.settings.most and site != "" and site != FILE_SITE) {
+            for (p in self.processes) {
+                let isFree = !p.isOver() and !p.given and !p.isMixed() and p.count() > 0 and !p.knows(page.number());
+                if (isFree and p.site() == site and p.onlyOrigin() == origin and p.partition() == partition) { return Ok(p); }
+            }
+        }
+        let file = if (site == FILE_SITE) { filePath(url) } else { "" };
+        let userHome = (if (self.settings.home != "") { self.settings.home } else { self.system.home() }).replace("\\", "/");
         var found: SiteProcess? = None;
         match (self.spare) {
             Some(s) => { if (s.helper.ending() == None) { found = Some(s); } else { s.end(""); } }
@@ -1022,18 +1351,18 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         let home = self.home(partition);
         match (found) {
             Some(s) => {
-                s.setHome(home);
+                s.settle(home, site, origin, file, userHome);
                 self.processes.push(s);
-                self.take(s);
+                self.watch.began(i"page {$ s.serial $}", s.helper);
                 return Ok(s);
             }
             None => {}
         }
         match (self.start()) {
             Ok(s) => {
-                s.setHome(home);
+                s.settle(home, site, origin, file, userHome);
                 self.processes.push(s);
-                self.take(s);
+                self.watch.began(i"page {$ s.serial $}", s.helper);
                 return Ok(s);
             }
             Err(e) => { return Err(e); }
@@ -1059,13 +1388,13 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         for (page in self.pages.values()) { page.died(process, why); }
     }
 
-    pub safe modifier func handOver(process: SiteProcess, page: int, answer: Response): void {
+    pub safe modifier func handOver(process: SiteProcess, page: int, answer: WholeAnswer, isUsers: bool): void {
         match (self.pages.get(page)) {
-            Some(p) => { p.handOver(process, answer); }
+            Some(p) => { p.handOver(process, answer, isUsers); }
             None => {}
         }
     }
-    pub safe modifier func heldFor(process: SiteProcess, page: int): Response? {
+    pub safe modifier func heldFor(process: SiteProcess, page: int): WholeAnswer? {
         match (self.pages.get(page)) {
             Some(p) => { return p.takeHeld(process); }
             None => { return None; }
@@ -1078,13 +1407,43 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         self.embedder_.onClosed(page.number());
     }
 
-    func fileKey(page: int, id: int): string { return i"{$ page $}/{$ id $}"; }
-    pub func isAboutFiles(page: int, id: int): bool { return self.files.containsKey(self.fileKey(page, id)); }
+    ## The question that is answered now, and never again.
+    pub safe modifier func takeQuestion(page: int, id: int): OpenQuestion? {
+        match (self.questions.get(id)) {
+            Some(q) => {
+                if (q.page != page) { return None; }
+                self.questions.remove(id);
+                return Some(q);
+            }
+            None => { return None; }
+        }
+    }
+    # Takes back the question that a process knows by a number, or with -1 all that it has asked for a page.
+    pub safe modifier func dropQuestions(process: SiteProcess, page: int, theirs: int): void {
+        let ids = self.questions.keys();
+        for (id in ids) {
+            let q = self.questions[id];
+            if (q.isOf(process, page) and (theirs < 0 or q.theirs == theirs)) {
+                self.questions.remove(id);
+                self.embedder_.onAskOver(page, id);
+            }
+        }
+    }
+    pub func isSameOrigin(a: string, b: string): bool {
+        let origin = documentOrigin(a, self.isStandard(a));
+        return origin != "null" and origin == documentOrigin(b, self.isStandard(b));
+    }
+    func isStandard(url: string): bool {
+        let colon = url.indexOf(":");
+        return colon > 0 and self.embedder_.isStandardScheme(url.slice(0, colon).toLowerCase());
+    }
 
     # ---------------------------------------------------------------- what pages say
 
-    pub safe modifier func news(by: SiteProcess, id: int, m: FromPage): void {
+    pub safe modifier func news(by: SiteProcess, got: FromPageArrival): void {
         let process = by;
+        let id = got.id;
+        let m = got.message;
         match (m) {
             FromPage.AskClipboard(q) => {
                 self.clipboard(process, id);
@@ -1099,7 +1458,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
                         let (owner, path) = d;
                         if (owner == process.serial) {
                             self.downloads.remove(q.number);
-                            yes = self.embedder_.saveFile(path, data);
+                            yes = self.embedder_.saveFile(path, bytesOfPacked(data));
                         }
                     }
                     None => {}
@@ -1115,21 +1474,22 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         }
     }
 
-    # True for an origin that the page has, among those that the application trusts.
-    func isTrusted(process: SiteProcess, page: RemotePage, origin: string): bool {
-        if (origin == "" or origin == "null" or !page.options.trustedOrigins.contains(origin)) { return false; }
-        return match process.documents(page.number()) {
-            Some(d) => d.has(origin),
-            None => false,
-        };
-    }
-    # An origin to show to the user: one that the page has, or else the tab's.
-    func honest(process: SiteProcess, page: int, origin: string): string {
+    # The origin of the page's own document, by which the application and the user judge it. What a frame does has no name of its own here: the
+    # process could lie about which one it was.
+    func topOrigin(process: SiteProcess, page: int): string {
         return match process.documents(page) {
-            Some(d) => if (d.has(origin)) { origin } else { d.topOrigin() },
+            Some(d) => d.topOrigin(),
             None => "null",
         };
     }
+    # Whether the application trusts what this process says for the page. Not when a document of another origin is or was in it: that could speak, too.
+    func isTrusted(process: SiteProcess, page: RemotePage, origin: string): bool {
+        return origin != "null" and origin == self.topOrigin(process, page.number()) and page.options.trustedOrigins.contains(origin)
+            and process.onlyOrigin() == origin and !process.isMixed();
+    }
+
+    # The origin that may use what the user has allowed: that of the page, as long as nobody else is in its process. "null": none.
+    func rightful(process: SiteProcess, page: int): string { return if (process.isMixed()) { "null" } else { self.topOrigin(process, page) }; }
 
     safe modifier func onPage(by: SiteProcess, page: RemotePage, id: int, m: FromPage): void {
         let process = by;
@@ -1148,18 +1508,18 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
                     None => { p.typing(process, None); }
                 }
             }
-            FromPage.LoadFailed(q) => { e.onLoadFailed(n, q.url, q.reason); }
-            FromPage.Icon(q) => { e.onIcon(n, q.url); }
-            FromPage.HoverLink(q) => { e.onHoverLink(n, q.url); }
+            FromPage.LoadFailed(q) => { e.onLoadFailed(n, shownUrl(q.url), q.reason); }
+            FromPage.Icon(q) => { e.onIcon(n, offered(process, q.url)); }
+            FromPage.HoverLink(q) => { e.onHoverLink(n, shownUrl(offered(process, q.url))); }
             FromPage.Console(q) => { e.onConsole(n, q.level, q.text, q.source, q.line, q.column); }
-            FromPage.ContextMenu(q) => { e.onContextMenu(n, placeIn(q.place)); }
-            FromPage.Copy(q) => { e.onCopy(n, q.text, q.html); }
-            FromPage.Invalid(q) => { e.onInvalid(n, q.message, placeIn(q.place)); }
+            FromPage.ContextMenu(q) => { e.onContextMenu(n, menuPlace(process, q.place)); }
+            FromPage.Copy(q) => { if (p.takeCopy(process)) { e.onCopy(n, q.text, q.html); } }
+            FromPage.Invalid(q) => { e.onInvalid(n, q.message, menuPlace(process, q.place)); }
             FromPage.CloseRequest(q) => { e.onCloseRequest(n); }
-            FromPage.HistoryGo(q) => { p.go(q.delta); }
+            FromPage.HistoryGo(q) => { p.goForPage(process, q.delta); }
             FromPage.PasteRequest(q) => {
                 # The user pastes: the text goes to the page of the user's window, and to no other.
-                if (!e.onPaste(n)) {
+                if (p.takePaste(process) and !e.onPaste(n)) {
                     match (e.readClipboard()) {
                         Some(t) => { p.paste(t); }
                         None => {}
@@ -1168,16 +1528,15 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
             }
             FromPage.IpcQuestion(q) => { self.question(process, p, q); }
             FromPage.QuestionOver(q) => {
-                self.files.remove(self.fileKey(n, q.question));
-                e.onAskOver(n, q.question);
+                self.dropQuestions(process, n, q.question);
             }
             FromPage.SelectMenu(q) => {
                 let choices = q.choices;
-                let shown = e.onSelectMenu(n, q.node, choicesIn(choices), placeIn(q.place));
+                let shown = e.onSelectMenu(n, q.node, choicesIn(choices), menuPlace(process, q.place));
             }
             FromPage.AskPermission(q) => {
                 var known: bool? = Some(false);
-                if (q.origin != "null" and self.honest(process, n, q.origin) == q.origin) { known = e.onPermission(n, q.origin, q.permission); }
+                if (q.origin != "null" and self.rightful(process, n) == q.origin) { known = e.onPermission(n, q.origin, q.permission); }
                 process.answer(id, ToPage.Permitted(Permitted(known = known != None, yes = known ?? false)));
             }
             FromPage.AskNavigate(q) => {
@@ -1186,7 +1545,18 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
                     p.reload();
                     return;
                 }
-                process.answer(id, ToPage.Decision(Decision(yes = e.onNavigate(n, q.url, q.byUser))));
+                let url = wholeUrl(q.url);
+                if (url == "") {
+                    process.answer(id, ToPage.Decision(Decision(yes = false)));
+                    return;
+                }
+                if (processSite(url) == FILE_SITE and !process.mayRead(url)) {
+                    # From file to file the tab may go, but this process does not get what is not in its folder. The web may not open files at all.
+                    process.answer(id, ToPage.Decision(Decision(yes = false)));
+                    if (process.site() == FILE_SITE and e.onNavigate(n, url, q.byUser)) { p.goElsewhere(process, url); }
+                    return;
+                }
+                process.answer(id, ToPage.Decision(Decision(yes = e.onNavigate(n, url, q.byUser))));
             }
             FromPage.AskNewWindow(q) => { self.window(process, p, id, q); }
             FromPage.AskDownload(q) => { self.download(process, n, id, q); }
@@ -1201,7 +1571,10 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
                         Err(why) => { answer = Invoked(ok = false, data = cutText(why, WHOLE_TEXT)); }
                     }
                 }
-                if (!process.answer(id, ToPage.Invoked(answer))) { process.answer(id, ToPage.Invoked(Invoked(ok = false, data = "The answer is too long."))); }
+                if (!process.answer(id, ToPage.Invoked(answer))) {
+                    let note = Invoked(ok = false, data = "The answer is too long.");
+                    process.answer(id, ToPage.Invoked(note));
+                }
             }
             _ => {}
         }
@@ -1210,10 +1583,25 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
     safe modifier func question(process: SiteProcess, page: RemotePage, q: IpcQuestion): void {
         let p = page;
         let n = p.number();
-        if (q.kind == ASK_FILES) { self.files[self.fileKey(n, q.question)] = true; }
-        let shown = self.embedder_.onAsk(Question(id = q.question, page = n, origin = self.honest(process, n, q.origin), kind = q.kind, text = q.text, initial = q.initial,
-            accept = q.accept, several = q.several, place = placeIn(q.place), repeated = q.repeated, permission = q.permission));
-        if (!shown) { p.answer(q.question, []); }
+        var isOpen = false;
+        var open = 0;
+        for (o in self.questions.values()) {
+            if (o.page == n) { open = open + 1; }
+            if (o.isOf(process, n) and o.theirs == q.question) { isOpen = true; }
+        }
+        # No honest process asks twice under one number.
+        if (isOpen) { return; }
+        self.lastQuestion = self.lastQuestion + 1;
+        let id = self.lastQuestion;
+        self.questions[id] = OpenQuestion(process, n, q.question, q.kind);
+        let top = self.topOrigin(process, n);
+        # What a frame of another origin wants to use, the user would allow to the page around it.
+        var shown = open < MOST_QUESTIONS and (q.kind != ASK_PERMISSION or (q.origin != "null" and q.origin == self.rightful(process, n)));
+        if (shown) {
+            shown = self.embedder_.onAsk(Question(id = id, page = n, origin = top, kind = q.kind, text = q.text, initial = q.initial,
+                accept = q.accept, several = q.several, place = menuPlace(process, q.place), repeated = q.repeated, permission = q.permission));
+        }
+        if (!shown) { p.answer(id, []); }
     }
 
     # Only a page that the user has allowed to gets the clipboard without a paste.
@@ -1223,33 +1611,44 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         for (p in self.pages.values()) {
             match (process.documents(p.number())) {
                 Some(d) => {
-                    if (text == None and d.topOrigin() != "null") {
+                    if (text == None and self.rightful(process, p.number()) != "null") {
                         if (self.embedder_.onPermission(p.number(), d.topOrigin(), PERMISSION_CLIPBOARD_READ) ?? false) { text = self.embedder_.readClipboard(); }
                     }
                 }
                 None => {}
             }
         }
-        process.answer(id, ToPage.ClipboardText(ClipboardText(text = text)));
+        let note = ClipboardText(text = text);
+        process.answer(id, ToPage.ClipboardText(note));
     }
 
     safe modifier func window(by: SiteProcess, opener: RemotePage, id: int, q: AskNewWindow): void {
         let process = by;
         let e = self.embedder_;
-        let none = ToPage.NewWindowDecision(NewWindowDecision(page = None, options = None));
-        match (e.onNewWindow(opener.number(), q.url, q.features)) {
+        let note = NewWindowDecision(page = None, options = None);
+        let none = ToPage.NewWindowDecision(note);
+        # What is no address the embedder would have to guess at. An empty one is a window without a document.
+        let url = if (q.url == "") { "about:blank" } else { wholeUrl(q.url) };
+        let isOtherFile = processSite(url) == FILE_SITE and !process.mayRead(url);
+        if (url == "" or (isOtherFile and process.site() != FILE_SITE)) {
+            process.answer(id, none);
+            return;
+        }
+        match (e.onNewWindow(opener.number(), url, q.features)) {
             Some(options) => {
                 let o = options;
                 let page = self.open(o);
-                if (o.partition != process.partition()) {
-                    # Another store, so another process, which its opener has no hold on.
+                let isTrusting = o.trustedOrigins.length() > 0;
+                if (o.partition != process.partition() or isOtherFile or isTrusting != (process.onlyOrigin() != "")) {
+                    # Another store or another folder, so another process, which its opener has no hold on.
                     process.answer(id, none);
                     e.onPageOpened(page.number(), opener.number());
-                    let good = page.navigate(q.url);
+                    page.goElsewhere(process, url);
                     return;
                 }
                 page.adopt(process);
-                if (!process.answer(id, ToPage.NewWindowDecision(NewWindowDecision(page = Some(page.number()), options = Some(optionsOut(o)))))) {
+                let note = NewWindowDecision(page = Some(page.number()), options = Some(optionsOut(o)));
+                if (!process.answer(id, ToPage.NewWindowDecision(note))) {
                     page.close();
                     return;
                 }

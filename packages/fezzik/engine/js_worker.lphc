@@ -1,0 +1,350 @@
+@mode(host.native)
+
+# The thread's side of a worker: an engine of its own with the scope of `js_worker_source`. This module and what it imports know no document, no
+# module-level dictionary, and count no module-level list, for the page's thread runs beside it: see `js_worker_line`.
+
+from fezzik.engine.js_copy import (CloneErrors, Copier);
+from fezzik.engine.js_worker_line import (WorkerPipe, clockMs);
+from fezzik.engine.js_worker_mail import (MAIL_ASK_MODULE, MAIL_ASK_SCRIPT, MAIL_ASK_ZONE, MAIL_CONSOLE, MAIL_ERROR, MAIL_MESSAGE, MAIL_REPLY,
+    MAIL_RUN, MAIL_RUN_MODULE, MAIL_SEED, MAIL_SETTINGS, WorkerMail);
+from fezzik.engine.js_worker_source import (workerSource);
+from fezzik.js.engine import (JsEngine, JsHost, JsLimits, JsResult, Root);
+from fezzik.js.modules import (ModuleSource);
+from fezzik.js.objects import (O_BUFFER);
+from fezzik.js.value import (TRUE, UNDEF, isNum, numOf, ofBool, ofFloat, ofInt);
+from fezzik.url.url import (parseUrl);
+
+const QUARTER: float = 900000.0;
+
+# What the engine asks of its host. It lets go of the scope at the end, so that counting frees both.
+class ScopeHost implements JsHost {
+    var scope: WorkerScope? = None;
+    var seed: int = 88172645463325252;
+    pub func constructor() {}
+    pub safe modifier func setScope(scope: WorkerScope?): void { self.scope = scope; }
+    pub safe modifier func setSeed(seed: int): void { if (seed != 0) { self.seed = seed; } }
+
+    pub safe func now(): float { return clockMs(0); }
+    # xorshift64
+    pub safe func random(): float {
+        var x = self.seed;
+        x = x ^ (x << 13);
+        x = x ^ ((x >> 7) & 0x1FFFFFFFFFFFFFF);
+        x = x ^ (x << 17);
+        let m = self;
+        safe { m.seed = x; }
+        return ((x >> 11) & 0x1FFFFFFFFFFFFF) as float / 9007199254740992.0;
+    }
+    pub safe func zoneOffset(ms: float): int {
+        return match (self.scope) {
+            Some(s) => s.zoneOffset(ms),
+            None => 0
+        };
+    }
+    pub safe func log(level: string, text: string): void {
+        match (self.scope) {
+            Some(s) => { s.log(level, text); }
+            None => {}
+        }
+    }
+    pub safe func resolveModule(specifier: string, referrer: string): Option[string] {
+        if (specifier.startsWith("/") or specifier.startsWith("./") or specifier.startsWith("../")) { return hrefIn(specifier, referrer); }
+        return hrefIn(specifier, "");
+    }
+    pub safe func loadModule(url: string): ModuleSource {
+        match (self.scope) {
+            Some(s) => {
+                let r = s.ask(MAIL_ASK_MODULE, url);
+                return if (r.startsWith("+")) { ModuleSource.Script(text = r.substring(1, r.byteLength())) } else { ModuleSource.Failed(message = r.substring(1, r.byteLength())) };
+            }
+            None => { return ModuleSource.Failed(message = "The worker has ended"); }
+        }
+    }
+    pub safe func promiseRejection(promise: int, reason: int, handled: bool): void {
+        match (self.scope) {
+            Some(s) => { s.rejected(promise, reason, handled); }
+            None => {}
+        }
+    }
+    pub safe func uncaught(error: JsResult): void {
+        match (self.scope) {
+            Some(s) => { s.failed(error); }
+            None => {}
+        }
+    }
+    pub safe func interrupted(): bool {
+        return match (self.scope) {
+            Some(s) => s.isStopped(),
+            None => true
+        };
+    }
+}
+
+func hrefIn(text: string, base: string): string? {
+    return match (parseUrl(text, if (base == "") { None } else { parseUrl(base, None) })) {
+        Some(u) => Some(u.href()),
+        None => None
+    };
+}
+
+final class WorkerScope implements CloneErrors {
+    let pipe: WorkerPipe;
+    let vm: JsEngine;
+    let host: ScopeHost;
+    let started: float;
+    let origin: float;
+    # The object of functions that `workerSource` answers.
+    var calls: Root? = None;
+    var global_: int = UNDEF;
+    var url: string = "";
+    var closing: bool = false;
+    # What came while an answer was awaited.
+    var waiting: list[WorkerMail] = [];
+    # Offsets of quarters of an hour that were asked for.
+    var zones: dict[int, int] = {};
+
+    pub func constructor(pipe: WorkerPipe) {
+        self.pipe = pipe;
+        self.host = ScopeHost();
+        self.vm = JsEngine(self.host, JsLimits(heapWords = pipe.heapWords(), stack = pipe.stack(), nesting = pipe.nesting()));
+        self.started = clockMs(1);
+        self.origin = clockMs(0);
+    }
+
+    # `close` lets the running script end: the interpreter is not to be stopped by it.
+    pub safe func isStopped(): bool { return self.pipe.isStopped(); }
+    pub safe func isEnding(): bool { return self.closing or self.pipe.isStopped(); }
+
+    ## Until the page or the worker itself wants an end.
+    pub safe func run(): void {
+        let m = self;
+        self.host.setScope(Some(self));
+        while (!self.isEnding()) {
+            var mail: WorkerMail? = None;
+            if (self.waiting.length() > 0) { mail = Some(m.waiting.remove(0)); } else {
+                let due = self.nextTimer();
+                mail = self.pipe.await_(if (due < 0.0) { 0.0 } else { clockMs(0) + due });
+            }
+            if (self.isEnding()) { break; }
+            match (mail) {
+                Some(x) => { self.deliver(x); }
+                None => {}
+            }
+            if (self.calls.is_some() and !self.isEnding()) { let r = self.callNow("fire"); }
+            self.vm.runJobs();
+            self.vm.collectWhenDue();
+        }
+    }
+    pub safe func end(): void {
+        let m = self;
+        self.host.setScope(None);
+        self.vm.dispose();
+        m.calls = None;
+    }
+
+    # The list has a name, or it is lost: this runs once for each turn.
+    safe func callNow(name: string): JsResult {
+        let none: list[int] = [];
+        return self.callScope(name, none);
+    }
+
+    safe func nextTimer(): float {
+        if (self.calls.is_none()) { return -1.0; }
+        let r = self.callNow("due");
+        return if (r.ok and isNum(r.value)) { numOf(r.value) } else { -1.0 };
+    }
+
+    safe func deliver(x: WorkerMail): void {
+        let m = self;
+        match (x.kind) {
+            MAIL_SEED => {
+                var seed = 0;
+                for (var i = 0; i < x.text.byteLength(); i = i + 1) { seed = ((seed & 0xFFFFFFFFFFFFFF) * 31) ^ (x.text.byteAt(i) as int); }
+                self.host.setSeed(seed);
+            }
+            MAIL_SETTINGS => { self.begin(x.text); }
+            MAIL_RUN => { self.failedIfBad(self.vm.evalScript(0, x.text, self.url)); }
+            MAIL_RUN_MODULE => {
+                let r = self.vm.evalModule(0, self.url, Some(x.text));
+                if (!r.ok) { self.failed(r); }
+            }
+            MAIL_MESSAGE => {
+                let v = self.vm.attempt_(0, func(): int {
+                    let c = m.copier();
+                    return c.revived(x.text);
+                });
+                if (v.ok) {
+                    let args = [v.value];
+                    let r = self.callScope("message", args);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ## Asks the page and sleeps until it answers.
+    pub safe func ask(kind: int, text: string): string {
+        if (!self.pipe.post(kind, text)) { return "-Too much waits for the page."; }
+        let m = self;
+        while (true) {
+            match (self.pipe.await_(0.0)) {
+                Some(x) => {
+                    if (x.kind == MAIL_REPLY) { return x.text; }
+                    m.waiting.push(x);
+                }
+                None => { return "-The worker has ended."; }
+            }
+        }
+        return "-";
+    }
+
+    # ---------------------------------------------------------------- the scope
+
+    safe func begin(settings: string): void {
+        let m = self;
+        let vm = self.vm;
+        let realm = vm.newRealm();
+        safe { m.global_ = vm.globalOf(realm); }
+        let n = vm.newObject();
+        let o = vm.root(n);
+        vm.put(n, vm.key("settings"), vm.str(settings));
+        vm.put(n, vm.key("origin"), ofFloat(self.origin));
+        vm.defineFunction(n, "now", 0, func(e: JsEngine, t: int, a: list[int]): int { return ofFloat(clockMs(1) - m.started); });
+        # Calls a script's function; what it throws is an error of the worker.
+        vm.defineFunction(n, "call", 3, func(e: JsEngine, t: int, a: list[int]): int {
+            let args = e.listOf(a[2]);
+            let r = e.callFunction(a[0], a[1], args);
+            if (!r.ok) { m.failed(r); }
+            return if (r.ok) { r.value } else { UNDEF };
+        });
+        vm.defineFunction(n, "post", 2, func(e: JsEngine, t: int, a: list[int]): int {
+            let text = m.cloned(a[0], a[1]);
+            if (!m.pipe.post(MAIL_MESSAGE, text)) { return e.throwRange("Too many messages wait for the page"); }
+            return UNDEF;
+        });
+        vm.defineFunction(n, "copy", 2, func(e: JsEngine, t: int, a: list[int]): int {
+            let text = m.cloned(a[0], a[1]);
+            let c = m.copier();
+            return c.revived(text);
+        });
+        vm.defineFunction(n, "close", 0, func(e: JsEngine, t: int, a: list[int]): int {
+            safe { m.closing = true; }
+            return UNDEF;
+        });
+        vm.defineFunction(n, "resolve", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            return match (hrefIn(e.toText(a[0]), m.url)) {
+                Some(u) => e.str(u),
+                None => UNDEF
+            };
+        });
+        vm.defineFunction(n, "load", 1, func(e: JsEngine, t: int, a: list[int]): int {
+            let url = e.toText(a[0]);
+            let got = m.ask(MAIL_ASK_SCRIPT, url);
+            let rest = got.substring(1, got.byteLength());
+            if (!got.startsWith("+")) { return m.throwNamed("NetworkError", rest); }
+            let r = e.evalScript(0, rest, url);
+            if (!r.ok and !r.stopped) { return e.throwValue(r.value); }
+            return UNDEF;
+        });
+        let made = vm.evalScript(0, workerSource(), "worker");
+        if (!made.ok) { throw RuntimeError("The scope of a worker does not run: " + made.message); }
+        let calls = vm.callFunction(made.value, UNDEF, [o.value()]);
+        if (!calls.ok) { throw RuntimeError("The scope of a worker does not start: " + calls.message); }
+        safe { m.calls = Some(vm.root(calls.value)); }
+        let href = vm.attempt_(0, func(): int { return vm.get(vm.get(m.global_, vm.key("location")), vm.key("href")); });
+        safe { m.url = vm.text(href.value); }
+    }
+
+    safe func scopeFunction(name: string): int {
+        match (self.calls) {
+            Some(c) => {
+                let vm = self.vm;
+                let o = c.value();
+                let f = vm.attempt_(0, func(): int { return vm.get(o, vm.key(name)); });
+                return if (f.ok) { f.value } else { UNDEF };
+            }
+            None => { return UNDEF; }
+        }
+    }
+
+    # One of the functions that the source gave.
+    safe func callScope(name: string, args: list[int]): JsResult {
+        let f = self.scopeFunction(name);
+        if (f == UNDEF) { return JsResult(ok = false); }
+        return self.vm.callFunction(f, UNDEF, args);
+    }
+
+    safe func copier(): Copier { return Copier(self.vm, self.global_, self); }
+    pub safe func cloneError(text: string): int { return self.throwNamed("DataCloneError", text); }
+    safe func throwNamed(name: string, message: string): int {
+        let r = self.callScope("failure", [self.vm.str(name), self.vm.str(message)]);
+        return self.vm.throwValue(r.value);
+    }
+
+    # The clone of v, whose ArrayBuffers in `moved` belong to the other side from then on.
+    safe func cloned(v: int, moved: int): string {
+        let vm = self.vm;
+        let all = vm.listOf(moved);
+        for (b in all) {
+            if (!vm.isKind(b, O_BUFFER)) { let x = self.cloneError("Only an ArrayBuffer can be transferred to or from a worker."); }
+        }
+        let c = self.copier();
+        let text = c.cloneOf(v);
+        for (b in all) { vm.detachBuffer(b); }
+        return text;
+    }
+
+    # ---------------------------------------------------------------- errors
+
+    safe func failedIfBad(r: JsResult): void { if (!r.ok) { self.failed(r); } }
+
+    pub safe func failed(r: JsResult): void {
+        if (r.stopped or self.isEnding()) { return; }
+        let vm = self.vm;
+        let message = "Uncaught " + r.message;
+        let took = self.callScope("error", [r.value, vm.str(message), vm.str(r.source), ofInt(r.line), ofInt(r.column)]);
+        if (took.ok and took.value == TRUE) { return; }
+        let told = self.pipe.post(MAIL_ERROR, r.line.to_string() + "\n" + r.column.to_string() + "\n" + r.source + "\n" + message);
+    }
+    pub safe func rejected(promise: int, reason: int, handled: bool): void {
+        if (self.isEnding()) { return; }
+        let took = self.callScope("rejection", [promise, reason, ofBool(handled)]);
+        if (!handled and !(took.ok and took.value == TRUE)) { self.log("error", "Uncaught (in promise) " + self.vm.inspectValue(reason)); }
+    }
+    pub safe func log(level: string, text: string): void { let told = self.pipe.post(MAIL_CONSOLE, level + "\n" + text); }
+
+    # The page knows its time zone; the offset is the same for a quarter of an hour everywhere.
+    pub safe func zoneOffset(ms: float): int {
+        if (!(ms > -8.64e15 and ms < 8.64e15)) { return 0; }
+        let k = (ms / QUARTER) as int;
+        let known = self.zones.get(k);
+        if (known.is_some()) { return known ?? 0; }
+        let r = self.ask(MAIL_ASK_ZONE, k.to_string());
+        if (!r.startsWith("+")) { return 0; }
+        let text = r.substring(1, r.byteLength());
+        let v = int.parse(text);
+        let m = self;
+        if (self.zones.length() > 4000) { m.zones = {}; }
+        m.zones[k] = v;
+        return v;
+    }
+}
+
+## The life of a worker on its thread. The block is the page's to free, after it has joined the thread.
+pub func runWorker(block: int): int {
+    let pipe = WorkerPipe(block, true);
+    safe {
+        try {
+            let s = WorkerScope(pipe);
+            try {
+                s.run();
+            } finally {
+                s.end();
+            }
+        } catch (BaseException as e) {
+            let told = pipe.post(MAIL_ERROR, "0\n0\n\nThe worker failed: " + e.message);
+        }
+        pipe.finish();
+    }
+    return 0;
+}

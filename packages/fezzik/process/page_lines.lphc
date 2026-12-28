@@ -1,0 +1,125 @@
+@mode(host.native)
+
+# Web sockets and answers in parts in a page process: the lines are the network's, and here are the ends of them that the engine holds.
+
+from fezzik.compress.held import (Held);
+from fezzik.ipc.messages import (FromPage, StreamClose, StreamSend, StreamTaken);
+from fezzik.net.connect import (Channel, Connection);
+from fezzik.net.fetch import (LiveBody);
+from fezzik.net.http1 import (Http1Parser);
+from fezzik.net.socket import (WebSocketLine);
+from fezzik.net.websocket import (WS_BINARY, WS_TEXT, WsMessage);
+from fezzik.tls.host import (Entropy);
+from .page_link import (Inbox, PageLink, pieceOf);
+
+const PART: int = 1048576;
+
+# The classes above want a channel; nothing ever goes over this one.
+class DeadConnection implements Connection {
+    pub func constructor() {}
+    pub func receive(): Held { return Held(b""); }
+    pub func send(data: bytes): void { throw IoError("There is no network here."); }
+    pub func close(): void {}
+}
+func deadChannel(): Channel { return Channel(DeadConnection(), None, false, ""); }
+
+pub class MessageLine : WebSocketLine {
+    let link: PageLink;
+    let inbox: Inbox;
+    let number: int;
+    var closing: bool;
+
+    pub func constructor(link: PageLink, inbox: Inbox, entropy: Entropy, protocol: string) {
+        super(deadChannel(), entropy, protocol);
+        self.link = link;
+        self.inbox = inbox;
+        self.number = inbox.number;
+        self.closing = false;
+    }
+
+    pub override safe modifier func send(data: bytes, isText: bool): void {
+        if (self.over or self.closing) { return; }
+        let n = data.len();
+        var at = 0;
+        while (true) {
+            let end_ = if (at + PART < n) { at + PART } else { n };
+            let note = StreamSend(stream = self.number, isText = isText, more = end_ < n, data = pieceOf(data, at, end_));
+            self.link.tellMuch(FromPage.StreamSend(note));
+            at = end_;
+            if (at >= n) { break; }
+        }
+    }
+
+    pub override safe modifier func close(code: int, reason: string): void {
+        if (self.over or self.closing) { return; }
+        self.closing = true;
+        let note = StreamClose(stream = self.number, code = code, reason = reason.slice(0, 125), now = false);
+        self.link.tell(FromPage.StreamClose(note));
+    }
+
+    pub override safe modifier func drop(code: int): void {
+        if (self.over) { return; }
+        self.over = true;
+        self.link.forget(self.number);
+        let note = StreamClose(stream = self.number, code = code, reason = "", now = true);
+        self.link.tell(FromPage.StreamClose(note));
+    }
+
+    pub override safe modifier func poll(): list[WsMessage] {
+        var out: list[WsMessage] = [];
+        self.link.look();
+        let came = self.inbox;
+        var bytes_ = 0;
+        let all = came.takeWhole();
+        for (w in all) {
+            let data = w.data;
+            bytes_ = bytes_ + data.len();
+            out.push(WsMessage(opcode = if (w.isText) { WS_TEXT } else { WS_BINARY }, data = data));
+        }
+        self.link.used(self.number, bytes_);
+        if (came.isOver and !self.over) {
+            self.over = true;
+            self.code = came.code;
+            self.reason = came.reason;
+            self.clean = came.clean;
+            self.link.forget(self.number);
+        }
+        return out;
+    }
+}
+
+pub class MessageBody : LiveBody {
+    let link: PageLink;
+    let inbox: Inbox;
+    let number: int;
+    var ended: bool;
+
+    pub func constructor(link: PageLink, inbox: Inbox) {
+        super(deadChannel(), Http1Parser("HEAD", 1));
+        self.link = link;
+        self.inbox = inbox;
+        self.number = inbox.number;
+        self.ended = false;
+    }
+    pub override safe modifier func take(): Held {
+        self.link.look();
+        let came = self.inbox;
+        let data = came.takeAll();
+        self.link.used(self.number, data.len());
+        if (came.isOver) {
+            self.ended = true;
+            self.error = came.reason;
+        }
+        return Held(data);
+    }
+    pub override func done(): bool { return self.ended; }
+    pub override safe func close(): void {
+        let came = self.inbox;
+        self.link.forget(self.number);
+        if (!came.isOver) {
+            came.end(1006, "", false);
+            let note = StreamClose(stream = self.number, code = 1001, reason = "", now = true);
+            self.link.tell(FromPage.StreamClose(note));
+        }
+    }
+}

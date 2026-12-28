@@ -17,12 +17,13 @@ from fezzik.engine.clone import (bytesOf);
 from fezzik.engine.content import (Content, ContentOwner);
 from fezzik.engine.embed import (ASK_FILES, ASK_VALUE, Choice, DownloadOffer, Embedder, MenuPlace, PageOptions, Question);
 from fezzik.engine.loading import (Partition, fileOf, originOfUrl, randomOf);
-from fezzik.engine.policy import (DocumentPolicy);
+from fezzik.engine.policy import (Asker, DocumentPolicy, byDocument, byTheUser, isSameOrigin);
 from fezzik.engine.rendering import (Bar);
 from fezzik.engine.scripting import (ScriptHost, ScriptLanguage, ScriptSource);
 from fezzik.engine.tools_text import (escapeHtml);
 from fezzik.net.types import (Header, QuietObserver, Request, Response, headerOf, isError);
 from fezzik.shell.view import (MOUSE_DOWN, MOUSE_LEAVE, MOUSE_UP, MouseInput);
+from fezzik.style.engine import (BrowserSheets);
 from fezzik.url.mime import (sniffMimeType);
 from fezzik.url.percent import (percentDecode);
 from fezzik.url.url import (Url, parseUrl);
@@ -37,9 +38,14 @@ pub const HISTORY_KEEP: int = 2;
 ## `Embedder.onSelectMenu` gets one number for the node and its frame.
 pub const MENU_FRAMES: int = 4294967296;
 
+## How long something counts as what the user has just done, ms.
+pub const ACT_LASTS: float = 5000.0;
+
 pub interface FrameOwner {
     ## When the user last pressed something, -1.0 for never.
     func lastAct(): float;
+    ## The origin of the page in the tab.
+    func topOrigin(): string;
     func number(): int;
     func newNumber(): int;
     func embedder(): Embedder;
@@ -47,6 +53,7 @@ pub interface FrameOwner {
     func partition(): Partition;
     func languages(): list[ScriptLanguage];
     func systemFonts(): FontSource;
+    func browserSheets(): BrowserSheets;
     func hostFor(frame: Frame, content: Content): ScriptHost;
     func grantsFor(origin: string): list[string];
     ## A new frame inside another, None when there are too many.
@@ -54,11 +61,19 @@ pub interface FrameOwner {
     func dropFrame(number: int): void;
     ## The frame's document is closed.
     func dropHost(number: int): void;
-    ## The frame of this name for a target; None when there is none.
-    func frameNamed(name: string): Frame?;
-    func openWindow(url: string, target: string, features: string): int;
-    ## The frame's document is another, or its address: `how` is HISTORY_*.
-    func committed(frame: Frame, how: int): void;
+    func framesNamed(name: string): list[Frame];
+    func topFrame(): Frame;
+    ## Whose menu the user is about to choose from.
+    func menuFor(asker: Asker): void;
+    ## A window of its own for what a document asked for; its top frame's number, -1 for none.
+    func openWindow(n: Navigation, features: string): int;
+    ## The frame's document is another, or its address: `how` is HISTORY_*, `entry` that of the navigation.
+    func committed(frame: Frame, how: int, entry: int): void;
+    ## Around the events that tell a document its end: until then nothing goes anywhere.
+    func leaving(on: bool): void;
+    func isLeaving(): bool;
+    ## Whether the user's last act has not filled the clipboard yet; it has with this.
+    func takeCopy(): bool;
     func failed(url: string, reason: string): void;
     func loaded(frame: Frame): void;
     ## Asks the user; the answer comes to `answered` of the frame, with the node.
@@ -68,19 +83,24 @@ pub interface FrameOwner {
     func filePath(token: int): string;
 }
 
-pub struct Navigation {
+pub final class Navigation {
     pub let url: string;
+    ## Who asked for it. There is no default: a load that nobody answers for would have the user's rights.
+    pub let asker: Asker;
     pub let how: int = HISTORY_PUSH;
+    ## With HISTORY_KEEP: the number of the history's entry that it goes to.
+    pub let entry: int = -1;
     pub let byUser: bool = false;
     pub let method: string = "GET";
     pub let contentType: string = "";
     pub let body: bytes = b"";
-    ## The document that asked for it: its address and origin; "" for the user and the embedder.
+    ## The address of the document that asked for it, "" when it is not to be told.
     pub let referrer: string = "";
-    pub let origin: string = "";
     ## Text instead of a load.
     pub let html: string? = None;
     pub let reload: bool = false;
+    ## What the `sandbox` of a frame allows the page that it opens; None: all.
+    pub var sandbox: list[string]? = None;
 }
 
 pub class Frame implements ContentOwner {
@@ -88,12 +108,20 @@ pub class Frame implements ContentOwner {
     pub let parent: Frame?;
     ## Its element in the parent.
     pub let node: int;
-    let owner: FrameOwner;
+    # None once the page is closed and nothing of it runs any more: they hold each other.
+    var holder: FrameOwner?;
     pub var content: Content?;
     pub var children: list[Frame];
     # Its size changed and `resize` was not fired yet.
     var resized: bool;
     var waiting: Navigation?;
+    ## Who asked for the document that is shown, and the text that it was given instead of a load.
+    pub var asker: Asker;
+    pub var given: string?;
+    # When the user last pressed something in this document or in a frame of it, -1.0 for never.
+    var pressed: float;
+    # The same, only for what was in no frame of it.
+    var touched: float;
     # A <meta refresh>: when, and where to.
     var refreshAt: float;
     var refreshUrl: string;
@@ -120,11 +148,15 @@ pub class Frame implements ContentOwner {
         self.number = number;
         self.parent = parent;
         self.node = node;
-        self.owner = owner;
+        self.holder = Some(owner);
         self.content = None;
         self.children = [];
         self.resized = false;
         self.waiting = None;
+        self.asker = byTheUser();
+        self.given = None;
+        self.pressed = -1.0;
+        self.touched = -1.0;
         self.refreshAt = -1.0;
         self.refreshUrl = "";
         self.width = width;
@@ -146,15 +178,15 @@ pub class Frame implements ContentOwner {
 
     # ---------------------------------------------------------------- ContentOwner
 
-    pub func page(): int { return self.owner.number(); }
-    pub func newNumber(): int { return self.owner.newNumber(); }
-    pub func embedder(): Embedder { return self.owner.embedder(); }
-    pub func hasActed(): bool { return self.owner.lastAct() >= 0.0; }
-    pub func options(): PageOptions { return self.owner.options(); }
-    pub func partition(): Partition { return self.owner.partition(); }
-    pub func languages(): list[ScriptLanguage] { return self.owner.languages(); }
-    pub func hostFor(content: Content): ScriptHost { return self.owner.hostFor(self, content); }
-    pub func grantsFor(content: Content): list[string] { return self.owner.grantsFor(content.policy.origin); }
+    pub func page(): int { return self.owner().number(); }
+    pub func newNumber(): int { return self.owner().newNumber(); }
+    pub func embedder(): Embedder { return self.owner().embedder(); }
+    pub func hasActed(): bool { return self.owner().lastAct() >= 0.0; }
+    pub func options(): PageOptions { return self.owner().options(); }
+    pub func partition(): Partition { return self.owner().partition(); }
+    pub func languages(): list[ScriptLanguage] { return self.owner().languages(); }
+    pub func hostFor(content: Content): ScriptHost { return self.owner().hostFor(self, content); }
+    pub func grantsFor(content: Content): list[string] { return self.owner().grantsFor(content.policy.origin); }
 
     pub safe modifier func frameWanted(node: int): void {
         let c = self.content!;
@@ -162,7 +194,7 @@ pub class Frame implements ContentOwner {
         let fresh = frame == None;
         if (fresh) {
             if (self.depth() >= DEEPEST) { return; }
-            frame = self.owner.addFrame(self, node);
+            frame = self.owner().addFrame(self, node);
             match (frame) {
                 Some(f) => { self.children.push(f); }
                 None => { return; }
@@ -181,7 +213,7 @@ pub class Frame implements ContentOwner {
         }
         match (c.doc.attribute(node, "srcdoc")) {
             Some(text) => {
-                f.navigate(Navigation(url = "about:srcdoc", how = HISTORY_REPLACE, html = Some(text), origin = c.policy.origin, referrer = c.policy.url.href()));
+                f.navigate(Navigation(url = "about:srcdoc", asker = byDocument(c.number, c.policy), how = HISTORY_REPLACE, html = Some(text), referrer = c.policy.url.href()));
                 return;
             }
             None => {}
@@ -194,7 +226,7 @@ pub class Frame implements ContentOwner {
                 None => {}
             }
         } else if (!fresh) { return; }
-        f.navigate(Navigation(url = url, how = HISTORY_REPLACE, origin = c.policy.origin, referrer = c.policy.url.href()));
+        f.navigate(Navigation(url = url, asker = byDocument(c.number, c.policy), how = HISTORY_REPLACE, referrer = c.policy.url.href()));
     }
 
     pub safe modifier func frameGone(node: int): void {
@@ -202,7 +234,7 @@ pub class Frame implements ContentOwner {
         for (f in self.children) {
             if (f.node == node) {
                 f.close();
-                self.owner.dropFrame(f.number);
+                self.owner().dropFrame(f.number);
             } else { kept.push(f); }
         }
         self.children = kept;
@@ -226,7 +258,7 @@ pub class Frame implements ContentOwner {
     }
 
     pub safe modifier func refresh(seconds: float, url: string): void {
-        self.refreshAt = self.owner.embedder().monotonic() + seconds * 1000.0;
+        self.refreshAt = self.owner().embedder().monotonic() + seconds * 1000.0;
         self.refreshUrl = url;
     }
 
@@ -240,7 +272,7 @@ pub class Frame implements ContentOwner {
             }
             None => {}
         }
-        self.owner.loaded(self);
+        self.owner().loaded(self);
     }
 
     # ---------------------------------------------------------------- the frame
@@ -262,6 +294,25 @@ pub class Frame implements ContentOwner {
             at = at!.parent;
         }
         return n;
+    }
+
+    ## A script asks for this frame before anything is in it: there is an empty document at once, and what was asked for comes later.
+    pub safe modifier func begin(): void {
+        if (self.content != None) { return; }
+        match (self.waiting) {
+            Some(n) => {
+                # The first document belongs to the one around the frame, whoever sent the frame elsewhere in the meantime.
+                let maker = self.maker();
+                let blank = Navigation(url = "about:blank", asker = maker, how = HISTORY_REPLACE, referrer = n.referrer);
+                if (n.html == None and n.url == "about:blank" and n.asker.document == maker.document) { self.waiting = None; }
+                self.show(parseUrl("about:blank", None)!, "null", "text/html", "", [], blank, "utf-8");
+                match (self.content) {
+                    Some(c) => { c.parseEmpty(); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
     }
 
     pub func childAt(node: int): Frame? {
@@ -324,10 +375,19 @@ pub class Frame implements ContentOwner {
         return false;
     }
 
+    func owner(): FrameOwner {
+        match (self.holder) {
+            Some(o) => { return o; }
+            None => { throw Exception("The page is closed."); }
+        }
+    }
+    ## After `close`, when nothing of the frame runs any more.
+    pub safe modifier func letGo(): void { self.holder = None; }
+
     pub safe modifier func close(): void {
         for (f in self.children) {
             f.close();
-            self.owner.dropFrame(f.number);
+            self.owner().dropFrame(f.number);
         }
         self.children = [];
         self.overChild = None;
@@ -339,7 +399,7 @@ pub class Frame implements ContentOwner {
         match (self.content) {
             Some(c) => {
                 c.close();
-                self.owner.dropHost(self.number);
+                self.owner().dropHost(self.number);
             }
             None => {}
         }
@@ -359,7 +419,7 @@ pub class Frame implements ContentOwner {
     # ---------------------------------------------------------------- going to another document
 
     ## Goes somewhere, at the next step.
-    pub safe modifier func navigate(n: Navigation): void { self.waiting = Some(n); }
+    pub safe modifier func navigate(n: Navigation): void { if (!self.owner().isLeaving()) { self.waiting = Some(n); } }
 
     ## One piece of the work that a load is. False when nothing is to do.
     pub safe modifier func step(now: float): bool {
@@ -375,7 +435,7 @@ pub class Frame implements ContentOwner {
             let url = self.refreshUrl;
             self.refreshAt = -1.0;
             let from_ = self.content!;
-            self.navigate(Navigation(url = url, how = HISTORY_REPLACE, origin = from_.policy.origin, referrer = from_.policy.url.href()));
+            self.navigate(Navigation(url = url, asker = byDocument(from_.number, from_.policy), how = HISTORY_REPLACE, referrer = from_.policy.url.href()));
             return true;
         }
         match (self.content) {
@@ -384,6 +444,7 @@ pub class Frame implements ContentOwner {
         }
     }
 
+    pub func browserSheets(): BrowserSheets { return self.owner().browserSheets(); }
     pub func waitingUrl(): string {
         match (self.waiting) {
             Some(n) => { return n.url; }
@@ -414,35 +475,38 @@ pub class Frame implements ContentOwner {
         }
     }
 
-    func isLocal(): bool {
-        match (self.content) {
-            Some(c) => { return c.policy.local; }
+    # The document around this one, the user for the frame of the tab.
+    safe func maker(): Asker {
+        match (self.parent) {
+            Some(p) => {
+                match (p.content) {
+                    Some(c) => { return byDocument(c.number, c.policy); }
+                    None => {}
+                }
+            }
             None => {}
         }
-        match (self.parentPolicy()) {
-            Some(p) => { return p.local; }
-            None => { return false; }
-        }
+        return byTheUser();
     }
 
     safe modifier func go(n: Navigation): void {
         match (parseUrl(n.url, None)) {
             Some(url) => { self.goTo(n, url); }
-            None => { self.owner.failed(n.url, "The address is not valid."); }
+            None => { self.owner().failed(n.url, "The address is not valid."); }
         }
     }
 
     safe modifier func goTo(n: Navigation, url: Url): void {
-        let e = self.owner.embedder();
+        let e = self.owner().embedder();
         if (url.scheme == "javascript") {
-            self.runUrl(url);
+            self.runUrl(url, n.asker);
             return;
         }
         if (n.html == None and n.method == "GET" and !n.reload and url.fragment != None) {
             match (self.content) {
                 Some(c) => {
                     if (c.policy.url.withoutFragment() == url.withoutFragment()) {
-                        self.goInside(c, url, n.how);
+                        self.goInside(c, url, n);
                         return;
                     }
                 }
@@ -450,11 +514,24 @@ pub class Frame implements ContentOwner {
             }
         }
         # The web may not open files.
-        if (url.scheme == "file" and n.origin != "" and !self.isLocal()) {
+        if (url.scheme == "file" and !n.asker.isUser() and !n.asker.isLocal()) {
             self.fail(n, url, "A page of the web may not open a file.");
             return;
         }
-        if (n.html == None and url.scheme != "about") { if (!e.onNavigate(self.owner.number(), url.href(), n.byUser)) { return; } }
+        # A frame can show what the page around it may read, and no more.
+        if (url.scheme == "file" and self.parent != None and !n.asker.isUser()) {
+            match (self.parentPolicy()) {
+                Some(p) => {
+                    let why = p.blocks(url, "frame", "", true, false);
+                    if (why != "") {
+                        self.fail(n, url, "This frame was not loaded: " + why + ".");
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
+        if (n.html == None and url.scheme != "about") { if (!e.onNavigate(self.owner().number(), url.href(), n.byUser)) { return; } }
         if (n.html != None or url.scheme == "about") {
             self.put(url, Response(status = 200, statusText = "OK", url = url.href(), headers = [Header(name = "content-type", value = "text/html;charset=utf-8")],
                 body = bytesOf(n.html ?? ""), kind = "basic"), n);
@@ -466,22 +543,17 @@ pub class Frame implements ContentOwner {
         if (n.contentType != "") { r.headers = [Header(name = "Content-Type", value = n.contentType)]; }
         r.mode = "navigate";
         r.destination = if (self.parent == None) { "document" } else { "iframe" };
-        r.origin = n.origin;
+        r.origin = n.asker.origin();
         r.referrer = n.referrer;
         r.topNavigation = self.parent == None;
         r.topLevelUrl = self.topUrl(url.href());
         r.cache = if (n.reload) { "no-cache" } else { "default" };
         let policy = self.parentPolicy();
-        match (policy) {
+        match (n.asker.policy) {
             Some(p) => { r.referrerPolicy = p.referrerPolicy; }
-            None => {
-                match (self.content) {
-                    Some(c) => { if (n.origin != "") { r.referrerPolicy = c.policy.referrerPolicy; } }
-                    None => {}
-                }
-            }
+            None => {}
         }
-        let answer = self.partition().load(r, self.owner.number(), policy, "", true, QuietObserver());
+        let answer = self.partition().load(r, self.owner().number(), policy, "", true, QuietObserver());
         if (isError(answer)) {
             self.fail(n, url, answer.error);
             return;
@@ -517,7 +589,7 @@ pub class Frame implements ContentOwner {
 
     safe func refusesFrames(answer: Response, url: Url): bool {
         let top = parseUrl(self.topUrl(""), None);
-        let mine = DocumentPolicy(url, originOfUrl(url, self.owner.embedder()), "");
+        let mine = DocumentPolicy(url, originOfUrl(url, self.owner().embedder()), "");
         mine.readHeaders(answer.headers);
         for (p in mine.csp) {
             if (p.reportOnly or !p.contains("frame-ancestors")) { continue; }
@@ -530,7 +602,7 @@ pub class Frame implements ContentOwner {
             "deny" => { return true; }
             "sameorigin" => {
                 match (top) {
-                    Some(t) => { return originOfUrl(t, self.owner.embedder()) != mine.origin; }
+                    Some(t) => { return originOfUrl(t, self.owner().embedder()) != mine.origin; }
                     None => { return true; }
                 }
             }
@@ -538,17 +610,18 @@ pub class Frame implements ContentOwner {
         }
     }
 
-    # An address of `javascript:` runs in the document that is there.
-    safe modifier func runUrl(url: Url): void {
+    # An address of `javascript:` runs in the document that is there now, when the one who asked may do that.
+    safe modifier func runUrl(url: Url, asker: Asker): void {
         match (self.content) {
             Some(c) => {
+                if (!asker.mayRunIn(c.number, c.policy.origin)) { return; }
                 var text = "";
                 try {
                     text = percentDecode(url.href().slice(11)).decode();
                 } catch (Exception as e) {
                     return;
                 }
-                if (!c.policy.allowsInline("script-src-elem", "", text)) { return; }
+                if (!c.policy.allowsInline("script-src-elem", "", text) or !asker.policy!.allowsInline("script-src-elem", "", text)) { return; }
                 match (c.worldOf(0)) {
                     Some(w) => { w.runScript(ScriptSource(text = text, url = c.policy.url.href())); }
                     None => {}
@@ -559,12 +632,12 @@ pub class Frame implements ContentOwner {
     }
 
     # Goes to another place of the same document.
-    safe modifier func goInside(content: Content, url: Url, how: int): void {
+    safe modifier func goInside(content: Content, url: Url, n: Navigation): void {
         let c = content;
         let old = c.policy.url.href();
         let now = url.href();
         self.setAddress(url);
-        self.owner.committed(self, if (old == now and how == HISTORY_PUSH) { HISTORY_REPLACE } else { how });
+        self.owner().committed(self, if (old == now and n.how == HISTORY_PUSH) { HISTORY_REPLACE } else { n.how }, n.entry);
         self.goToFragment();
         if (old != now) {
             self.addressChanged(old, now);
@@ -604,12 +677,17 @@ pub class Frame implements ContentOwner {
     }
 
     safe modifier func fail(n: Navigation, url: Url, reason: string): void {
-        if (self.parent == None) { self.owner.failed(url.href(), reason); }
+        if (self.parent == None) { self.owner().failed(url.href(), reason); }
         let text = "<!DOCTYPE html><html><head><title>" + escapeHtml(url.href()) +
             "</title><style>body{font:16px/1.5 sans-serif;color:#333;max-width:36em;margin:15vh auto;padding:0 1em}" +
             "h1{font-size:1.5em}p{overflow-wrap:anywhere}small{color:#777}</style></head><body><h1>This page cannot be shown</h1><p>" + escapeHtml(reason) +
             "</p><p><small>" + escapeHtml(url.href()) + "</small></p></body></html>";
         self.show(url, "null", "text/html", text, [], n, "utf-8");
+        # What is shown is no file.
+        match (self.content) {
+            Some(c) => { c.policy.setLocal(false); }
+            None => {}
+        }
     }
 
     # Shows an answer, or keeps it as a file.
@@ -638,15 +716,19 @@ pub class Frame implements ContentOwner {
             text = "<!DOCTYPE html><html><head><style>pre{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body><pre>" +
                 escapeHtml(decodeText(answer.body, encoding)) + "</pre></body></html>";
         }
-        let origin = if (url.scheme == "about" or url.scheme == "data") { "null" } else { originOfUrl(url, self.owner.embedder()) };
+        let origin = if (url.scheme == "about" or url.scheme == "data") { "null" } else { originOfUrl(url, self.owner().embedder()) };
         self.show(url, origin, kind, text, answer.headers, n, encoding);
     }
 
     pub safe modifier func download(url: Url, data: bytes, disposition: string, name: string, mime: string): void {
-        let e = self.owner.embedder();
+        let e = self.owner().embedder();
+        if (!self.allows("allow-downloads")) {
+            self.owner().failed(url.href(), "This frame may not download files.");
+            return;
+        }
         let offer = DownloadOffer(url = url.href(), disposition = disposition, name = name, mime = mime, length = data.length());
-        match (e.onDownload(self.owner.number(), offer)) {
-            Some(path) => { if (!e.saveFile(path, data)) { self.owner.failed(url.href(), "The file could not be kept."); } }
+        match (e.onDownload(self.owner().number(), offer)) {
+            Some(path) => { if (!e.saveFile(path, data)) { self.owner().failed(url.href(), "The file could not be kept."); } }
             None => {}
         }
     }
@@ -656,30 +738,38 @@ pub class Frame implements ContentOwner {
         let policy = DocumentPolicy(url, origin, self.topUrl(url.href()));
         policy.readHeaders(headers);
         policy.setEncoding(encoding);
-        if (url.scheme == "about" and n.origin != "") {
-            match (self.parentPolicy()) {
+        if (url.scheme == "about") {
+            match (n.asker.policy) {
                 Some(p) => { policy.inherit(p); }
                 None => {}
             }
         }
-        if (origin.contains("://") and self.owner.embedder().isStandardScheme(url.scheme)) { policy.setSecure(true); }
+        if (origin.contains("://") and self.owner().embedder().isStandardScheme(url.scheme)) { policy.setSecure(true); }
+        # A page keeps what the frame that opened it was allowed, until the user goes elsewhere.
+        if (self.parent == None and (n.how == HISTORY_KEEP or n.sandbox != None or n.asker.isUser())) { self.allowed = n.sandbox; }
         if (!self.allows("allow-same-origin")) { policy.origin = "null"; }
         match (self.content) {
             Some(old) => {
+                self.owner().leaving(true);
                 if (old.events.isHeard("pagehide")) { let a = old.events.fire(WINDOW, "pagehide", false, false); }
                 if (old.events.isHeard("unload")) { let b = old.events.fire(WINDOW, "unload", false, false); }
+                self.owner().leaving(false);
             }
             None => {}
         }
         let next = self.waiting;
         self.close();
         self.waiting = next;
+        self.asker = n.asker;
+        self.given = n.html;
+        self.pressed = -1.0;
+        self.touched = -1.0;
         self.shotKey = "";
-        let c = Content(self, policy, mime, n.referrer, headerOf(headers, "last-modified") ?? "", self.owner.systemFonts(), self.width, self.height, self.scale,
+        let c = Content(self, policy, mime, n.referrer, headerOf(headers, "last-modified") ?? "", self.owner().systemFonts(), self.width, self.height, self.scale,
             self.dark);
         self.content = Some(c);
         if (self.parent != None) { c.rendering.transparent = true; }
-        self.owner.committed(self, n.how);
+        self.owner().committed(self, n.how, n.entry);
         c.start(text);
     }
 
@@ -711,6 +801,10 @@ pub class Frame implements ContentOwner {
 
     ## (x, y) is in CSS px of this frame's view.
     pub safe modifier func mouse(kind: int, x: float, y: float, e: MouseInput): void {
+        if (kind == MOUSE_DOWN) {
+            self.touch(self.owner().embedder().monotonic());
+            self.pressed = self.touched;
+        }
         match (self.content) {
             Some(c) => { if (!self.mouseOnBar(c, kind, x, y, e)) { self.mouseIn(c, kind, x, y, e); } }
             None => {}
@@ -929,6 +1023,11 @@ pub class Frame implements ContentOwner {
 
     ## True when the document used the key.
     pub safe modifier func key(down: bool, data: KeyData): bool {
+        if (down) {
+            let now = self.owner().embedder().monotonic();
+            self.touch(now);
+            self.markPressed(now);
+        }
         match (self.content) {
             Some(c) => {
                 c.events.now = c.now();
@@ -959,7 +1058,7 @@ pub class Frame implements ContentOwner {
     safe modifier func followCaret(): void {
         match (self.content) {
             Some(c) => {
-                if (c.editor.host() < 0) { return; }
+                if (!c.rendering.hasCaret()) { return; }
                 let n = c.editor.control();
                 if (n >= 0) {
                     c.rendering.revealNode(n, "nearest", "nearest");
@@ -1028,7 +1127,7 @@ pub class Frame implements ContentOwner {
 
     safe func menuPlace(c: Content, x: float, y: float, image: string): MenuPlace {
         let (px, py) = self.inPage(x, y);
-        return MenuPlace(x = px, y = py, linkUrl = self.hoverLink, imageUrl = image, selectedText = c.editor.selectedText(), editable = c.editor.host() >= 0);
+        return MenuPlace(x = px, y = py, linkUrl = self.hoverLink, imageUrl = image, selectedText = c.editor.selectedText(), editable = c.rendering.hasCaret());
     }
 
     safe func below(c: Content, node: int): MenuPlace {
@@ -1039,8 +1138,8 @@ pub class Frame implements ContentOwner {
     safe modifier func act(a: DefaultAction): void {
         let c = self.content!;
         let r = c.rendering;
-        let e = self.owner.embedder();
-        let page = self.owner.number();
+        let e = self.owner().embedder();
+        let page = self.owner().number();
         match (a) {
             DefaultAction.FollowLink(node, href, target, newWindow, download) => {
                 match (c.resolve(href)) {
@@ -1054,8 +1153,9 @@ pub class Frame implements ContentOwner {
                             return;
                         }
                         let rel = splitSpaces(asciiLower(c.doc.attributeOr(node, "rel", "")));
-                        self.target(Navigation(url = u.href(), byUser = true, origin = c.policy.origin,
-                            referrer = if (rel.contains("noreferrer")) { "" } else { c.policy.url.withoutFragment() }), if (newWindow) { "_blank" } else { target });
+                        let to = self.target(Navigation(url = u.href(), asker = byDocument(c.number, c.policy), byUser = self.isPressed(),
+                            referrer = if (rel.contains("noreferrer")) { "" } else { c.policy.url.withoutFragment() }),
+                            if (newWindow) { "_blank" } else { target }, "");
                     }
                     None => {}
                 }
@@ -1081,9 +1181,10 @@ pub class Frame implements ContentOwner {
                 };
             }
             DefaultAction.ContextMenu(node, x, y) => {
+                self.owner().menuFor(byDocument(c.number, c.policy));
                 e.onContextMenu(page, self.menuPlace(c, x, y, if (c.doc.isHtml(node, "img")) { c.pictureOf(node) } else { "" }));
             }
-            DefaultAction.Copy(text, html) => { e.onCopy(page, text, html); }
+            DefaultAction.Copy(text, html) => { if (self.userActs()) { e.onCopy(page, text, html); } }
             DefaultAction.RequestPaste => {
                 if (e.onPaste(page)) { return; }
                 match (e.readClipboard()) {
@@ -1095,44 +1196,70 @@ pub class Frame implements ContentOwner {
         }
     }
 
-    ## Shows something in the frame of this name; "" is this one.
-    pub safe modifier func target(n: Navigation, name: string): void {
+    ## Shows something that this document asked for in the frame of this name; "" is this one. The number of that frame, -1 when nothing comes of it.
+    pub safe modifier func target(n: Navigation, name: string, features: string): int {
         let word = asciiLower(name);
-        if ((word == "_parent" or word == "_top") and self.parent != None and !self.allows("allow-top-navigation")) {
-            if (!(n.byUser and self.allows("allow-top-navigation-by-user-activation"))) { return; }
-        }
-        if (word == "" or word == "_self") {
-            self.navigate(n);
-            return;
-        }
-        if (word == "_parent") {
-            match (self.parent) {
-                Some(p) => { p.navigate(n); }
-                None => { self.navigate(n); }
-            }
-            return;
-        }
+        if (word == "" or word == "_self") { return self.send(n, self); }
+        if (word == "_top") { return self.send(n, self.owner().topFrame()); }
+        if (word == "_parent") { return self.send(n, self.parent ?? self); }
         if (word != "_blank") {
-            match (self.owner.frameNamed(if (word == "_top") { word } else { name })) {
-                Some(f) => {
-                    if (self.allowed != None and !self.isAbove(f)) { return; }
-                    f.navigate(n);
-                    return;
-                }
-                None => {}
-            }
+            let named = self.owner().framesNamed(name);
+            for (f in named) { if (self.maySend(f)) { return self.send(n, f); } }
+            if (named.length() > 0) { return -1; }
         }
-        if (!self.allows("allow-popups")) { return; }
-        let opened = self.owner.openWindow(n.url, name, "");
+        # A script has nothing to run in there.
+        if (!self.allows("allow-popups") or asciiLower(n.url).startsWith("javascript:")) { return -1; }
+        # Only what the user does opens windows.
+        if (!self.userActs()) { return -1; }
+        let m = n;
+        if (!self.allows("allow-popups-to-escape-sandbox")) { m.sandbox = self.allowed; }
+        return self.owner().openWindow(m, features);
     }
 
-    # Whether a frame is this one or inside it: a sandboxed frame may send no other elsewhere.
-    func isAbove(f: Frame): bool {
+    safe modifier func send(n: Navigation, given: Frame): int {
+        let f = given;
+        if (!self.maySend(f)) { return -1; }
+        f.navigate(n);
+        return f.number;
+    }
+
+    ## Whether the document of this frame may send another frame elsewhere: this one, one inside it, one that stands (at any depth) in a document of
+    ## its own origin; and the page in the tab once the user has pressed something in here.
+    pub func maySend(f: Frame): bool {
+        if (f.number == self.number or f.isInside(self)) { return true; }
+        let isTop = f.parent == None;
+        # HTML, "allowed by sandboxing to navigate".
+        if (self.allowed != None) {
+            if (!self.isInside(f)) { return false; }
+            if (isTop and !self.allows("allow-top-navigation") and !(self.allows("allow-top-navigation-by-user-activation") and self.isPressed())) { return false; }
+        }
+        # HTML, "familiar with".
         var at: Frame? = Some(f);
-        for (i in 0..DEEPEST + 1) {
+        for (i in 0..DEEPEST + 2) {
             match (at) {
                 Some(x) => {
-                    if (x.number == self.number) { return true; }
+                    if (isSameOrigin(x.originNow(), self.originNow())) { return true; }
+                    at = x.parent;
+                }
+                None => { break; }
+            }
+        }
+        return isTop and self.isInside(f) and self.pressed >= 0.0;
+    }
+
+    func originNow(): string {
+        match (self.content) {
+            Some(c) => { return c.policy.origin; }
+            None => { return "null"; }
+        }
+    }
+
+    func isInside(f: Frame): bool {
+        var at = self.parent;
+        for (i in 0..DEEPEST + 2) {
+            match (at) {
+                Some(x) => {
+                    if (x.number == f.number) { return true; }
                     at = x.parent;
                 }
                 None => { return false; }
@@ -1141,10 +1268,59 @@ pub class Frame implements ContentOwner {
         return false;
     }
 
+    # The user pressed something in here; a frame in it that hears of it too takes that over.
+    safe modifier func touch(now: float): void {
+        self.touched = now;
+        match (self.parent) {
+            Some(p) => { p.untouch(); }
+            None => {}
+        }
+    }
+    pub safe modifier func untouch(): void { self.touched = -1.0; }
+
+    safe modifier func markPressed(now: float): void {
+        self.pressed = now;
+        match (self.parent) {
+            Some(p) => { p.markPressed(now); }
+            None => {}
+        }
+    }
+
+    # Whether the user pressed something in here just now.
+    func isPressed(): bool { return self.isRecent(self.pressed); }
+    func isRecent(time: float): bool { return time >= 0.0 and self.owner().embedder().monotonic() - time < ACT_LASTS; }
+
+    ## The same, or in a document of the same origin around it.
+    pub func userActs(): bool {
+        if (self.isPressed()) { return true; }
+        var at = self.parent;
+        for (i in 0..DEEPEST + 2) {
+            match (at) {
+                Some(x) => {
+                    if (self.isRecent(x.touched) and isSameOrigin(x.originNow(), self.originNow())) { return true; }
+                    at = x.parent;
+                }
+                None => { return false; }
+            }
+        }
+        return false;
+    }
+
+    ## Whether a script may fill the clipboard now: once for each act of the user.
+    pub safe modifier func mayCopy(): bool { return self.userActs() and self.owner().takeCopy(); }
+
+    ## Loads its document anew, with the rights of the one that had asked for it.
+    pub safe modifier func reload(): void {
+        match (self.content) {
+            Some(c) => { self.navigate(Navigation(url = c.policy.url.href(), asker = self.asker, how = HISTORY_REPLACE, html = self.given, reload = true)); }
+            None => {}
+        }
+    }
+
     safe modifier func submit(content: Content, form: int, submitter: int, x: int, y: int): void {
         let c = content;
         if (!self.allows("allow-forms")) { return; }
-        let e = self.owner.embedder();
+        let e = self.owner().embedder();
         var base = c.policy.url.href();
         let action = c.forms.actionOf(form, submitter);
         if (action != "") {
@@ -1161,7 +1337,7 @@ pub class Frame implements ContentOwner {
         let s = c.forms.submission(form, submitter, base, c.forms.dataSet(form, submitter, x, y), boundary);
         if (boundary == "" and s.contentType.startsWith("multipart/")) {
             # With a boundary that can be guessed a field's text could pass for other fields.
-            self.owner.failed(base, "The form was not sent: the system gives no random numbers.");
+            self.owner().failed(base, "The form was not sent: the system gives no random numbers.");
             return;
         }
         if (s.method == "DIALOG") {
@@ -1190,7 +1366,7 @@ pub class Frame implements ContentOwner {
             match (p) {
                 BodyPart.Text(t) => { for (i in 0..t.byteLength()) { body.push(t.byteAt(i) as int); } }
                 BodyPart.File(k) => {
-                    match (fileOf(e, self.owner.filePath(k))) {
+                    match (fileOf(e, self.owner().filePath(k))) {
                         Ok(b) => { for (v in b.toList()) { body.push(v as int); } }
                         Err(why) => {}
                     }
@@ -1198,14 +1374,14 @@ pub class Frame implements ContentOwner {
             }
         }
         let sent = copiedBytes(body);
-        self.target(Navigation(url = s.url, method = s.method, contentType = s.contentType, body = sent, byUser = true,
-            origin = c.policy.origin, referrer = c.policy.url.withoutFragment()), s.target);
+        let to = self.target(Navigation(url = s.url, asker = byDocument(c.number, c.policy), method = s.method, contentType = s.contentType, body = sent,
+            byUser = self.isPressed(), referrer = c.policy.url.withoutFragment()), s.target, "");
     }
 
     safe modifier func pick(content: Content, node: int, type_: int): void {
         let c = content;
-        let e = self.owner.embedder();
-        let page = self.owner.number();
+        let e = self.owner().embedder();
+        let page = self.owner().number();
         if (type_ == TYPE_SELECT) {
             var choices: list[Choice] = [];
             for (o in c.forms.options(node)) {
@@ -1217,11 +1393,11 @@ pub class Frame implements ContentOwner {
             return;
         }
         if (type_ == TYPE_FILE) {
-            self.owner.askFor(self, node, Question(id = 0, page = page, origin = c.policy.origin, kind = ASK_FILES,
+            self.owner().askFor(self, node, Question(id = 0, page = page, origin = self.owner().topOrigin(), kind = ASK_FILES,
                 accept = c.doc.attributeOr(node, "accept", ""), several = c.doc.hasAttribute(node, "multiple"), place = self.below(c, node)));
             return;
         }
-        self.owner.askFor(self, node, Question(id = 0, page = page, origin = c.policy.origin, kind = ASK_VALUE,
+        self.owner().askFor(self, node, Question(id = 0, page = page, origin = self.owner().topOrigin(), kind = ASK_VALUE,
             text = asciiLower(c.doc.attributeOr(node, "type", "")), initial = c.forms.value(node), place = self.below(c, node)));
     }
 
@@ -1240,11 +1416,11 @@ pub class Frame implements ContentOwner {
                 if (c.forms.typeOf(node) != TYPE_FILE) { return; }
                 var files: list[FormFile] = [];
                 for (path in values) {
-                    match (fileOf(self.owner.embedder(), path)) {
+                    match (fileOf(self.owner().embedder(), path)) {
                         Ok(data) => {
                             let parts = path.replace("\\", "/").split("/");
                             files.push(FormFile(name = parts[parts.length() - 1], mime = sniffMimeType(data, None, false).essence(), size = data.length(),
-                                token = self.owner.fileToken(path)));
+                                token = self.owner().fileToken(path)));
                         }
                         Err(why) => {}
                     }

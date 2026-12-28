@@ -8,6 +8,11 @@
 
 **It loads only local files and the hosts that you list**, until its pages run in processes of their own (`specs/browser` Requirement 6.5). The list
 is empty at first and `*` is refused. HOSTS is any of `--allow HOST` (this run), `--always-allow HOST` (kept in the profile) and `--forget-host HOST`.
+
+`--console` prints what pages write to their console, their errors and refused loads.
+All pages run in the window's own process. Processes for sites (`fezzik.process`) are unfinished and switched off: `--processes` is refused, and the
+setting `page.processes` does nothing (`PAGE_PROCESSES` in `hosts`).
+
 `example.com` covers the names below it, `example.com:8080` one port. A page from another host shows why it is not loaded.
 
 Ctrl (⌘ on macOS) with T, N, O, R, W, Q, L: a new tab, a new window, open a file, reload, close the tab, quit, the address. Ctrl+Tab changes the
@@ -19,14 +24,14 @@ tab, Alt+Left and Alt+Right go through its history, F5 reloads, F6 is the addres
 
 ## Building
 
-In this directory, with Loup's own compiler (`main_macos` and `main_windows` need their name as `entry` in `fezzik.lppkg`):
+In this directory, with the bootstrap compiler (`main_macos` and `main_windows` need their name as `entry` in `fezzik.lppkg`):
 
-    LOUP_NATIVE_LTO=off LOUP_NATIVE_CODEGEN_UNITS=2 LOUP_BUILD_ENTRY_ONLY=1 ../tools/big_build loup build . -o fezzik
+    LOUP_NATIVE_LTO=off LOUP_NATIVE_CODEGEN_UNITS=2 LOUP_BUILD_ENTRY_ONLY=1 ../tools/big_build loup-bootstrap build --target native --backend llvm -o fezzik
 
-It takes 20 to 30 minutes and up to 8 GB of memory. `tests` run on the interpreter.
+Loup's own compiler works too (`../tools/big_build --alone loup build . -o fezzik`), in 20 to 30 minutes and with up to 9 GB of memory. `tests` run on the interpreter.
 
 ## Not yet
 
 - macOS and Windows have only been type-checked, never run. Windows has no time limits for connections and no web sockets.
 - Sound: films play, but silently. Restoring the last session, private windows, bookmarks and settings in the window: `fezzik.profile` has them.
-- The engine runs in the window's process; `fezzik.process` will give each site one of its own.
+- Processes for sites are unfinished and switched off. With them, pages have no web sockets, no sound and no screen readers.

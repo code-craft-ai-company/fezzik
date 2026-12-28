@@ -12,6 +12,7 @@ from fezzik.sandbox.memory import (freeBlock, get16, get32, get8, newBlock, newC
 from .fault import (FAULT_EXISTS, FAULT_FULL, FAULT_IN_USE, FAULT_LINK, FAULT_MISSING, FAULT_NAME, FAULT_OTHER, FAULT_REFUSED, FileFault);
 from .files import (Files, Folder, FolderEntry, Loaded, PartFile);
 from .names import (isFileName, partName, splitPath);
+from .pages import (pageMayRead);
 from .places import (Places, windowsPlaces);
 
 extern native "kernel32" func GetLastError(): uint32;
@@ -22,6 +23,7 @@ extern native "kernel32" func ReadFile(h: int, out: int, n: uint32, done: int, o
 extern native "kernel32" func WriteFile(h: int, data: int, n: uint32, done: int, overlapped: int): int32;
 extern native "kernel32" func FlushFileBuffers(h: int): int32;
 extern native "kernel32" func GetFileInformationByHandle(h: int, out: int): int32;
+extern native "kernel32" func GetFinalPathNameByHandleW(h: int, out: int, n: uint32, flags: uint32): uint32;
 extern native "kernel32" func GetFileAttributesW(name: int): uint32;
 extern native "kernel32" func CreateDirectoryW(name: int, security: int): int32;
 extern native "kernel32" func RemoveDirectoryW(name: int): int32;
@@ -217,6 +219,35 @@ pub func wideText(p: int, most: int): string {
     return made.decode();
 }
 
+# 0 or -the fault's number. Neither folders nor links.
+func readHandle(h: int, got: Loaded, most: int): int {
+    let room = newBlock(CHUNK + 8);
+    var bad = 0;
+    # BY_HANDLE_FILE_INFORMATION: 52 bytes, the attributes first.
+    if (GetFileInformationByHandle(h, room) as int == 0) { bad = -lastError(); }
+    else if ((get32(room) & (ATTRIBUTE_LINK + ATTRIBUTE_FOLDER)) != 0) { bad = -1920; }
+    while (bad == 0) {
+        if (ReadFile(h, room, CHUNK as uint32, room + CHUNK, 0) as int == 0) {
+            bad = -lastError();
+            break;
+        }
+        let n = get32(room + CHUNK);
+        if (n == 0) { break; }
+        # ERROR_FILE_TOO_LARGE
+        if (got.size() + n > most) {
+            bad = -223;
+            break;
+        }
+        var i = 0;
+        while (i < n) {
+            got.add(get8(room + i));
+            i = i + 1;
+        }
+    }
+    freeBlock(room);
+    return bad;
+}
+
 class WindowsFolder implements Folder {
     # As `longPath` gives it, and "" after the end.
     var root: string;
@@ -264,43 +295,20 @@ class WindowsFolder implements Folder {
         return faultOf(-e, doing);
     }
 
-    pub func load(place: list[string]): Result[Loaded, FileFault] {
+    pub func load(place: list[string]): Loaded {
         let last = place.length() - 1;
         let way = self.enter(place, last, false);
-        if (way == -E_FILE or way == -E_PATH) { return Ok(Loaded(false)); }
-        if (way < 0) { return Err(self.fault(way, "reading", place)); }
+        if (way == -E_FILE or way == -E_PATH) { return Loaded(false); }
+        if (way < 0) { return Loaded(false, Some(self.fault(way, "reading", place))); }
         # FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE
         let h = openPath(self.pathOf(place, last + 1), GENERIC_READ, 7, OPEN_EXISTING);
-        if (h == -E_FILE or h == -E_PATH) { return Ok(Loaded(false)); }
-        if (h < 0) { return Err(self.fault(h, "reading", place)); }
-        let room = newBlock(CHUNK + 8);
-        var bad = 0;
-        # BY_HANDLE_FILE_INFORMATION: 52 bytes, the attributes first.
-        if (GetFileInformationByHandle(h, room) as int == 0) { bad = -lastError(); }
-        else if ((get32(room) & (ATTRIBUTE_LINK + ATTRIBUTE_FOLDER)) != 0) { bad = -1920; }
+        if (h == -E_FILE or h == -E_PATH) { return Loaded(false); }
+        if (h < 0) { return Loaded(false, Some(self.fault(h, "reading", place))); }
         let got = Loaded(true);
-        while (bad == 0) {
-            if (ReadFile(h, room, CHUNK as uint32, room + CHUNK, 0) as int == 0) {
-                bad = -lastError();
-                break;
-            }
-            let n = get32(room + CHUNK);
-            if (n == 0) { break; }
-            # ERROR_FILE_TOO_LARGE
-            if (got.size() + n > MOST_READ) {
-                bad = -223;
-                break;
-            }
-            var i = 0;
-            while (i < n) {
-                got.add(get8(room + i));
-                i = i + 1;
-            }
-        }
-        freeBlock(room);
+        let bad = readHandle(h, got, MOST_READ);
         CloseHandle(h);
-        if (bad != 0) { return Err(self.fault(bad, "reading", place)); }
-        return Ok(got);
+        if (bad != 0) { return Loaded(false, Some(self.fault(bad, "reading", place))); }
+        return got;
     }
 
     pub safe func replace(place: list[string], data: bytes): Result[void, FileFault] {
@@ -471,6 +479,33 @@ func knownFolder(a: int, b: int, c: int, rest: list[int]): string {
     return path;
 }
 
+# Where an open file or folder really is, in small letters and with "/": Windows takes "A" and "a" for one name. "" when it cannot be told.
+func finalPath(h: int): string {
+    let room = newBlock(65536);
+    let n = GetFinalPathNameByHandleW(h, room, 32700 as uint32, 0 as uint32) as int;
+    let path = if (n > 0 and n < 32700) { wideText(room, 32700) } else { "" };
+    freeBlock(room);
+    return comparable(path);
+}
+
+func comparable(path: string): string {
+    let p = path.replace("\\", "/").toLowerCase();
+    return if (p.startsWith("//?/")) { p.slice(4) } else { p };
+}
+
+func realFolder(path: string): string {
+    let p = longPath(path);
+    if (p == "") { return ""; }
+    let c = newWideText(p);
+    # Any right at all; FILE_FLAG_BACKUP_SEMANTICS opens folders.
+    let h = CreateFileW(c, 0 as uint32, 7 as uint32, 0, OPEN_EXISTING as uint32, 33554432 as uint32, 0);
+    freeBlock(c);
+    if (h == NO_HANDLE) { return ""; }
+    let real = finalPath(h);
+    CloseHandle(h);
+    return if (real.endsWith("/")) { real.slice(0, real.length() - 1) } else { real };
+}
+
 class WindowsFiles implements Files {
     pub func constructor() {}
 
@@ -495,6 +530,46 @@ class WindowsFiles implements Files {
         # Left by a process that was ended while it wrote.
         for (i in 0..NEW_NAMES) { removePath(root + "\\new" + i.to_string(), false); }
         return Ok(WindowsFolder(root, h));
+    }
+
+    pub func read(path: string, most: int): Loaded {
+        let doing = "reading " + path;
+        let p = longPath(path);
+        if (p == "") { return Loaded(false, Some(FileFault(kind = FAULT_NAME, doing = doing))); }
+        # FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE
+        let h = openPath(p, GENERIC_READ, 7, OPEN_EXISTING);
+        if (h == -E_FILE or h == -E_PATH) { return Loaded(false); }
+        if (h < 0) { return Loaded(false, Some(faultOf(-h, doing))); }
+        let got = Loaded(true);
+        let bad = readHandle(h, got, most);
+        CloseHandle(h);
+        if (bad != 0) { return Loaded(false, Some(faultOf(-bad, doing))); }
+        return got;
+    }
+
+    pub func readFor(page: string, path: string, most: int): Loaded {
+        if (page == path) { return self.read(path, most); }
+        let doing = "reading " + path;
+        let refused = FileFault(kind = FAULT_REFUSED, doing = doing);
+        # FOLDERID_Profile
+        let home = knownFolder(1584170383, 3618, 17760, [175, 254, 234, 49, 125, 76, 97, 61]);
+        let (folder, name) = splitPath(page, true);
+        let place = realFolder(folder);
+        let realHome = realFolder(home);
+        let p = longPath(path);
+        if (p == "" or place == "" or realHome == "" or !pageMayRead(comparable(page), comparable(home), comparable(path))) { return Loaded(false, Some(refused)); }
+        let h = openPath(p, GENERIC_READ, 7, OPEN_EXISTING);
+        if (h == -E_FILE or h == -E_PATH) { return Loaded(false); }
+        if (h < 0) { return Loaded(false, Some(faultOf(-h, doing))); }
+        if (!pageMayRead(place + "/" + comparable(name), realHome, finalPath(h))) {
+            CloseHandle(h);
+            return Loaded(false, Some(refused));
+        }
+        let got = Loaded(true);
+        let bad = readHandle(h, got, most);
+        CloseHandle(h);
+        if (bad != 0) { return Loaded(false, Some(faultOf(-bad, doing))); }
+        return got;
     }
 
     pub func exists(path: string): bool {

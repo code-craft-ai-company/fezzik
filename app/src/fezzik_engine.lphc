@@ -3,15 +3,16 @@
 # The browser's engine: `fezzik.engine` behind the window's `BrowserEngine`.
 
 from fezzik.access.tree import (AccessTree);
-from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, Choice, DownloadOffer, MenuPlace, PageOptions,
+from fezzik.engine.embed import (Embedder, ASK_ALERT, ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, ASK_SLOW, Choice, DownloadOffer, MenuPlace, PageOptions,
     PERMISSION_CAMERA, PERMISSION_CLIPBOARD_READ, PERMISSION_GEOLOCATION, PERMISSION_MICROPHONE, PERMISSION_NOTIFICATIONS,
     PERMISSION_POINTER_LOCK, Question);
 from fezzik.engine.engine import (Engine);
 from fezzik.engine.host_embedder import (HostEmbedder);
+from fezzik.engine.loading import (LANGUAGES, USER_AGENT);
 from fezzik.engine.js_world import (JsLanguage);
-from fezzik.engine.page import (Page);
 from fezzik.engine.zone import (TimeZone);
 from fezzik.font.disk import (FontDisk);
+from fezzik.font.host_fonts import (HostFonts, fontDirectories);
 from fezzik.files.fault import (FAULT_IN_USE);
 from fezzik.files.files import (DiskLook, Files, openStore, saveDownload);
 from fezzik.profile.defaults import (browserSettings);
@@ -19,14 +20,22 @@ from fezzik.profile.filename import (downloadName, safeFileName);
 from fezzik.profile.permissions import (FOR_EVER, SITE_ALLOWED, SITE_DENIED);
 from fezzik.profile.profile import (Profile, ProfileOptions);
 from fezzik.profile.settings import (NoUpgrade);
+from fezzik.process.local import (LocalEngine);
+from fezzik.process.network_pool import (NetSettings, PoolFetcher);
+from fezzik.process.port import (EmbeddedPage, EngineMaker, PageEngine);
+from fezzik.process.remote import (RemoteEngine, RemoteSettings);
+from fezzik.process.system import (ProcessSystem, Watcher);
 from fezzik.shell.dialogs import (DIALOG_ALERT, DIALOG_CONFIRM, DIALOG_PROMPT, MenuItem, menuLine);
 from fezzik.shell.view import (PageView);
 from fezzik.shell.window import (Shell);
 from fezzik.storage.backend import (MemoryBackend, StorageBackend);
 from fezzik.net.connect import (Connector);
+from fezzik.net.host_machine import (systemProxy);
 from fezzik.net.hosts import (HostList);
 from fezzik.tls.host import (Entropy);
-from .hosts import (HostChoice, hostList);
+from fezzik.url.url import (parseUrl);
+from .guard import (GuardedView, openable);
+from .hosts import (PAGE_PROCESSES, HINT, HostChoice, hostEntries);
 from .engine_port import (BrowserEngine, BrowserPage, PageClient, plainAddress);
 
 const MENU_BACK: int = 1;
@@ -40,15 +49,27 @@ const MENU_COPY_LINK: int = 8;
 const MENU_OPEN_IMAGE: int = 9;
 # How often the profile is written, ms.
 const KEEP_EVERY: float = 3000.0;
+# Processes that load from the network at the same time.
+const MOST_NETWORK: int = 6;
 # Later than any visit, ms since 1970.
 const END_OF_TIME: int = 9000000000000000;
 
-class PageTab {
-    pub let page: Page;
+pub class PageTab {
+    pub let page: EmbeddedPage;
     pub let client: PageClient;
-    pub func constructor(page: Page, client: PageClient) {
+    pub let view: GuardedView;
+    pub func constructor(page: EmbeddedPage, client: PageClient) {
         self.page = page;
+        self.view = GuardedView(page.view());
         self.client = client;
+    }
+
+    ## The origin of the page in the tab, by the address that the bar shows: what a page says of itself is not taken for it.
+    pub func origin(): string {
+        match (parseUrl(self.page.url(), None)) {
+            Some(u) => { return u.origin(); }
+            None => { return "null"; }
+        }
     }
 }
 
@@ -66,6 +87,10 @@ pub class Machine {
     pub let files: Files?;
     ## The folder for downloads.
     pub let downloads: string;
+    ## Starts the processes that pages run in; None: all pages run in this one.
+    pub var processes: ProcessSystem? = None;
+    ## Whether pages do so unless the user says something else.
+    pub var apart: bool = false;
 
     pub func constructor(random: Entropy, disk: FontDisk, zone: TimeZone, network: Connector?, backend: StorageBackend, files: Files?, downloads: string) {
         self.random = random;
@@ -75,6 +100,11 @@ pub class Machine {
         self.backend = backend;
         self.files = files;
         self.downloads = downloads;
+    }
+
+    pub safe modifier func setProcesses(system: ProcessSystem, apart: bool): void {
+        self.processes = Some(system);
+        self.apart = apart;
     }
 }
 
@@ -101,13 +131,14 @@ pub safe func openMachine(random: Entropy, disk: FontDisk, zone: TimeZone, netwo
     }
 }
 
-class WindowEmbedder : HostEmbedder {
+pub class WindowEmbedder : HostEmbedder {
     pub let tabs: dict[int, PageTab];
     pub let profile: Profile;
     let allowed: HostList;
+    pub let allowedHosts: list[string];
     let backend: StorageBackend;
-    let files: Files?;
     let downloads: string;
+    let console: bool;
     # Records of downloads that are being written, by path.
     let downloading: dict[string, int];
     var keepAt: float;
@@ -115,19 +146,28 @@ class WindowEmbedder : HostEmbedder {
     pub var shell: Shell?;
 
     pub func constructor(m: Machine, choice: HostChoice) {
-        super(m.random, m.disk, m.zone, m.network);
+        super(m.random, m.disk, m.zone, m.network, m.files);
         self.tabs = {};
         self.backend = m.backend;
-        self.files = m.files;
         self.downloads = m.downloads;
+        self.console = choice.console;
         self.downloading = {};
         self.keepAt = 0.0;
         self.shell = None;
         safe { self.profile = Profile(m.backend, ProfileOptions(settings = browserSettings()), NoUpgrade(), false); }
-        safe { self.allowed = hostList(self.profile.settings, choice); }
+        let list_ = HostList(HINT);
+        safe {
+            self.allowedHosts = hostEntries(self.profile.settings, choice);
+            for (h in self.allowedHosts) { list_.add(h); }
+        }
+        self.allowed = list_;
     }
 
     pub override safe func hosts(): HostList { return self.allowed; }
+
+    pub override func onConsole(page: int, level: int, text: string, source: string, line: int, column: int): void {
+        if (self.console) { println("page: " + text + (if (source == "") { "" } else { " (" + source + ":" + line.to_string() + ")" })); }
+    }
 
     pub override func storage(partition: string): StorageBackend? { return Some(self.backend); }
 
@@ -157,7 +197,7 @@ class WindowEmbedder : HostEmbedder {
     ## A window that a page wants is a tab. The page that asked gets no hold on it.
     pub override func onNewWindow(opener: int, url: string, features: string): PageOptions? {
         match (self.tabs.get(opener)) {
-            Some(t) => { t.client.openTab(url); }
+            Some(t) => { openFor(t.client, t.page, url); }
             None => {}
         }
         return None;
@@ -168,20 +208,22 @@ class WindowEmbedder : HostEmbedder {
             Some(t) => {
                 let page = t.page;
                 let id = question.id;
-                let text = if (question.origin == "" or question.origin == "null") { question.text } else { question.origin + "\n" + question.text };
+                let origin = t.origin();
+                let text = if (origin == "null") { question.text } else { origin + "\n" + question.text };
                 if (question.kind == ASK_PERMISSION) {
+                    if (origin == "null" or question.origin != origin) { return false; }
                     let me = self;
-                    t.client.dialog(DIALOG_CONFIRM, question.origin + " wants to " + permissionText(question.permission) + ". Allow it?", "", false,
+                    t.client.dialog(DIALOG_CONFIRM, origin + " wants to " + permissionText(question.permission) + ". Allow it?", "", false,
                         func(yes: bool, typed: string, stop: bool): void {
                             safe {
-                                me.decided(question, yes);
+                                me.decided(origin, question.permission, yes);
                                 page.answer(id, if (yes) { [""] } else { [] });
                             }
                         });
                 } else if (question.kind == ASK_FILES) {
                     t.client.chooseFiles(question.several, func(paths: list[string]): void { safe { page.answer(id, paths); } });
                 } else {
-                    let kind = if (question.kind == ASK_ALERT) { DIALOG_ALERT } else if (question.kind == ASK_CONFIRM) { DIALOG_CONFIRM } else { DIALOG_PROMPT };
+                    let kind = if (question.kind == ASK_ALERT) { DIALOG_ALERT } else if (question.kind == ASK_CONFIRM or question.kind == ASK_SLOW) { DIALOG_CONFIRM } else { DIALOG_PROMPT };
                     t.client.dialog(kind, text, question.initial, question.repeated, func(yes: bool, typed: string, stop: bool): void {
                         safe {
                             if (stop) { page.stopDialogs(); }
@@ -262,15 +304,15 @@ class WindowEmbedder : HostEmbedder {
                 client.menu(items, (place.x * k) as int, (place.y * k) as int, func(id: int): void {
                     safe {
                         match (id) {
-                            MENU_BACK => { p.back(); }
-                            MENU_FORWARD => { p.forward(); }
+                            MENU_BACK => { p.go(-1); }
+                            MENU_FORWARD => { p.go(1); }
                             MENU_RELOAD => { p.reload(); }
                             MENU_COPY => { client.copyText(place.selectedText); }
                             MENU_PASTE => { client.pasteText(func(s: string): void { safe { p.paste(s); } }); }
                             MENU_ALL => { p.selectAll(); }
-                            MENU_OPEN_LINK => { client.openTab(place.linkUrl); }
+                            MENU_OPEN_LINK => { openFor(client, p, place.linkUrl); }
                             MENU_COPY_LINK => { client.copyText(place.linkUrl); }
-                            MENU_OPEN_IMAGE => { client.openTab(place.imageUrl); }
+                            MENU_OPEN_IMAGE => { openFor(client, p, place.imageUrl); }
                             _ => {}
                         }
                     }
@@ -289,6 +331,8 @@ class WindowEmbedder : HostEmbedder {
     pub override safe func onPaste(page: int): bool {
         match (self.tabs.get(page)) {
             Some(t) => {
+                # True: nothing comes, neither from here nor from the page's own way to the clipboard.
+                if (!t.view.takePaste()) { return true; }
                 let p = t.page;
                 t.client.pasteText(func(s: string): void { safe { p.paste(s); } });
                 return true;
@@ -330,6 +374,10 @@ class WindowEmbedder : HostEmbedder {
     }
 
     pub override func onPermission(page: int, origin: string, permission: int): bool? {
+        match (self.tabs.get(page)) {
+            Some(t) => { if (origin == "null" or t.origin() != origin) { return Some(false); } }
+            None => { return Some(false); }
+        }
         match (permissionName(permission)) {
             Some(name) => {
                 return match self.profile.permissions.state(origin, name, self.now() as int) {
@@ -341,11 +389,11 @@ class WindowEmbedder : HostEmbedder {
             None => { return Some(false); }
         }
     }
-    safe func decided(question: Question, yes: bool): void {
-        match (permissionName(question.permission)) {
+    safe func decided(origin: string, permission: int, yes: bool): void {
+        match (permissionName(permission)) {
             Some(name) => {
                 let state = if (yes) { SITE_ALLOWED } else { SITE_DENIED };
-                let kept = self.profile.permissions.answer(question.origin, name, state, self.now() as int, FOR_EVER);
+                let kept = self.profile.permissions.answer(origin, name, state, self.now() as int, FOR_EVER);
             }
             None => {}
         }
@@ -358,6 +406,13 @@ class WindowEmbedder : HostEmbedder {
             self.keepAt = t + KEEP_EVERY;
             let good = self.profile.save();
         }
+    }
+}
+
+func openFor(client: PageClient, page: EmbeddedPage, url: string): void {
+    match (openable(page.url(), url)) {
+        Some(whole) => { client.openTab(page.number(), whole); }
+        None => {}
     }
 }
 
@@ -386,39 +441,23 @@ func permissionText(permission: int): string {
 }
 
 class EnginePage implements BrowserPage {
-    let page: Page;
-    let engine: Engine;
+    let page: EmbeddedPage;
     let embedder: WindowEmbedder;
-    # The page is in the tree for readers.
-    var read: bool = false;
-    pub func constructor(page: Page, engine: Engine, embedder: WindowEmbedder) {
+    let shown: GuardedView;
+    pub func constructor(page: EmbeddedPage, shown: GuardedView, embedder: WindowEmbedder) {
         self.page = page;
-        self.engine = engine;
+        self.shown = shown;
         self.embedder = embedder;
     }
-    pub func view(): PageView { return self.page; }
-    pub override safe modifier func access(tree: AccessTree?, x: int, y: int): int {
-        match (tree) {
-            Some(t) => {
-                if (!self.read and !self.page.closed) {
-                    self.read = true;
-                    self.page.setAccess(Some(t));
-                }
-                return self.page.updateAccess(x, y);
-            }
-            None => {
-                if (self.read) { self.page.setAccess(None); }
-                self.read = false;
-                return -1;
-            }
-        }
-    }
+    pub func view(): PageView { return self.shown; }
+    pub override safe modifier func access(tree: AccessTree?, x: int, y: int): int { return self.page.access(tree, x, y); }
     ## The load begins with the first `tick`, when the window is open.
     pub safe modifier func load(url: string): void {
         if (!self.page.navigate(url)) { self.page.loadHtml("<!DOCTYPE html><title>No address</title><p style=\"font:16px sans-serif;margin:3em\">This is not an address.", ""); }
     }
-    pub safe modifier func back(): void { self.page.back(); }
-    pub safe modifier func forward(): void { self.page.forward(); }
+    pub safe modifier func loadFor(opener: int, url: string): void { let good = self.page.navigateFor(opener, url); }
+    pub safe modifier func back(): void { self.page.go(-1); }
+    pub safe modifier func forward(): void { self.page.go(1); }
     pub safe modifier func reload(): void { self.page.reload(); }
     pub safe modifier func stop(): void { self.page.stop(); }
     pub func url(): string { return self.page.url(); }
@@ -427,44 +466,105 @@ class EnginePage implements BrowserPage {
     pub func canGoBack(): bool { return self.page.canGoBack(); }
     pub func canGoForward(): bool { return self.page.canGoForward(); }
     pub safe modifier func close(): void {
-        self.engine.closePage(self.page);
+        self.page.close();
         self.embedder.keep(true);
+    }
+}
+
+# The shell's loop as `fezzik.process` wants it.
+class ShellWatcher implements Watcher {
+    let shell: Shell;
+    pub func constructor(shell: Shell) { self.shell = shell; }
+    pub safe func watch(descriptor: int, ready: fn(): void): bool { return self.shell.watch(descriptor, ready).is_ok(); }
+    pub safe func unwatch(descriptor: int): void { self.shell.unwatch(descriptor); }
+}
+
+## The engine of a process that has pages of one site.
+pub class PageMaker implements EngineMaker {
+    pub func constructor() {}
+    pub func make(embedder: Embedder): PageEngine {
+        let e = Engine(embedder);
+        safe { e.addLanguage(JsLanguage(embedder.fonts())); }
+        return LocalEngine(e);
     }
 }
 
 pub class FezzikEngine implements BrowserEngine {
     let embedder: WindowEmbedder;
-    pub let engine: Engine;
+    let pages: PageEngine;
+    # The same as `pages` when each site has its process.
+    let remote: RemoteEngine?;
 
-    ## `choice`: what the user says of the hosts that pages may come from.
+    ## `choice`: what the user says of the hosts that pages may come from, and of processes.
     pub func constructor(m: Machine, choice: HostChoice) {
-        self.embedder = WindowEmbedder(m, choice);
-        self.engine = Engine(self.embedder);
-        safe { self.engine.addLanguage(JsLanguage(self.embedder.fonts())); }
+        let e = WindowEmbedder(m, choice);
+        self.embedder = e;
+        var made: RemoteEngine? = None;
+        match (m.processes) {
+            Some(system) => {
+                let wish = e.profile.settings.text("page.processes");
+                let wished = if (choice.processes != "") { choice.processes == "on" } else if (wish == "auto") { m.apart } else { wish == "on" };
+                let on = PAGE_PROCESSES and wished;
+                let fonts = HostFonts(m.disk, fontDirectories());
+                if (on) {
+                    let settings = RemoteSettings();
+                    safe {
+                        settings.hosts = e.allowedHosts;
+                        settings.hostHint = HINT;
+                        made = Some(RemoteEngine(system, e, fonts, PoolFetcher(system,
+                            NetSettings(userAgent = USER_AGENT, languages = LANGUAGES, proxy = systemProxy()), MOST_NETWORK), settings));
+                    }
+                }
+            }
+            None => {}
+        }
+        self.remote = made;
+        self.pages = match made {
+            Some(r) => r as PageEngine,
+            None => PageMaker().make(e),
+        };
     }
 
-    ## The shell that shows the pages: `confirm` and `prompt` need its loop.
+    ## The shell that shows the pages: `confirm` and `prompt` need its loop, and pages in other processes wake it.
     pub safe func setShell(shell: Shell): void {
         let e = self.embedder;
         e.shell = Some(shell);
+        match (self.remote) {
+            Some(r) => { r.setWatcher(ShellWatcher(shell)); }
+            None => {}
+        }
     }
 
     pub safe func newPage(client: PageClient): BrowserPage {
-        let p = self.engine.newPage(PageOptions());
-        self.embedder.tabs[p.number()] = PageTab(p, client);
-        return EnginePage(p, self.engine, self.embedder);
+        let p = self.pages.newPage(PageOptions());
+        let t = PageTab(p, client);
+        self.embedder.tabs[p.number()] = t;
+        return EnginePage(p, t.view, self.embedder);
     }
 
     pub func addressOf(typed: string): string { return plainAddress(typed); }
+
+    pub override func rest(ms: int): void {
+        match (self.remote) {
+            Some(r) => { r.wait(ms); }
+            None => {}
+        }
+    }
 
     pub func profile(): Profile { return self.embedder.profile; }
 
     ## Forgets everything but bookmarks and settings: what sites stored, visits, records of downloads and answers to sites.
     pub safe func clearData(): void {
-        self.engine.clearPartition("");
+        self.pages.clearPartition("");
         let p = self.embedder.profile;
         let times = p.clearTime(0, END_OF_TIME);
         let sites = p.permissions.clearSite("");
+        self.embedder.keep(true);
+    }
+
+    ## At the end of the program: ends the processes, and keeps what is to be kept.
+    pub safe func close(): void {
+        self.pages.close();
         self.embedder.keep(true);
     }
 }

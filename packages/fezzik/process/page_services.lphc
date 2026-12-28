@@ -3,17 +3,20 @@
 # The network, the cookies and the storage of a partition in a page process: none of them is here, each is a question to the browser process.
 
 from fezzik.ipc.messages import (AskCookies, DropStored, FromPage, IpcRequest,
-    ListStored, ReadStored, SetCookie, ToPage, WriteStored);
+    ListStored, OpenSocket, ReadStored, SetCookie, ToPage, WriteStored);
 from fezzik.net.connect import (Connection, Connector);
 from fezzik.net.cookies import (CookieContext, CookieJar);
-from fezzik.net.fetch import (Hooks, NetworkSession);
+from fezzik.net.fetch import (Hooks, LiveBody, NetworkSession);
+from fezzik.net.socket import (WebSocketLine);
 from fezzik.net.types import (InterceptAction, LoadObserver, Request, Response, networkError);
 from fezzik.storage.backend import (StorageBackend);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.tls.host import (Clock, Entropy);
 from fezzik.url.url import (Url);
-from .convert import (LABEL, LONG_URL, cutText, headersIn, headersOut, takeShared);
+from .convert import (LABEL, LONG_URL, cutText, headersIn, headersOut);
+from .page_lines import (MessageBody, MessageLine);
 from .page_link import (PageLink, RedirectJudge);
+from .one_request import (OneRequest);
 
 class NoWire implements Connector {
     pub func constructor() {}
@@ -36,7 +39,8 @@ class MessageJar : CookieJar {
         self.link = link;
     }
     pub override safe modifier func scriptCookies(url: Url, now: int, context: CookieContext): string {
-        match (self.link.ask(FromPage.AskCookies(AskCookies(url = cutText(url.withoutFragment(), LONG_URL), sameSite = context.sameSite)))) {
+        let note = AskCookies(url = cutText(url.withoutFragment(), LONG_URL), sameSite = context.sameSite);
+        match (self.link.ask(FromPage.AskCookies(note))) {
             Some(got) => {
                 return match got {
                     ToPage.ScriptCookies(c) => c.text,
@@ -47,20 +51,21 @@ class MessageJar : CookieJar {
         }
     }
     pub override safe modifier func setFromScript(text: string, url: Url, now: int, context: CookieContext): bool {
-        return self.link.tell(FromPage.SetCookie(SetCookie(url = cutText(url.withoutFragment(), LONG_URL), sameSite = context.sameSite, cookie = text)));
+        let note = SetCookie(url = cutText(url.withoutFragment(), LONG_URL), sameSite = context.sameSite, cookie = text);
+        return self.link.tell(FromPage.SetCookie(note));
     }
 }
 
 # The policy of the document that asks, for each address that a server sends its request on to.
 class HookJudge implements RedirectJudge {
     let hooks: Hooks;
-    let first: Request;
+    let first: OneRequest;
     pub func constructor(hooks: Hooks, first: Request) {
         self.hooks = hooks;
-        self.first = first;
+        self.first = OneRequest(first);
     }
     pub func judge(url: string, method: string): string {
-        var r = self.first;
+        var r = self.first.value();
         r.url = url;
         r.method = method;
         return match self.hooks.before(r) {
@@ -72,28 +77,59 @@ class HookJudge implements RedirectJudge {
 
 pub class MessageSession : NetworkSession {
     let link: PageLink;
+    var rest_: Option[LiveBody];
 
     pub func constructor(link: PageLink) {
         super(NoWire(), TrustStore(), NoTime(), NoChance());
         self.link = link;
+        self.rest_ = None;
         self.cookies = MessageJar(link);
+    }
+
+    pub override func offersStreams(): bool { return self.link.streams; }
+    pub override safe modifier func takeLive(): Option[LiveBody] {
+        let l = self.rest_;
+        self.rest_ = None;
+        return l;
+    }
+    ## The browser process makes the opening request itself; of this one it takes the address, the claim of an origin, and the protocols.
+    pub override safe modifier func openSocket(request: Request, protocols: list[string], key: list[int]): Result[WebSocketLine, string] {
+        let page = self.link.asker ?? 0;
+        if (page < 1) { return Err("The page is closed."); }
+        let note = OpenSocket(page = page, url = request.url, origin = cutText(request.origin, LABEL), protocols = protocols);
+        match (self.link.ask(FromPage.OpenSocket(note))) {
+            Some(got) => {
+                match (got) {
+                    ToPage.SocketOpened(o) => {
+                        if (o.stream == 0) { return Err(o.error); }
+                        let line = MessageLine(self.link, self.link.inbox(o.stream), NoChance(), o.protocol);
+                        return Ok(line);
+                    }
+                    _ => { return Err("Refused."); }
+                }
+            }
+            None => { return Err("The address or its protocols are too long."); }
+        }
     }
 
     pub override safe modifier func fetchThrough(first: Request, observer: LoadObserver, hooks: Hooks): Response {
         # The first address has been looked at.
         let seen = hooks.before(first);
+        if (!self.link.fitsRequest(first.body)) { return networkError("The request is too large."); }
         self.link.setJudge(Some(HookJudge(hooks, first)));
         let length = self.link.send(first.body);
-        let answer = self.link.ask(FromPage.IpcRequest(IpcRequest(page = self.link.asker, method = first.method, url = first.url, headers = headersOut(first.headers), length = length,
+        let note = IpcRequest(page = self.link.asker, method = first.method, url = first.url, headers = headersOut(first.headers), length = length,
             mode = first.mode, credentials = first.credentials, cache = first.cache, redirect = first.redirect, destination = first.destination,
-            origin = cutText(first.origin, LABEL), referrer = cutText(first.referrer, LONG_URL), referrerPolicy = first.referrerPolicy, topNavigation = first.topNavigation)));
+            origin = cutText(first.origin, LABEL), referrer = cutText(first.referrer, LONG_URL), referrerPolicy = first.referrerPolicy, topNavigation = first.topNavigation, inParts = first.inParts);
+        let answer = self.link.ask(FromPage.IpcRequest(note));
         self.link.setJudge(None);
         match (answer) {
             Some(got) => {
                 match (got) {
                     ToPage.IpcResponse(r) => {
-                        let data = takeShared(r.body);
+                        let data = self.link.taken();
                         let headers = r.headers;
+                        if (r.stream > 0) { self.rest_ = Some(MessageBody(self.link, self.link.inbox(r.stream))); }
                         return Response(status = r.status, statusText = r.statusText, url = r.url, headers = headersIn(headers), body = data, kind = r.kind, error = r.error,
                             redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol);
                     }
@@ -115,17 +151,14 @@ pub class MessageBackend implements StorageBackend {
 
     pub safe func read(key: string): Option[bytes] {
         if (self.isCookies(key)) { return None; }
-        match (self.link.ask(FromPage.ReadStored(ReadStored(key = key)))) {
+        let note = ReadStored(key = key);
+        match (self.link.ask(FromPage.ReadStored(note))) {
             Some(got) => {
                 match (got) {
                     ToPage.IpcStored(s) => {
-                        match (s.data) {
-                            Some(b) => {
-                                let data = takeShared(Some(b));
-                                return Some(data);
-                            }
-                            None => { return None; }
-                        }
+                        if (!s.found) { return None; }
+                        let data = self.link.taken();
+                        return Some(data);
                     }
                     _ => { return None; }
                 }
@@ -137,8 +170,10 @@ pub class MessageBackend implements StorageBackend {
     pub safe func write(key: string, data: bytes): bool {
         if (self.isCookies(key)) { return true; }
         let link = self.link;
+        if (!link.fits(data)) { return false; }
         let length = link.send(data);
-        match (link.ask(FromPage.WriteStored(WriteStored(key = key, length = length)))) {
+        let note = WriteStored(key = key, length = length);
+        match (link.ask(FromPage.WriteStored(note))) {
             Some(got) => {
                 return match got {
                     ToPage.Decision(d) => d.yes,
@@ -149,10 +184,15 @@ pub class MessageBackend implements StorageBackend {
         }
     }
 
-    pub safe func delete(key: string): void { if (!self.isCookies(key)) { self.link.tell(FromPage.DropStored(DropStored(key = key))); } }
+    pub safe func delete(key: string): void {
+        if (self.isCookies(key)) { return; }
+        let note = DropStored(key = key);
+        self.link.tell(FromPage.DropStored(note));
+    }
 
     pub safe func list_(prefix: string): list[string] {
-        match (self.link.ask(FromPage.ListStored(ListStored(prefix = prefix)))) {
+        let note = ListStored(prefix = prefix);
+        match (self.link.ask(FromPage.ListStored(note))) {
             Some(got) => {
                 match (got) {
                     ToPage.StoredNames(n) => {

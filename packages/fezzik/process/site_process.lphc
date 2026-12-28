@@ -1,13 +1,15 @@
 @mode(host.native)
 
 # A page process as the browser process sees it: what it is told, what it asks for, and what it is allowed. Nothing that it says is believed:
-# its site is the one of the first document that the browser gave it, and it gets what belongs to that site and nothing else.
+# the browser gives it a site before it hears of any page, and it gets what belongs to that site and nothing else.
 
 from fezzik.engine.embed import (Embedder, OutgoingRequest, RandomSource, RequestDecision);
+from fezzik.files.pages import (pageMayRead);
 from fezzik.ipc.messages import (AREA_ACT_CLEAR, AREA_ACT_COUNT, AREA_ACT_GET, AREA_ACT_NAME, AREA_ACT_REMOVE, AREA_ACT_SET, AreaAnswer, AskArea, AskOutgoing, AskRedirect, Close,
-    Decision, DownloadDecision, Faces, FileData, FromPage, FromPageArrival, IpcRequest, IpcResponse, Invoked, IpcStored, NewWindowDecision, OutgoingAnswer, Permitted, Ping, RandomData, SchemeKind, ScriptCookies, Serve, Served, SiteHost,
+    Decision, DownloadDecision, Faces, FileData, FromPage, FromPageArrival, IpcRequest, IpcResponse, Invoked, IpcStored, NewWindowDecision, OpenSocket, OutgoingAnswer, Permitted, Ping, Portion, RandomData, SchemeKind, ScriptCookies, Serve, Served, SiteHost, SocketOpened, StreamData, StreamOver,
     StoredNames, ToPage, VERDICT_ANSWER, VERDICT_PROCEED, VERDICT_REFUSE, ZoneNamed, ZoneOffset);
-from fezzik.ipc.shared import (shareBytes);
+from fezzik.ipc.packed import (bytesOfPacked, packed, Packed);
+from fezzik.ipc.shared import (SharedPicture, newPicture);
 from fezzik.ipc.transport import (MemorySource);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.net.sites import (siteOf);
@@ -15,12 +17,14 @@ from fezzik.net.types import (Response, networkError);
 from fezzik.storage.backend import (StorageKey, originPrefix);
 from fezzik.url.url import (parseUrl);
 from system.time import (monotonicNs);
-from .convert import (LABEL, LONG_TEXT, closeShared, cutText, headersOut, pairsIn, pairsOut, shareOut);
-from .documents import (Documents);
+from .convert import (LABEL, LONG_TEXT, MOST_BODY_SENT, MOST_REQUEST, cutText, headersOut, pairsIn, pairsOut);
+from .documents import (Documents, SENT_BY_PAGE);
 from .fetching import (Fetcher);
+from .lines import (PageLine, ServerLine);
 from .home import (FontHome, PartitionHome);
-from .site_load import (LoadOwner, SiteLoad);
-from .sites import (FILE_SITE, documentOrigin, processSite);
+from .outbox import (Outbox, OutgoingPart, ProcessLimits);
+from .site_load import (LoadOwner, SiteLoad, WholeAnswer);
+from .sites import (FILE_SITE, documentOrigin, filePath, processSite);
 from .system import (StartedHelper);
 
 const QUARTER: int = 900000;
@@ -31,8 +35,16 @@ const QUIET_MS: int = 5000;
 const HANG_MS: int = 30000;
 ## Closed pages have this long to save.
 const LEAVE_MS: int = 3000;
-## What a page can send at once. A native build holds eight bytes for each.
-const MOST_BYTES: int = 134217728;
+const STOPPED: string = "Stopped.";
+## Of a web socket.
+const MOST_MESSAGE: int = 33554432;
+## So much lies in the queue of the connection before the outbox waits; and a piece.
+const AHEAD: int = 262144;
+const PIECE: int = 262144;
+## What else comes while a redirect is judged.
+const MOST_LATER: int = 256;
+const MOST_LATER_BYTES: int = 33554432;
+pub const GREEDY: string = "The page's process asks for more than it takes.";
 const LONGEST_KEY: int = 1000;
 
 ## Who has started the process.
@@ -42,12 +54,19 @@ pub interface ProcessOwner {
     func memory(): MemorySource;
     func fetcher(): Fetcher;
     func hostFault(url: string): string;
+    ## When too much lies here for all processes together, ends the one that has the most.
+    func makeRoom(): void;
+    ## Bytes of all request bodies that are under way.
+    func openBodies(): int;
+    func limits(): ProcessLimits;
+    ## The streams of all processes of a site.
+    func streamsOf(site: string): int;
     ## Whatever is about pages and their windows.
-    func news(process: SiteProcess, id: int, m: FromPage): void;
+    func news(process: SiteProcess, got: FromPageArrival): void;
     ## A document for the tab came from another site: this process does not get it.
-    func handOver(process: SiteProcess, page: int, answer: Response): void;
+    func handOver(process: SiteProcess, page: int, answer: WholeAnswer, isUsers: bool): void;
     ## The document that was handed over to this process, for its first request; None: there is none.
-    func heldFor(process: SiteProcess, page: int): Response?;
+    func heldFor(process: SiteProcess, page: int): WholeAnswer?;
     ## Its connection is about to be closed.
     func ending(process: SiteProcess): void;
     ## It has ended, or was ended, "" as it should.
@@ -56,13 +75,45 @@ pub interface ProcessOwner {
 
 func nowMs(): int { return monotonicNs() / 1000000; }
 
+# A stream of a page, as its process knows it.
+class SiteStream implements PageLine {
+    pub let number: int;
+    pub let page: int;
+    pub let line: ServerLine;
+    let process: SiteProcess;
+    ## What the process has sent of a message that is not whole.
+    pub var sent: int;
+    pub func constructor(number: int, page: int, line: ServerLine, process: SiteProcess) {
+        self.number = number;
+        self.page = page;
+        self.line = line;
+        self.process = process;
+        self.sent = 0;
+    }
+    pub safe modifier func count(more: bool, n: int): bool {
+        self.sent = self.sent + n;
+        let good = self.sent <= MOST_MESSAGE;
+        if (!more) { self.sent = 0; }
+        return good;
+    }
+    pub safe func cameIn(isText: bool, more: bool, data: bytes): void {
+        let note = StreamData(stream = self.number, isText = isText, more = more, data = data);
+        self.process.tell(ToPage.StreamData(note));
+    }
+    pub safe func over(code: int, reason: string, clean: bool): void {
+        self.process.streamOver(self.number);
+        let note = StreamOver(stream = self.number, code = code, reason = cutText(reason, LABEL), clean = clean);
+        self.process.tell(ToPage.StreamOver(note));
+    }
+}
+
 pub class SiteProcess implements LoadOwner {
     pub let serial: int;
     pub let helper: StartedHelper;
     let host: SiteHost;
     let owner: ProcessOwner;
     var home_: PartitionHome?;
-    # "" until it got its first document. Until then it has nothing of anybody.
+    # Given with its home and never changed. "": it has no site and will have none; what it holds belongs to nobody, and it gets no document from the web.
     var site_: string;
     ## The embedder gave it a text of its own to show, whose origins are not all known.
     pub var given: bool;
@@ -70,12 +121,28 @@ pub class SiteProcess implements LoadOwner {
     # Pages that are closing: they save their things still. And since when the last of them does.
     var leaving: dict[int, Documents];
     var leftAt: int;
+    # The one origin whose documents it may show in the tab; "": all of its site.
+    var origin_: string;
+    # A frame in it has got a document that is not of its site, or not of its one origin. That never goes back.
+    var mixed: bool;
     var replies: dict[int, fn(Result[FromPage, string]): void];
     var later: list[FromPageArrival];
     var laterAt: int;
     # The bytes of the message that comes next.
-    var parts: list[int];
+    var parts: Packed;
+    # The answers that it has not read.
+    let outbox: Outbox;
+    ## Memory for pictures that no page of it uses now. A page can keep what it had, so it is given out again and not made anew.
+    var spare: list[SharedPicture];
+    ## Of a process for files: the one that the browser opened. It may read that, and what lies beside it. Given with its site.
+    var file_: string;
+    # The user's home folder.
+    var home: string;
     var loads: dict[int, SiteLoad];
+    var streams: dict[int, SiteStream];
+    var lastStream: int;
+    # The streams by the asks that opened them.
+    var begun: dict[int, int];
     var heard: int;
     var pinged: int;
     var ended: bool;
@@ -93,11 +160,20 @@ pub class SiteProcess implements LoadOwner {
         self.pages = {};
         self.leaving = {};
         self.leftAt = 0;
+        self.origin_ = "";
+        self.mixed = false;
+        self.home = "";
         self.replies = {};
         self.later = [];
         self.laterAt = 0;
-        self.parts = [];
+        self.parts = Packed();
+        self.outbox = Outbox();
+        self.spare = [];
+        self.file_ = "";
         self.loads = {};
+        self.streams = {};
+        self.lastStream = 0;
+        self.begun = {};
         self.since = nowMs();
         self.heard = self.since;
         self.pinged = -1;
@@ -116,13 +192,49 @@ pub class SiteProcess implements LoadOwner {
     pub func isSame(other: SiteProcess): bool { return self.serial == other.serial; }
     pub func serialNumber(): int { return self.serial; }
     pub func hostFault(url: string): string { return self.owner.hostFault(url); }
+    pub func offersStreams(): bool { return self.owner.fetcher().offersStreams(); }
+    ## The answers that wait until it has read others.
+    pub func waiting(): int { return self.outbox.count(); }
+    ## The bytes that lie here for it.
+    pub func held(): int { return if (self.ended) { 0 } else { self.outbox.bytes_ + self.parts.length() + self.bodies() + self.helper.channel().unsent() }; }
+    pub func bodies(): int {
+        var n = 0;
+        for (l in self.loads.values()) { n = n + l.body.length(); }
+        return n;
+    }
+    pub func streamCount(): int { return self.streams.length(); }
     pub func isUsed(): bool { return self.home_ != None; }
     pub func isOver(): bool { return self.ended; }
     pub func count(): int { return self.pages.len(); }
     pub func documents(page: int): Documents? { return self.pages.get(page); }
     pub func embedder(): Embedder { return self.owner.embedder(); }
-    pub safe modifier func setHome(home: PartitionHome): void { if (self.home_ == None) { self.home_ = Some(home); } }
-    pub safe modifier func setSite(site: string): void { if (self.site_ == "") { self.site_ = site; } }
+    ## Before it hears of any page, and once. `file`: the one that it is for; `home`: the user's home folder.
+    pub safe modifier func settle(home: PartitionHome, site: string, origin: string, file: string, userHome: string): void {
+        if (self.home_ != None) { return; }
+        self.home_ = Some(home);
+        self.site_ = site;
+        self.origin_ = origin;
+        self.file_ = file;
+        self.home = userHome;
+    }
+    ## Not once a frame of another site is in it, which would read along.
+    pub func mayRead(url: string): bool { return !self.mixed and self.isInside(url); }
+    ## Whether an address is that of its file, or of one beside it: by the words of it. The embedder looks at the files themselves.
+    pub func isInside(url: string): bool {
+        if (self.site_ != FILE_SITE) { return false; }
+        let path = filePath(url);
+        return path != "" and pageMayRead(self.file_, self.home, path);
+    }
+    ## Whether a frame in it has got a document of another site, or of another origin when it is for one: then its word is not that of its own alone.
+    pub func isMixed(): bool { return self.mixed; }
+    ## The one origin that it is for; "": it is for a site.
+    pub func onlyOrigin(): string { return self.origin_; }
+    ## Whether the tab may show a document of this address from it.
+    pub func mayShow(url: string): bool {
+        return self.site_ != "" and processSite(url) == self.site_ and (self.origin_ == "" or documentOrigin(url, self.isStandard(url)) == self.origin_);
+    }
+    ## Whether it has the page, or had it and is not done with it.
+    pub func knows(page: int): bool { return self.pages.containsKey(page) or self.leaving.containsKey(page); }
     pub safe modifier func setGiven(): void { self.given = true; }
 
     pub safe modifier func addPage(page: int): void { self.pages[page] = Documents(); }
@@ -133,6 +245,7 @@ pub class SiteProcess implements LoadOwner {
         self.leaving[page] = self.pages[page];
         self.leftAt = nowMs();
         self.pages.remove(page);
+        self.dropStreams(page);
     }
     func allDocuments(): list[Documents] {
         var out: list[Documents] = [];
@@ -168,6 +281,11 @@ pub class SiteProcess implements LoadOwner {
         self.replies = {};
         for (l in self.loads.values()) { self.owner.fetcher().forget(l); }
         self.loads = {};
+        self.outbox.clear();
+        self.parts = Packed();
+        for (p in self.spare) { p.close(); }
+        self.spare = [];
+        self.dropStreams(-1);
         for (done in waiting) { done(Err("The page's process has ended.")); }
         self.owner.over(self, why);
     }
@@ -179,17 +297,14 @@ pub class SiteProcess implements LoadOwner {
     pub safe modifier func pump(): bool {
         var n = 0;
         while (!self.ended and n < MOST_AT_ONCE) {
-            match (self.next()) {
-                Some(got) => {
-                    n = n + 1;
-                    self.handle(got);
-                }
-                None => { break; }
-            }
+            if (!self.step()) { break; }
+            n = n + 1;
         }
         if (self.ended) { return true; }
         # Sends what the socket did not take before.
         let some = self.host.wait(0);
+        self.sendOut();
+        if (self.ended) { return true; }
         let now = nowMs();
         if (self.home_ != None and self.pages.len() == 0 and (self.leaving.len() == 0 or now - self.leftAt > LEAVE_MS)) {
             self.end("");
@@ -212,6 +327,18 @@ pub class SiteProcess implements LoadOwner {
         return n > 0;
     }
 
+    # One message; false: there is none. A method of its own, as in `pump` the bootstrap compiler would never free it.
+    safe modifier func step(): bool {
+        match (self.next()) {
+            Some(got) => {
+                self.handle(got);
+                self.sendOut();
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
     safe modifier func next(): FromPageArrival? {
         if (self.laterAt < self.later.length()) {
             let got = self.later[self.laterAt];
@@ -228,15 +355,18 @@ pub class SiteProcess implements LoadOwner {
     ## Waits for this answer alone; everything else keeps its order for later.
     pub safe modifier func judgeNow(url: string, method: string): string {
         if (self.ended) { return "The page is closed."; }
-        match (self.host.ask(ToPage.AskRedirect(AskRedirect(url = url, method = method)))) {
+        let note = AskRedirect(url = url, method = method);
+        match (self.host.ask(ToPage.AskRedirect(note))) {
             Ok(id) => {
                 let end_ = nowMs() + JUDGE_MS;
-                while (nowMs() < end_ and self.host.ended() == "") {
+                var bytes_ = 0;
+                while (nowMs() < end_ and self.host.ended() == "" and self.later.length() < MOST_LATER and bytes_ < MOST_LATER_BYTES) {
                     match (self.host.receive()) {
                         Some(got) => {
                             if (got.isAnswer and got.id == id) {
                                 return verdictOf(got.message);
                             }
+                            bytes_ = bytes_ + sizeOf(got.message);
                             self.later.push(got);
                         }
                         None => { let some = self.host.wait(20); }
@@ -250,7 +380,8 @@ pub class SiteProcess implements LoadOwner {
     }
 
     pub safe modifier func judge(url: string, method: string, done: fn(string): void): void {
-        self.ask(ToPage.AskRedirect(AskRedirect(url = url, method = method)), func(r: Result[FromPage, string]): void {
+        let note = AskRedirect(url = url, method = method);
+        self.ask(ToPage.AskRedirect(note), func(r: Result[FromPage, string]): void {
             match (r) {
                 Ok(m) => { done(verdictOf(m)); }
                 Err(e) => { done(e); }
@@ -263,9 +394,57 @@ pub class SiteProcess implements LoadOwner {
         for (l in self.loads.values()) {
             if (l.page == page) {
                 self.owner.fetcher().forget(l);
-                l.fail("Stopped.");
+                l.fail(STOPPED);
             }
         }
+    }
+
+    # ---------------------------------------------------------------- streams
+
+    pub safe modifier func streamOver(number: int): void { self.streams.remove(number); }
+    # Those of a page, or with -1 all.
+    safe modifier func dropStreams(page: int): void {
+        let all = self.streams.values();
+        for (s in all) {
+            if (page < 0 or s.page == page) {
+                self.streams.remove(s.number);
+                s.line.close(1001, "", true);
+            }
+        }
+    }
+    # The end of the page for a line that is open now; 0: it has too many.
+    safe modifier func begin(load: SiteLoad, line: ServerLine): int {
+        let page = load.page;
+        self.begun = {};
+        if (self.owner.streamsOf(self.site_) >= self.owner.limits().streams or !self.pages.containsKey(page)) {
+            line.close(1001, "", true);
+            return 0;
+        }
+        self.lastStream = self.lastStream + 1;
+        self.streams[self.lastStream] = SiteStream(self.lastStream, page, line, self);
+        self.begun[load.id] = self.lastStream;
+        return self.lastStream;
+    }
+    pub func streamOf(load: SiteLoad): PageLine? {
+        match (self.streams.get(self.begun.get(load.id) ?? 0)) {
+            Some(s) => { return Some(s); }
+            None => { return None; }
+        }
+    }
+
+    safe modifier func socket(id: int, q: OpenSocket, home: PartitionHome): void {
+        let at = if (q.url.startsWith("ws://") or q.url.startsWith("wss://")) { "http" + q.url.slice(2) } else { q.url };
+        let protocols = q.protocols;
+        let asked = IpcRequest(page = Some(q.page), method = "GET", url = at, headers = [], length = 0, mode = "cors", credentials = "include", cache = "no-store", redirect = "error",
+            destination = "websocket", origin = q.origin, referrer = "", referrerPolicy = "no-referrer", topNavigation = false, inParts = false);
+        let l = SiteLoad(id, self.known(q.page), asked, Packed(), self, SENT_BY_PAGE, true, protocols);
+        self.loads[id] = l;
+        let fault = l.fault();
+        if (fault != "" or l.page < 0) {
+            l.fail(if (fault != "") { fault } else { "The page is closed." });
+            return;
+        }
+        self.owner.fetcher().start(l, home);
     }
 
     # ---------------------------------------------------------------- what it asks for
@@ -288,12 +467,78 @@ pub class SiteProcess implements LoadOwner {
             return;
         }
         try {
-            self.serve(id, got.message, home!);
+            self.serve(got, home!);
         } catch (Exception as e) {
             # The embedder's fault or this one's: without its answer the process would wait for ever.
             self.end("The application failed: " + e.message);
         }
     }
+
+    # ---------------------------------------------------------------- answers with bytes
+
+    # The bytes go before the message, as the process reads them.
+    safe modifier func give(id: int, m: ToPage, body: Packed, isHeavy: bool = false): void {
+        if (self.ended) { return; }
+        if (body.length() == 0 and !isHeavy) {
+            self.answer(id, m);
+            return;
+        }
+        self.outbox.add(OutgoingPart(id, m, body, isHeavy));
+        self.weigh();
+        self.sendOut();
+    }
+    # Whether too much lies here for it, or for all.
+    safe modifier func weigh(): void {
+        if (self.ended) { return; }
+        if (self.held() > self.owner.limits().held) { self.end(GREEDY); } else { self.owner.makeRoom(); }
+    }
+    safe modifier func sendOut(): void {
+        while (!self.ended and self.outbox.count() > 0) {
+            if (self.helper.channel().unsent() > AHEAD) { return; }
+            if (!self.sendPiece()) { return; }
+        }
+    }
+    # False: not now, or never again.
+    safe modifier func sendPiece(): bool {
+        let one = self.outbox.front();
+        if (!one.isSent()) {
+            let piece = one.take(PIECE);
+            self.outbox.sent(piece.len());
+            let note = Portion(ask = one.ask, data = piece);
+            return self.tell(ToPage.Portion(note));
+        }
+        # One descriptor waits at a time.
+        if (one.isHeavy and self.helper.channel().unsent() > 0) { return false; }
+        self.outbox.drop();
+        if (!self.answer(one.ask, one.message) and !self.ended) {
+            match (one.message) {
+                ToPage.IpcResponse(r) => { self.tooLarge(one.ask); }
+                _ => {}
+            }
+        }
+        return true;
+    }
+    safe modifier func tooLarge(id: int): void {
+        let e = networkError("The answer is too large.");
+        let note = IpcResponse(status = 0, statusText = "", url = "", headers = [], kind = e.kind, error = e.error, redirected = false,
+            fromCache = false, protocol = "", length = 0, stream = 0);
+        self.answer(id, ToPage.IpcResponse(note));
+    }
+
+    ## Memory for a picture of this size, or larger. A new one has room for more, so that a window that grows step by step takes few.
+    pub safe modifier func canvas(width: int, height: int): SharedPicture? {
+        var rest: list[SharedPicture] = [];
+        var found: SharedPicture? = None;
+        for (p in self.spare) { if (found == None and p.width * p.height >= width * height) { found = Some(p); } else { rest.push(p); } }
+        self.spare = rest;
+        if (found != None) { return found; }
+        let more = height * 3 // 2;
+        match (newPicture(self.owner.memory(), width, if (more > 32767) { 32767 } else { more })) {
+            Ok(p) => { return Some(p); }
+            Err(e) => { return None; }
+        }
+    }
+    pub safe modifier func giveBack(p: SharedPicture): void { if (self.ended) { p.close(); } else { self.spare.push(p); } }
 
     ## Whether as many bytes came for this message as it says; if not, it has been ended.
     pub safe modifier func hasBody(length: int): bool {
@@ -301,59 +546,61 @@ pub class SiteProcess implements LoadOwner {
         self.lied("a message had another length than it said.");
         return false;
     }
-    ## Those bytes, once. (Not in an Option: a native build cannot open that.)
-    pub safe modifier func takeBody(): bytes {
+    ## Those bytes, once.
+    pub safe modifier func takeBody(): Packed {
         let whole = self.parts;
-        self.parts = [];
-        return bytesFromInts(whole);
+        self.parts = Packed();
+        return whole;
     }
 
-    safe modifier func serve(id: int, m: FromPage, home: PartitionHome): void {
+    # `got` whole: a parameter of an enum that goes on to an interface's method would never be freed.
+    safe modifier func serve(got: FromPageArrival, home: PartitionHome): void {
+        let id = got.id;
         let e = self.owner.embedder();
-        match (m) {
+        match (got.message) {
             FromPage.IpcPart(q) => {
                 let data = q.data;
-                if (self.parts.length() + data.len() > MOST_BYTES) {
+                if (self.parts.length() + data.len() > MOST_BODY_SENT) {
                     self.lied("it sent too many bytes.");
                     return;
                 }
-                for (b in data) { self.parts.push(b as int); }
+                self.parts.add(data);
+                self.weigh();
             }
             FromPage.ReadStored(q) => {
                 if (!self.mayStore(q.key, home)) {
                     self.lied("it read the storage of another site.");
                     return;
                 }
-                let data = home.backend.read(q.key);
-                match (data) {
+                match (home.backend.read(q.key)) {
                     Some(b) => {
                         # An empty value is still one.
-                        match (shareBytes(self.owner.memory(), b)) {
-                            Ok(sent) => {
-                                self.answer(id, ToPage.IpcStored(IpcStored(data = Some(sent))));
-                                sent.close();
-                            }
-                            Err(e) => { self.answer(id, ToPage.IpcStored(IpcStored(data = None))); }
-                        }
+                        let body = packed(b);
+                        let note = IpcStored(found = true, length = body.length());
+                        self.give(id, ToPage.IpcStored(note), body);
                     }
-                    None => { self.answer(id, ToPage.IpcStored(IpcStored(data = None))); }
+                    None => { self.answer(id, ToPage.IpcStored(IpcStored(found = false, length = 0))); }
                 }
             }
             FromPage.WriteStored(q) => {
                 if (!self.hasBody(q.length)) { return; }
-                let data = self.takeBody();
-                if (!self.mayStore(q.key, home)) {
+                let body = self.takeBody();
+                let prefix = self.prefixOf(q.key, home);
+                if (prefix == "") {
                     self.lied("it wrote to the storage of another site.");
                     return;
                 }
-                self.answer(id, ToPage.Decision(Decision(yes = home.backend.write(q.key, data))));
+                let place = home;
+                self.answer(id, ToPage.Decision(Decision(yes = place.keep(prefix, q.key, bytesOfPacked(body)))));
             }
             FromPage.DropStored(q) => {
-                if (!self.mayStore(q.key, home)) {
+                let prefix = self.prefixOf(q.key, home);
+                if (prefix == "") {
                     self.lied("it removed the storage of another site.");
                     return;
                 }
-                home.backend.delete(q.key);
+                let place = home;
+                place.delete(prefix, q.key);
             }
             FromPage.ListStored(q) => {
                 var names: list[string] = [];
@@ -363,7 +610,8 @@ pub class SiteProcess implements LoadOwner {
                     let found = home.backend.list_(if (q.prefix.startsWith(prefix)) { q.prefix } else { prefix });
                     for (n in found) { if (names.length() < 100000 and n.byteLength() <= LABEL) { names.push(n); } }
                 }
-                self.answer(id, ToPage.StoredNames(StoredNames(names = names)));
+                let note = StoredNames(names = names);
+                self.answer(id, ToPage.StoredNames(note));
             }
             FromPage.AskArea(q) => { self.area(id, q, home); }
             FromPage.AskFile(q) => { self.file(id, q.path); }
@@ -378,7 +626,8 @@ pub class SiteProcess implements LoadOwner {
                     }
                     None => {}
                 }
-                self.answer(id, ToPage.ScriptCookies(ScriptCookies(text = text)));
+                let note = ScriptCookies(text = text);
+                self.answer(id, ToPage.ScriptCookies(note));
             }
             FromPage.SetCookie(q) => {
                 match (parseUrl(q.url, None)) {
@@ -394,26 +643,64 @@ pub class SiteProcess implements LoadOwner {
             FromPage.AskRandom(q) => {
                 # Through the interface: the bootstrap compiler cannot free what a method of an open class answers as `bytes?`.
                 let source: RandomSource = e;
-                self.answer(id, ToPage.RandomData(RandomData(data = source.entropy(q.count) ?? b"")));
+                let note = RandomData(data = source.entropy(q.count) ?? b"");
+                self.answer(id, ToPage.RandomData(note));
             }
             FromPage.AskZone(q) => { self.answer(id, ToPage.ZoneOffset(zoneAt(e, q.start, q.span))); }
-            FromPage.AskZoneName(q) => { self.answer(id, ToPage.ZoneNamed(ZoneNamed(name = cutText(e.zoneName(), LABEL)))); }
+            FromPage.AskZoneName(q) => {
+                let note = ZoneNamed(name = cutText(e.zoneName(), LABEL));
+                self.answer(id, ToPage.ZoneNamed(note));
+            }
             FromPage.AskScheme(q) => { self.answer(id, ToPage.SchemeKind(SchemeKind(own = e.ownsScheme(q.scheme), standard = e.isStandardScheme(q.scheme)))); }
-            FromPage.AskFamily(q) => { self.answer(id, ToPage.Faces(Faces(faces = self.owner.fonts().family(q.name)))); }
-            FromPage.AskCovering(q) => { self.answer(id, ToPage.Faces(Faces(faces = self.owner.fonts().covering(q.codePoint)))); }
+            FromPage.AskFamily(q) => {
+                let note = Faces(faces = self.owner.fonts().family(q.name));
+                self.answer(id, ToPage.Faces(note));
+            }
+            FromPage.AskCovering(q) => {
+                let note = Faces(faces = self.owner.fonts().covering(q.codePoint));
+                self.answer(id, ToPage.Faces(note));
+            }
             FromPage.AskFont(q) => {
-                let font = self.owner.fonts().data(self.owner.memory(), q.id);
-                self.answer(id, ToPage.FontData(font));
-                closeShared(font.file);
+                let (font, body) = self.owner.fonts().data(self.owner.memory(), q.id);
+                self.give(id, ToPage.FontData(font), body, font.file != None);
             }
             FromPage.IpcRequest(q) => { self.load(id, q, home); }
+            FromPage.OpenSocket(q) => { self.socket(id, q, home); }
+            FromPage.StreamSend(q) => {
+                match (self.streams.get(q.stream)) {
+                    Some(s) => {
+                        let data = q.data;
+                        if (!s.count(q.more, data.len())) {
+                            self.lied("a message for a web socket was too long.");
+                            return;
+                        }
+                        s.line.sendOn(q.isText, q.more, data);
+                    }
+                    None => {}
+                }
+            }
+            FromPage.StreamTaken(q) => {
+                match (self.streams.get(q.stream)) {
+                    Some(s) => { s.line.taken(q.count); }
+                    None => {}
+                }
+            }
+            FromPage.StreamClose(q) => {
+                match (self.streams.get(q.stream)) {
+                    Some(s) => {
+                        if (q.now) { self.streams.remove(q.stream); }
+                        s.line.close(q.code, q.reason, q.now);
+                    }
+                    None => {}
+                }
+            }
             FromPage.Serve(q) => { self.ownScheme(id, q); }
             FromPage.AskOutgoing(q) => { self.outgoing(id, q); }
             FromPage.Closed(q) => { self.leaving.remove(q.page); }
             _ => {
-                let page = pageIn(m);
+                let page = pageIn(got.message);
                 # A page that was closed may still have had something to say.
-                if (page == 0 or self.pages.containsKey(page)) { self.owner.news(self, id, m); } else { self.refuse(id, m); }
+                if (page == 0 or self.pages.containsKey(page)) { self.owner.news(self, got); } else { self.refuse(id, got.message); }
             }
         }
     }
@@ -438,10 +725,12 @@ pub class SiteProcess implements LoadOwner {
         }
         return out;
     }
-    func mayStore(key: string, home: PartitionHome): bool {
-        if (key.byteLength() > LONGEST_KEY or key.contains("..") or key.contains("//")) { return false; }
-        for (p in self.prefixes(home)) { if (key.startsWith(p) and key.byteLength() > p.byteLength()) { return true; } }
-        return false;
+    func mayStore(key: string, home: PartitionHome): bool { return self.prefixOf(key, home) != ""; }
+    # The beginning that gives it the right to a key; "": nothing does.
+    func prefixOf(key: string, home: PartitionHome): string {
+        if (key.byteLength() > LONGEST_KEY or key.contains("..") or key.contains("//")) { return ""; }
+        for (p in self.prefixes(home)) { if (key.startsWith(p) and key.byteLength() > p.byteLength()) { return p; } }
+        return "";
     }
 
     safe modifier func area(id: int, q: AskArea, home: PartitionHome): void {
@@ -484,11 +773,18 @@ pub class SiteProcess implements LoadOwner {
                 }
             }
         }
-        self.answer(id, ToPage.AreaAnswer(AreaAnswer(found = found, text = text, count = count)));
+        let note = AreaAnswer(found = found, text = text, count = count);
+        self.answer(id, ToPage.AreaAnswer(note));
     }
 
     safe modifier func file(id: int, path: string): void {
-        var real: string? = if (self.site_ == FILE_SITE) { Some(path) } else { None };
+        # What the user chose for the page, and what its own file may read: the embedder looks at the file behind the name, and at links.
+        let e = self.owner.embedder();
+        if (self.site_ == FILE_SITE and !self.mixed and path != "" and pageMayRead(self.file_, self.home, path)) {
+            self.answerFile(id, e.readFileFor(self.file_, path));
+            return;
+        }
+        var real: string? = None;
         for (d in self.pages.values()) {
             match (d.chosenPath(path)) {
                 Some(p) => { real = Some(p); }
@@ -496,17 +792,25 @@ pub class SiteProcess implements LoadOwner {
             }
         }
         match (real) {
-            Some(p) => {
-                match (self.owner.embedder().readFile(p)) {
-                    Ok(data) => {
-                        let sent = shareOut(self.owner.memory(), data);
-                        self.answer(id, ToPage.FileData(FileData(error = "", data = sent)));
-                        closeShared(sent);
-                    }
-                    Err(e) => { self.answer(id, ToPage.FileData(FileData(error = if (e == "") { "The file cannot be read." } else { cutText(e, LABEL) }, data = None))); }
-                }
+            Some(p) => { self.answerFile(id, e.readFile(p)); }
+            None => {
+                let note = FileData(error = "Files are not open to this page.", length = 0);
+                self.answer(id, ToPage.FileData(note));
             }
-            None => { self.answer(id, ToPage.FileData(FileData(error = "Files are not open to this page.", data = None))); }
+        }
+    }
+
+    safe modifier func answerFile(id: int, got: Result[bytes, string]): void {
+        match (got) {
+            Ok(data) => {
+                let body = packed(data);
+                let note = FileData(error = "", length = body.length());
+                self.give(id, ToPage.FileData(note), body);
+            }
+            Err(e) => {
+                let note = FileData(error = if (e == "") { "The file cannot be read." } else { cutText(e, LABEL) }, length = 0);
+                self.answer(id, ToPage.FileData(note));
+            }
         }
     }
 
@@ -515,17 +819,29 @@ pub class SiteProcess implements LoadOwner {
     safe modifier func load(id: int, q: IpcRequest, home: PartitionHome): void {
         if (!self.hasBody(q.length)) { return; }
         let body = self.takeBody();
-        let l = SiteLoad(id, self.known(q.page), q, body, self);
+        let page = self.known(q.page);
+        var sender = SENT_BY_PAGE;
+        if (q.destination == "document" or q.topNavigation) {
+            match (self.pages.get(page)) {
+                Some(d) => { sender = d.takeSender(q.method, q.url); }
+                None => {}
+            }
+        }
+        let l = SiteLoad(id, page, q, body, self, sender);
         self.loads[id] = l;
-        let fault = l.fault();
+        let n = body.length();
+        let most = self.owner.limits();
+        let isMuch = n > 0 and (self.bodies() > most.bodies or self.owner.openBodies() > most.bodiesOfAll);
+        let fault = if (n > MOST_REQUEST) { "The request is too large." } else if (isMuch) { "The page sends too much at once." } else { l.fault() };
         if (fault != "") {
             l.fail(fault);
             return;
         }
         if (l.isTop) {
             match (self.owner.heldFor(self, l.page)) {
-                Some(r) => {
-                    self.finished(l, r);
+                Some(w) => {
+                    l.setWhole(w.body);
+                    self.finished(l, w.response, None);
                     return;
                 }
                 None => {}
@@ -539,36 +855,85 @@ pub class SiteProcess implements LoadOwner {
         return if (self.pages.containsKey(p)) { p } else { -1 };
     }
 
-    pub safe modifier func finished(load: SiteLoad, answer: Response): void {
-        if (self.ended or !self.loads.containsKey(load.id)) { return; }
+    pub safe modifier func finished(load: SiteLoad, answer: Response, line: ServerLine?): void {
+        if (self.ended or !self.loads.containsKey(load.id)) {
+            match (line) {
+                Some(l) => { l.close(1001, "", true); }
+                None => {}
+            }
+            return;
+        }
         self.loads.remove(load.id);
-        if ((load.isTop or load.isFrame) and answer.kind != "error" and answer.status != 204 and answer.status != 205) {
-            if (!self.document(load.page, load.isTop, answer)) {
-                self.reply(load.id, Response(status = 204, statusText = "No Content", url = load.request.url, kind = "basic"));
+        if (load.isSocket) {
+            let n = match line {
+                Some(l) => self.begin(load, l),
+                None => 0,
+            };
+            let why = if (answer.error != "") { answer.error } else { "Too many streams are open." };
+            let note = SocketOpened(stream = n, error = if (n > 0) { "" } else { cutText(why, LABEL) }, protocol = cutText(answer.statusText, LABEL));
+            self.answer(load.id, ToPage.SocketOpened(note));
+            return;
+        }
+        match (line) {
+            Some(l) => {
+                if (load.hides(answer)) {
+                    l.close(1001, "", true);
+                    self.reply(load.id, load.cleaned(answer), 0, Packed());
+                    return;
+                }
+                let n = self.begin(load, l);
+                self.reply(load.id, if (n > 0) { load.cleaned(answer) } else { networkError("Too many streams are open.") }, n, Packed());
                 return;
             }
+            None => {}
         }
-        self.reply(load.id, load.cleaned(answer));
+        let l = load;
+        let body = l.wholeOf(answer);
+        let isElse = load.isTop and self.isElsewhere(load, answer);
+        let isDocument = (load.isTop or load.isFrame) and answer.kind != "error" and answer.status != 204 and answer.status != 205;
+        if (isElse or (isDocument and !self.document(load.page, load.isTop, WholeAnswer(answer, body), load.isUsers))) {
+            self.reply(load.id, Response(status = 204, statusText = "No Content", url = load.request().url, kind = "basic"), 0, Packed());
+            return;
+        }
+        self.reply(load.id, load.cleaned(answer), 0, if (load.hides(answer)) { Packed() } else { body });
+    }
+
+    # What came for the tab without a document, but not to this process's own address. An answer without content of another site: the process learns
+    # no more than that. A failure: the page of another process says so, for else this one could show itself at an address that does not answer.
+    safe modifier func isElsewhere(load: SiteLoad, answer: Response): bool {
+        let url = load.request().url;
+        if (answer.kind != "error") { return (answer.status == 204 or answer.status == 205) and !self.mayShow(answer.url); }
+        # By its address another process would load it: a page may not send the tab to `file:` that way.
+        if (answer.error == STOPPED or (!url.startsWith("http://") and !url.startsWith("https://"))) { return false; }
+        match (self.pages.get(load.page)) {
+            Some(d) => {
+                if (self.mayShow(url) and (d.topUrl() == "" or documentOrigin(url, self.isStandard(url)) == d.topOrigin())) { return false; }
+                let failed = networkError(answer.error);
+                failed.url = url;
+                self.owner.handOver(self, load.page, WholeAnswer(failed, Packed()), load.isUsers);
+                return true;
+            }
+            None => { return false; }
+        }
     }
 
     # Notes a document that the process is about to get. False: it is another site's, and goes to a process of that.
-    safe modifier func document(page: int, isTop: bool, answer: Response): bool {
+    safe modifier func document(page: int, isTop: bool, whole: WholeAnswer, isUsers: bool = false): bool {
+        let answer = whole.response;
         let origin = documentOrigin(answer.url, self.isStandard(answer.url));
         match (self.pages.get(page)) {
             Some(docs) => {
                 let d = docs;
                 if (!isTop) {
                     d.frame(origin);
+                    if (processSite(origin) != self.site_ or (self.origin_ != "" and origin != self.origin_)) { self.mixed = true; }
                     return true;
                 }
-                let site = processSite(answer.url);
-                if (self.site_ != "" and site != self.site_) {
-                    self.owner.handOver(self, page, answer);
+                if (!self.mayShow(answer.url)) {
+                    self.owner.handOver(self, page, whole, isUsers);
                     return false;
                 }
-                self.site_ = site;
                 d.top(answer.url, origin);
-                d.setSent(false);
                 return true;
             }
             None => { return !isTop; }
@@ -580,21 +945,17 @@ pub class SiteProcess implements LoadOwner {
         return colon > 0 and self.owner.embedder().isStandardScheme(url.slice(0, colon).toLowerCase());
     }
 
-    pub safe modifier func reply(id: int, r: Response): void {
-        let body = shareOut(self.owner.memory(), r.body);
-        let m = ToPage.IpcResponse(IpcResponse(status = r.status, statusText = cutText(r.statusText, LABEL), url = r.url, headers = headersOut(r.headers), kind = r.kind,
-            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, body = body));
-        if (!self.answer(id, m) and !self.ended) {
-            let e = networkError("The answer is too large.");
-            self.answer(id, ToPage.IpcResponse(IpcResponse(status = 0, statusText = "", url = "", headers = [], kind = e.kind, error = e.error, redirected = false,
-                fromCache = false, protocol = "", body = None)));
-        }
-        closeShared(body);
+    # The bytes of the answer are `body`.
+    safe modifier func reply(id: int, r: Response, stream: int, body: Packed): void {
+        let note = IpcResponse(status = r.status, statusText = cutText(r.statusText, LABEL), url = r.url, headers = headersOut(r.headers), kind = r.kind,
+            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, length = body.length(), stream = stream);
+        let m = ToPage.IpcResponse(note);
+        if (body.length() > 0) { self.give(id, m, body); } else if (!self.answer(id, m) and !self.ended) { self.tooLarge(id); }
     }
 
-    func trueOrigin(page: int, claimed: string): string {
+    func trueOrigin(page: int, claimed: string, method: string, url: string): string {
         match (self.pages.get(page)) {
-            Some(d) => { return if (d.has(claimed) or claimed == "null" or (claimed == "" and d.sent)) { claimed } else { d.topOrigin() }; }
+            Some(d) => { return if (d.has(claimed) or claimed == "null" or (claimed == "" and d.isNamed(method, url))) { claimed } else { d.topOrigin() }; }
             None => { return "null"; }
         }
     }
@@ -604,9 +965,10 @@ pub class SiteProcess implements LoadOwner {
         if (!self.hasBody(q.length)) { return; }
         let body = self.takeBody();
         let headers = q.headers;
-        let request = OutgoingRequest(page, self.trueOrigin(page, q.origin), q.destination, q.method, q.url, pairsIn(headers), body);
+        let request = OutgoingRequest(page, self.trueOrigin(page, q.origin, q.method, q.url), q.destination, q.method, q.url, pairsIn(headers), bytesOfPacked(body));
         let e = self.owner.embedder();
-        let nothing = ToPage.Served(Served(found = false, status = 0, headers = [], body = None));
+        let note = Served(found = false, status = 0, headers = [], length = 0);
+        let nothing = ToPage.Served(note);
         let colon = q.url.indexOf(":");
         if (colon < 1) {
             self.answer(id, nothing);
@@ -622,14 +984,15 @@ pub class SiteProcess implements LoadOwner {
                 let isTop = q.destination == "document";
                 if (isTop or q.destination == "iframe") {
                     let r = Response(status = a.status, statusText = if (a.status == 200) { "OK" } else { "" }, url = q.url, headers = [], body = b"", kind = "basic");
-                    if (!self.document(page, isTop, r)) {
-                        self.answer(id, ToPage.Served(Served(found = true, status = 204, headers = [], body = None)));
+                    if (!self.document(page, isTop, WholeAnswer(r, Packed()))) {
+                        let note = Served(found = true, status = 204, headers = [], length = 0);
+                        self.answer(id, ToPage.Served(note));
                         return;
                     }
                 }
-                let sent = shareOut(self.owner.memory(), a.body);
-                self.answer(id, ToPage.Served(Served(found = true, status = a.status, headers = pairsOut(given), body = sent)));
-                closeShared(sent);
+                let whole = packed(a.body);
+                let note = Served(found = true, status = a.status, headers = pairsOut(given), length = whole.length());
+                self.give(id, ToPage.Served(note), whole);
             }
             None => { self.answer(id, nothing); }
         }
@@ -639,14 +1002,29 @@ pub class SiteProcess implements LoadOwner {
         let page = self.known(q.page);
         if (!self.hasBody(q.length)) { return; }
         let body = self.takeBody();
+        var scheme = "";
+        var url = q.url;
+        match (parseUrl(q.url, None)) {
+            Some(u) => {
+                scheme = u.scheme;
+                url = u.href();
+            }
+            None => {}
+        }
+        # An honest process asks for these with `IpcRequest`, where the answer is held against its site.
+        if (["http", "https", "ws", "wss"].contains(scheme)) {
+            self.lied("it asked for an address of the web as if it were none.");
+            return;
+        }
         let headers = q.headers;
-        let r = OutgoingRequest(page, self.trueOrigin(page, q.origin), q.destination, q.method, q.url, pairsIn(headers), body);
+        let r = OutgoingRequest(page, self.trueOrigin(page, q.origin, q.method, url), q.destination, q.method, url, pairsIn(headers), bytesOfPacked(body));
         var verdict = VERDICT_PROCEED;
         var reason = "";
         var status = 0;
         var data = b"";
         var out: list[(string, string)] = [];
-        match (self.owner.embedder().onRequest(r)) {
+        let isFile = processSite(url) == FILE_SITE;
+        match (if (scheme == "") { RequestDecision.Refuse("This is no address.") } else if (isFile and !self.mayRead(url)) { RequestDecision.Refuse("This file is not open to the page.") } else { self.owner.embedder().onRequest(r) }) {
             RequestDecision.Proceed => {
                 data = r.body;
                 out = r.headers;
@@ -663,10 +1041,10 @@ pub class SiteProcess implements LoadOwner {
             }
         }
         let given = out;
-        let sent = shareOut(self.owner.memory(), data);
-        self.answer(id, ToPage.OutgoingAnswer(OutgoingAnswer(verdict = verdict, reason = cutText(reason, LABEL), method = r.method, url = r.url, headers = pairsOut(given),
-            status = status, isChanged = verdict == VERDICT_PROCEED, body = sent)));
-        closeShared(sent);
+        let whole = packed(data);
+        let note = OutgoingAnswer(verdict = verdict, reason = cutText(reason, LABEL), method = r.method, url = r.url, headers = pairsOut(given),
+            status = status, isChanged = verdict == VERDICT_PROCEED, length = whole.length());
+        self.give(id, ToPage.OutgoingAnswer(note), whole);
     }
 
     # For a page that is closed; news of it is dropped.
@@ -674,12 +1052,26 @@ pub class SiteProcess implements LoadOwner {
         match (m) {
             FromPage.AskNavigate(q) => { self.answer(id, ToPage.Decision(Decision(yes = false))); }
             FromPage.AskPermission(q) => { self.answer(id, ToPage.Permitted(Permitted(known = true, yes = false))); }
-            FromPage.AskNewWindow(q) => { self.answer(id, ToPage.NewWindowDecision(NewWindowDecision(page = None, options = None))); }
+            FromPage.AskNewWindow(q) => {
+                let note = NewWindowDecision(page = None, options = None);
+                self.answer(id, ToPage.NewWindowDecision(note));
+            }
             FromPage.AskDownload(q) => { self.answer(id, ToPage.DownloadDecision(DownloadDecision(yes = false, number = 0))); }
-            FromPage.Invoke(q) => { self.answer(id, ToPage.Invoked(Invoked(ok = false, data = "The page is closed."))); }
+            FromPage.Invoke(q) => {
+                let note = Invoked(ok = false, data = "The page is closed.");
+                self.answer(id, ToPage.Invoked(note));
+            }
             _ => {}
         }
     }
+}
+
+func sizeOf(m: FromPage): int {
+    return match m {
+        FromPage.IpcPart(p) => p.data.len(),
+        FromPage.StreamSend(p) => p.data.len(),
+        _ => 0,
+    };
 }
 
 func verdictOf(m: FromPage): string {

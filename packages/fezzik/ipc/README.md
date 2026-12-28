@@ -12,6 +12,10 @@ Messages between Fezzik's processes, and pictures and bytes in memory that two o
 | `Worker` | the browser | a network process | `ToWorker`, `FromWorker`: one request at a time, with its cookies; each redirect is asked for |
 
 A sandboxed process cannot make shared memory. Its bytes come in parts of up to 1 MB (`IpcPart`, `AnswerPart`) before the message that names their `length`.
+The browser sends the bytes of its answers the same way (`Portion`, with the id of the ask): whether a page gives shared memory back nobody could tell.
+
+`fezzik.ipc.packed` — `Packed`: bytes that lie for a while, one byte of memory for each; `bytes` takes eight in a native build. `packed(data)`, `bytesOfPacked(p)`,
+`partOfPacked(p, from_, count)`.
 
 `fezzik.ipc.messages` — for each connection X the classes `XHost(transport)` and `XGuest(transport)`:
 
@@ -26,7 +30,8 @@ What a *right* message says is still a claim: that the page belongs to that proc
 `fezzik.ipc.shared` — `newPicture(source, width, height)`: `SharedPicture` with `put` and `take` of a rectangle of a `Bitmap`; `shareBytes(source, data)`: `SharedBytes`,
 which nobody can change any more. Whoever has one closes it. `take` copies, and makes pixels opaque, so nothing that the other side does meanwhile matters.
 
-`fezzik.ipc.transport` — the interfaces: `Transport`, `SharedMemory`, `MemorySource`, `Handle`. Their implementations:
+`fezzik.ipc.transport` — the interfaces: `Transport`, `SharedMemory`, `MemorySource`, `Handle`. `Transport.receive()` answers None when nothing is there and when
+the connection has failed; `fault()` tells which, "" for the first. `unsent()`: the bytes that wait because the other end does not read. Their implementations:
 
 - `local`: `localPair()`, `LocalMemorySource()`. `LocalTransport.whileWaiting(pump)` names who works while this end waits.
 - `linux`: `socketPair()`, `linuxTransport(descriptor)`, `linuxPair()`, `LinuxMemorySource()`; `macos`: `socketPair()`, `macTransport`, `MacMemorySource`; over `posix`.
@@ -61,8 +66,7 @@ To ask of Loup (each has a way around here):
 
 ## Not yet
 
-- The engine and the app do not use this yet (br.51). `fezzik.engine.embed` asks some things in calls that answer at once; `askNow` is for those.
-- A page process whose socket is full keeps up to 64 MB, then the connection ends; there is no message for "slower" but `Consumed` of the network.
+- An end whose socket is full keeps up to 32 MB (`packed`: one byte of memory for each) and 32 handles, then the connection ends; there is no message for "slower" but `Consumed` of the network.
 - Bridge messages and page texts are bounded to 8 MB (the bridge in the engine allows 64 MB).
 - Windows: waiting on several connections; `wait` looks every millisecond.
 

@@ -9,6 +9,7 @@
 from fezzik.base.bytes import (copiedBytes);
 from fezzik.base.bitmap import (Bitmap);
 from fezzik.sandbox.memory import (freeBlock, get32, get64, get8, newBlock, newWideText, put32, put8);
+from .packed import (Leaving);
 from .transport import (Handle, MemorySource, Packet, SharedMemory, Transport, closeAll, isInside);
 from .wire import (IpcFramer, frame);
 
@@ -34,7 +35,7 @@ extern native "kernel32" func VirtualQuery(at: int, out: int, size: int): int;
 const FILE_MAP_WRITE: int = 2;
 const FILE_MAP_READ: int = 4;
 const CHUNK: int = 65536;
-const MOST_KEPT: int = 67108864;
+const MOST_KEPT: int = 33554432;
 
 func lastError(): int { return GetLastError() as int; }
 
@@ -105,7 +106,7 @@ class WindowsMemory implements SharedMemory {
     ## Whole pages: at least what was asked for.
     pub func size(): int { return self.bytes_; }
 
-    pub func store(at: int, data: bytes): bool {
+    pub func putBytes(at: int, data: bytes): bool {
         let n = data.len();
         if (self.base == 0 or self.frozen or at < 0 or n > self.bytes_ - at) { return false; }
         let to = self.base + at;
@@ -186,14 +187,10 @@ pub class WindowsMemorySource implements MemorySource {
     }
 }
 
-class WindowsLeaving {
-    pub let data: list[int];
-    pub var at: int;
-    pub func constructor(data: list[int]) {
-        self.data = data;
-        self.at = 0;
-    }
-    pub safe modifier func gone(n: int): void { self.at = self.at + n; }
+func partOf(b: bytes, n: int): bytes {
+    var out: list[int] = [];
+    for (i in 0..n) { out.push(b[i] as int); }
+    return bytesFromInts(out);
 }
 
 pub class WindowsTransport implements Transport {
@@ -201,7 +198,8 @@ pub class WindowsTransport implements Transport {
     # The process at the other end, for its handles; 0 in the helper.
     let peer: int;
     let framer: IpcFramer;
-    var leaving: list[WindowsLeaving];
+    var fault_: string;
+    var leaving: list[Leaving];
     var first: int;
     var kept: int;
     var room: int;
@@ -211,6 +209,7 @@ pub class WindowsTransport implements Transport {
         self.pipe = pipe;
         self.peer = peer;
         self.framer = IpcFramer(8);
+        self.fault_ = "";
         self.leaving = [];
         self.first = 0;
         self.kept = 0;
@@ -249,61 +248,79 @@ pub class WindowsTransport implements Transport {
         for (k in 0..4) { data[k] = (n >> (8 * k)) & 255; }
         for (b in numbers) { data.push(b); }
         self.kept = self.kept + data.length();
-        self.leaving.push(WindowsLeaving(data));
+        let one = Leaving(data, []);
+        self.leaving.push(one);
         let fault = self.flush();
         if (fault != "") { return Err(fault); }
+        if (one.at < one.length) { one.pack(); }
         return if (self.kept > MOST_KEPT) { Err("the other end does not read") } else { Ok() };
+    }
+
+    # Else a queue that never runs empty keeps all that ever went through it. A method of its own, and by hand: natively a slice or a list that is
+    # made in the loop that sends never lets its packets go.
+    safe modifier func shorten(): void {
+        var rest: list[Leaving] = [];
+        for (k in self.first..self.leaving.length()) { rest.push(self.leaving[k]); }
+        self.leaving = rest;
+        self.first = 0;
     }
 
     safe modifier func flush(): string {
         while (self.first < self.leaving.length()) {
             let one = self.leaving[self.first];
             let start = one.at;
-            let left = one.data.length() - start;
+            let left = one.length - start;
             let n = if (left > CHUNK) { CHUNK } else { left };
-            for (i in 0..n) { put8(self.room + i, one.data[start + i]); }
+            one.copy(n, self.room);
             if (WriteFile(self.pipe, self.room, n as uint32, self.room + CHUNK, 0) as int == 0) { return i"the other end is gone (error {$ lastError() $})"; }
             let sent = get32(self.room + CHUNK);
             if (sent == 0) { return ""; }
             one.gone(sent);
             self.kept = self.kept - sent;
-            if (one.at == one.data.length()) {
+            if (one.at == one.length) {
                 self.first = self.first + 1;
                 if (self.first == self.leaving.length()) {
                     self.leaving = [];
                     self.first = 0;
+                } else if (self.first >= 16 and self.first * 2 > self.leaving.length()) {
+                    self.shorten();
                 }
             }
         }
         return "";
     }
 
-    pub safe modifier func receive(): Result[Packet?, string] {
-        if (self.pipe == 0) { return Err("the connection is closed"); }
+    pub func unsent(): int { return self.kept; }
+    pub func fault(): string { return if (self.fault_ == "" and self.pipe == 0) { "the connection is closed" } else { self.fault_ }; }
+    safe modifier func wrong(why: string): Packet? {
+        self.fault_ = why;
+        return None;
+    }
+
+    pub safe modifier func receive(): Packet? {
+        if (self.pipe == 0 or self.fault_ != "") { return None; }
         while (true) {
             match (self.framer.next()) {
-                Ok(found) => {
-                    match (found) {
-                        Some((p, many)) => { return self.whole(p, many); }
-                        None => {}
-                    }
+                Some(p) => {
+                    if (self.framer.handles == 0) { return Some(p); }
+                    return self.whole(p, self.framer.handles);
                 }
-                Err(e) => { return Err(e); }
+                None => { if (self.framer.fault != "") { return self.wrong(self.framer.fault); } }
             }
             if (ReadFile(self.pipe, self.room, CHUNK as uint32, self.room + CHUNK, 0) as int == 0) {
                 let e = lastError();
                 # ERROR_NO_DATA
-                return if (e == 232) { Ok(None) } else { Err(i"the other end is gone (error {$ e $})") };
+                return if (e == 232) { None } else { self.wrong(i"the other end is gone (error {$ e $})") };
             }
             let n = get32(self.room + CHUNK);
-            if (n == 0) { return Ok(None); }
+            if (n == 0) { return None; }
             for (i in 0..n) { self.framer.push(get8(self.room + i)); }
         }
-        return Ok(None);
+        return None;
     }
 
     # The packet with its handles, whose numbers stand at the end of the body.
-    safe modifier func whole(p: Packet, many: int): Result[Packet?, string] {
+    safe modifier func whole(p: Packet, many: int): Packet? {
         let n = p.body.len() - 8 * many;
         var handles: list[Handle] = [];
         for (k in 0..many) {
@@ -316,20 +333,20 @@ pub class WindowsTransport implements Transport {
             # Negative ones stand for a process or a thread itself.
             if (v == 0 or large) {
                 closeAll(handles);
-                return Err("a handle has no right number");
+                return self.wrong("a handle has no right number");
             }
             if (self.peer != 0) {
                 # DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS
                 if (DuplicateHandle(self.peer, v, GetCurrentProcess(), self.room, 0 as uint32, 0 as int32, 3 as uint32) as int == 0) {
                     closeAll(handles);
-                    return Err("a handle has no right number");
+                    return self.wrong("a handle has no right number");
                 }
                 v = get64(self.room);
             }
             handles.push(WindowsHandle(v));
         }
-        let body = p.body[0:n];
-        return Ok(Some(Packet(p.kind, p.id, p.isAnswer, body, handles)));
+        let whole = Packet(p.kind, p.id, p.isAnswer, partOf(p.body, n), handles);
+        return Some(whole);
     }
 
     ## Looks every millisecond: a pipe that never waits has nothing to wait for.

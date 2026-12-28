@@ -40,7 +40,7 @@ from fezzik.js.bytecode import (operandCounts, packedOperands, MOST_REGISTERS, M
     X_AITERCALL, X_ITERVALUE, X_ITERCLOSE, X_ITERQUIET, X_AITERCLOSE, X_ITERCHECK, X_FORIN, X_FORNEXT, X_TEMPLATE, X_REGEXP, X_ARGS,
     X_REST, X_THIS, X_CALLEE, X_NEWTARGET, X_HOME, X_ASYNCSTART, X_GENSTART, X_YIELD, X_AWAIT, X_DELEGATE, X_DELEGATED, X_YIELDSTAR,
     X_IMPORT, X_IMPORTMETA, X_SAVEKIND, X_ENDFINALLY, X_MARKDONE, X_MARKLIVE, X_USING, X_DISPOSE, X_DYNREF, X_DYNFROM, X_DYNPUT, X_FIELDKEY, X_NAMEFN,
-    X_ITERSKIP);
+    X_ITERSKIP, X_SUPEROF, X_DYNSOFT);
 
 const CTL_LOOP: int = 0;
 const CTL_LABEL: int = 1;
@@ -109,6 +109,9 @@ pub class JsCompiler {
 
     # The register with the name of the class that is compiled next, or -1.
     var classKey: int = -1;
+    # The names that functions in blocks of a sloppy eval give, and the registers that tell whether each became a `var`.
+    var softNames: list[int] = [];
+    var softRegs: list[int] = [];
 
     pub func constructor(h: Exotics, unit: Unit, code: Code) {
         self.h = h;
@@ -506,6 +509,14 @@ pub class JsCompiler {
             for (b in self.s.bindingsOf(scope)) {
                 if (self.s.bindKind[b] == B_VAR) {
                     let name = self.nameOf(self.s.bindName[b]);
+                    if (goal != 0 and self.s.bindSoft[b]) {
+                        # The register stays: the declaration in the block asks it.
+                        let r = self.temp();
+                        self.op2(X_DYNSOFT, r, name);
+                        self.softNames.push(self.s.bindName[b]);
+                        self.softRegs.push(r);
+                        continue;
+                    }
                     if (goal == 0) {
                         self.op1(X_DECLVAR, name);
                     } else {
@@ -955,7 +966,7 @@ pub class JsCompiler {
             }
             N_SUPER_MEMBER => {
                 let t = self.readRef(a.b[n], -1, 0);
-                let home = self.readRef(a.a[n], -1, 0);
+                let home = self.superOf(a.a[n]);
                 let key = self.superKey(n);
                 self.place(n);
                 self.op4(X_GETSUPER, d, home, key, t);
@@ -1352,7 +1363,7 @@ pub class JsCompiler {
             }
             N_SUPER_MEMBER => {
                 self.readRef(a.b[n], base + 1, 0);
-                let home = self.readRef(a.a[n], -1, 0);
+                let home = self.superOf(a.a[n]);
                 let k = self.superKey(n);
                 self.place(n);
                 self.op4(X_GETSUPER, base, home, k, base + 1);
@@ -1418,6 +1429,16 @@ pub class JsCompiler {
         }
     }
 
+    # In a sloppy eval a function in a block goes to the `var` where the caller's are, past a catch parameter of its name; nowhere, if that was no `var`.
+    safe modifier func storeSoft(name: int, r: int): void {
+        let past = self.label();
+        for (i in 0..self.softNames.length()) {
+            if (self.softNames[i] == name) { self.jump(X_JF, [self.softRegs[i]], past); }
+        }
+        self.op3(X_DYNINIT, 0, self.nameOf(name), r);
+        self.put(past);
+    }
+
     # What an eval here may use: 1 new.target, 2 super.x, 4 super(), 8 arguments.
     func evalPlace(): int {
         var f = self.f;
@@ -1428,19 +1449,24 @@ pub class JsCompiler {
         # FN_METHOD, FN_GETTER, FN_SETTER, FN_CONSTRUCTOR, FN_FIELD, FN_STATIC_BLOCK
         if ((flags & (16 | 32 | 64 | 128 | 512 | 1024)) != 0) { r = r | 2; }
         if ((flags & FN_DERIVED) != 0) { r = r | 4; }
-        if ((flags & (512 | 1024)) == 0) { r = r | 8; }
+        if ((flags & 512) == 0) { r = r | 8; }
         return r;
     }
 
     safe modifier func superCall(n: int, d: int): void {
         let self_ = self.a.c[n];
         let base = self.temps(2);
+        # The parent is found before the arguments run.
+        let mark = self.next;
+        let home = self.readRef(self_ + 2, -1, 0);
+        self.op2(X_SUPEROF, base, home);
+        self.next = mark;
         self.arrayLiteral(self.a.a[n], self.a.b[n], self.temp());
         let callee = self.readRef(self_ + 2, -1, 0);
         let target = self.readRef(self_ + 1, -1, 0);
         let r = self.temp();
         self.place(n);
-        self.op5(X_SUPERCALL, r, base, callee, target, r);
+        self.op5(X_SUPERCALL, r, base, base, target, r);
         # `this` may be bound only once.
         let was = self.temp();
         let b = self.s.refBinding[self_];
@@ -1479,9 +1505,19 @@ pub class JsCompiler {
         }
     }
 
+    # What `super` stands for, in a register: found before the key or the arguments run.
+    safe modifier func superOf(ref: int): int {
+        let r = self.temp();
+        let mark = self.next;
+        let f = self.readRef(ref, -1, 0);
+        self.op2(X_SUPEROF, r, f);
+        self.next = mark;
+        return r;
+    }
+
     # The object of a member, in a register that nothing changes when `other` may.
     safe modifier func memberObject(n: int, other: int): int {
-        if (self.a.kind[n] == N_SUPER_MEMBER) { return self.readRef(self.a.a[n], -1, 0); }
+        if (self.a.kind[n] == N_SUPER_MEMBER) { return self.superOf(self.a.a[n]); }
         return self.operand(self.a.a[n], other);
     }
 
@@ -2147,7 +2183,11 @@ pub class JsCompiler {
             N_FUNCTION_DECLARATION => {
                 if (a.c[n] >= 0 and self.s.refBinding[a.c[n]] != REF_NONE) {
                     let r = self.readRef(a.a[n], -1, 0);
-                    self.storeRef(a.c[n], r, false);
+                    if (self.s.refBinding[a.c[n]] == REF_DYNAMIC) {
+                        self.storeSoft(self.a.a[a.a[n]], r);
+                    } else {
+                        self.storeRef(a.c[n], r, false);
+                    }
                 }
             }
             N_CLASS_DECLARATION => {

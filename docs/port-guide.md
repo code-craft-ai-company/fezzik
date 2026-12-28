@@ -77,15 +77,20 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | Leaks | Does not leak |
 |---|---|
 | a small `struct` in lists, enum payloads, `if` and `match` values (loup#2595, loup#3526) | a `final class` with `pub let` fields; `operator ==` through `Equatable` |
-| `f(l.slice(a, b))` | `let s = l.slice(a, b); f(s)` |
+| `f(l.slice(a, b))`; `trim(part(l))`, where both take and give lists of objects | `let s = l.slice(a, b); f(s)` |
 | `let (a, b) = Maker(x).sizes(n)` (near loup#4073) | `let m = Maker(x); let (a, b) = m.sizes(n)` |
-| `let l = call().list` | `let o = call(); let l = o.list` |
+| `call().list`, also a text or a dict, that is kept: `let l = …`, `return …`, `for (x in …)`, `Some(…)`. The whole object is lost. As an argument or compared it is clean | `let o = call(); let l = o.list` |
+| `Some(call())` and `Ok(call())` of a list or bytes; with the bootstrap compiler also `let l = call(); return Some(l);` | the list made in the function itself: `for (x in call()) { out.push(x); } return Some(out);` |
+| `for (l in d.values())` where the values are lists (bootstrap) | `for (k in d.keys()) { for (x in d[k]) { … } }` |
+| `let v = if (c) { textOrNone() } else { other() }` (bootstrap) | a method that puts the text into a field and answers a bool |
 | `match (word()) { "a" => … }` on a string | `let w = word(); match (w) { … }` |
 | `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
+| `s.byteAt(i)`, `s.scalars()` where `s` is not a parameter or a field (bootstrap, loup#2187) | `byteIn(s, i)`, `scalarsIn(s)` of `fezzik.base.bytes` |
+| `var s = piece; s = f(s)` and `x = self.c.f(x)` with texts and objects (bootstrap) | `let next = f(s);` |
 | `f() == g()` on new objects | `let a = f(); a == b` |
 | `for (x in d.get(k) ?? [])` where `k` is missing | `let l = d.get(k) ?? []; for (x in l) { … }` |
 | a list parameter handed on to a method of an interface: `func f(c: Cb, l: list[R]) { c.call(l); }` | call `c.call` where the list was made |
-| a struct, list, tuple or enum answered through an interface (loup#2161, loup#1477) | an object of a final class |
+| a struct, list, dict, bytes, tuple or enum answered through an interface, also in an Option or a Result (loup#2161, loup#1477): each call | an object of a final class that holds it, or an `edits` list that the method fills. Texts are clean |
 
 Loup counts references, so objects that hold each other stay for ever unless one lets go: a parent and its child, a list of listeners and a listener
 that holds its owner. Who makes such a circle gives it a `close()` that cuts it (`Document`, `Events`, `Forms`, the observers), and whoever ends the
@@ -93,10 +98,14 @@ document calls them all. The callback that is running needs a name of its own wh
 
 **Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
 `self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
-surely wrong, `--all` every use. Tests pass over this; valgrind does not. Then measure:
+surely wrong, `--all` every use; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
 
     tools/soak/run [OPERATION...]        # what each time leaves behind
+    tools/soak/run --engine ADDRESS...   # the same for loads in the real engine, with scripts
     tools/soak/sites OPERATION...        # which functions lost it, and invalid reads and writes (valgrind)
+
+The two compilers do not lose the same: a sheet that cost 0.25 MB with Loup's own cost 4.9 MB with the bootstrap compiler. The application is built
+with that one, so measure with `--bootstrap`.
 
 ## Porting
 

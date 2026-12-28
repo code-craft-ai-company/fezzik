@@ -4,39 +4,50 @@
 
 from fezzik.access.tree import (AccessTree);
 from fezzik.base.glyphs import (FontSource);
-from fezzik.base.units import (luToFloat);
+from fezzik.base.units import (LuRect, luToFloat);
 from fezzik.dom.events import (KeyData, WINDOW);
 from fezzik.dom.view import (Place);
 from fezzik.engine.access import (FramesAccess);
 from fezzik.engine.bridge import (Bridge);
 from fezzik.engine.content import (Content);
-from fezzik.engine.embed import (ASK_ALERT, ASK_PERMISSION, ASK_PROMPT, Embedder, PageOptions, Question);
+from fezzik.engine.embed import (ASK_ALERT, ASK_SLOW, ASK_PERMISSION, ASK_PROMPT, Embedder, PageOptions, Question);
 from fezzik.engine.find import (findInPage);
-from fezzik.engine.frame import (Frame, FrameOwner, HISTORY_KEEP, HISTORY_PUSH, HISTORY_REPLACE, MENU_FRAMES, Navigation);
-from fezzik.engine.host import (FrameHost, PageServices);
+from fezzik.engine.frame import (ACT_LASTS, Frame, FrameOwner, HISTORY_KEEP, HISTORY_PUSH, HISTORY_REPLACE, MENU_FRAMES, Navigation);
+from fezzik.engine.host import (FrameHost, PageServices, mayBeShownAs);
 from fezzik.engine.loading import (LANGUAGES, Partition, USER_AGENT);
+from fezzik.engine.policy import (Asker, byNobody, byTheUser);
+from fezzik.engine.rendering import (within);
 from fezzik.engine.scripting import (Callback, ReplyCallback, ScriptHost, ScriptLanguage, ScriptWorld);
 from fezzik.paint.surface import (Surface);
 from fezzik.shell.view import (KeyInput, MOUSE_DOWN, MouseInput, PageView, PxRect, SCALE_ONE, WheelInput, pxRect);
+from fezzik.style.engine import (BrowserSheets);
 from fezzik.url.url import (Url, parseUrl);
 
 const MOST_FRAMES: int = 200;
 const MOST_ENTRIES: int = 100;
 # How long one call of `tick` works on loads and scripts, ms.
 const BUDGET: float = 8.0;
-const FRAME: float = 16.0;
+const FRAME: float = 16.7;
 const BLINK: float = 500.0;
 # How often what scripts stored is given to the embedder.
 const SAVE: float = 1000.0;
 # How often a frame's layout may change its observers' minds.
 const MOST_DELIVERIES: int = 10;
+# What `draw` drew.
+const DRAWN_NONE: int = 0;
+const DRAWN_DIRTY: int = 1;
+const DRAWN_ALL: int = 2;
+# How long a script may hold up everything before the user is asked, and the pause after which it counts as another one, ms.
+const SLOW: float = 5000.0;
+const SLOW_PAUSE: float = 1500.0;
 
 pub interface EngineServices {
     func embedder(): Embedder;
     func languages(): list[ScriptLanguage];
     func systemFonts(): FontSource;
+    func browserSheets(): BrowserSheets;
     func newNumber(): int;
-    func openedBy(opener: int, options: PageOptions, url: string): int;
+    func openedBy(opener: int, options: PageOptions, n: Navigation): int;
     func frameByNumber(number: int): Frame?;
     func forgetPage(number: int): void;
     ## Closes the pages whose closing had to wait for a script.
@@ -84,8 +95,19 @@ class HistoryEntry {
     pub var content: int;
     ## A page given as text.
     pub var html: string?;
-    pub func constructor(url: string, content: int, html: string?) {
+    ## Who asked for the document: it is loaded again with that one's rights, not with those of the user who goes back.
+    pub let asker: Asker;
+    ## Its number, which stays when others come and go.
+    pub let number: int;
+    ## The origin of the document that was loaded for it, and what the frame that opened the page allowed.
+    pub var origin: string;
+    pub var sandbox: list[string]?;
+    pub func constructor(number: int, url: string, content: int, origin: string, html: string?, asker: Asker, sandbox: list[string]?) {
+        self.number = number;
+        self.origin = origin;
+        self.sandbox = sandbox;
         self.url = url;
+        self.asker = asker;
         self.state = "";
         self.x = 0;
         self.y = 0;
@@ -96,7 +118,17 @@ class HistoryEntry {
         self.x = x;
         self.y = y;
     }
-    pub safe modifier func own(content: int): void { self.content = content; }
+    ## Another document stands for it now. What the one before kept here is not for a stranger.
+    pub safe modifier func own(content: int, url: string, origin: string): void {
+        if (content != self.content and (origin != self.origin or (origin == "null" and url != self.url))) {
+            self.state = "";
+            self.x = 0;
+            self.y = 0;
+        }
+        self.content = content;
+        self.url = url;
+        self.origin = origin;
+    }
     pub safe modifier func change(state: string, url: string): void {
         self.state = state;
         self.url = url;
@@ -116,17 +148,33 @@ pub class Page implements FrameOwner, PageServices, PageView {
     # History of the top frame.
     var entries: list[HistoryEntry];
     var at: int;
-    var goingTo: int;
+    # The number of the last entry.
+    var lastEntry: int;
     var document_: int;
-    var givenHtml: string?;
     var states: dict[int, string];
     # Scroll to here when the document that comes is ready.
     var restore: HistoryEntry?;
     var act_: float;
+    # The documents whose scripts run, the innermost last.
+    var askers: list[Content];
+    # Whether the user's last act has not opened a window yet.
+    var mayOpen: bool;
+    # The same for the clipboard.
+    var mayFill: bool;
+    # How many documents are being told their end.
+    var leaving_: int;
+    # The last window that a document wanted, and whose menu was shown last: for an embedder that opens a page of its own for it.
+    var wanted: Navigation?;
+    var menuOf: Asker?;
     var questions: list[AskedUser];
     # A script of the page stands in `askAndWait`. What would pull the page from under it is kept for later.
     var waiting: bool;
     var after: list[fn(): void];
+    # Counts the turns of the event loop; the turn in which a script was asked about last, when that was, and when the script began, ms.
+    var turn: int;
+    var slowTurn: int;
+    var slowSeen: float;
+    var slowSince: float;
     # The top document that asked last, how often it did, and whether the user wants no more of it.
     var asker: int;
     var askedTimes: int;
@@ -137,11 +185,17 @@ pub class Page implements FrameOwner, PageServices, PageView {
     var height: int;
     var scale: float;
     var nextFrame: float;
+    # What `draw` drew beyond what it was asked to.
+    var redrawn: list[PxRect];
     var blinkAt: float;
     var saveAt: float;
     var caretOn: bool;
     var focused: bool;
-    var shownVersion: string;
+    # What `paint` drew last: the document, its picture, and how far it was scrolled.
+    var shownDocument: int;
+    var shownPicture: int;
+    var shownX: int;
+    var shownY: int;
     var toldTitle: string;
     var toldUrl: string;
     var toldLoading: bool;
@@ -161,15 +215,24 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.frames = {};
         self.top = Frame(engine.newNumber(), None, -1, self, 800, 600, 1.0);
         self.hosts = {};
+        self.turn = 0;
+        self.slowTurn = -1;
+        self.slowSeen = 0.0;
+        self.slowSince = 0.0;
         self.closed = false;
         self.entries = [];
         self.at = -1;
-        self.goingTo = -1;
+        self.lastEntry = 0;
         self.document_ = 0;
-        self.givenHtml = None;
         self.states = {};
         self.restore = None;
         self.act_ = -1.0;
+        self.askers = [];
+        self.mayOpen = false;
+        self.mayFill = false;
+        self.leaving_ = 0;
+        self.wanted = None;
+        self.menuOf = None;
         self.questions = [];
         self.waiting = false;
         self.after = [];
@@ -182,11 +245,15 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.height = 600;
         self.scale = 1.0;
         self.nextFrame = 0.0;
+        self.redrawn = [];
         self.blinkAt = 0.0;
         self.saveAt = 0.0;
         self.caretOn = true;
         self.focused = true;
-        self.shownVersion = "";
+        self.shownDocument = -1;
+        self.shownPicture = 0;
+        self.shownX = 0;
+        self.shownY = 0;
         self.toldTitle = "";
         self.toldUrl = "";
         self.toldLoading = false;
@@ -210,22 +277,57 @@ pub class Page implements FrameOwner, PageServices, PageView {
             Some(u) => {
                 let me = self;
                 if (self.later(func(): void { safe { let good = me.navigate(url); } })) { return true; }
-                self.goingTo = -1;
-                self.givenHtml = None;
-                self.top.navigate(Navigation(url = u.href(), byUser = true));
+                self.top.navigate(Navigation(url = u.href(), asker = byTheUser(), byUser = true));
                 return true;
             }
             None => { return false; }
         }
     }
 
+    pub safe modifier func menuFor(asker: Asker): void { self.menuOf = Some(asker); }
+
+    ## Loads in this page what a document of `opener` wanted to open in a page of its own (`Embedder.onNewWindow`), or what the user chose for it from
+    ## the menu there. It is that document's wish, not the user's own address. False: this is no address.
+    pub safe modifier func navigateFor(opener: Page?, url: string): bool {
+        match (parseUrl(url, None)) {
+            Some(u) => {
+                var n = Navigation(url = u.href(), asker = byNobody());
+                match (opener) {
+                    Some(o) => { n = o.wishFor(u.href()); }
+                    None => {}
+                }
+                self.openFor(n);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    pub func wishFor(url: string): Navigation {
+        match (self.wanted) {
+            Some(n) => {
+                match (parseUrl(n.url, None)) {
+                    Some(u) => { if (u.href() == url) { return n; } }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        match (self.menuOf) {
+            Some(a) => { return Navigation(url = url, asker = a, referrer = a.address()); }
+            None => { return Navigation(url = url, asker = byNobody()); }
+        }
+    }
+
+    ## Loads what a document of another page asked for, with that document's rights.
+    pub safe modifier func openFor(n: Navigation): void {
+        if (!self.closed) { self.top.navigate(n); }
+    }
+
     ## Shows a text as a page. It has no origin of its own; its relative addresses start at `baseUrl`.
     pub safe modifier func loadHtml(text: string, baseUrl: string): void {
         let me = self;
         if (self.later(func(): void { safe { me.loadHtml(text, baseUrl); } })) { return; }
-        self.goingTo = -1;
-        self.givenHtml = Some(text);
-        self.top.navigate(Navigation(url = if (parseUrl(baseUrl, None) == None) { "about:blank" } else { baseUrl }, html = Some(text)));
+        self.top.navigate(Navigation(url = if (parseUrl(baseUrl, None) == None) { "about:blank" } else { baseUrl }, asker = byTheUser(), html = Some(text)));
     }
 
     pub safe modifier func reload(): void {
@@ -233,8 +335,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
         let me = self;
         if (self.later(func(): void { safe { me.reload(); } })) { return; }
         let e = self.entries[self.at];
-        self.goingTo = self.at;
-        self.top.navigate(Navigation(url = e.url, how = HISTORY_KEEP, html = e.html, reload = true));
+        self.top.navigate(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = e.number, html = e.html, reload = true, sandbox = e.sandbox));
     }
 
     pub safe modifier func stop(): void {
@@ -262,12 +363,24 @@ pub class Page implements FrameOwner, PageServices, PageView {
         let me = self;
         if (self.later(func(): void { safe { me.go(delta); } })) { return; }
         let e = self.entries[to];
-        if (e.content == self.document_ and self.top.content != None) {
+        if (e.content == self.document_ and self.mayShow(e)) {
             self.traverse(to, e);
             return;
         }
-        self.goingTo = to;
-        self.top.navigate(Navigation(url = e.url, how = HISTORY_KEEP, html = e.html));
+        self.top.navigate(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = e.number, html = e.html, sandbox = e.sandbox));
+    }
+
+    # Whether the document that is shown can go to an entry as it is.
+    func mayShow(e: HistoryEntry): bool {
+        match (self.top.content) {
+            Some(c) => {
+                match (parseUrl(e.url, None)) {
+                    Some(u) => { return e.origin == c.policy.origin and mayBeShownAs(c.policy.url, u, self.embedder()); }
+                    None => { return false; }
+                }
+            }
+            None => { return false; }
+        }
     }
 
     # Goes to an entry of the document that is shown.
@@ -292,6 +405,12 @@ pub class Page implements FrameOwner, PageServices, PageView {
     }
 
     ## The address that is shown, or that a load is on its way to.
+    pub func topOrigin(): string {
+        match (self.top.content) {
+            Some(c) => { return c.policy.origin; }
+            None => { return "null"; }
+        }
+    }
     pub func url(): string {
         match (self.top.content) {
             Some(c) => { return c.policy.url.href(); }
@@ -318,7 +437,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.width = ((width as float) * scale + 0.5) as int;
         self.height = ((height as float) * scale + 0.5) as int;
         self.top.resize(width, height, scale);
-        self.shownVersion = "";
+        self.shownDocument = -1;
     }
     pub safe modifier func setScale(scale: float): void {
         self.setView(((self.width as float) / scale + 0.5) as int, ((self.height as float) / scale + 0.5) as int, scale);
@@ -506,33 +625,77 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.height = height;
         self.scale = (scale as float) / (SCALE_ONE as float);
         self.top.resize(((width as float) / self.scale + 0.5) as int, ((height as float) / self.scale + 0.5) as int, self.scale);
-        self.shownVersion = "";
+        self.shownDocument = -1;
     }
 
     pub safe modifier func paint(edits target: Surface, dirty: list[PxRect]): list[PxRect] {
-        let all = [pxRect(0, 0, self.width, self.height)];
+        # An idle page comes here again and again: that must cost no memory.
+        var out: list[PxRect] = [];
+        let drawn = self.draw(edits: target, dirty);
+        if (drawn == DRAWN_ALL) {
+            out.push(pxRect(0, 0, self.width, self.height));
+        } else if (drawn == DRAWN_DIRTY) {
+            for (r in dirty) { out.push(r); }
+            if (self.redrawn.length() > 0) {
+                for (r in self.redrawn) { out.push(r); }
+                self.redrawn = [];
+            }
+        }
+        return out;
+    }
+
+    safe modifier func draw(edits target: Surface, dirty: list[PxRect]): int {
         match (self.top.content) {
             Some(c) => {
                 # While a document has nothing to show yet, what was there stays.
-                if (!c.canPaint()) { return []; }
+                if (!c.canPaint()) { return DRAWN_NONE; }
+                c.refreshSheets();
                 self.staleFrames(self.top);
                 let items = c.rendering.displayList();
                 let (sx, sy) = c.rendering.scrollOf(0);
-                let version = i"{$ c.number $} {$ c.rendering.pictureVersion $} {$ sx $} {$ sy $}";
-                if (version == self.shownVersion) {
+                let picture = c.rendering.pictureVersion;
+                if (self.shownDocument == c.number and self.shownPicture == picture and self.shownX == sx and self.shownY == sy) {
                     for (r in dirty) { c.rendering.paint(edits: target, r.x, r.y, r.w, r.h); }
-                    return dirty;
+                    return DRAWN_DIRTY;
                 }
-                self.shownVersion = version;
+                if (self.shownDocument == c.number and self.shownPicture == picture - 1 and self.shownX == sx and self.shownY == sy) {
+                    match (c.rendering.news) {
+                        Some(areas) => {
+                            self.shownPicture = picture;
+                            for (r in dirty) { c.rendering.paint(edits: target, r.x, r.y, r.w, r.h); }
+                            for (a in areas) {
+                                let r = self.onTarget(a, sx, sy);
+                                if (r.w <= 0 or r.h <= 0) { continue; }
+                                c.rendering.paint(edits: target, r.x, r.y, r.w, r.h);
+                                self.redrawn.push(r);
+                            }
+                            return DRAWN_DIRTY;
+                        }
+                        None => {}
+                    }
+                }
+                self.shownDocument = c.number;
+                self.shownPicture = picture;
+                self.shownX = sx;
+                self.shownY = sy;
                 c.rendering.paint(edits: target, 0, 0, self.width, self.height);
-                return all;
+                return DRAWN_ALL;
             }
             None => {
-                if (dirty.length() == 0) { return []; }
+                if (dirty.length() == 0) { return DRAWN_NONE; }
                 target.fillRect(0, 0, self.width, self.height, 4294967295);
-                return all;
+                return DRAWN_ALL;
             }
         }
+    }
+
+    # The pixels of a place on the page, with one more on each side for smoothed edges.
+    func onTarget(a: LuRect, scrollX: int, scrollY: int): PxRect {
+        let x0 = within((luToFloat(a.x - scrollX) * self.scale) as int - 2, 0, self.width);
+        let y0 = within((luToFloat(a.y - scrollY) * self.scale) as int - 2, 0, self.height);
+        let x1 = within((luToFloat(a.x + a.w - scrollX) * self.scale) as int + 2, x0, self.width);
+        let y1 = within((luToFloat(a.y + a.h - scrollY) * self.scale) as int + 2, y0, self.height);
+        return pxRect(x0, y0, x1 - x0, y1 - y0);
     }
 
     # A frame that changed changes the one around it.
@@ -548,9 +711,17 @@ pub class Page implements FrameOwner, PageServices, PageView {
         }
     }
 
+    safe modifier func acts(): void {
+        self.act_ = self.embedder().monotonic();
+        self.mayOpen = true;
+        self.mayFill = true;
+        self.wanted = None;
+        self.menuOf = None;
+    }
+
     pub safe modifier func mouse(e: MouseInput): void {
         if (self.isAsking() or self.closed) { return; }
-        if (e.kind == MOUSE_DOWN) { self.act_ = self.embedder().monotonic(); }
+        if (e.kind == MOUSE_DOWN) { self.acts(); }
         self.top.mouse(e.kind, (e.x as float) / self.scale, (e.y as float) / self.scale, e);
         self.news();
     }
@@ -562,7 +733,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     pub safe modifier func key(e: KeyInput): bool {
         if (self.isAsking() or self.closed) { return true; }
-        if (e.down) { self.act_ = self.embedder().monotonic(); }
+        if (e.down) { self.acts(); }
         self.showCaret();
         return self.top.focusedFrame().key(e.down, KeyData(key = e.key, code = e.code, modifiers = e.mods, repeated = e.repeat));
     }
@@ -604,8 +775,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub safe modifier func caret(): Option[PxRect] {
         match (self.top.content) {
             Some(c) => {
-                if (c.editor.host() < 0 or !c.editor.selection.exists()) { return None; }
-                match (c.view.caretAt(c.editor.selection.end())) {
+                match (c.rendering.caretBox()) {
                     Some(r) => {
                         let v = c.rendering.viewport();
                         let k = self.scale / 64.0;
@@ -650,6 +820,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     ## Works for some ms: loads, scripts, timers, frames.
     pub safe modifier func tick(now: int): int {
+        self.turn = self.turn + 1;
         self.engine.finish();
         self.finish();
         if (self.closed) { return -1; }
@@ -715,7 +886,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
             self.caretOn = !self.caretOn;
             self.blinkAt = now + BLINK;
             match (self.top.focusedFrame().content) {
-                Some(c) => { if (c.editor.host() >= 0) { c.rendering.setCaret(self.caretOn); } }
+                Some(c) => { if (c.rendering.hasCaret()) { c.rendering.setCaret(self.caretOn); } }
                 None => {}
             }
         }
@@ -730,6 +901,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     safe modifier func frameOf(edits f: Frame, content: Content): void {
         let c = content;
+        c.refreshSheets();
         let r = c.rendering;
         let time = c.now();
         c.events.now = time;
@@ -765,7 +937,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
         if (c.closed) { return; }
         c.input.fixUp();
         for (w in c.allWorlds()) { w.idle(); }
-        c.sweep();
+        c.sweep(time);
     }
 
     func nextDue(now: float): float {
@@ -781,7 +953,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
                         if (r.motion.isMoving() or c.tasks.hasFrames() or r.isStale()) { best = sooner(best, self.nextFrame); }
                         let p = r.controls.pictures.nextChange(c.now() as int);
                         if (p >= 0) { best = sooner(best, base + p as float); }
-                        if (c.editor.host() >= 0 and self.focused) { best = sooner(best, self.blinkAt); }
+                        if (c.rendering.hasCaret() and self.focused) { best = sooner(best, self.blinkAt); }
                     }
                     if (!self.isAsking()) {
                         let t = c.tasks.nextDue();
@@ -841,6 +1013,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
                     self.toldIcon = c.iconUrl;
                     e.onIcon(n, self.toldIcon);
                 }
+                c.refreshSheets();
                 if (c.canPaint() and c.rendering.isStale()) { e.onNeedsPaint(n); }
             }
             None => {}
@@ -856,6 +1029,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub func partition(): Partition { return self.partition_; }
     pub func languages(): list[ScriptLanguage] { return self.engine.languages(); }
     pub func systemFonts(): FontSource { return self.engine.systemFonts(); }
+    pub func browserSheets(): BrowserSheets { return self.engine.browserSheets(); }
 
     pub safe modifier func hostFor(frame: Frame, content: Content): ScriptHost {
         match (self.hosts.get(frame.number)) {
@@ -877,64 +1051,67 @@ pub class Page implements FrameOwner, PageServices, PageView {
         return Some(f);
     }
 
-    pub safe modifier func dropHost(number: int): void { self.hosts.remove(number); }
+    pub safe modifier func dropHost(number: int): void {
+        match (self.hosts.get(number)) {
+            Some(h) => { h.close(); }
+            None => {}
+        }
+        self.hosts.remove(number);
+    }
+    ## After `close`, when nothing of the page runs any more.
+    pub safe func letGo(): void { self.top.letGo(); }
 
     pub safe modifier func dropFrame(number: int): void {
         self.frames.remove(number);
-        self.hosts.remove(number);
+        self.dropHost(number);
         self.states.remove(number);
     }
 
-    pub func frameNamed(name: string): Frame? {
-        if (name == "_top") { return Some(self.top); }
-        for (f in self.frames.values()) { if (f.name == name) { return Some(f); } }
-        return None;
+    pub func topFrame(): Frame { return self.top; }
+    pub func framesNamed(name: string): list[Frame] {
+        var out: list[Frame] = [];
+        for (f in self.frames.values()) { if (f.name == name) { out.push(f); } }
+        return out;
     }
 
-    pub safe modifier func openWindow(url: string, target: string, features: string): int {
-        if (target != "" and target != "_blank") {
-            match (self.frameNamed(target)) {
-                Some(f) => {
-                    f.navigate(Navigation(url = url));
-                    return f.number;
-                }
-                None => {}
-            }
-        }
+    pub safe modifier func openWindow(n: Navigation, features: string): int {
         # Only what the user does opens windows.
-        if (self.act_ < 0.0 or self.embedder().monotonic() - self.act_ > 5000.0) { return -1; }
-        match (self.embedder().onNewWindow(self.number_, url, features)) {
-            Some(options) => { return self.engine.openedBy(self.number_, options, url); }
+        if (self.leaving_ > 0 or !self.mayOpen or self.act_ < 0.0 or self.embedder().monotonic() - self.act_ > ACT_LASTS) { return -1; }
+        self.mayOpen = false;
+        self.wanted = Some(n);
+        match (self.embedder().onNewWindow(self.number_, n.url, features)) {
+            Some(options) => { return self.engine.openedBy(self.number_, options, n); }
             None => { return -1; }
         }
     }
 
-    pub safe modifier func committed(frame: Frame, how: int): void {
+    pub safe modifier func committed(frame: Frame, how: int, entry: int): void {
         match (frame.content) {
             Some(c) => {
                 self.states.remove(frame.number);
                 if (frame.number != self.top.number) { return; }
                 let fresh = c.number != self.document_;
                 self.document_ = c.number;
-                let html = if (fresh or self.at < 0) { self.givenHtml } else { self.entries[self.at].html };
-                self.givenHtml = None;
                 let url = c.policy.url.href();
                 if (fresh) {
                     self.found = [];
                     self.foundAt = -1;
                     self.restore = None;
                 }
-                if (how == HISTORY_KEEP and self.goingTo >= 0 and self.goingTo < self.entries.length()) {
-                    self.at = self.goingTo;
-                    self.goingTo = -1;
-                    let e = self.entries[self.at];
-                    e.own(c.number);
-                    self.restore = Some(e);
-                    return;
+                if (how == HISTORY_KEEP) {
+                    let to = self.entryAt(entry);
+                    if (to >= 0) {
+                        self.at = to;
+                        let e = self.entries[to];
+                        e.own(c.number, url, c.policy.origin);
+                        self.restore = Some(e);
+                        return;
+                    }
                 }
-                self.goingTo = -1;
-                let e = HistoryEntry(url, c.number, html);
-                if (how == HISTORY_PUSH or self.at < 0) {
+                self.lastEntry = self.lastEntry + 1;
+                let e = HistoryEntry(self.lastEntry, url, c.number, c.policy.origin, frame.given, frame.asker, frame.allowed);
+                # The entry that it was to go to may be gone.
+                if (how != HISTORY_REPLACE or self.at < 0) {
                     self.entries = self.entries.slice(0, self.at + 1);
                     self.entries.push(e);
                     if (self.entries.length() > MOST_ENTRIES) { self.entries = self.entries.slice(1); }
@@ -943,6 +1120,11 @@ pub class Page implements FrameOwner, PageServices, PageView {
             }
             None => {}
         }
+    }
+
+    func entryAt(number: int): int {
+        for (i in 0..self.entries.length()) { if (self.entries[i].number == number) { return i; } }
+        return -1;
     }
 
     # Goes back to where the user was, when the document has become long enough, or is complete.
@@ -1071,6 +1253,17 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.waiting = false;
         return answer.text;
     }
+    pub safe modifier func shouldStop(origin: string): bool {
+        let now = self.embedder().monotonic();
+        # Worlds ask all the time, so after a pause it is another script.
+        if (self.slowTurn != self.turn or now - self.slowSeen > SLOW_PAUSE) { self.slowSince = now; }
+        self.slowTurn = self.turn;
+        self.slowSeen = now;
+        if (now - self.slowSince < SLOW) { return false; }
+        let goOn = self.askAndWait(ASK_SLOW, origin, "A script on this page does not end, and nothing else on the page works until it does. Keep waiting?", "") != None;
+        self.slowTurn = -1;
+        return !goOn;
+    }
     # Declines what a script asks.
     safe modifier func takeBack(): void {
         for (q in self.questions.slice(0)) {
@@ -1119,10 +1312,27 @@ pub class Page implements FrameOwner, PageServices, PageView {
             self.states[f.number] = state;
             return;
         }
-        if (!replace) { self.committed(f, HISTORY_PUSH); }
+        if (!replace) { self.committed(f, HISTORY_PUSH, -1); }
         self.entries[self.at].change(state, f.content!.policy.url.href());
     }
     pub func lastAct(): float { return self.act_; }
+    pub safe modifier func takeCopy(): bool {
+        let may = self.mayFill;
+        self.mayFill = false;
+        return may;
+    }
+    pub safe modifier func leaving(on: bool): void { self.leaving_ = self.leaving_ + (if (on) { 1 } else { -1 }); }
+    pub func isLeaving(): bool { return self.leaving_ > 0; }
+
+    pub safe modifier func beginAsking(asker: Content): void { self.askers.push(asker); }
+    pub safe modifier func endAsking(): void {
+        let n = self.askers.length();
+        if (n > 0) { self.askers = self.askers.slice(0, n - 1); }
+    }
+    pub func asking(): Content? {
+        let n = self.askers.length();
+        return if (n > 0) { Some(self.askers[n - 1]) } else { None };
+    }
 }
 
 class MessageTask implements Callback {

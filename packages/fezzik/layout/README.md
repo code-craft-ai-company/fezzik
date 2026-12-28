@@ -13,6 +13,8 @@ From the DOM tree and the computed styles to boxes, lines, the display list, and
     `position: fixed` or sticky is already put where that offset wants it.
   - `hitTest(x, y): HitResult`: `node` (-1 for none), `textNode` and `offset` (code points; -1 for none). Page coordinates, with the offsets of the last `displayList` or `setScroll`.
   - `setScroll(scrollOffsets)`
+  - `restyle(nodes): list[LuRect]?`: takes over new transforms, opacity, shadows and colours of boxes without laying out again; what to draw again, or None when
+    that does not do
   - `rectsOf(node): list[LuRect]`, `boundsOf(node): LuRect?`, `contentBox(node)`, `paddingBox(node)`, `borderBox(node)`: `LuRect?`
   - `scrollAreas(): list[ScrollArea]`: `node`, `port` (its padding box), `contentWidth`, `contentHeight`, `userX`, `userY` (whether the user may scroll that way)
   - `caretRect(node, offset): LuRect?`, `rangeRects(startNode, startOffset, endNode, endOffset): list[LuRect]`

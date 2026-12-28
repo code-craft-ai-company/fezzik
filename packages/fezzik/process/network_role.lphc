@@ -3,22 +3,29 @@
 # A network process: carries out one request at a time for the browser process. It has sockets and no files, and of the cookies only those that
 # the request at hand needs.
 
-from fezzik.ipc.messages import (AllowHosts, AskHop, AnswerPart, Fetch, Fetched, FromWorker, IpcCookie, ToWorker, ToWorkerArrival, WorkerGuest, WorkerSetup);
-from fezzik.net.connect import (Connector, ProxySettings);
+from fezzik.ipc.messages import (AllowHosts, AnswerPart, AskHop, Fetch, Fetched, FromWorker, IpcCookie, LineData, LineOpened, LineOver, OpenLine, ToWorker, ToWorkerArrival, WorkerGuest, WorkerSetup);
+from fezzik.net.connect import (Connection, Connector, ProxySettings);
 from fezzik.net.cookies import (Cookie, CookieJar);
-from fezzik.net.fetch import (Hooks, NetworkSession);
+from fezzik.net.fetch import (Hooks, LiveBody, NetworkSession);
 from fezzik.net.host_machine import (HostClock);
 from fezzik.net.host_trust import (systemTrust);
 from fezzik.net.hosts import (HostList);
-from fezzik.net.types import (InterceptAction, LoadObserver, Request, RequestInterceptor, Response, networkError);
+from fezzik.net.near import (AddressRule);
+from fezzik.net.socket import (WebSocketLine);
+from fezzik.net.types import (InterceptAction, LoadObserver, Request, RequestInterceptor, Response, headerValues, networkError);
+from fezzik.net.websocket import (WS_TEXT, openingRequest);
+from fezzik.ipc.transport import (Transport);
 from fezzik.sandbox.profile import (networkProfile);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.tls.host import (Entropy);
+from fezzik.url.url import (hostOf, parseUrl);
 from .convert import (LABEL, cookieIn, cookieOut, cutText, headersIn, headersOut, takeShared);
 from .system import (ProcessSystem);
 
 const PART: int = 1048576;
 const MOST_COOKIES: int = 1000;
+## So much of a stream may be on its way to the page, or lie with it unread.
+const WINDOW: int = 4194304;
 
 func keyOf(c: IpcCookie): string { return c.domain + "\n" + c.path + "\n" + c.name + "\n" + c.hostOnly.to_string(); }
 
@@ -74,8 +81,11 @@ class WorkerLoad implements RequestInterceptor, LoadObserver {
     let cookies: LentCookies;
     let session: NetworkSession;
     var isOver: bool;
+    # What the last answer promised of https.
+    var promise: string;
 
     pub func constructor(guest: WorkerGuest, number: int, cookies: LentCookies, session: NetworkSession) {
+        self.promise = "";
         self.guest = guest;
         self.number = number;
         self.cookies = cookies;
@@ -86,8 +96,11 @@ class WorkerLoad implements RequestInterceptor, LoadObserver {
     pub safe modifier func intercept(asked: Request): InterceptAction {
         let c = self.cookies;
         let (changed, gone) = c.news();
-        match (self.guest.askNow(FromWorker.AskHop(AskHop(number = self.number, method = asked.method, url = asked.url, headers = headersOut(asked.headers), cookies = changed,
-                gone = gone)), -1)) {
+        let promise = self.promise;
+        self.promise = "";
+        let note = AskHop(number = self.number, promise = cutText(promise, 8192), method = asked.method, url = asked.url, headers = headersOut(asked.headers), cookies = changed,
+                gone = gone);
+        match (self.guest.askNow(FromWorker.AskHop(note), -1)) {
             Ok(m) => {
                 match (m) {
                     ToWorker.HopVerdict(v) => {
@@ -111,7 +124,19 @@ class WorkerLoad implements RequestInterceptor, LoadObserver {
             }
         }
     }
-    pub func received(request: Request, response: Response): Response { return response; }
+    ## The browser process keeps such promises and makes https of http. The session here forgets them: else it would ask an address that the browser
+    ## does not know of, and what comes from there counts as false.
+    pub safe modifier func received(request: Request, response: Response): Response {
+        let all = headerValues(response.headers, "strict-transport-security");
+        if (all.length() > 0) {
+            self.promise = all[0];
+            match (parseUrl(request.url, None)) {
+                Some(u) => { self.session.hsts.note(hostOf(u), "max-age=0", 0); }
+                None => {}
+            }
+        }
+        return response;
+    }
 
     # During a request the browser says only that it is over, or that the list of hosts is another.
     pub safe modifier func progress(received: int, total: int): bool {
@@ -134,13 +159,51 @@ func pieceOf(data: bytes, from_: int, to: int): bytes {
     return bytesFromInts(out);
 }
 
+# The connector, and what it opened last: the loop has to wait for that connection.
+class NotingConnector implements Connector {
+    let inner: Connector;
+    pub var last: Connection?;
+    pub func constructor(inner: Connector) {
+        self.inner = inner;
+        self.last = None;
+    }
+    pub func tells(): bool { return self.inner.tells(); }
+    pub safe modifier func connect(host: string, port: int): Connection {
+        let c = self.inner.connect(host, port);
+        self.last = Some(c);
+        return c;
+    }
+    pub override safe modifier func connectBy(host: string, port: int, rule: AddressRule): Connection {
+        let c = self.inner.connectBy(host, port, rule);
+        self.last = Some(c);
+        return c;
+    }
+    pub func descriptor(): int {
+        return match self.last {
+            Some(c) => c.descriptor(),
+            None => -1,
+        };
+    }
+}
+
 class NetworkRole {
     let guest: WorkerGuest;
+    let system: ProcessSystem;
+    let parent: Transport;
+    let connector: NotingConnector;
+    let random: Entropy;
+    # What the page has not used yet.
+    var out: int;
     let session: NetworkSession;
     let cookies: LentCookies;
 
-    pub func constructor(guest: WorkerGuest, session: NetworkSession) {
+    pub func constructor(guest: WorkerGuest, session: NetworkSession, system: ProcessSystem, parent: Transport, connector: NotingConnector, random: Entropy) {
         self.guest = guest;
+        self.system = system;
+        self.parent = parent;
+        self.connector = connector;
+        self.random = random;
+        self.out = 0;
         self.session = session;
         self.cookies = LentCookies(session.cookies);
     }
@@ -153,9 +216,23 @@ class NetworkRole {
         let body = f.body;
         let request = Request(method = f.method, url = f.url, headers = headersIn(headers), body = takeShared(body), mode = f.mode, credentials = f.credentials, cache = f.cache,
             redirect = f.redirect, destination = f.destination, origin = f.origin, topLevelUrl = f.topLevelUrl, referrer = f.referrer, referrerPolicy = f.referrerPolicy,
-            topNavigation = f.topNavigation);
+            topNavigation = f.topNavigation, inParts = f.inParts);
         let load = WorkerLoad(self.guest, f.number, lent, self.session);
-        self.tell(f.number, self.answerTo(request, load));
+        let r = self.answerTo(request, load);
+        let s = self.session;
+        let live = s.takeLive();
+        match (live) {
+            Some(l) => {
+                if (r.kind == "error") {
+                    l.close();
+                    self.tell(f.number, r, false);
+                } else {
+                    self.tell(f.number, r, true);
+                    self.body(l);
+                }
+            }
+            None => { self.tell(f.number, r, false); }
+        }
     }
 
     safe modifier func answerTo(request: Request, load: WorkerLoad): Response {
@@ -166,20 +243,173 @@ class NetworkRole {
         }
     }
 
-    safe modifier func tell(number: int, r: Response): void {
+    safe modifier func tell(number: int, r: Response, live: bool): void {
         let n = r.body.len();
         var at = 0;
         while (at < n) {
             let end_ = if (at + PART < n) { at + PART } else { n };
-            if (self.guest.tell(FromWorker.AnswerPart(AnswerPart(data = pieceOf(r.body, at, end_)))).is_err()) { exit(0); }
+            let note = AnswerPart(data = pieceOf(r.body, at, end_));
+            if (self.guest.tell(FromWorker.AnswerPart(note)).is_err()) { exit(0); }
             at = end_;
         }
         let lent = self.cookies;
         let (changed, gone) = lent.news();
         let m = Fetched(number = number, status = r.status, statusText = cutText(r.statusText, LABEL), url = r.url, headers = headersOut(r.headers), kind = r.kind,
-            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, length = n, cookies = changed, gone = gone);
+            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, length = n, cookies = changed, gone = gone, live = live);
         # An answer that cannot be sent as it is would leave the browser waiting; without this process it goes on.
         if (self.guest.tell(FromWorker.Fetched(m)).is_err()) { exit(4); }
+    }
+
+    # ---- streams
+
+    safe modifier func give(isText: bool, data: bytes): void {
+        let n = data.len();
+        var at = 0;
+        while (true) {
+            let end_ = if (at + PART < n) { at + PART } else { n };
+            let note = LineData(isText = isText, more = end_ < n, data = pieceOf(data, at, end_));
+            if (self.guest.tell(FromWorker.LineData(note)).is_err()) { exit(0); }
+            at = end_;
+            if (at >= n) { break; }
+        }
+        self.out = self.out + n;
+    }
+    safe modifier func over(code: int, reason: string, clean: bool): void {
+        let note = LineOver(code = code, reason = cutText(reason, LABEL), clean = clean);
+        if (self.guest.tell(FromWorker.LineOver(note)).is_err()) { exit(4); }
+    }
+    # Waits for the browser or the server; for the latter only when the page can take more.
+    safe modifier func rest(hadSome: bool): void {
+        # Also sends what the browser did not take before.
+        let some = self.guest.wait(0);
+        if (self.guest.ended() != "") { exit(0); }
+        if (some or hadSome) { return; }
+        self.system.waitBoth(self.parent, if (self.out < WINDOW) { self.connector.descriptor() } else { -1 }, 1000);
+    }
+
+    # Passes on what has come; whether it was anything. A method of its own: natively a loop does not give up the bytes that its body names.
+    safe modifier func pour(live: LiveBody): bool {
+        let l = live;
+        let held = l.take();
+        let data = held.data;
+        if (data.len() == 0) { return false; }
+        self.give(false, data);
+        return true;
+    }
+
+    safe modifier func body(live: LiveBody): void {
+        let l = live;
+        self.out = 0;
+        while (true) {
+            match (self.guest.receive()) {
+                Some(got) => {
+                    match (got.message) {
+                        ToWorker.LineTaken(m) => { self.out = self.out - m.count; }
+                        ToWorker.AllowHosts(m) => { allow(self.session, m); }
+                        ToWorker.LineClose(m) => {
+                            l.close();
+                            self.over(1001, "", false);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            let hadSome = self.out < WINDOW and self.pour(l);
+            if (l.done() and !hadSome) {
+                self.over(1000, l.error, l.error == "");
+                l.close();
+                return;
+            }
+            self.rest(hadSome);
+        }
+    }
+
+    pub safe modifier func socket(o: OpenLine): void {
+        let given = o.cookies;
+        let protocols = o.protocols;
+        let lent = self.cookies;
+        lent.take(given, HostClock().unixMillis());
+        let s = self.session;
+        let key = self.random.random(16);
+        var asked = openingRequest(o.url, o.origin, protocols, key);
+        asked.topLevelUrl = o.topLevelUrl;
+        asked.credentials = o.credentials;
+        let opened = openIn(s, asked, protocols, key);
+        let (changed, gone) = lent.news();
+        match (opened) {
+            Ok(line) => {
+                let note = LineOpened(number = o.number, error = "", protocol = cutText(line.protocol, LABEL), cookies = changed, gone = gone);
+                self.guest.tell(FromWorker.LineOpened(note));
+                self.talk(line);
+            }
+            Err(why) => {
+                let note = LineOpened(number = o.number, error = if (why == "") { "It did not open." } else { cutText(why, LABEL) }, protocol = "", cookies = changed,
+                    gone = gone);
+                self.guest.tell(FromWorker.LineOpened(note));
+            }
+        }
+        if (self.guest.ended() != "") { exit(0); }
+    }
+
+    safe modifier func talk(line: WebSocketLine): void {
+        let l = line;
+        var piece: list[int] = [];
+        self.out = 0;
+        while (true) {
+            match (self.guest.receive()) {
+                Some(got) => {
+                    match (got.message) {
+                        ToWorker.LineSend(m) => {
+                            let data = m.data;
+                            if (!m.more and piece.length() == 0) { l.send(data, m.isText); } else {
+                                for (b in data) { piece.push(b as int); }
+                                if (!m.more) {
+                                    let whole = piece;
+                                    piece = [];
+                                    l.send(bytesFromInts(whole), m.isText);
+                                }
+                            }
+                        }
+                        ToWorker.LineTaken(m) => { self.out = self.out - m.count; }
+                        ToWorker.LineClose(m) => {
+                            # 1005 is no code, 1006 one that nobody may send.
+                            let code = if (m.code < 1000 or m.code == 1006) { 1005 } else { m.code };
+                            if (m.now) { l.drop(code); } else { l.close(code, m.reason); }
+                        }
+                        ToWorker.AllowHosts(m) => { allow(self.session, m); }
+                        _ => {}
+                    }
+                    if (!l.over) { continue; }
+                }
+                None => {}
+            }
+            var hadSome = false;
+            if (self.out < WINDOW or l.over) {
+                let came = l.poll();
+                for (m in came) {
+                    let data = m.data;
+                    self.give(m.opcode == WS_TEXT, data);
+                    hadSome = true;
+                }
+                if (l.over) {
+                    self.over(l.code, l.reason, l.clean);
+                    return;
+                }
+            }
+            self.rest(hadSome);
+        }
+    }
+}
+
+safe func openIn(session: NetworkSession, asked: Request, protocols: list[string], key: list[int]): Result[WebSocketLine, string] {
+    let s = session;
+    try {
+        return s.openSocket(asked, protocols, key);
+    } catch (Exception as e) {
+        return Err("The web socket failed: " + e.message);
     }
 }
 
@@ -222,10 +452,12 @@ pub safe func runNetworkProcess(system: ProcessSystem, connector: Connector, ent
             return 3;
         }
     }
-    let guest = WorkerGuest(system.parent(arguments));
-    let session = NetworkSession(connector, trust, HostClock(), entropy);
+    let parent = system.parent(arguments);
+    let guest = WorkerGuest(parent);
+    let noting = NotingConnector(connector);
+    let session = NetworkSession(noting, trust, HostClock(), entropy);
     session.setHosts(HostList(""));
-    let role = NetworkRole(guest, session);
+    let role = NetworkRole(guest, session, system, parent, noting, entropy);
     while (true) {
         match (guest.receive()) {
             Some(got) => {
@@ -233,6 +465,7 @@ pub safe func runNetworkProcess(system: ProcessSystem, connector: Connector, ent
                     ToWorker.WorkerSetup(m) => { setUp(session, trust, m); }
                     ToWorker.AllowHosts(m) => { allow(session, m); }
                     ToWorker.Fetch(m) => { role.fetch(m); }
+                    ToWorker.OpenLine(m) => { role.socket(m); }
                     _ => {}
                 }
             }

@@ -1,6 +1,6 @@
 # Implementation Tasks: Fezzik
 
-**State:** nothing started. Rows that change a Loup package (such as br.11) are done in the Loup repository (design §2.1).
+**State:** under way on Linux; the boxes are not kept up to date yet. Rows that change a Loup package (such as br.11) are done in the Loup repository (design §2.1).
 
 Each phase ends with something that runs. A phase's rows become a feature folder's own rows when that folder is written
 (design §4). "On all three" means Linux, macOS and Windows.
