@@ -95,9 +95,13 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | a closure given straight to a method of an object in an inherited field, `self.vm.run(func() { … })` where a parent class declares `vm`, or `let v = self.vm; v.run(func() { … })`: the closure and all that it holds (bootstrap) | a name first, as above |
 | `l.close(code, m.reason)` in a `match` arm over an enum's payload `m`, where `close` sets a field that is called `reason` too: the payload of every such message (Loup's own) | `let why = m.reason; l.close(code, why);` |
 | `[k for (k in l) if (c)]` and `{k: d[k] for (k in d.keys())}` where `l` or `d` is a parameter: the parameter (bootstrap). One that names `self` crashes, with both compilers | a loop |
+| in a class with a struct in a field `s` that holds a text or a list: `self.s.list = l`, `f(self.s.text)`, `o.m(self.s)`, and with the bootstrap compiler `self.s.n = 1` and `self.s.list.push(x)`: that struct in every object of the class, whether the method runs or not (loup#3360) | `var s = self.s; s.list = l; self.s = s;`, `let t = self.s.text; f(t);`, `let s = self.s; o.m(s);` |
+| `return Some(s)` of such a struct (loup#2167) | `let o = Some(s); return o;` |
+| `self.o!` on a field that is an Option of such a struct (loup#2837); such a struct assigned to a `T?` field (loup#4680) | `match (self.o) { Some(s) => … }`; `self.o = Some(s);` |
 | `f() == g()` on new objects | `let a = f(); a == b` |
 | `for (x in d.get(k) ?? [])` where `k` is missing | `let l = d.get(k) ?? []; for (x in l) { … }` |
 | a list parameter handed on to a method of an interface: `func f(c: Cb, l: list[R]) { c.call(l); }` | call `c.call` where the list was made |
+| a function that calls an `extern` itself: the texts, lists and objects in it (bootstrap, loup#2124) | a function of its own around the `extern`, `func sys_close(fd: int32): int32 { return raw_close(fd); }`. No `extern` of any file may be called `sys_…`: in a program with both, the compiler calls the `extern` in place of the function of that name (loup#4684) |
 | a struct, list, dict, bytes, tuple or enum answered through an interface, also in an Option or a Result (loup#2161, loup#1477): each call | an object of a final class that holds it, or an `edits` list that the method fills. Texts are clean |
 
 Loup counts references, so objects that hold each other stay for ever unless one lets go: a parent and its child, a list of listeners and a listener
@@ -122,7 +126,7 @@ word as its element, and the program crashes.
 
 **Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
 `self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
-surely wrong, `--all` every use; `tools/losses.py` finds `remove`, `pop`, the closures, the comprehensions, the `Some(…)` in an `if` and the `f(p.items)` of the table above; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
+surely wrong, `--all` every use; `tools/losses.py` finds `remove`, `pop`, the closures, the comprehensions, the `Some(…)` in an `if`, the `f(p.items)`, the structs in fields and the externs with a function's name of the table above; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
 
     tools/soak/run [OPERATION...]        # what each time leaves behind
     tools/soak/run --engine ADDRESS...   # the same for loads in the real engine, with scripts

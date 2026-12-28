@@ -65,7 +65,7 @@ differs, the rest is `fezzik.net.host_machine`.
 - `http1`: `writeRequest`, class `Http1Parser`. `http2`: class `Http2Client`. `hpack`: `HpackEncoder`, `HpackDecoder`.
 - `cookies`: class `CookieJar`: `store(setCookie, url, now, context)`, `cookieHeader(url, now, context)`, `scriptCookies(…)`,
   `setFromScript(text, …)`, `allowThirdParty(yes)`, `export()`, `restore(…)`, `clear(domain)`. `now` is in milliseconds since 1970.
-- `cache`: interface `CacheStorage` (its `get` answers an Option), class `MemoryStorage(bytes)`, class `HttpCache(storage)`. `hsts`: class `HstsStore`.
+- `cache`: interface `CacheStorage` (its `get` answers an Option; `place` makes the empty `CacheEntries` that the cache fills), class `MemoryStorage(bytes)` (that much memory at most; bodies lie packed, a byte in a byte), class `HttpCache(storage)`. `hsts`: class `HstsStore`.
 - `cors`: `corsCheck`, `needsPreflight`, `preflightRequest`, `preflightAllows`, `scriptView` (what a script may see of an answer).
 - `csp`: `parseCsp`, `policiesOf(headers)`, class `CspPolicy`: `allowsUrl`, `allowsInline`, `allowsEval`. The session does not ask it: the engine
   has the policies, and an interceptor sees every hop.

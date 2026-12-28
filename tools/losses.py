@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finds six forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
+"""Finds eight forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
 
 1. `remove` or `pop` on a list or dict of structs or tuples with a text, list or object in them, and `remove` on a dict
    whose values are of an interface or a function type.
@@ -8,6 +8,10 @@
 4. `return if (c) { None } else { Some(t) }`, either way round, where `t` is a new text, or any list, dict, tuple or bytes.
 5. A closure given straight to a method of an object that stands in an inherited field.
 6. `f(p.items)`, a list, dict or bytes, as the last use of a `p` that came out of a `Result` or an enum.
+7. In a class with a struct in a field `s` that holds a text, list or object: `self.s.x = …`, `self.s.x.push(…)`, `f(self.s.x)`
+   and `o.m(self.s)` (loup#3360).
+8. An extern with the name of a function of another file (then loup#2124 strikes). The bootstrap compiler calls the extern in place of that function in every
+   program that has both files (loup#4684).
 
 usage: tools/losses.py [ROOT]; ends with 1 if there is any. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
@@ -120,7 +124,10 @@ for f, t in files.items():
                 found.append((g, u[:r.start()].count("\n") + 1, f"{r[2]} on `{m[1]}`, {m[2][:4]} of {'tuples' if kind[0] == '(' else 'functions' if kind[0] == 'fn' else kind[0]}"))
     for m in re.finditer(r"\bfor ?\(", t):
         before = t[:m.start()].rstrip()[-1:]
-        if before and before not in ";{}>":
+        # Over the field of an object with a name, and without `self`, it is clean.
+        over = re.search(r"\bin (.*)", t[m.start():t.find("\n", m.end())])
+        rest = t[max(t.rfind("[", 0, m.start()), t.rfind("{", 0, m.start())):t.find("\n", m.end())]
+        if before and before not in ";{}>" and not (over and re.match(r"\w+\.\w+\.(entries|keys|values)\(\)", over[1]) and "self" not in rest):
             found.append((f, t[:m.start()].count("\n") + 1, "a comprehension"))
     seen = set()
     for m in re.finditer(r"\bfunc ?\(", t):
@@ -222,6 +229,26 @@ for f, t in files.items():
                 rest = t[a + r.end():min(b, end("{" + t[a + r.end():], 0, "{", "}") + a + r.end() - 1)]
                 if kind and re.match(r"list\[|dict\[|bytes$", kind) and to not in ("", "if", "while", "match", "for", "Ok") and not re.search(r"(?<![\w.])%s\b" % re.escape(name), rest):
                     found.append((f, t[:x].count("\n") + 1, f"`{name}{r[1]}` given to `{to}` as the last use of `{name}`"))
+for (f, c), entry in classes.items():
+    a, b = entry[1]
+    for m in re.finditer(r"^    (?:pub )?(?:let|var) (\w+): (\w+) *[;=]", files[f][a:b], re.M):
+        s = r"\bself\.%s" % m[1]
+        for form, what in ((s + r"\.\w+(\[[^\]]*\])? *=(?!=)", "written in place"), (s + r"\.\w+\.(push|insert|remove|pop|clear|extend)\(", "written in place"),
+                           (r"(?<=[(,\[]) ?" + s + r"\.\w+(?= *[,)\]])", "a part of it given away without a name"),
+                           (s + r"(?= *[,)])", "given to a method without a name")) if m[2] in structs else ():
+            for r in re.finditer(form, files[f][a:b]):
+                to = called(files[f], a + r.start())
+                if to not in ("if", "while", "match") and (what[:5] != "given" or "." in to):
+                    found.append((f, files[f][:a + r.start()].count("\n") + 1, f"the struct {m[2]} in the field `{m[1]}` {what}"))
+externs, functions = {}, {}
+for f, t in files.items():
+    for m in re.finditer(r"^(.*?)\bfunc (\w+)\(", t, re.M):
+        if not m[1][:1].isspace():
+            (externs if "extern" in m[1] else functions).setdefault(m[2], []).append((f, t[:m.start()].count("\n") + 1))
+for name in externs.keys() & functions.keys():
+    for f, line in externs[name]:
+        for other in sorted({os.path.relpath(g, ROOT) for g, _ in functions[name] if g != f}):
+            found.append((f, line, f"the extern `{name}` would be called in place of the function of {other}"))
 for f, line, what in sorted(set(found)):
     print(f"{os.path.relpath(f, ROOT)}:{line}: {what}")
 sys.exit(1 if found else 0)
