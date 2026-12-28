@@ -87,6 +87,11 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
 | `s.byteAt(i)`, `s.scalars()` where `s` is not a parameter or a field (bootstrap, loup#2187) | `byteIn(s, i)`, `scalarsIn(s)` of `fezzik.base.bytes` |
 | `var s = piece; s = f(s)` and `x = self.c.f(x)` with texts and objects (bootstrap) | `let next = f(s);` |
+| `remove` or `pop` on a list or dict of structs or tuples that hold a text, list or object: the value taken out | a list or dict of a `final class` |
+| `remove` on a dict of an interface's values, or of functions (bootstrap) | a small `final class` in the dict that holds the value. `clear` and `d = {}` are clean |
+| a closure made in a closure and given straight to a method, `func() { o.each(func(x) { … m … }); }`: all that `m` holds (bootstrap) | a name first: `let act = func(x) { … m … }; o.each(act);` |
+| `l.close(code, m.reason)` in a `match` arm over an enum's payload `m`, where `close` sets a field that is called `reason` too: the payload of every such message (Loup's own) | `let why = m.reason; l.close(code, why);` |
+| `[k for (k in l) if (c)]` and `{k: d[k] for (k in d.keys())}` where `l` or `d` is a parameter: the parameter (bootstrap). One that names `self` crashes, with both compilers | a loop |
 | `f() == g()` on new objects | `let a = f(); a == b` |
 | `for (x in d.get(k) ?? [])` where `k` is missing | `let l = d.get(k) ?? []; for (x in l) { … }` |
 | a list parameter handed on to a method of an interface: `func f(c: Cb, l: list[R]) { c.call(l); }` | call `c.call` where the list was made |
@@ -106,7 +111,7 @@ function's own and return that one, or call `split` where the items are used.
 
 **Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
 `self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
-surely wrong, `--all` every use; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
+surely wrong, `--all` every use; `tools/losses.py` finds `remove`, `pop`, the closures and the comprehensions of the table above; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
 
     tools/soak/run [OPERATION...]        # what each time leaves behind
     tools/soak/run --engine ADDRESS...   # the same for loads in the real engine, with scripts
