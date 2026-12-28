@@ -137,6 +137,7 @@ Never copy from GPL or LGPL code. Name any other source, with its licence, in th
 What ships is compiled, so compile where possible (maintainer, 2026-12-24): a package is finished when it builds and passes natively.
 
     tools/native_test.py <package> [name part]    # the check that counts: the tests as one native program
+    tools/native_test.py <package> [name part] --again    # runs the program of the last build once more, as for a test that fails now and then
     tools/native_test.py --own <package>          # the same with Loup's own compiler, which Fezzik ships with
     tools/native_test.py --libos <package>        # the same on Loup's own system layer; engine and app need it (Linux)
     tools/t <package>                             # the interpreter: for a quick look, and to tell whose fault a failure is

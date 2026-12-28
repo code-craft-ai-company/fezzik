@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""native_test.py <package> [name part] — builds a package's tests as one native program and runs it.
+"""native_test.py <package> [name part] [--again] — builds a package's tests as one native program and runs it. With --again it
+builds nothing: the program of the last build runs its tests whose names hold the name part, as often as one asks.
 
 A test file (tests/*_test.lpscr) is a script, which Loup's test runner always interprets. Here each becomes a module of a small
 program whose main calls every test_* function (those whose name holds the name part) and catches what it throws. Exit 0: all passed;
@@ -75,10 +76,10 @@ def session_size(number):
     return n
 
 
-def run_tests(exe):
+def run_tests(exe, part=""):
     """Runs the tests in a session of their own, which ends with them, and at once when it grows too large. Without /proc (macOS) nothing counts."""
     signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(2))
-    tests = subprocess.Popen([str(exe), "--tests"], cwd=ROOT, start_new_session=True)
+    tests = subprocess.Popen([str(exe), "--tests"] + ([part] if part else []), cwd=ROOT, start_new_session=True)
     try:
         while (code := tests.poll()) is None:
             if session_size(tests.pid) > MOST_PROCESSES:
@@ -96,7 +97,7 @@ def run_tests(exe):
 
 def main():
     # These need more than 2 GB each: they wait for a place among the large builds.
-    if not os.environ.get("FEZZIK_BIG_BUILD") and ({"engine", "js", "process", "app"} & set(sys.argv[1:]) or "--own" in sys.argv or "--libos" in sys.argv):
+    if "--again" not in sys.argv and not os.environ.get("FEZZIK_BIG_BUILD") and ({"engine", "js", "process", "app"} & set(sys.argv[1:]) or "--own" in sys.argv or "--libos" in sys.argv):
         os.execv(str(ROOT / "tools/big_build"), ["big_build", sys.executable] + sys.argv)
     words = [a for a in sys.argv[1:] if not a.startswith("--")]
     libos = "--libos" in sys.argv
@@ -110,6 +111,11 @@ def main():
     bootstrap = pathlib.Path(compiler).name.startswith("loup-bootstrap")
     tests = ROOT / "packages/fezzik" / pkg / "tests"
     work = ROOT / "build" / ("libos" if libos else "own" if own else "native") / pkg
+    if "--again" in sys.argv:
+        if not (work / "tests").exists():
+            sys.exit("%s has not been built yet" % pkg)
+        code = run_tests(work / "tests", part)
+        sys.exit(code if code in (0, 1) else 2)
     src = work / "src"
     shutil.rmtree(src, ignore_errors=True)
     src.mkdir(parents=True)
@@ -136,13 +142,14 @@ def main():
     if not calls:
         sys.exit("no tests in %s" % tests)
     body = "\n".join(
-        "    try {\n        %s_%s();\n        println(\"  ok    %s::%s\");\n    } catch (BaseException as e) {\n"
-        "        println(\"  FAIL  %s::%s: \" + e.message);\n        failed = failed + 1;\n    }" % ((m, n) * 3) for m, n in calls)
+        "    if (\"%s\".contains(part)) {\n        total = total + 1;\n        try {\n            %s_%s();\n            println(\"  ok    %s::%s\");\n        } catch (BaseException as e) {\n"
+        "            println(\"  FAIL  %s::%s: \" + e.message);\n            failed = failed + 1;\n        }\n    }" % ((n,) + (m, n) * 3) for m, n in calls)
     (src / "main.lphc").write_text(
         "@mode(host.native)\n\n%s\n\nsafe func main(): int {\n    if (!runtime.args().contains(\"--tests\")) {\n%s"
-        "        println(\"This program runs its tests only with --tests.\");\n        return 97;\n    }\n    var failed = 0;\n%s\n"
-        "    println(\"Tests: %d total, \" + failed.to_string() + \" failed (native)\");\n"
-        "    return if (failed == 0) { 0 } else { 1 };\n}\n" % ("\n".join(imports), "".join(roles), body, len(calls)))
+        "        println(\"This program runs its tests only with --tests.\");\n        return 97;\n    }\n    let given = runtime.args();\n    let at = given.indexOf(\"--tests\") + 1;\n"
+        "    let part = if (at < given.length()) { given[at] } else { \"\" };\n    var total = 0;\n    var failed = 0;\n%s\n"
+        "    println(\"Tests: \" + total.to_string() + \" total, \" + failed.to_string() + \" failed (native)\");\n"
+        "    return if (failed == 0 and total > 0) { 0 } else { 1 };\n}\n" % ("\n".join(imports), "".join(roles), body))
     (work / "tests.lppkg").write_text(
         'name = "fezzik-tests"\nversion = "0.1.0"\n[build]\nentry = "src/main.lphc"\nmode = "host.native"\ndelivery = "native"\n')
     env = dict(os.environ, LOUPPATH=os.pathsep.join([str(ROOT / "packages"), str(loup / "source/packages")]))

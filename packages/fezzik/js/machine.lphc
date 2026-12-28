@@ -15,7 +15,7 @@ from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, OB
     isNum, numOf, ofInt, intOf, ofBool, JsThrow, JsStop);
 from fezzik.js.heap import (KIND_SHIFT, SIZE_MASK, K_DATA, K_ENV, K_MISC, K_RAW, K_UNIT, FINAL);
 from fezzik.js.words import (Words);
-from fezzik.js.objects import (I_ERROR_CTOR, SHAPE, SLOTS, LEN, D0, D1, D2, D3, D4, D5, O_FUNCTION, O_NATIVE, O_ERROR, O_PROMISE, O_GENERATOR, O_ARRAY, O_BOUND, O_PROXY, O_BUFFER,
+from fezzik.js.objects import (I_ERROR_CTOR, I_OBJECT_SHAPE, O_OBJECT, SHAPE, SLOTS, LEN, D0, D1, D2, D3, D4, D5, O_FUNCTION, O_NATIVE, O_ERROR, O_PROMISE, O_GENERATOR, O_ARRAY, O_BOUND, O_PROXY, O_BUFFER,
     F_CALL, F_CTOR, F_LAZY, F_CLASS, F_PROTO, A_HIDDEN, A_CONF, A_WRITE, A_ENUM, A_ALL, INTRINSICS, S_PROTO, S_COUNT,
     I_OBJECT, I_FUNCTION, I_GENERATOR, I_ASYNC_GENERATOR, I_GENERATOR_FUNCTION, I_ASYNC_GENERATOR_FUNCTION, I_ASYNC_FUNCTION, I_PROMISE, I_PROMISE_CTOR,
     I_PROMISE_THEN, I_ERROR, I_TYPE_ERROR, I_RANGE_ERROR, I_SYNTAX_ERROR);
@@ -63,6 +63,8 @@ pub const CO_YIELD: int = 1;
 pub const CO_RUNNING: int = 2;
 pub const CO_DONE: int = 3;
 pub const CO_AWAITING_RETURN: int = 4;
+# An `await` has put it away.
+pub const CO_WAITS: int = 5;
 pub const CO_GENERATOR: int = 0;
 pub const CO_ASYNC: int = 1;
 pub const CO_ASYNC_GENERATOR: int = 2;
@@ -326,8 +328,6 @@ pub abstract class JsMachine : Exotics {
     pub override func materialise(o: int): void {
         let a = o & ADDR;
         self.mem[a] = self.mem[a] & bnot F_LAZY;
-        let was = self.realm;
-        let m = self;
         if (self.kind(o) == O_NATIVE) {
             let number = self.mem[a + D0];
             let n = if (self.mem[a + D4] != 0) { self.mem[a + D4] - 1 } else { self.nativeLengths[number] };
@@ -343,14 +343,10 @@ pub abstract class JsMachine : Exotics {
         }
         if ((self.mem[a] & F_CLASS) != 0) { return; }
         if ((c.flags & FN_GENERATOR) != 0) {
-            m.setRealm(m.mem[a + D3]);
-            let p = self.newObjectOf(self.intrinsic(if ((c.flags & FN_ASYNC) != 0) { I_ASYNC_GENERATOR } else { I_GENERATOR }));
-            safe { m.realm = was; }
+            let p = self.newObjectOf(self.intrinsics[self.mem[a + D3] * INTRINSICS + (if ((c.flags & FN_ASYNC) != 0) { I_ASYNC_GENERATOR } else { I_GENERATOR })]);
             self.addNamed(a, self.kPrototype, p, A_WRITE);
         } else if ((self.mem[a] & F_CTOR) != 0) {
-            m.setRealm(m.mem[a + D3]);
-            let p = self.newObject();
-            safe { m.realm = was; }
+            let p = self.newKind(O_OBJECT, 5, self.intrinsics[self.mem[a + D3] * INTRINSICS + I_OBJECT_SHAPE]);
             self.addNamed(p & ADDR, self.kConstructor, o, A_HIDDEN);
             self.addNamed(a, self.kPrototype, p, A_WRITE);
         }
@@ -410,6 +406,10 @@ pub abstract class JsMachine : Exotics {
     pub func addUnit(added: Unit): int {
         let m = self;
         var unit = added;
+        let a = unit.ast;
+        # All that takes memory before anything is registered.
+        var names: list[int] = [];
+        for (i in a.fnName) { names.push(if (i >= 0) { atomIn(self, a.texts[i]) } else { UNDEF }); }
         let cell = self.alloc(K_UNIT, 2);
         var number = self.units.length();
         if (self.freeUnits.length() > 0) {
@@ -418,7 +418,6 @@ pub abstract class JsMachine : Exotics {
         } else {
             m.units.push(unit);
         }
-        let a = unit.ast;
         self.mem[cell + 1] = number;
         self.mem[cell] = self.mem[cell] | FINAL;
         safe {
@@ -436,7 +435,7 @@ pub abstract class JsMachine : Exotics {
                 c.name = UNDEF;
             }
             if (a.fnName[f] >= 0) {
-                let name = atomIn(self, a.texts[a.fnName[f]]);
+                let name = names[f];
                 safe { c.name = name; }
                 unit.constants.push(name);
             } else if ((a.fnFlags[f] & (FN_METHOD | FN_GETTER | FN_SETTER | FN_CONSTRUCTOR)) == 0) {
@@ -1090,15 +1089,17 @@ pub abstract class JsMachine : Exotics {
     }
 
     ## Goes on with a coroutine until it returns, yields, awaits or throws; `event` says which. The value is that of the event.
-    pub func resume(co: int, mode: int, v: int): int {
+    pub func resume(co: int, sent: int, v: int): int {
         let m = self;
         let saved = self.word(co, D1) & ADDR;
         let n = self.sizeOf(saved) - 3;
         let base = self.sp;
         let realm = self.realm;
+        # Nothing changes before it is certain that it can go on.
+        if (self.depth >= self.maxDepth or self.top > LAST_FRAME - 2 * FR_SIZE) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
         self.room(base + n);
         let links = self.links;
-        if (self.depth >= self.maxDepth) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
+        let mode = self.aim(co, sent);
         for (var i = 0; i < n; i = i + 1) { self.st[base + i] = self.mem[saved + 1 + i]; }
         let f = self.st[base] & ADDR;
         self.pushFrame(self.word(co, D2), base + 2, self.mem[f + D0], 0, self.mem[saved + 2 + n], FLAG_ENTRY | FLAG_RESUMED, self.mem[saved + 1 + n], base + n, self.mem[f + D3]);
@@ -1147,14 +1148,20 @@ pub abstract class JsMachine : Exotics {
             if (mode == SEND_THROW) { return self.throwValue(v); }
             return if (mode == SEND_RETURN) { v } else { UNDEF };
         }
-        # A `return` goes on at the instruction after the yield, the rest at its jump.
-        return self.resume(co, if (state == CO_YIELD) { self.aim(co, mode) } else { mode }, v);
+        return self.resume(co, mode, v);
     }
 
-    # Sets where a coroutine goes on after a yield. The place kept is that of the instruction: YIELD d s to; YIELDSTAR received mode s.
+    # Sets where a coroutine goes on after a yield or await. The place kept is that of the instruction, whose region an exception must find:
+    # YIELD d s to; YIELDSTAR received mode s; AWAIT d s. After a yield a `return` goes on at the next instruction, the rest at its jump.
     # Answers how to go on there: what a delegate is to be told is no exception here.
     func aim(co: int, mode: int): int {
         let pc = self.word(co, D2);
+        let state = self.word(co, D0);
+        if (state == CO_WAITS) {
+            if (mode == SEND_NEXT) { self.writeWord(co, D2, pc + 3); }
+            return mode;
+        }
+        if (state != CO_YIELD) { return mode; }
         if ((self.mem[pc] & 0xFF) == X_YIELDSTAR) {
             let saved = self.word(co, D1) & ADDR;
             # Every way of sending goes on after it: `mode` tells the delegate which.
@@ -1176,9 +1183,8 @@ pub abstract class JsMachine : Exotics {
 
     func continueAsync(co: int, ok: bool, v: int): void {
         let m = self;
+        if (self.word(co, D0) != CO_WAITS) { return; }
         let kind = self.word(co, D3);
-        # The place kept is that of the instruction, whose region an exception must find.
-        if (ok) { self.writeWord(co, D2, self.word(co, D2) + 3); }
         if (kind == CO_ASYNC_GENERATOR) {
             self.runAsyncGenerator(co, if (ok) { SEND_NEXT } else { SEND_THROW }, v);
             self.drainAsyncGenerator(co);
@@ -1201,21 +1207,20 @@ pub abstract class JsMachine : Exotics {
         }
         if (self.word(co, D4) == UNDEF) { self.writeWord(co, D4, self.newArray(4)); }
         let q = self.word(co, D4);
-        self.push(q, ofInt(mode));
-        self.push(q, v);
-        self.push(q, p);
+        self.pushThree(q, ofInt(mode), v, p);
         let state = self.word(co, D0);
-        if (state != CO_RUNNING and state != CO_AWAITING_RETURN) { self.drainAsyncGenerator(co); }
+        if (state != CO_RUNNING and state != CO_WAITS and state != CO_AWAITING_RETURN) { self.drainAsyncGenerator(co); }
         return p;
     }
 
     func answerAsync(co: int, ok: bool, v: int, done: bool): void {
+        let r = if (ok) { self.iterResult(v, done) } else { v };
         let q = self.word(co, D4);
         let p = self.get(q, ofInt(2));
         let n = self.word(q, LEN);
         for (var i = 3; i < n; i = i + 1) { self.writeOwn(q, ofInt(i - 3), self.get(q, ofInt(i))); }
         self.setLength(q, n - 3);
-        if (ok) { self.resolvePromise(p, self.iterResult(v, done)); } else { self.rejectPromise(p, v); }
+        if (ok) { self.resolvePromise(p, r); } else { self.rejectPromise(p, r); }
     }
 
     func runAsyncGenerator(co: int, mode: int, v: int): void {
@@ -1238,7 +1243,7 @@ pub abstract class JsMachine : Exotics {
         while (true) {
             let q = self.word(co, D4);
             var state = self.word(co, D0);
-            if (q == UNDEF or self.word(q, LEN) == 0 or state == CO_RUNNING or state == CO_AWAITING_RETURN) { return; }
+            if (q == UNDEF or self.word(q, LEN) == 0 or state == CO_RUNNING or state == CO_WAITS or state == CO_AWAITING_RETURN) { return; }
             let mode = intOf(self.get(q, ofInt(0)));
             let v = self.get(q, ofInt(1));
             if (state == CO_START and mode != SEND_NEXT) {
@@ -1258,7 +1263,7 @@ pub abstract class JsMachine : Exotics {
                 }
                 continue;
             }
-            self.runAsyncGenerator(co, if (state == CO_YIELD) { self.aim(co, mode) } else { mode }, v);
+            self.runAsyncGenerator(co, mode, v);
         }
     }
 

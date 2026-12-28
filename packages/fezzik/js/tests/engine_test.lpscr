@@ -2,7 +2,7 @@
 
 from debug.assert import (expect, expectEq);
 from fezzik.js.engine import (JsEngine, JsLimits, QuietHost, HostClass, HostAccess);
-from fezzik.js.value import (UNDEF, HOLE, isInt, intOf, numOf, ofInt);
+from fezzik.js.value import (ADDR, JsThrow, UNDEF, HOLE, isInt, intOf, numOf, ofInt);
 
 func run(e: JsEngine, source: string): string {
     let r = e.evalScript(0, source, "t.js");
@@ -356,4 +356,99 @@ safe func test_rejections_for_ever(): void {
     expectEq(host.told, 20, "the rest is dropped");
     check(e, "n", "20");
     host.engine = None;
+}
+
+safe func test_generator_at_the_depth_limit(): void {
+    let e = engine(QuietHost(), JsLimits());
+    check(e, """var seen = [], thrown = [];
+        function* counting() { let n = 0; while (true) { seen.push(n); n = n + 1; seen.push(yield n); } }
+        function* passing() { yield* counting(); }
+        var one = counting(), two = passing(); one.next(); two.next();
+        function deep() { try { [0].forEach(deep); } catch (e) { if (thrown.length < 2) for (const g of [one, two]) try { g.next('deep'); } catch (x) { thrown.push(x.name); } } }
+        deep(); seen.length = 0; const after = [one.next('a').value, two.next('b').value, one.next('c').value, two.next('d').value];
+        [thrown, after, seen].join(' ')""", "\"RangeError,RangeError 2,2,3,3 a,1,b,1,c,2,d,2\"");
+}
+
+safe func test_iterator_whose_result_collects(): void {
+    let e = engine(QuietHost(), JsLimits());
+    e.defineFunction(e.globalOf(0), "collect", 0, func(m: JsEngine, t: int, args: list[int]): int {
+        m.collectSoon();
+        return UNDEF;
+    });
+    check(e, """function junk() { collect(); const all = []; for (let i = 0; i < 300; i++) all.push({ i, s: [i, i, i] }); return all.length; }
+        const source = tag => ({ [Symbol.iterator]() { let n = 0; return { tag, more: [1, 2, 3], next() { n++; return { tag: this.tag, get done() { junk(); return n > 4; }, get value() { junk(); return this.tag + n; } }; } }; } });
+        const got = []; for (const v of source('a')) got.push(v); const [, , c, d] = source('b'); got.push(c, d, ...source('c')); got.join()""",
+        "\"a1,a2,a3,a4,b3,b4,c1,c2,c3,c4\"");
+}
+
+# An engine whose scripts can say `fill(rest)`: then nothing is free in its heap but `rest` words, until they say `collect()`.
+func smallEngine(): JsEngine {
+    let e = engine(QuietHost(), JsLimits());
+    e.defineFunction(e.globalOf(0), "fill", 1, func(vm: JsEngine, t: int, args: list[int]): int {
+        let m = vm;
+        for (n in [20000, 5000, 1000, 200, 50, 10, 5, 3, 2]) {
+            try {
+                while (true) {
+                    safe { m.limitWords = 0; }
+                    m.newBytes(n * 8 - 8);
+                }
+            } catch (JsThrow as x) { }
+        }
+        # What the last error left of the words that it was given stands behind the next cell.
+        let next = m.newBytes(0) & ADDR;
+        m.newBytes((m.mem.size - next - 1 - intOf(args[0])) * 8 - 8);
+        safe {
+            m.limitWords = m.mem.size;
+            m.due = 1000000000;
+        }
+        return UNDEF;
+    });
+    e.defineFunction(e.globalOf(0), "collect", 0, func(vm: JsEngine, t: int, args: list[int]): int {
+        let m = vm;
+        safe { m.limitWords = 100000000; }
+        m.collectSoon();
+        return UNDEF;
+    });
+    check(e, "var log = []; 1", "1");
+    return e;
+}
+
+safe func test_await_with_a_full_heap(): void {
+    let e = smallEngine();
+    check(e, """var names = Array.from({ length: 6000 }, (_, i) => 'v' + i).join();
+        var f = (0, eval)('(async function () { let ' + names + '; try { log.push("in"); await 0; log.push("awaited"); } catch (e) { log.push(e.name); } log.push("after"); return 5; })');
+        f().then(v => log.push(v)); 1""", "1");
+    e.runJobs();
+    check(e, "log.join()", "\"in,awaited,after,5\"");
+    check(e, "log = []; fill(4000); f().then(v => log.push(v)); collect(); 1", "1");
+    e.runJobs();
+    check(e, "log.join()", "\"in,RangeError,after,5\"");
+    e.collectNow();
+    check(e, "log = []; f().then(v => log.push(v)); 1", "1");
+    e.runJobs();
+    check(e, "log.join()", "\"in,awaited,after,5\"");
+}
+
+safe func test_properties_with_a_full_heap(): void {
+    let e = smallEngine();
+    check(e, """var o = {}; for (let i = 0; i < 2047; i++) o['k' + i] = i;
+        fill(2500); try { o.more = 1; } catch (e) { log.push(e.name); }
+        collect(); log.push('more' in o, o.more, Object.keys(o).length); o.more = 2; o.last = 3; log.push(o.more, o.last, o.k2046, Object.keys(o).length); log.join()""",
+        "\"RangeError,false,,2047,2,3,2046,2049\"");
+}
+
+# What finds no memory is told to the handlers around it, not to one that was left before.
+safe func test_handlers_with_a_full_heap(): void {
+    let e = smallEngine();
+    check(e, """const make = () => { const o = {}; for (let i = 0; i < 7; i++) o['k' + i] = i; return o; };
+        function add(o) { try { isNaN(1); } catch (e) { return 'left'; } o.next = 1; return 'added'; }
+        function same(r, s) { try { isNaN(1); } catch (e) { return 'left'; } return r === s; }
+        function other(r, s) { try { isNaN(1); } catch (e) { return 'left'; } return r !== s; }
+        function branch(r, s) { try { isNaN(1); } catch (e) { return 'left'; } if (r === s) return 'yes'; return 'no'; }
+        const half = 'half'.repeat(2000), text = (half + half).slice(0), ropes = [0, 1, 2, 3, 4, 5].map(() => half + half);
+        for (let i = 0; i < 5; i++) log.push(add(make())); log.push(same(ropes[0], text), other(ropes[1], text), branch(ropes[2], text));
+        const last = make(), all = [add, last, same, ropes[3], other, ropes[4], branch, ropes[5]], got = [0, 0, 0, 0];
+        for (let i = 0; i < 4; i++) { fill(2); try { got[i] = all[i * 2](all[i * 2 + 1], text); } catch (e) { got[i] = e.name; } }
+        collect(); log.push(...got); log.push(add(last), same(ropes[3], text), other(ropes[4], text), branch(ropes[5], text)); log.join()""",
+        "\"added,added,added,added,added,true,false,yes,RangeError,RangeError,RangeError,RangeError,added,true,false,yes\"");
 }

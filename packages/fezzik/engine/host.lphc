@@ -17,7 +17,7 @@ from fezzik.dom.forms import (Forms);
 from fezzik.dom.input import (PageInput);
 from fezzik.dom.matching import (LiveMatch);
 from fezzik.dom.observers import (IntersectionObservers, MutationObservers, ResizeObservers);
-from fezzik.dom.syntax import (asciiLower, numberText, pointOfUnit);
+from fezzik.dom.syntax import (asciiLower, bytesCut, numberText, pointOfUnit, splitSpaces);
 from fezzik.dom.view import (Box, Place);
 from fezzik.encoding.decode import (decodeText);
 from fezzik.engine.content import (Content, lookAgain);
@@ -66,6 +66,8 @@ pub interface PageServices {
     func shouldStop(origin: string): bool;
     ## The documents whose scripts run, the innermost last: it is the one that asks for what its script does, also to objects of another document.
     func beginAsking(asker: Content): void;
+    ## What has passed since `from_` does not count as the time of the script that runs.
+    func notCounted(from_: float): void;
     func endAsking(): void;
     func asking(): Content?;
     func requestClose(): void;
@@ -242,6 +244,15 @@ class InvokeTask implements Callback {
 func nowhere(): Box { return Box(x = 0.0, y = 0.0, width = 0.0, height = 0.0); }
 
 func refusal(why: string): ScriptResponse { return ScriptResponse(0, "", "", "error", false, [], b"", why); }
+
+## Whether the features of `window.open` switch this one on.
+pub func isFeatureOn(features: string, name: string): bool {
+    for (w in splitSpaces(asciiLower(features).replace(",", " "))) {
+        if (w == name) { return true; }
+        if (w.startsWith(name + "=")) { return !["0", "no", "false"].contains(bytesCut(w, name.byteLength() + 1, w.byteLength())); }
+    }
+    return false;
+}
 
 pub class FrameHost implements ScriptHost {
     let services: PageServices;
@@ -764,17 +775,19 @@ pub class FrameHost implements ScriptHost {
         return CookieContext(sameSite = hostOf(u) == hostOf(parseUrl(self.content.policy.topUrl, None) ?? u));
     }
     pub safe modifier func cookies(): string {
-        if (self.content.policy.origin == "null") { return ""; }
+        if (self.content.closed or self.content.policy.origin == "null") { return ""; }
         return self.frame_.partition().session.cookies.scriptCookies(self.cookieUrl(), self.services.embedder().now() as int, self.cookieContext());
     }
     pub safe modifier func setCookie(text: string): void {
-        if (self.content.policy.origin == "null") { return; }
+        if (self.content.closed or self.content.policy.origin == "null") { return; }
         let jar = self.frame_.partition().session.cookies;
         let kept = jar.setFromScript(text, self.cookieUrl(), self.services.embedder().now() as int, self.cookieContext());
     }
 
     # ----- going elsewhere
     pub safe modifier func navigate(url: string, replace: bool): bool {
+        # The document has no place that could change.
+        if (self.content.closed) { return true; }
         match (self.content.resolve(url)) {
             Some(u) => {
                 let who = self.asker();
@@ -787,7 +800,7 @@ pub class FrameHost implements ScriptHost {
         }
     }
     pub safe modifier func reload(): void {
-        if (self.services.isLeaving()) { return; }
+        if (self.content.closed or self.services.isLeaving()) { return; }
         if (self.frame_.parent == None) { self.services.reload(); } else { self.frame_.reload(); }
     }
     pub safe modifier func historyGo(delta: int): void {
@@ -829,6 +842,7 @@ pub class FrameHost implements ScriptHost {
     }
     pub safe modifier func openWindow(url: string, target: string, features: string): int { return self.openWindowOf(self.frame_.number, url, target, features); }
     pub safe modifier func openWindowOf(frame: int, url: string, target: string, features: string): int {
+        if (self.content.closed) { return -1; }
         var full = "about:blank";
         if (url != "") {
             match (self.content.resolve(url)) {
@@ -839,11 +853,13 @@ pub class FrameHost implements ScriptHost {
         let word = asciiLower(target);
         let who = self.asker();
         let from_ = self.services.frameByNumber(frame) ?? self.frame_;
-        let to = from_.targetFor(self.frame_, Navigation(url = full, asker = byDocument(who.number, who.policy), referrer = who.policy.url.withoutFragment()),
-            if (word == "") { "_blank" } else { target }, features);
-        return if (word == "_parent" or word == "_top") { -1 } else { to };
+        let silent = isFeatureOn(features, "noreferrer");
+        let held = !silent and !isFeatureOn(features, "noopener");
+        let to = from_.targetFor(self.frame_, Navigation(url = full, asker = byDocument(who.number, who.policy), held = held,
+            referrer = if (silent) { "" } else { who.policy.url.withoutFragment() }), if (word == "") { "_blank" } else { target }, features);
+        return if (!held or word == "_parent" or word == "_top") { -1 } else { to };
     }
-    pub func closeWindow(): void { self.services.requestClose(); }
+    pub func closeWindow(): void { if (!self.content.closed and self.frame_.parent == None) { self.services.requestClose(); } }
 
     # ----- frames of the page
     pub func topFrame(): int { return if (self.content.closed) { -1 } else { self.topOf(self.frame_.number) }; }
@@ -955,14 +971,14 @@ pub class FrameHost implements ScriptHost {
 
     # ----- the user
     pub func ask(kind: int, text: string, initial: string, reply: ReplyCallback): bool {
-        if (!self.frame_.allows("allow-modals")) {
+        if (self.content.closed or !self.frame_.allows("allow-modals")) {
             reply.reply(Err("declined"));
             return true;
         }
         return self.services.ask(kind, self.services.topOrigin(), text, initial, reply);
     }
     pub func askAndWait(kind: int, text: string, initial: string): string? {
-        if (!self.frame_.allows("allow-modals")) { return None; }
+        if (self.content.closed or !self.frame_.allows("allow-modals")) { return None; }
         return self.services.askAndWait(kind, self.services.topOrigin(), text, initial);
     }
     pub func alert(text: string): void { let answer = self.askAndWait(ASK_ALERT, text, ""); }
@@ -989,12 +1005,12 @@ pub class FrameHost implements ScriptHost {
     }
     func acted(): bool { return self.frame_.userActs(); }
     pub safe modifier func writeClipboard(text: string): bool {
-        if (!self.frame_.mayCopy()) { return false; }
+        if (self.content.closed or !self.frame_.mayCopy()) { return false; }
         self.services.embedder().onCopy(self.services.number(), text, "");
         return true;
     }
     pub func readClipboard(): string? {
-        if (!self.acted() or !self.hasPermission(PERMISSION_CLIPBOARD_READ)) { return None; }
+        if (self.content.closed or !self.acted() or !self.hasPermission(PERMISSION_CLIPBOARD_READ)) { return None; }
         return self.services.embedder().readClipboard();
     }
 

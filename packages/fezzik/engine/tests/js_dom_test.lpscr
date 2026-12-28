@@ -74,12 +74,22 @@ class Site : Embedder {
     pub let clock: list[float];
     let network: NetworkSession?;
     let kept: StorageBackend?;
+    # What happens when a page asks to be closed.
+    pub var closing: Option[fn(): void];
     pub func constructor(network: NetworkSession?, kept: StorageBackend?) {
         self.network = network;
         self.kept = kept;
         self.pages = {};
         self.lines = [];
         self.clock = [0.0];
+        self.closing = None;
+    }
+    pub override safe func onCloseRequest(page: int): void {
+        self.lines.push("close");
+        match (self.closing) {
+            Some(f) => { f(); }
+            None => {}
+        }
     }
     pub override func monotonic(): float {
         self.clock[0] = self.clock[0] + 0.05;
@@ -343,6 +353,35 @@ safe func test_js_top_goes(): void {
         said = said + "| ";
     }
     expectEq(said, "went went went went went | SecurityError SecurityError SecurityError - SecurityError | SecurityError SecurityError SecurityError - - | went went went went went | SecurityError SecurityError SecurityError - SecurityError | ", "who sends the page elsewhere");
+}
+
+# What a script asks for once its document has left: no cookies, windows or dialogs.
+safe func test_js_asking_too_late(): void {
+    let page = "<!DOCTYPE html><title>T</title><script>" + """
+        if (location.pathname === '/in') setTimeout(() => {
+            const d = document, kept = localStorage, me = frameElement, ask = [() => d.cookie, () => confirm('x'), () => prompt('x'), () => open('/there', '_top'), () => { location = '/there'; }];
+            d.cookie = 'first=1'; me.remove(); d.cookie = 'second=2';
+            kept.setItem('said', ask.map(f => { try { return JSON.stringify(f()); } catch (e) { return e.name; } }).join());
+        }); else setTimeout(() => console.log(location.pathname, document.cookie, localStorage.getItem('said')), 100);
+    </script><iframe src=/in></iframe>""";
+    let r = Rig({"a": ""}, None, None, Some(NetworkSession(TwoSites(page), TrustStore(), FarClock(), FarChance())));
+    r.page.navigate("http://a.test/");
+    expect(r.page.settle(5000.0), "the page loads");
+    r.wait(300.0);
+    expectEq(r.said(), "/ first=1 \"\",false,null,null,", "asking too late");
+}
+
+# A watcher that never ends and always finds something new gets one turn, not one for each round.
+safe func test_js_stopped_watchers(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><p id=p>x</p><script>" + """
+        let n = 0;
+        new MutationObserver(() => { p.title = ++n; for (;;) { performance.now(); for (let i = 0; i < 150; i++); } }).observe(p, { attributes: true });
+        setTimeout(() => { p.title = 'x'; setTimeout(() => console.log('n is', n)); }, 100);""" + "</script>"});
+    r.open("a");
+    r.wait(6000.0);
+    var said = "";
+    for (l in r.site.lines) { if (!l.startsWith("ERROR ")) { said = said + l; } }
+    expectEq(said, "n is 1", "watchers");
 }
 
 # The rights to open a window and to go through the history are those of the document that asks.
@@ -1049,6 +1088,40 @@ safe func test_js_stopped_scripts(): void {
     expectEq(said, "11", "how long scripts ran, in units of 5 s");
 }
 
+safe func test_js_frame_out_in_its_unload(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><iframe src=b></iframe><script>setTimeout(() => { frames[0].location = 'c'; setTimeout(() => console.log(document.querySelector('iframe'), frames.length), 100); }, 50);</script>",
+        "b": "<script>onunload = () => { console.log('unload'); frameElement.remove(); };</script>", "c": "<script>console.log('c');</script>"});
+    r.open("a");
+    r.wait(250.0);
+    expectEq(r.said(), "unload|null 0", "a frame that its own unload takes out");
+}
+
+# Only the page itself asks to be closed; when it is, in its unload, nothing comes after it.
+safe func test_js_closing(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><iframe src=b></iframe><iframe src=app://y/b sandbox=allow-scripts></iframe><script>onunload = () => close(); setTimeout(() => { console.log('a'); location = 'c'; }, 100);</script>",
+        "b": "<script>close(); console.log('b');</script>", "app://y/b": "<script>close(); console.log('b');</script>", "c": "<script>console.log('c');</script>"});
+    r.open("a");
+    let p = r.page;
+    r.site.closing = Some(func(): void { safe { p.close(); } });
+    # The clock stands still for a closed page.
+    for (i in 0..20000) { let next = p.tick(0); }
+    expectEq(r.said(), "b|b|a|close", "who closes a page");
+}
+
+# Calls into the page that take long count by the clock, not by their number.
+safe func test_js_slow_calls(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + """
+        setTimeout(() => {
+            const from = performance.now(); setTimeout(() => console.log(Math.round((performance.now() - from) / 5000)));
+            for (;;) performance.now();
+        }, 20);""" + "</script>"});
+    r.open("a");
+    r.wait(7000.0);
+    var said = "";
+    for (l in r.site.lines) { if (!l.startsWith("ERROR ")) { said = said + l; } }
+    expectEq(said, "1", "how long slow calls went on, in units of 5 s");
+}
+
 # A tree that only a range or a walker still holds keeps what scripts gave to its nodes.
 safe func test_js_held_trees(): void {
     expectEq(runFor(200.0, "", """
@@ -1292,9 +1365,11 @@ addEventListener('message', e => {
   if (d !== 'ask') { postMessage(d); return; }
   const order = [];
   setTimeout(() => { order.push('t2'); postMessage(order.join()); }, 8);
-  setTimeout(() => order.push('t1'), 2);
+  setTimeout(() => { order.push('t1'); Promise.resolve().then(() => order.push('m')); }, 2);
   Promise.resolve().then(() => order.push('p'));
   order.push('s');
+  // Both are due before the handler ends.
+  for (const from = performance.now(); performance.now() - from < 20;);
   postMessage('zone' + new Date(0).getTimezoneOffset());
   let n = 0; const i = setInterval(() => { if (++n === 3) { clearInterval(i); postMessage('i' + n); console.log('from', { worker: 1 }); postMessage('last'); } }, 5);
 });""",
@@ -1303,7 +1378,7 @@ addEventListener('message', e => {
     let until = clockMs(1) + 60000.0;
     while (clockMs(1) < until and !r.said().contains("END")) { let next = r.page.tick(0); }
     r.engine.close();
-    expectEq(r.said(), "from { worker: 1 }|ERROR The worker 'app://x/none.js' did not start: it could not be fetched.|0 DataCloneError one,undefined,undefined,true,/w.js,lib,undefined,aGk= v25true moved8 zone0 s,p,t1,t2 i3 last Uncaught TypeError: Cannot read properties of null (reading 'x')@w.js:5 module2undefined errorfalse SecurityError|END", "workers");
+    expectEq(r.said(), "from { worker: 1 }|ERROR The worker 'app://x/none.js' did not start: it could not be fetched.|0 DataCloneError one,undefined,undefined,true,/w.js,lib,undefined,aGk= v25true moved8 zone0 s,p,t1,m,t2 i3 last Uncaught TypeError: Cannot read properties of null (reading 'x')@w.js:5 module2undefined errorfalse SecurityError|END", "workers");
     expectEq(run("", "console.log('Worker' in window);"), "false", "no workers without threads");
 }
 
