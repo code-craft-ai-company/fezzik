@@ -14,7 +14,7 @@ from fezzik.engine.js_tables import (IF_AbortSignal, IF_Blob, IF_Document, IF_Ev
     SLOT_Response_status, SLOT_Response_statusText, SLOT_Response_type, SLOT_Response_url);
 from fezzik.engine.scripting import (ResponseCallback, ScriptHost, ScriptRequest, ScriptResponse, StreamListener);
 from fezzik.js.engine import (JsLimits);
-from fezzik.js.objects import (D1, D4);
+from fezzik.js.objects import (D1, D4, O_ARRAY, O_PROMISE);
 from fezzik.js.value import (JsThrow, NULL, UNDEF, intOf, isNullish, isObj, ofBool, ofInt);
 from fezzik.net.policy import (isForbiddenHeader);
 from fezzik.net.types import (isFieldValue, isToken, latinBytes, latinText, trimHttp);
@@ -231,18 +231,17 @@ pub abstract class JsNet : JsData {
         }
     }
     # The body as `how` says, once it has all come.
-    safe func whenWhole(o: int, d: Arriving, how: int): int {
+    safe func whenWhole(p: int, o: int, d: Arriving, how: int): void {
         let w = self;
-        let p = self.vm.newPromise();
         let kept = self.vm.arrayOf([p, o]);
         self.hold(kept);
         let arriving = d;
         arriving.wake.push(func(): void {
             w.letGo(kept);
-            w.vm.resolvePromise(p, w.promised(func(): int { return w.wholeBody(o, how); }));
+            w.settleWith(p, func(): int { return w.wholeBody(o, how); });
         });
-        return p;
     }
+
     safe func wholeBody(o: int, how: int): int {
         let fault = self.hidden(o, "fault");
         if (fault != UNDEF) { self.vm.throwValue(fault); }
@@ -266,7 +265,10 @@ pub abstract class JsNet : JsData {
         if (self.body(o).arriving.is_some() or self.hidden(o, "fault") != UNDEF) { self.bodyStream(o); }
         let s = self.hidden(o, "stream");
         if (s == UNDEF) { return; }
-        let both = self.vm.elementsOf(self.streamCall("tee", [s]));
+        let two = self.streamCall("tee", [s]);
+        let both: list[int] = if (self.vm.isKind(two, O_ARRAY)) { self.vm.elementsOf(two) } else { [] };
+        if (both.length() != 2) { self.vm.throwType("The stream of the body cannot be shared."); }
+        for (x in both) { if (!self.isStream(x)) { self.vm.throwType("The stream of the body cannot be shared."); } }
         self.setHidden(o, "stream", both[0]);
         self.setHidden(made, "stream", both[1]);
     }
@@ -278,22 +280,41 @@ pub abstract class JsNet : JsData {
         return joinedHeader(self.headersIn(h), "content-type") ?? "";
     }
 
+    # A promise for all bytes of a stream. The world waits for it itself: a function given to the page's `then` could be called more than once.
+    safe func drain(stream: int): int {
+        let p = self.streamCall("drain", [stream]);
+        if (!self.vm.isKind(p, O_PROMISE)) { self.vm.throwType("The stream of the body cannot be read."); }
+        return p;
+    }
+    # The promise is settled with the value itself: one that is settled with another promise asks for the page's `then`.
     pub override safe func readBody(o: int, how: int): int {
         let w = self;
-        return self.promised(func(): int {
-            let vm = w.vm;
-            if (w.bodyUse(o) != 0) { vm.throwType("body stream already read"); }
-            let b = w.body(o);
+        let vm = self.vm;
+        let p = vm.newPromise();
+        try {
+            if (self.bodyUse(o) != 0) { vm.throwType("body stream already read"); }
+            let b = self.body(o);
             if (b.exists) { b.use(); }
-            let s = w.hidden(o, "stream");
+            let s = self.hidden(o, "stream");
             if (s == UNDEF) {
                 match (b.arriving) {
-                    Some(d) => { return w.whenWhole(o, d, how); }
-                    None => { return w.wholeBody(o, how); }
+                    Some(d) => { self.whenWhole(p, o, d, how); }
+                    None => { vm.resolvePromise(p, self.wholeBody(o, how)); }
                 }
+                return p;
             }
-            return w.callNamed(w.streamCall("drain", [s]), "then", [w.loupFunction("", 1, func(a: int, n: int): int { return w.bodyAs(o, w.bytesOrNone(w.vm.st[a]), how); })]);
-        });
+            let all = self.drain(s);
+            let kept = vm.arrayOf([p, o]);
+            self.hold(kept);
+            let read = func(good: bool, v: int): void {
+                w.letGo(kept);
+                if (good) { w.settleWith(p, func(): int { return w.bodyAs(o, w.bytesOrNone(v), how); }); } else { w.vm.rejectPromise(p, v); }
+            };
+            vm.whenSettled(all, read);
+        } catch (JsThrow as e) {
+            vm.rejectPromise(p, vm.thrown);
+        }
+        return p;
     }
     safe func bodyAs(o: int, data: bytes, how: int): int {
         match (how) {
@@ -528,17 +549,16 @@ pub abstract class JsNet : JsData {
             return p;
         }
         # The host takes a body as a whole.
-        self.callNamed(self.streamCall("drain", [stream]), "then", [self.loupFunction("", 1, func(a: int, n: int): int {
-            if (w.isAborted(signal)) {
-                w.letGo(kept);
-                w.vm.rejectPromise(p, w.abortReason(signal));
-            } else { w.startFetch(p, request, signal, kept, w.bytesOrNone(w.vm.st[a])); }
-            return UNDEF;
-        }), self.loupFunction("", 1, func(a: int, n: int): int {
+        let read = func(good: bool, v: int): void {
+            if (good and !w.isAborted(signal)) {
+                w.startFetch(p, request, signal, kept, w.bytesOrNone(v));
+                return;
+            }
             w.letGo(kept);
-            w.vm.rejectPromise(p, w.vm.st[a]);
-            return UNDEF;
-        })]);
+            w.vm.rejectPromise(p, if (good) { w.abortReason(signal) } else { v });
+        };
+        let all = self.drain(stream);
+        vm.whenSettled(all, read);
         return p;
     }
     safe func startFetch(p: int, request: int, signal: int, kept: int, data: bytes): void {
