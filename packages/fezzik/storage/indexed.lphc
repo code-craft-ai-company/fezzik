@@ -40,6 +40,8 @@ pub const IDB_COMPLETED: int = 8;
 pub const IDB_ABORTED: int = 9;
 ## `close`: the data was cleared under the connection.
 pub const IDB_LOST: int = 10;
+## The answer to `askList`.
+pub const IDB_LISTED: int = 11;
 
 ## `kind` is IDB_*.
 pub final class IdbEvent {
@@ -50,6 +52,8 @@ pub final class IdbEvent {
     pub let oldVersion: int;
     pub let newVersion: int;
     pub let error: IdbError;
+    ## `listed`: the databases as they were when it was told.
+    pub var databases: list[DatabaseInfo] = [];
     pub func constructor(kind: int, request: int, connection: int, transaction: int, oldVersion: int, newVersion: int, error: IdbError) {
         self.kind = kind;
         self.request = request;
@@ -225,6 +229,17 @@ final class AskedQueue {
     }
     pub safe func add(a: IdbAsked): void { self.all.push(a); }
     pub safe func pop(): void { if (self.all.length() > 0) { let gone = self.all.remove(0); } }
+    ## Takes away a request; the client that asked, 0 when it is not here.
+    pub safe func withdraw(request: int): int {
+        for (var i = 0; i < self.all.length(); i = i + 1) {
+            let a = self.all[i];
+            if (a.id == request) {
+                let gone = self.all.remove(i);
+                return a.client;
+            }
+        }
+        return 0;
+    }
     ## Takes away what a client asked for, unless its upgrade runs.
     pub safe func leave(client: int): void {
         var i = 0;
@@ -249,10 +264,14 @@ pub class IndexedDb {
     # Waiting and active, in the order in which they were made.
     var transactions: list[IdbTransaction] = [];
     var queues: list[AskedQueue] = [];
+    # Who waits for the list of the databases.
+    let listing: AskedQueue = AskedQueue("");
     # The next number of a client, request, connection or transaction; and of a database.
     var next: int = 1;
     var nextDatabase: int = 1;
     var clearing: bool = false;
+    # The place is claimed: from the first request until nothing is open any more. Before, `databases` only tells sizes.
+    var owned: bool = false;
 
     ## Everything is kept under keys that start with `prefix`.
     pub func constructor(backend: StorageBackend, prefix: string, usage: OriginUsage) {
@@ -263,6 +282,53 @@ pub class IndexedDb {
     }
 
     # ---- What is kept ----
+
+    # Claims the place, and reads what others may have written since. False when another process has it.
+    safe func own(): bool {
+        let me = self;
+        if (self.owned) { return true; }
+        if (!self.backend.claimPlace(self.prefix)) { return false; }
+        me.owned = true;
+        me.databases = [];
+        self.readAll();
+        return true;
+    }
+
+    ## Whether a request waits because another process has the place. The caller ends that after a while with `stopWaiting`.
+    pub func isWaitingFor(request: int): bool {
+        if (self.owned) { return false; }
+        for (a in self.listing.all) { if (a.id == request) { return true; } }
+        for (q in self.queues) { for (a in q.all) { if (a.id == request) { return true; } } }
+        return false;
+    }
+
+    ## The place may be free now.
+    pub safe func freedPlace(): void {
+        if (self.owned or (self.queues.length() == 0 and self.listing.size() == 0)) { return; }
+        if (self.own()) { self.advanceAll(); }
+        self.restWhenIdle();
+    }
+
+    ## Tries once more, and then lets a request fail that `isWaitingFor` the place.
+    pub safe func stopWaiting(request: int): void {
+        self.freedPlace();
+        if (!self.isWaitingFor(request)) { return; }
+        var client = self.listing.withdraw(request);
+        for (var i = 0; i < self.queues.length() and client == 0; i = i + 1) {
+            let q = self.queues[i];
+            client = q.withdraw(request);
+            if (q.size() == 0) { let gone = self.queues.remove(i); }
+        }
+        self.tellFailed(client, request, "UnknownError", "The databases of this origin are in use by another page.");
+    }
+
+    # Lets others have the place when nothing is open and nobody waits.
+    safe func restWhenIdle(): void {
+        let me = self;
+        if (!self.owned or self.clearing or self.connections.length() > 0 or self.transactions.length() > 0 or self.queues.length() > 0 or self.listing.size() > 0) { return; }
+        me.owned = false;
+        self.backend.releasePlace(self.prefix);
+    }
 
     safe func readAll(): void {
         let me = self;
@@ -299,8 +365,9 @@ pub class IndexedDb {
                 None => { unread[id] = true; }
             }
         }
-        # Pages of a transaction that did not reach its end.
+        # Pages of a transaction that did not reach its end. Without the claim they may be of one that goes on in another process.
         for ((i, id) in pageDatabase.enumerate()) {
+            if (!self.owned) { break; }
             var used = unread.containsKey(id);
             for (d in self.databases) { if (d.id == id and d.written.containsKey(pageNumber[i])) { used = true; } }
             if (!used) { self.drop_(self.place(id), pageNumber[i]); }
@@ -394,10 +461,12 @@ pub class IndexedDb {
     pub safe func leave(client: int): void {
         self.clients.remove(client);
         for (q in self.queues) { q.leave(client); }
+        self.listing.leave(client);
         var mine: list[int] = [];
         for (c in self.connections) { if (c.client == client) { mine.push(c.id); } }
         for (id in mine) { self.drop(id); }
         self.advanceAll();
+        self.restWhenIdle();
     }
 
     safe func tell(client: int, e: IdbEvent): void {
@@ -425,8 +494,17 @@ pub class IndexedDb {
 
     # ---- Databases and connections ----
 
-    ## `indexedDB.databases()`
-    pub safe func databaseList(edits out: list[DatabaseInfo]): void {
+    ## `indexedDB.databases()`: IDB_LISTED brings them. The number of the request.
+    pub safe func askList(client: int): int {
+        let id = self.take();
+        self.listing.add(IdbAsked(id, client, 0));
+        if (self.own()) { self.advanceAll(); }
+        self.restWhenIdle();
+        return id;
+    }
+
+    ## The databases without what an upgrade that still runs has done.
+    pub func databaseList(edits out: list[DatabaseInfo]): void {
         for (d in self.databases) {
             # One that is being upgraded has its old version.
             var version = d.version;
@@ -475,7 +553,9 @@ pub class IndexedDb {
             q.add(a);
             self.queues.push(q);
         }
-        self.advance(name);
+        let had = self.owned;
+        if (self.own()) { if (had) { self.advance(name); } else { self.advanceAll(); } }
+        self.restWhenIdle();
         return id;
     }
 
@@ -498,6 +578,7 @@ pub class IndexedDb {
             Some(n) => { self.advance(n); }
             None => {}
         }
+        self.restWhenIdle();
     }
 
     func versionOf(name: string): int {
@@ -511,6 +592,17 @@ pub class IndexedDb {
     func wanted(a: IdbAsked, old: int): int { return if (a.version != 0) { a.version } else if (old == 0) { 1 } else { old }; }
 
     safe func advanceAll(): void {
+        if (!self.owned) { return; }
+        while (self.listing.size() > 0) {
+            let a = self.listing.all[0];
+            self.listing.pop();
+            # Who hears of it answers later; an upgrade that runs now may be over by then.
+            var all: list[DatabaseInfo] = [];
+            self.databaseList(edits: all);
+            let e = IdbEvent(IDB_LISTED, a.id, 0, 0, 0, 0, IdbError("", ""));
+            e.databases = all;
+            self.tell(a.client, e);
+        }
         var names: list[string] = [];
         for (q in self.queues) { names.push(q.name); }
         for (name in names) { self.advance(name); }
@@ -518,7 +610,7 @@ pub class IndexedDb {
 
     # Carries out the requests for a database until one has to wait.
     safe func advance(name: string): void {
-        if (self.clearing) { return; }
+        if (self.clearing or !self.owned) { return; }
         for (var i = 0; i < self.queues.length(); i = i + 1) {
             let q = self.queues[i];
             if (q.name != name) { continue; }
@@ -635,6 +727,7 @@ pub class IndexedDb {
             }
             None => {}
         }
+        self.restWhenIdle();
     }
 
     ## Undoes what a connection does, and closes it.
@@ -684,6 +777,7 @@ pub class IndexedDb {
         self.measure();
         s.clearing = false;
         self.advanceAll();
+        self.restWhenIdle();
     }
 
     # ---- Transactions ----
@@ -764,6 +858,7 @@ pub class IndexedDb {
             }
             None => {}
         }
+        self.restWhenIdle();
     }
 
     ## Undoes a transaction.
@@ -780,6 +875,7 @@ pub class IndexedDb {
             }
             None => {}
         }
+        self.restWhenIdle();
     }
 
     safe func finish(t: IdbTransaction, committed: bool): void {

@@ -96,6 +96,14 @@ Loup counts references, so objects that hold each other stay for ever unless one
 that holds its owner. Who makes such a circle gives it a `close()` that cuts it (`Document`, `Events`, `Forms`, the observers), and whoever ends the
 document calls them all. The callback that is running needs a name of its own when `close` replaces it: `let held = self.callbacks[i]; held.call();`.
 
+Names of methods matter as well: a text, bytes or a list that is given to a method through an interface is not freed when any other class
+has a method of the same name (`write`, `read`, `store`) that takes a number or nothing in that place; an answer is not freed when the other method
+answers a number or a text. Give a method that takes such a value often a name that no other class has, as `keepValue` of `StorageBackend`,
+or put the value into an object of a final class (`Held`). Both compilers do this, and the loss grows with the size of the value.
+
+With the bootstrap compiler a function that returns the list it got from `split` loses that list at each call. Push its items into a list of the
+function's own and return that one, or call `split` where the items are used.
+
 **Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
 `self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
 surely wrong, `--all` every use; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
@@ -103,6 +111,7 @@ surely wrong, `--all` every use; `tools/soak/kept` those of `call().list`, and `
     tools/soak/run [OPERATION...]        # what each time leaves behind
     tools/soak/run --engine ADDRESS...   # the same for loads in the real engine, with scripts
     tools/soak/sites OPERATION...        # which functions lost it, and invalid reads and writes (valgrind)
+    tools/soak/growth APP                # what a finished application keeps for each round of new rows in a page
 
 The two compilers do not lose the same: a sheet that cost 0.25 MB with Loup's own cost 4.9 MB with the bootstrap compiler. The application is built
 with that one, so measure with `--bootstrap`.

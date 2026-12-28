@@ -4,7 +4,6 @@
 # the scripts say.
 
 from fezzik.base.glyphs import (FontSource);
-from fezzik.compress.held import (Held);
 from fezzik.engine.clone import (bytesOf, parseClone);
 from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, PageMessage, PageOptions);
 from fezzik.engine.engine import (Engine);
@@ -14,11 +13,15 @@ from fezzik.engine.js_worker_line import (clockMs);
 from fezzik.engine.js_worker_mail import (WorkerThreads);
 from fezzik.engine.js_worker_threads import (PosixWorkers);
 from fezzik.engine.js_world import (JsLanguage);
+from fezzik.engine.scripting import (Callback);
+from fezzik.engine.tasks import (Tasks);
 from fezzik.font.fontset import (FontSet);
 from fezzik.js.engine import (JsEngine, JsLimits, QuietHost);
 from fezzik.net.connect import (Connection, Connector);
 from fezzik.net.fetch import (NetworkSession);
 from fezzik.engine.page import (Page);
+from fezzik.compress.held import (Held);
+from fezzik.storage.backend import (MemoryBackend, StorageBackend);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.tls.host import (Clock, Entropy);
 
@@ -28,8 +31,12 @@ func expectEq(got: string, wanted: string, what: string): void { if (got != want
 
 # A network that offers streams and has no server.
 class FarConnector implements Connector {
+    pub let asked: list[string] = [];
     pub func constructor() {}
-    pub func connect(host: string, port: int): Connection { throw IoError("There is no server."); }
+    pub func connect(host: string, port: int): Connection {
+        self.asked.push(host);
+        throw IoError("There is no server.");
+    }
     pub func tells(): bool { return true; }
 }
 class FarClock implements Clock {
@@ -44,6 +51,18 @@ class FarChance implements Entropy {
         return out;
     }
 }
+# A place for storage that another process has at first.
+class TakenPlace implements StorageBackend {
+    let all: MemoryBackend = MemoryBackend();
+    # An item: it is taken.
+    pub let taken: list[int] = [1];
+    pub func constructor() {}
+    pub func loadValue(key: string): Held? { return self.all.loadValue(key); }
+    pub func keepValue(key: string, value: Held): bool { return self.all.keepValue(key, value); }
+    pub func dropValue(key: string): void { self.all.dropValue(key); }
+    pub func valueKeys(prefix: string): list[string] { return self.all.valueKeys(prefix); }
+    pub func claimPlace(prefix: string): bool { return self.taken.length() == 0; }
+}
 class NoCloneErrors implements CloneErrors {
     pub func constructor() {}
     pub func cloneError(text: string): int { throw Exception(text); }
@@ -54,8 +73,10 @@ class Site : Embedder {
     pub let lines: list[string];
     pub let clock: list[float];
     let network: NetworkSession?;
-    pub func constructor(network: NetworkSession?) {
+    let kept: StorageBackend?;
+    pub func constructor(network: NetworkSession?, kept: StorageBackend?) {
         self.network = network;
+        self.kept = kept;
         self.pages = {};
         self.lines = [];
         self.clock = [0.0];
@@ -72,6 +93,7 @@ class Site : Embedder {
         return Some(b);
     }
     pub override func session(partition: string): NetworkSession? { return self.network; }
+    pub override func storage(partition: string): StorageBackend? { return self.kept; }
     pub override func ownsScheme(scheme: string): bool { return scheme == "app"; }
     pub override func isStandardScheme(scheme: string): bool { return scheme == "app"; }
     pub override safe func serve(request: OutgoingRequest): Answer? {
@@ -92,8 +114,8 @@ class Rig {
     pub let site: Site;
     pub let engine: Engine;
     pub var page: Page;
-    pub func constructor(pages: dict[string, string], workers: WorkerThreads? = None, fonts: FontSource? = None, network: NetworkSession? = None) {
-        self.site = Site(network);
+    pub func constructor(pages: dict[string, string], workers: WorkerThreads? = None, fonts: FontSource? = None, network: NetworkSession? = None, kept: StorageBackend? = None) {
+        self.site = Site(network, kept);
         for (k in pages.keys()) { self.site.pages[if (k.contains(":")) { k } else { "app://x/" + k }] = pages[k]; }
         self.engine = Engine(self.site);
         let o = PageOptions();
@@ -479,13 +501,15 @@ func databaseTools(): string { return """
 safe func test_js_databases(): void {
     let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + databaseTools() + """
         (async () => {
+            let early;
             const db = await open('books', 2, (db, t, e) => {
+                early = indexedDB.databases();
                 console.log('upgrade', e.oldVersion, e.newVersion, t.mode, e instanceof IDBVersionChangeEvent);
                 const s = db.createObjectStore('books', { keyPath: 'isbn' });
                 s.createIndex('author', 'author'); s.createIndex('tags', 'tags', { multiEntry: true });
                 db.createObjectStore('notes', { autoIncrement: true });
             });
-            console.log(db.name, db.version, [...db.objectStoreNames].join());
+            console.log(db.name, db.version, [...db.objectStoreNames].join(), (await early).length);
             const t = db.transaction(['books', 'notes'], 'readwrite'), books = t.objectStore('books'), end = ended(t);
             books.put({ isbn: 3, author: 'B', tags: ['x', 'y'], when: new Date(5), more: new Map([[1, new Uint8Array([7, 8])]]) });
             books.put({ isbn: 1, author: 'A', tags: ['y'] }); books.put({ isbn: 2, author: 'B', tags: [] });
@@ -505,9 +529,9 @@ safe func test_js_databases(): void {
                 () => db.transaction('books').objectStore('books').put({ isbn: 1 }), () => db.transaction('books', 'readwrite').objectStore('books').put({}), () => db.transaction('books', 'readwrite').objectStore('books').put({ isbn: 1, f() {} })])
                 try { f(); console.log('no error'); } catch (e) { console.log(e.name); }
             console.log(indexedDB.cmp([1, 'a'], [1, 'b']), indexedDB.cmp(new Date(0), 9), (await indexedDB.databases()).map(d => d.name + d.version).join());
-            db.onversionchange = e => { console.log('versionchange', e.newVersion); db.close(); };
+            db.onversionchange = e => { console.log('versionchange', e.newVersion); early = indexedDB.databases(); db.close(); };
             const bad = open('books', 3, (d, t) => { d.deleteObjectStore('notes'); t.objectStore('books').createIndex('no', 'author', { unique: true }); });
-            console.log(await bad.catch(e => e.name));
+            console.log(await bad.catch(e => e.name), (await early)[0].version);
             location.href = 'b';
         })();
     </script>""", "b": "<!DOCTYPE html><title>T</title><script>" + databaseTools() + """
@@ -515,14 +539,14 @@ safe func test_js_databases(): void {
             const db = await open('books');
             console.log(db.version, [...db.objectStoreNames].join(), (await answer(db.transaction('notes').objectStore('notes').getAll())).join());
             db.close();
-            const r = indexedDB.deleteDatabase('books');
-            r.onsuccess = async e => console.log('deleted', e.oldVersion, e.newVersion, (await indexedDB.databases()).length);
+            const before = indexedDB.databases(), r = indexedDB.deleteDatabase('books');
+            r.onsuccess = async e => console.log('deleted', e.oldVersion, e.newVersion, (await before).length, (await indexedDB.databases()).length);
         })();
     </script>"""});
     r.open("a");
     r.wait(400.0);
-    expectEq(r.said(), "upgrade 0 2 versionchange true|books 2 books,notes|1 2 complete|5 8 3 2,3 3,1,3|B3,B2,A1|abort null 3|abort ConstraintError|" +
-        "NotFoundError|InvalidStateError|DataError|InvalidStateError|TypeError|ReadOnlyError|DataError|DataCloneError|-1 1 books2|versionchange 3|AbortError|2 books,notes first,second|deleted 2 null 0", "databases");
+    expectEq(r.said(), "upgrade 0 2 versionchange true|books 2 books,notes 0|1 2 complete|5 8 3 2,3 3,1,3|B3,B2,A1|abort null 3|abort ConstraintError|" +
+        "NotFoundError|InvalidStateError|DataError|InvalidStateError|TypeError|ReadOnlyError|DataError|DataCloneError|-1 1 books2|versionchange 3|AbortError 2|2 books,notes first,second|deleted 2 null 1 0", "databases");
 }
 
 # Keys, key paths and names of stores whose reading runs the page's own code; dates as keys.
@@ -573,6 +597,8 @@ safe func test_js_sizes_of_keys(): void {
             let t = db.transaction(['in', 'two', 'out'], 'readwrite');
             const out = t.objectStore('out'), text = 'a'.repeat(700000), item = [text];
             console.log(tell(() => t.objectStore('in').put({ k: twice })), tell(() => t.objectStore('two').put({ k: text })));
+            const tall = out.put({ k: new Array(100000).fill(['b'.repeat(1100000)]) });
+            tall.onerror = e => { e.preventDefault(); e.stopPropagation(); console.log('tall', tall.error.name); };
             const many = out.put({ k: Array.from({ length: 40 }, (x, i) => [item, i]) });
             many.onerror = e => { e.preventDefault(); e.stopPropagation(); console.log('many', many.error.name); };
             out.put(1, -1e300); out.put(2, 5);
@@ -614,8 +640,28 @@ safe func test_js_sizes_of_keys(): void {
     r.open("a");
     r.wait(400.0);
     expectEq(r.said(), "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|DataError DataError|DataError DataError|" +
-        "TypeError,TypeError,TypeError,[object IDBRequest],[object IDBRequest]|many QuotaExceededError|6|-1e+300 TypeError,TypeError,TypeError,TypeError,TypeError|" +
+        "TypeError,TypeError,TypeError,[object IDBRequest],[object IDBRequest]|tall QuotaExceededError|many QuotaExceededError|6|-1e+300 TypeError,TypeError,TypeError,TypeError,TypeError|" +
         "get v1 done|cursor 6 2|complete|every true", "sizes of keys");
+}
+
+safe func test_js_waiting_for_databases(): void {
+    let place = TakenPlace();
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + databaseTools() + """
+        const from = Date.now(), late = () => Date.now() - from > 2500, say = (...all) => console.log(...all);
+        indexedDB.open('d').onerror = e => say('open', e.target.error.name, late());
+        indexedDB.deleteDatabase('d').onerror = e => say('delete', e.target.error.name, late());
+        indexedDB.databases().catch(e => say('list', e.name, late()));
+        setTimeout(async () => {
+            const db = await open('d', 1, db => db.createObjectStore('s'));
+            say(db.name, (await indexedDB.databases()).map(d => d.name + d.version).join());
+        }, 5000);
+    </script>"""}, None, None, None, Some(place));
+    r.open("a");
+    r.wait(6000.0);
+    expectEq(r.said(), "open UnknownError true|delete UnknownError true|list UnknownError true", "another process has them");
+    place.taken.clear();
+    r.wait(4000.0);
+    expectEq(r.said(), "open UnknownError true|delete UnknownError true|list UnknownError true|d d1", "and lets go");
 }
 
 # A script goes on after its frame was taken away. Its console is silent then and its lists are empty, but it can
@@ -642,12 +688,37 @@ safe func test_js_after_the_frame(): void {
         const kept = localStorage, say = (key, ...all) => kept.setItem(key, all.join(' ')), s = new WebSocket('ws://a.test/'), e = new EventSource('http://a.test/');
         frameElement.remove();
         s.close(); e.close();
+        new WebSocket('ws://late.test/').send; new EventSource('http://late.test/'); setTimeout(() => {}, 1); requestAnimationFrame(() => {});
         say('d', s.url, s.readyState, s.bufferedAmount, s.protocol, s.binaryType, e.url, e.readyState, e.withCredentials);
     </script>"""}, None, None, Some(NetworkSession(FarConnector(), TrustStore(), FarClock(), FarChance())));
     r.open("a");
     r.wait(400.0);
     expectEq(r.said(), "f,1,,readwrite,,s,,i,7,1,7,done|InvalidStateError,InvalidStateError,InvalidStateError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,TransactionInactiveError,InvalidStateError,undefined,InvalidStateError|" +
         "TransactionInactiveError g|ws://a.test/ 2 0  blob http://a.test/ 2 false", "after the frame");
+}
+
+class NoCall implements Callback {
+    pub func constructor() {}
+    pub func call(time: float): void {}
+}
+
+# An EventSource tries again and again, until its frame is gone.
+safe func test_js_lines_of_a_frame(): void {
+    let t = Tasks();
+    t.close();
+    t.queueTask(NoCall());
+    let frame = t.requestFrame(NoCall());
+    expect(t.setTimer(0.0, 1.0, false, NoCall()) == 0 and !t.hasTasks() and !t.hasFrames(), "nothing after the end");
+    var counts: list[string] = [];
+    for (script in ["", "setTimeout(() => document.querySelector('iframe').remove(), 500);"]) {
+        let far = FarConnector();
+        let r = Rig({"a": "<!DOCTYPE html><iframe src=f></iframe><script>" + script + "</script>", "f": "<script>new EventSource('http://a.test/');</script>"},
+            None, None, Some(NetworkSession(far, TrustStore(), FarClock(), FarChance())));
+        r.open("a");
+        r.wait(8000.0);
+        counts.push(if (far.asked.length() > 1) { "many" } else { far.asked.length().to_string() });
+    }
+    expectEq(counts.join(","), "many,1", "an EventSource");
 }
 
 # A clone that another process or a file gives may be any text.

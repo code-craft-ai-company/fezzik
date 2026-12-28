@@ -185,6 +185,16 @@ This is the reference's shape with fewer kinds of process. Until phase 5 the sam
 over an in-memory transport, so message handling is tested from the start. Messages are declared once, and their encoders and
 validators are generated. Large data (pixels, bodies) goes through shared memory that the receiver copies or maps read-only.
 
+### 7.1 Storage and several renderers
+
+A renderer reads and writes its databases (IndexedDB) through the browser process, but works out transactions itself. So one renderer at a time has the
+databases of an origin; another one waits a few seconds and then gets an error. Pages of one origin share a renderer where they can, which makes that rare.
+
+Later the browser process is to own the databases, and renderers ask it. Then there are no exceptions, and pages of one origin in two renderers see each
+other's transactions and version changes. It takes about 25 operations and their events as messages, checks of everything that a renderer sends, and a
+binding that waits for answers which it has at once today (a new store, the names of the stores, whether a transaction is active). Rough estimate, not
+measured: 800 to 1,200 lines.
+
 ## 7a. Two page languages
 
 Loup's self-hosted interpreter (`loup:source/runtime/compiler/interp`) has a host layer for the web, `host_web.loup`, behind the modules

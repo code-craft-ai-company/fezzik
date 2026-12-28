@@ -30,12 +30,15 @@ from fezzik.js.objects import (D0, D1, D3, I_DATE, O_ARRAY, O_BUFFER, O_DATAVIEW
 from fezzik.js.strings import (strOfUnitsIn, unitsOfIn);
 from fezzik.js.value import (FALSE, HOLE, NULL, TRUE, UNDEF, isNullish, isNum, isObj, isStr, numOf, ofBool, ofFloat, ofInt);
 from fezzik.storage.indexed import (DIRECTION_NEXT, DIRECTION_NEXT_UNIQUE, DIRECTION_PREV, DIRECTION_PREV_UNIQUE, DatabaseInfo, IDB_ABORTED, IDB_BLOCKED,
-    IDB_COMPLETED, IDB_DELETED, IDB_FAILED, IDB_LOST, IDB_OPENED, IDB_STARTED, IDB_UPGRADE_NEEDED, IDB_VERSION_CHANGE, IdbCursor, IdbEvent, IdbRecord, IndexedDb,
+    IDB_COMPLETED, IDB_DELETED, IDB_FAILED, IDB_LISTED, IDB_LOST, IDB_OPENED, IDB_STARTED, IDB_UPGRADE_NEEDED, IDB_VERSION_CHANGE, IdbCursor, IdbEvent, IdbRecord, IndexedDb,
     MODE_READ, MODE_WRITE);
 from fezzik.storage.indexed_store import (IdbError, IdbIndex, IdbStore, IndexKeys, KeyPath);
 from fezzik.storage.keys import (DEEPEST_KEY, KEY_BINARY, KEY_DATE, KEY_LIST, KEY_NUMBER, KEY_TEXT, KeyRange, KeyReader, KeyWriter, allKeys, compareKeys, onlyKey);
 
 const DIRECTIONS: list[string] = ["next", "nextunique", "prev", "prevunique"];
+
+# How long a request waits for another process of the origin to let go of the databases.
+const MOST_WAITING_MS: float = 3000.0;
 
 func tooManyKeys(): IdbError { return IdbError("QuotaExceededError", "The keys of the record for an index are too large."); }
 
@@ -52,6 +55,8 @@ pub abstract class JsIndexed : JsWorkers {
     var idbRanges: dict[int, KeyRange] = {};
     # Objects by the numbers of `IndexedDb`: requests to open and delete, connections, transactions.
     var askedFor: dict[int, int] = {};
+    # The promises of `databases()`.
+    var listsFor: dict[int, int] = {};
     var connectionObjects: dict[int, int] = {};
     var txNumbers: dict[int, int] = {};
     var idbNews: list[IdbNews] = [];
@@ -656,6 +661,11 @@ pub abstract class JsIndexed : JsWorkers {
     # success, error and blocked for a request to open or delete.
     safe func answerAsked(e: IdbEvent): void {
         let w = self;
+        let list_ = self.listsFor.get(e.request) ?? 0;
+        if (list_ != 0) {
+            self.answerList(e, list_);
+            return;
+        }
         let o = self.askedFor.get(e.request) ?? 0;
         if (o == 0) { return; }
         if (e.kind == IDB_BLOCKED) {
@@ -901,11 +911,27 @@ pub abstract class JsIndexed : JsWorkers {
             if (n == 0) { self.vm.throwType("The version provided must not be 0."); }
         }
         let d = self.dbNow();
-        return self.askedObject(d.open(self.idbClient, name, n));
+        let request = d.open(self.idbClient, name, n);
+        self.endWaiting(d, request);
+        return self.askedObject(request);
     }
     pub override safe func IDBFactory_deleteDatabase(t: int, o: int, name: string): int {
         let d = self.dbNow();
-        return self.askedObject(d.deleteDatabase(self.idbClient, name));
+        let request = d.deleteDatabase(self.idbClient, name);
+        self.endWaiting(d, request);
+        return self.askedObject(request);
+    }
+    # Another process may have the databases: for a while a request waits for them.
+    safe func endWaiting(d: IndexedDb, request: int): void {
+        if (!d.isWaitingFor(request)) { return; }
+        let w = self;
+        let timer = self.host.setTimer(MOST_WAITING_MS, false, HostCallback(func(time: float): void { w.stopWaiting(request); }));
+    }
+    safe func stopWaiting(request: int): void {
+        match (self.idb) {
+            Some(d) => { d.stopWaiting(request); }
+            None => {}
+        }
     }
     safe func askedObject(request: int): int {
         let o = self.newTargetObject(IF_IDBOpenDBRequest);
@@ -915,13 +941,29 @@ pub abstract class JsIndexed : JsWorkers {
     }
     pub override safe func IDBFactory_databases(t: int, o: int): int {
         let w = self;
-        return self.promised(func(): int { return w.databaseArray(); });
+        return self.promised(func(): int { return w.askDatabases(); });
     }
-    safe func databaseArray(): int {
-        let vm = self.vm;
+    safe func askDatabases(): int {
         let d = self.dbNow();
-        var all: list[DatabaseInfo] = [];
-        d.databaseList(edits: all);
+        let p = self.vm.newPromise();
+        let request = d.askList(self.idbClient);
+        self.listsFor[request] = p;
+        self.hold(p);
+        self.endWaiting(d, request);
+        return p;
+    }
+    # IDB_LISTED and IDB_FAILED for `databases()`.
+    safe func answerList(e: IdbEvent, p: int): void {
+        let w = self;
+        self.listsFor.remove(e.request);
+        let set = self.enter(func(): int {
+            if (e.kind == IDB_FAILED) { w.vm.rejectPromise(p, w.newDomException(e.error.name, e.error.message)); } else { w.vm.resolvePromise(p, w.databaseArray(e.databases)); }
+            return UNDEF;
+        });
+        self.letGo(p);
+    }
+    safe func databaseArray(all: list[DatabaseInfo]): int {
+        let vm = self.vm;
         let out = vm.newArray(all.length());
         for (x in all) {
             let one = vm.newObject();

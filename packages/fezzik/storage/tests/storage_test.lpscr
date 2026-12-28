@@ -10,7 +10,7 @@ from fezzik.storage.caches import (CachePut, CacheQuery, CacheStore, CachedReque
 from fezzik.storage.codec import (Packer, bytesOf);
 from fezzik.storage.cookies import (loadCookies, saveCookies);
 from fezzik.storage.indexed import (DIRECTION_NEXT, DIRECTION_NEXT_UNIQUE, DIRECTION_PREV, DIRECTION_PREV_UNIQUE, DatabaseInfo, IDB_ABORTED, IDB_BLOCKED, IDB_COMPLETED,
-    IDB_DELETED, IDB_FAILED, IDB_LOST, IDB_OPENED, IDB_STARTED, IDB_UPGRADE_NEEDED, IDB_VERSION_CHANGE, IdbCursor, IdbEvent, IdbListener, IdbRecord, IndexedDb,
+    IDB_DELETED, IDB_FAILED, IDB_LISTED, IDB_LOST, IDB_OPENED, IDB_STARTED, IDB_UPGRADE_NEEDED, IDB_VERSION_CHANGE, IdbCursor, IdbEvent, IdbListener, IdbRecord, IndexedDb,
     MODE_READ, MODE_WRITE);
 from fezzik.storage.indexed_store import (IdbError, IndexKeys, KeyPath);
 from fezzik.storage.quota import (OriginUsage);
@@ -344,6 +344,111 @@ safe func test_indexed_crash(): void {
     expect(before > 0 and after > 0, "both happened");
 }
 
+# Who has claimed what.
+class Claims {
+    pub let of: dict[string, int] = {};
+    pub func constructor() {}
+}
+# One of several processes that share a place.
+class Sharing implements StorageBackend {
+    let all: MemoryBackend;
+    let owners: Claims;
+    let me: int;
+    pub func constructor(all: MemoryBackend, owners: Claims, me: int) {
+        self.all = all;
+        self.owners = owners;
+        self.me = me;
+    }
+    func mayUse(key: string): bool {
+        for ((prefix, owner) in self.owners.of.entries()) { if (key.startsWith(prefix) and owner != self.me) { return false; } }
+        return true;
+    }
+    pub func loadValue(key: string): Held? { return if (self.mayUse(key)) { self.all.loadValue(key) } else { None }; }
+    pub func keepValue(key: string, value: Held): bool { return self.mayUse(key) and self.all.keepValue(key, value); }
+    pub func dropValue(key: string): void { if (self.mayUse(key)) { self.all.dropValue(key); } }
+    pub func valueKeys(prefix: string): list[string] {
+        var out: list[string] = [];
+        for (k in self.all.valueKeys(prefix)) { if (self.mayUse(k)) { out.push(k); } }
+        return out;
+    }
+    pub func claimPlace(prefix: string): bool {
+        if ((self.owners.of.get(prefix) ?? self.me) != self.me) { return false; }
+        self.owners.of[prefix] = self.me;
+        return true;
+    }
+    pub func releasePlace(prefix: string): void { if (self.owners.of.get(prefix) == Some(self.me)) { self.owners.of.remove(prefix); } }
+}
+
+safe func test_two_processes(): void {
+    let all = MemoryBackend();
+    let owners = Claims();
+    # Both have read the place before anything is in it.
+    let late = Rig(Sharing(all, owners, 2), 100000);
+    let rig = people(Sharing(all, owners, 1));
+    expect(owners.of.len() == 0, "released when nothing is open");
+    let c = rig.open();
+    let s = rig.store(c, "people");
+    let t = rig.begin(c, MODE_WRITE);
+    done(rig.db.put(t, s, textKey("eve"), b"eve", [], true));
+    let first = late.db.open(late.client, "d", 1);
+    expect(late.ear.heard.len() == 0 and late.db.isWaitingFor(first), "waits");
+    late.db.stopWaiting(first);
+    expect(late.ear.last().kind == IDB_FAILED and late.ear.last().request == first and late.ear.last().error.name == "UnknownError", "in use");
+    let asked = late.db.askList(late.client);
+    let again = late.db.open(late.client, "d", 0);
+    late.db.freedPlace();
+    expect(late.ear.kinds() == [IDB_FAILED] and late.db.isWaitingFor(asked) and late.db.isWaitingFor(again), "still in use");
+    rig.db.commit(t);
+    # A process that only looks at sizes takes nothing away, claimed or not.
+    all.keepValue("db/1/99", Held(b"page"));
+    let looking = IndexedDb(all, "db/", OriginUsage(100000));
+    expect(all.items.containsKey("db/1/99"), "a page of a write that goes on stays");
+    rig.db.close(c);
+    expect(owners.of.len() == 0, "released");
+    late.db.freedPlace();
+    let opened = late.ear.last().connection;
+    let infos = late.ear.heard[late.ear.heard.len() - 2].databases;
+    expect(late.ear.kinds() == [IDB_LISTED, IDB_OPENED] and !late.db.isWaitingFor(again), "both are answered");
+    expect(infos.len() == 1 and infos[0].name == "d", "the list");
+    late.db.close(opened);
+    expect(owners.of.len() == 0, "released again");
+    let d = late.open();
+    let u = late.begin(d, MODE_WRITE);
+    expect(late.values(u, late.store(d, "people"), 0, DIRECTION_NEXT) == "ann bob cid dan eve", "the other one sees what was written");
+    done(late.db.delete(u, late.store(d, "people"), onlyKey(textKey("bob"))));
+    expect(!all.items.containsKey("db/1/99"), "an owner takes away what is left over");
+    late.db.commit(u);
+    late.db.close(d);
+    let e = rig.open();
+    expect(rig.values(rig.begin(e, MODE_READ), s, 0, DIRECTION_NEXT) == "ann cid dan eve", "and the first one again");
+    rig.db.leave(rig.client);
+    expect(owners.of.len() == 0, "released by the end of the page");
+}
+
+safe func test_cleared_elsewhere(): void {
+    let b = MemoryBackend();
+    let key = StorageKey(origin = "https://a.example", partition = "x");
+    let root = StorageRoot(b, StorageLimits());
+    let db = root.shelf(key)!.databases();
+    let ear = Ear();
+    let client = db.join(ear);
+    db.open(client, "d", 1);
+    let t = ear.last().transaction;
+    let s = db.createStore(t, "s", None, true)!;
+    db.commit(t);
+    let c = ear.last().connection;
+    let w = db.transaction(c, [s], MODE_WRITE)!;
+    done(db.put(w, s, num(1.0), b"1", [], true));
+    # The browser process clears, with a root of its own.
+    StorageRoot(b, StorageLimits()).clearPartition("x");
+    expect(b.items.len() == 0, "cleared");
+    let before = ear.kinds();
+    root.clearedPlace(originPrefix(key) + "idb/");
+    expect(ear.kinds() == [IDB_ABORTED, IDB_LOST] and b.items.len() == 0, "lost, and nothing written");
+    db.commit(w);
+    expect(b.items.len() == 0, "nor later");
+}
+
 safe func test_indexed_versions(): void {
     let rig = people(MemoryBackend());
     let db = rig.db;
@@ -381,6 +486,28 @@ safe func test_indexed_versions(): void {
     var none: list[DatabaseInfo] = [];
     db.databaseList(edits: none);
     expect(none.len() == 0, "none");
+    # Asked while an upgrade runs, heard when it is over.
+    db.open(page, "new", 1);
+    let fresh_ = other.last();
+    db.askList(page);
+    let told = other.last();
+    db.commit(fresh_.transaction);
+    expect(told.kind == IDB_LISTED and told.databases.len() == 0, "as it was when asked");
+    # Asked when a connection hears of a new version, and before the database is deleted.
+    let wanted = db.open(page, "new", 2);
+    expect(other.last().kind == IDB_VERSION_CHANGE, "a new version");
+    db.askList(page);
+    let first = other.last();
+    db.delivered(wanted, fresh_.connection);
+    db.close(fresh_.connection);
+    let second = other.last();
+    db.commit(second.transaction);
+    expect(second.kind == IDB_UPGRADE_NEEDED and first.databases.len() == 1 and first.databases[0].version == 1, "before the new version");
+    db.close(second.connection);
+    db.askList(page);
+    let before = other.last();
+    db.deleteDatabase(page, "new");
+    expect(other.last().kind == IDB_DELETED and before.databases.len() == 1 and before.databases[0].version == 2, "before it was deleted");
 }
 
 safe func test_indexed_pages(): void {
