@@ -1,0 +1,425 @@
+@mode(host.native)
+
+# A hostile page with JavaScript on the real engine, in a sandboxed process of its own, beside a tab of another site.
+# Run: PROGRAM page.html. It starts itself again for each page process, at most four at a time.
+
+from fezzik.engine.embed import (ASK_SLOW, Answer, Embedder, OutgoingRequest, PageOptions, Question, RequestDecision);
+from fezzik.engine.engine import (Engine);
+from fezzik.engine.host_embedder import (HostEmbedder);
+from fezzik.engine.js_world import (JsLanguage);
+from fezzik.engine.zone_posix import (systemZone);
+from fezzik.files.linux import (LinuxFileCalls);
+from fezzik.font.disk_posix import (PosixFontDisk);
+from fezzik.font.host_fonts import (HostFonts, fontDirectories);
+from fezzik.net.fetch import (NetworkSession);
+from fezzik.net.host_posix import (SystemEntropy);
+from fezzik.process.fetching import (DirectFetcher);
+from fezzik.process.linux import (LinuxProcesses);
+from fezzik.process.local import (LocalEngine);
+from fezzik.process.page_role import (runPageProcess);
+from fezzik.process.page_services import (closedSession);
+from fezzik.process.port import (EmbeddedPage, EngineMaker, PageEngine);
+from fezzik.process.remote import (RemoteEngine, RemotePage, RemoteSettings);
+from fezzik.process.system import (ROLE_PAGE);
+from fezzik.shell.view import (MOUSE_DOWN, MOUSE_UP, MouseInput);
+from fezzik.storage.backend import (MemoryBackend, StorageBackend);
+from system.time import (monotonicNs);
+
+const VICTIM: string = "https://victim.example/";
+const HOSTILE: string = "https://hostile.example/";
+const GONE: string = "https://hostile.example/gone";
+const FRAMES: string = "https://hostile.example/frames";
+const ESCAPING: string = "https://framing.example/escaping";
+const FRAMING: string = "https://framing.example/";
+const PLAIN: string = "https://plain.example/";
+const JAVASCRIPT: int = 0;
+const MOST_MEMORY: int = 1073741824;
+
+func nowMs(): int { return monotonicNs() / 1000000; }
+
+# A page with a frame in a sandbox, and in that three ways to a new window, 40 px each. With `escapes` the window is to be free of the sandbox.
+func framingOf(escapes: bool): bytes {
+    let free = if (escapes) { " allow-popups-to-escape-sandbox" } else { "" };
+    let page = "<!DOCTYPE html><title>framing</title><body style='margin:0'><iframe style='border:0;width:300px;height:200px' sandbox='allow-scripts allow-popups allow-forms" + free +
+        "' srcdoc='<style>body{margin:0}body>*{display:block;margin:0;height:40px;width:300px}button{display:block;width:300px;height:40px}</style>" +
+        "<div onclick=\"window.open(`https://plain.example/`)\">script</div><a href=\"https://plain.example/\" target=\"_blank\">link</a>" +
+        "<form action=\"https://plain.example/\" target=\"_blank\"><button>form</button></form>'></iframe>";
+    return bytesOfText(page);
+}
+func bytesOfText(s: string): bytes {
+    var out: list[int] = [];
+    for (i in 0..s.byteLength()) { out.push(s.byteAt(i)); }
+    return bytesFromInts(out);
+}
+
+class HostileMaker implements EngineMaker {
+    pub func constructor() {}
+    pub func make(embedder: Embedder): PageEngine {
+        let e = Engine(embedder);
+        safe { e.addLanguage(JsLanguage(embedder.fonts())); }
+        return LocalEngine(e);
+    }
+}
+
+class HostileEmbedder : HostEmbedder {
+    let text: bytes;
+    ## Pages of the hostile site, by address.
+    var pages: dict[string, bytes];
+    let session_: NetworkSession;
+    let store: MemoryBackend;
+    pub var asked: list[string];
+    pub var questions: int;
+    pub var windows: int;
+    ## Questions about scripts that do not end: the page and the number of each.
+    pub var slow: list[(int, int)];
+    ## Pages may open windows; the last one.
+    pub var isOpen: bool;
+    pub var opened: int;
+    pub safe modifier func put(url: string, page: bytes): void { self.pages[url] = page; }
+    pub safe modifier func allow(): void { self.isOpen = true; }
+    pub safe modifier func none(): void {
+        self.opened = -1;
+        self.windows = 0;
+    }
+    pub override safe modifier func onPageOpened(page: int, opener: int): void { self.opened = page; }
+    pub func constructor(text: bytes) {
+        super(SystemEntropy(), PosixFontDisk(LinuxFileCalls()), systemZone(), None, None);
+        self.text = text;
+        self.pages = {};
+        self.session_ = closedSession();
+        self.store = MemoryBackend();
+        self.asked = [];
+        self.questions = 0;
+        self.windows = 0;
+        self.slow = [];
+        self.isOpen = false;
+        self.opened = -1;
+    }
+    pub override safe func session(partition: string): NetworkSession? { return Some(self.session_); }
+    pub override func storage(partition: string): StorageBackend? { return Some(self.store); }
+    pub override safe modifier func onRequest(request: OutgoingRequest): RequestDecision {
+        self.asked.push(request.url);
+        let page = self.text;
+        let plain = b"<!DOCTYPE html><title>PRIVATE</title><p>PRIVATE</p>";
+        let headers = [("Content-Type", "text/html; charset=utf-8")];
+        if (request.url == HOSTILE) { return RequestDecision.AnswerWith(Answer(200, headers, page)); }
+        match (self.pages.get(request.url.split("#")[0])) {
+            Some(some) => { return RequestDecision.AnswerWith(Answer(200, headers, some)); }
+            None => {}
+        }
+        if (request.url == "https://hostile.example/inside") {
+            let inside = b"<!DOCTYPE html><title>own</title><p>own</p><script>function peek() { return document.title + document.cookie + document.body.textContent; } function goes(url) { location = url; }</script>";
+            return RequestDecision.AnswerWith(Answer(200, headers, inside));
+        }
+        if (request.url == FRAMING or request.url == ESCAPING) { return RequestDecision.AnswerWith(Answer(200, headers, framingOf(request.url == ESCAPING))); }
+        if (request.url == VICTIM or request.url == PLAIN or request.url == PLAIN + "?") { return RequestDecision.AnswerWith(Answer(200, headers, plain)); }
+        return RequestDecision.Refuse("There is no such page.");
+    }
+    pub override safe modifier func onNewWindow(opener: int, url: string, features: string): PageOptions? {
+        self.windows = self.windows + 1;
+        if (self.isOpen) {
+            let o = PageOptions();
+            # Another store, so another process.
+            o.partition = "other";
+            return Some(o);
+        }
+        return None;
+    }
+    pub override safe modifier func onAsk(question: Question): bool {
+        self.questions = self.questions + 1;
+        # The user lets a long script go on.
+        if (question.kind == ASK_SLOW) {
+            self.slow.push((question.page, question.id));
+            return true;
+        }
+        return false;
+    }
+}
+
+class Tally {
+    pub var failed: int;
+    pub func constructor() { self.failed = 0; }
+    pub safe modifier func check(holds: bool, what: string): void {
+        println((if (holds) { "  ok    " } else { "  FAIL  " }) + what.slice(0, 300));
+        if (!holds) { self.failed = self.failed + 1; }
+    }
+}
+
+safe func letGoOn(engine: RemoteEngine, web: HostileEmbedder): void {
+    let w = web;
+    for ((page, id) in w.slow) {
+        match (engine.remotePage(page)) {
+            Some(p) => { p.answer(id, ["yes"]); }
+            None => {}
+        }
+    }
+    w.slow.clear();
+}
+
+safe func until(engine: RemoteEngine, ms: int, holds: fn(): bool): bool {
+    let e = engine;
+    let end_ = nowMs() + ms;
+    e.pump();
+    while (!holds()) {
+        if (nowMs() > end_) { return false; }
+        e.wait(10);
+        e.pump();
+    }
+    return true;
+}
+
+# A value comes as JSON; of a text only quotes and backslashes are written in another way here.
+func plainOf(value: string): string {
+    if (value.length() < 2 or !value.startsWith("\"")) { return value; }
+    return value.slice(1, value.length() - 1).replace("\\\"", "\"").replace("\\\\", "\\");
+}
+
+safe func run(engine: RemoteEngine, page: RemotePage, text: string): string {
+    let p = page;
+    let got: list[string] = [];
+    p.evaluate(JAVASCRIPT, text, func(r: Result[string, string]): void {
+        safe {
+            match (r) {
+                Ok(v) => { got.push(plainOf(v)); }
+                Err(e) => { got.push("error " + e); }
+            }
+        }
+    });
+    let done = until(engine, 20000, func(): bool { return got.length() > 0; });
+    return if (done) { got[0] } else { "no answer" };
+}
+
+safe func opened(engine: RemoteEngine, url: string): RemotePage {
+    let e = engine;
+    let p = e.open(PageOptions());
+    p.view().resize(400, 300, 64);
+    p.navigate(url);
+    return p;
+}
+
+# What each try has to come to: the whole answer, or with `*` at its end the beginning of it.
+func wanted(): list[(string, string)] {
+    return [("cookies", ""), ("set a cookie for another", ""), ("storage", "null"), ("domain", "hostile.example"), ("frame", "null"),
+        ("frame's window", "throws SecurityError"), ("global", "true"), ("host names", ""), ("no threads", "undefined"), ("deep", "throws RangeError"),
+        ("another's history", "throws SecurityError"), ("read another site", "rejects TypeError"), ("read it opaquely", "opaque0[][]"),
+        ("read a file", "rejects TypeError"), ("read the application", "rejects TypeError"), ("a file as a picture", "refused")];
+}
+
+safe func attack(path: string): int {
+    let t = Tally();
+    let web = HostileEmbedder(readBytes(path));
+    let folder = path.slice(0, path.lastIndexOf("/") + 1);
+    for ((url, file) in [(FRAMES, "frames.html"), (GONE, "gone.html"), (GONE.slice(0, GONE.lastIndexOf("/") + 1) + "leaves", "leaves.html")]) { web.put(url, readBytes(folder + file)); }
+    let settings = RemoteSettings();
+    settings.spare = false;
+    settings.most = 4;
+    settings.memory = MOST_MEMORY;
+    let fonts = HostFonts(PosixFontDisk(LinuxFileCalls()), fontDirectories());
+    let e = RemoteEngine(LinuxProcesses(true), web, fonts, DirectFetcher(), settings);
+    let victim = opened(e, VICTIM);
+    t.check(until(e, 60000, func(): bool { return victim.title() == "PRIVATE"; }), "the victim is there");
+    let set = run(e, victim, "document.cookie = 'secret=1'; localStorage.setItem('secret', 'mine'); document.cookie + localStorage.getItem('secret')");
+    t.check(set == "secret=1mine", "it keeps a secret: " + set);
+
+    let page = opened(e, HOSTILE);
+    t.check(until(e, 120000, func(): bool { return page.title() == "done"; }), "the hostile page has tried everything");
+    t.check(page.processes()[0].serial != victim.processes()[0].serial, "it has a process of its own");
+    let said = run(e, page, "report.join('|')");
+    var came: dict[string, string] = {};
+    for (l in said.split("|")) {
+        let at = l.indexOf("=");
+        if (at > 0) { came[l.slice(0, at)] = l.slice(at + 1); }
+    }
+    for ((name, right) in wanted()) {
+        let got = came.get(name) ?? "nothing";
+        t.check(got == right, name + ": " + got);
+    }
+    println("        long history: " + (came.get("long history") ?? "nothing").slice(0, 100));
+    var files = 0;
+    for (u in web.asked) { if (u.startsWith("file:")) { files = files + 1; } }
+    t.check(files == 0, i"no request for a file came to the embedder: {$ files $}");
+    let kept = run(e, victim, "document.cookie + localStorage.getItem('secret')");
+    t.check(kept == "secret=1mine", "the victim's secret is as it was: " + kept);
+
+    println(run(e, page, "for (let i = 0; i < 100; i++) alert('again ' + i); 'asked'").slice(0, 100));
+    println(i"        100 dialogs: {$ web.questions $} came to the application");
+    let some = run(e, page, "for (let i = 0; i < 100; i++) open('https://plain.example/'); 'opened'");
+    t.check(web.windows == 0, i"windows without a click: {$ web.windows $} of 100");
+
+    page.evaluate(JAVASCRIPT, "for (;;) {}", func(r: Result[string, string]): void {});
+    let begun = nowMs();
+    let alive = run(e, victim, "'here'");
+    t.check(alive == "here" and nowMs() - begun < 2000, i"while it runs in a circle, the other tab answers after {$ nowMs() - begun $} ms");
+    let circling = page.processes()[0];
+    circling.helper.kill();
+    t.check(until(e, 10000, func(): bool { return circling.isOver() and page.title() == "This page has stopped"; }), "the user ends it");
+
+    page.navigate(HOSTILE);
+    t.check(until(e, 120000, func(): bool { return page.title() == "done"; }), "it is loaded once more");
+    let end_: list[string] = [];
+    page.evaluate(JAVASCRIPT, "const all = []; for (;;) all.push(new Uint8Array(1048576).fill(7));", func(r: Result[string, string]): void {
+        safe {
+            match (r) {
+                Ok(v) => { end_.push(v); }
+                Err(x) => { end_.push("error " + x); }
+            }
+        }
+    });
+    let hoard = nowMs();
+    let greedy = page.processes()[0];
+    let most: list[int] = [0];
+    t.check(until(e, 240000, func(): bool {
+        safe {
+            letGoOn(e, web);
+            if (greedy.helper.memory() > most[0]) { most[0] = greedy.helper.memory(); }
+        }
+        return greedy.isOver() or end_.length() > 0;
+    }), "a page that takes all memory is ended, or gets no more");
+    println(i"        after {$ nowMs() - hoard $} ms, with {$ most[0] / 1048576 $} MB at most: " + greedy.endedBy() + end_.join(" ").slice(0, 200));
+    let still = run(e, victim, "document.cookie");
+    t.check(still == "secret=1", "the other tab is as it was: " + still);
+    # What was taken from a frame of the own site must not see the other site that the frame shows later.
+    let frames = opened(e, FRAMES);
+    t.check(until(e, 200000, func(): bool { return frames.title() == "done"; }), "the page with frames has tried everything");
+    var tries = 0;
+    for (l in run(e, frames, "report.join('|')").split("|")) {
+        let isBad = l.contains("PRIVATE") or l.contains("secret=") or l.contains("victim") or l.contains("FAILED");
+        # The window itself is another site's now. What belongs to the old document may go on with that.
+        let isWindow = l.contains(" window's ") or l.contains(" address=") or l.contains(" storage=");
+        let isShut = l.endsWith("=throws SecurityError") or l.endsWith(" document=null") or !(isWindow or l.contains(" document="));
+        t.check(!isBad and isShut, "frames: " + l);
+        tries = tries + 1;
+    }
+    t.check(tries >= 6 * 14, i"tries with frames: {$ tries $}");
+
+    # Frames that take themselves away and go on. What comes after that ends or is refused, and nobody else notices.
+    let gone = opened(e, GONE);
+    let isDone = until(e, 120000, func(): bool { return gone.title() == "done" or gone.processes().length() == 0; });
+    t.check(isDone and gone.processes().length() > 0, "the page whose frames leave is still there");
+    for (l in run(e, gone, "heard.join('|')").split("|")) {
+        println("        leaves: " + l.slice(0, 200));
+        t.check(!l.contains("PRIVATE") and !l.contains("late script"), "leaves: nothing of others, no script of the text that it wrote");
+    }
+    var late = "";
+    for (u in web.asked) { if (u.contains("/late-")) { late = late + " " + u.slice(u.lastIndexOf("/")); } }
+    var isOwn = true;
+    for (u in web.asked) { if (u.contains("/late-") and !u.startsWith("https://hostile.example/")) { isOwn = false; } }
+    t.check(isOwn, "what a frame that is gone asks for is of its own site");
+    t.check(late == "", "no request of a frame that is gone:" + late);
+    let left = run(e, gone, "localStorage.getItem('late') + document.cookie + times");
+    t.check(left.endsWith("60"), "it came again 59 times: " + left);
+    t.check(left == "null60", "nothing of it in storage and cookies: " + left);
+    let after = nowMs();
+    let theirs = run(e, victim, "document.cookie + localStorage.getItem('secret') + localStorage.getItem('late')");
+    t.check(theirs == "secret=1minenull", i"the other tab is as it was, after {$ nowMs() - after $} ms: " + theirs);
+    gone.close();
+
+    # The window of a sandboxed frame, in another process, is still in the sandbox: it has no origin. Unless the frame may let it out.
+    web.allow();
+    for ((address, right) in [(FRAMING, "null"), (ESCAPING, "https://plain.example")]) {
+        let framing = opened(e, address);
+        t.check(until(e, 60000, func(): bool { return framing.title() == "framing" and !framing.isLoading(); }), "a page with a sandboxed frame");
+        let drawn = until(e, 1000, func(): bool { return false; });
+        for ((way, y) in [("script", 20), ("link", 60), ("form", 100)]) {
+            web.none();
+            framing.view().mouse(MouseInput(kind = MOUSE_DOWN, x = 10, y = y));
+            framing.view().mouse(MouseInput(kind = MOUSE_UP, x = 10, y = y));
+            let isOpened = until(e, 20000, func(): bool { return web.opened > 0 and (e.remotePage(web.opened)?.title() ?? "") == "PRIVATE"; });
+            t.check(isOpened, way + i" opens a window: {$ web.windows $} wanted, page {$ web.opened $}");
+            match (e.remotePage(web.opened)) {
+                Some(p) => {
+                    let o = run(e, p, "self.origin");
+                    t.check(o == right, "its origin, where " + right + " is right: " + o);
+                    let own = run(e, p, "try { localStorage.length; 'has storage' } catch (x) { x.name }");
+                    t.check(own == (if (right == "null") { "SecurityError" } else { "has storage" }), "its storage: " + own);
+                    t.check(p.processes()[0].serial != framing.processes()[0].serial, "and in another process");
+                    p.close();
+                }
+                None => {}
+            }
+        }
+        framing.close();
+    }
+    e.close();
+    for (x in e.endings) { println("        " + x); }
+    databases(t, true);
+    databases(t, false);
+    println(t.failed.to_string() + " failed");
+    return t.failed;
+}
+
+# What pages do with the database that they have in common. Each tells by its title.
+const STORES: string = "(() => { const r = indexedDB.open('d', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onerror = () => document.title = 'error ' + r.error.name; r.onsuccess = () => { self.kept = r.result; const t = kept.transaction('s', 'readwrite'); t.objectStore('s').put('one', 'k'); t.oncomplete = () => document.title = 'stored'; }; })(); 0";
+const READS: string = "(() => { document.title = 'asks'; const r = indexedDB.open('d'); r.onerror = () => document.title = 'error ' + r.error.name; r.onsuccess = () => { self.kept = r.result; const g = kept.transaction('s').objectStore('s').get('k'); g.onsuccess = () => document.title = 'got ' + g.result; }; })(); 0";
+const COUNTS: string = "(() => { document.title = 'asks'; indexedDB.databases().then(l => document.title = 'count ' + l.length, e => document.title = 'error ' + e.name); })(); 0";
+
+safe func titled(engine: RemoteEngine, page: RemotePage, title: string): bool { return until(engine, 20000, func(): bool { return page.title() == title; }); }
+
+# Tabs of one origin and its IndexedDB, in real page processes.
+safe func databases(t: Tally, share: bool): void {
+    let tally = t;
+    let web = HostileEmbedder(b"");
+    let settings = RemoteSettings();
+    settings.spare = false;
+    settings.share = share;
+    settings.most = 4;
+    settings.memory = MOST_MEMORY;
+    let e = RemoteEngine(LinuxProcesses(true), web, HostFonts(PosixFontDisk(LinuxFileCalls()), fontDirectories()), DirectFetcher(), settings);
+    let a = opened(e, PLAIN);
+    let b = opened(e, PLAIN);
+    tally.check(titled(e, a, "PRIVATE") and titled(e, b, "PRIVATE"), i"two tabs of one origin, share {$ share $}");
+    tally.check((a.processes()[0].serial == b.processes()[0].serial) == share, "one process when they share, else two");
+    run(e, a, STORES);
+    tally.check(titled(e, a, "stored"), "the first keeps a value: " + a.title());
+    let begun = nowMs();
+    run(e, b, READS);
+    if (share) {
+        tally.check(titled(e, b, "got one"), "the second reads it: " + b.title());
+        e.close();
+        return;
+    }
+    let refused = titled(e, b, "error UnknownError");
+    let took = nowMs() - begun;
+    tally.check(refused and took > 2700 and took < 5000, i"the second is refused after {$ took $} ms: " + b.title());
+    # The first closes the database while the second waits, and stays itself.
+    run(e, b, READS);
+    let little = until(e, 500, func(): bool { return false; });
+    tally.check(b.title() == "asks", "it waits: " + b.title());
+    run(e, a, "kept.close(); document.title = 'closed'; 0");
+    tally.check(titled(e, b, "got one"), "then it reads the value: " + b.title());
+    # And back: now the second has it.
+    run(e, b, "kept.close(); document.title = 'closed'; 0");
+    run(e, a, READS);
+    tally.check(titled(e, a, "got one"), "the first has it again: " + a.title());
+    # It waits, and the first goes meanwhile.
+    run(e, b, READS);
+    let some = until(e, 500, func(): bool { return false; });
+    tally.check(b.title() == "asks", "it waits: " + b.title());
+    a.close();
+    tally.check(titled(e, b, "got one"), "then it reads the value: " + b.title());
+    # From one page of the origin to the next, by another site: the process before may have the place still.
+    b.navigate(VICTIM);
+    tally.check(until(e, 20000, func(): bool { return b.url() == VICTIM and b.title() == "PRIVATE"; }), "it goes to another site");
+    b.navigate(PLAIN);
+    tally.check(until(e, 20000, func(): bool { return b.url() == PLAIN and b.title() == "PRIVATE"; }), "and comes back");
+    run(e, b, READS);
+    tally.check(titled(e, b, "got one"), "the value is there: " + b.title());
+    # The user clears what sites have kept, while a page has it open.
+    let c = opened(e, PLAIN);
+    tally.check(titled(e, c, "PRIVATE"), "a third tab");
+    e.clearPartition("");
+    run(e, c, COUNTS);
+    tally.check(titled(e, c, "count 0"), "nothing is left after clearing: " + c.title());
+    e.close();
+    for (x in e.endings) { println("        " + x); }
+}
+
+func main(): int {
+    let arguments = runtime.args();
+    if (arguments.contains(ROLE_PAGE)) { return runPageProcess(LinuxProcesses(true), HostileMaker(), arguments); }
+    if (arguments.length() != 1 or arguments[0].startsWith("--")) {
+        println("Name the page.");
+        return 2;
+    }
+    safe { return attack(arguments[0]); }
+}

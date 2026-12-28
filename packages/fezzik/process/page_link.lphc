@@ -5,9 +5,10 @@
 
 from fezzik.base.bytes import (copiedBytes);
 from fezzik.ipc.messages import (FromPage, IpcPart, Pong, RedirectAnswer, SiteGuest, StreamTaken, ToPage, ToPageArrival);
-from fezzik.ipc.packed import (Packed, packed, bytesOfPacked);
+from fezzik.compress.packed import (Packed, packed, bytesOfPacked);
 from fezzik.ipc.transport import (MemorySource, Transport);
 from .convert import (MOST_BODY_SENT, MOST_REQUEST);
+from .system import (exitFor);
 
 const PART: int = 1048576;
 # So many bytes may wait in the connection before more is sent.
@@ -93,8 +94,17 @@ pub class PageLink {
     var judge: RedirectJudge?;
     ## The browser's number of the page whose request comes next.
     pub var asker: int?;
+    # The place that this process is forgetting, "" for none: see MessageBackend.dropValue.
+    var forgetting: string;
+    # The addresses of answers for tabs, by page, until it is clear whether they have become documents.
+    var tops: dict[int, string];
+    # Finds that out for a page.
+    var settler: fn(int): void;
     ## Whether the network can keep streams open.
     pub var streams: bool;
+    var isDraining: bool;
+    # Answers that came while something else was looked for: an `ask` further out still waits for them.
+    var early: dict[int, ToPage];
     var inboxes: dict[int, Inbox];
     # The bytes that came for asks, and those of the answer that came last.
     var bodies: dict[int, Packed];
@@ -108,7 +118,12 @@ pub class PageLink {
         self.at = 0;
         self.judge = None;
         self.asker = None;
+        self.tops = {};
+        self.forgetting = "";
+        self.settler = func(page: int): void {};
         self.streams = false;
+        self.isDraining = false;
+        self.early = {};
         self.inboxes = {};
         self.bodies = {};
         self.body = Packed();
@@ -117,6 +132,19 @@ pub class PageLink {
     ## Who is asked about redirects while a request is on its way.
     pub safe modifier func setJudge(judge: RedirectJudge?): void { self.judge = judge; }
 
+    pub safe modifier func setSettler(f: fn(int): void): void { self.settler = f; }
+    pub safe modifier func setForgetting(prefix: string): void { self.forgetting = prefix; }
+    pub func isForgetting(key: string): bool { return self.forgetting != "" and key.startsWith(self.forgetting); }
+    pub safe modifier func setTop(page: int, url: string): void { self.tops[page] = url; }
+    ## Before the tab asks for the next: what it does with the answer before is settled now.
+    pub safe modifier func settleTop(page: int): void {
+        if (!self.tops.containsKey(page)) { return; }
+        let f = self.settler;
+        f(page);
+    }
+    ## "": none waits.
+    pub func topOf(page: int): string { return self.tops.get(page) ?? ""; }
+    pub safe modifier func dropTop(page: int): void { self.tops.remove(page); }
     pub safe modifier func setAsker(page: int?): void { self.asker = page; }
 
     pub safe modifier func setStreams(on: bool): void { self.streams = on; }
@@ -136,7 +164,7 @@ pub class PageLink {
         let some = self.end_.wait(0);
         for (i in 0..64) {
             match (self.end_.receive()) {
-                Some(got) => { if (!got.isAnswer and !self.served(got)) { self.kept.push(got); } }
+                Some(got) => { if (got.isAnswer) { self.early[got.id] = got.message; } else if (!self.served(got)) { self.kept.push(got); } }
                 None => {
                     self.over();
                     return;
@@ -147,23 +175,25 @@ pub class PageLink {
 
     # Without the browser process there is nothing left to do.
     func over(): void {
-        if (self.end_.ended() != "") { exit(0); }
+        if (self.end_.ended() != "") { exit(exitFor(self.end_.ended())); }
     }
 
+    ## Waits while much lies here that the browser has not taken: the connection keeps it only up to a bound, where it ends.
     pub safe modifier func tell(m: FromPage): bool {
         let done = self.end_.tell(m).is_ok();
         self.over();
+        self.drain();
         return done;
     }
-
-    ## The same for one of many that carry much. The connection keeps what the browser has not taken, but only up to a bound, where it ends: so this waits.
-    pub safe modifier func tellMuch(m: FromPage): bool {
-        let done = self.tell(m);
+    safe modifier func drain(): void {
+        # What is served meanwhile may want to tell something, too.
+        if (self.isDraining) { return; }
+        self.isDraining = true;
         while (self.transport.unsent() > MOST_AHEAD) {
             self.look();
             if (self.transport.unsent() > MOST_AHEAD) { let some = self.end_.wait(5); }
         }
-        return done;
+        self.isDraining = false;
     }
 
     ## Whether the browser process takes as much with one message.
@@ -177,7 +207,7 @@ pub class PageLink {
         while (at < n) {
             let end_ = if (at + PART < n) { at + PART } else { n };
             let note = IpcPart(data = pieceOf(data, at, end_));
-            self.tellMuch(FromPage.IpcPart(note));
+            self.tell(FromPage.IpcPart(note));
             at = end_;
         }
         return n;
@@ -202,10 +232,19 @@ pub class PageLink {
 
     safe modifier func answerTo(id: int): ToPage {
         while (true) {
+            match (self.early.get(id)) {
+                Some(m) => {
+                    self.early.remove(id);
+                    self.body = self.bodies.get(id) ?? Packed();
+                    self.bodies.remove(id);
+                    return m;
+                }
+                None => {}
+            }
             match (self.end_.receive()) {
                 Some(got) => {
                     if (got.isAnswer) {
-                        if (got.id == id) {
+                        if (got.id != id) { self.early[got.id] = got.message; } else {
                             self.body = self.bodies.get(id) ?? Packed();
                             self.bodies.remove(id);
                             return got.message;
@@ -238,7 +277,7 @@ pub class PageLink {
             ToPage.AskRedirect(m) => {
                 let why = match self.judge {
                     Some(j) => j.judge(m.url, m.method),
-                    None => "",
+                    None => "No request of this page is on its way.",
                 };
                 let note = RedirectAnswer(yes = why == "", reason = why.slice(0, 1000));
                 let told = self.answer(got.id, FromPage.RedirectAnswer(note));

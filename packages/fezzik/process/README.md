@@ -17,7 +17,8 @@ Then, in the browser process:
 
 - `remote.RemoteEngine(system, embedder, fonts, fetcher, settings)`: a `PageEngine`. `pump()` handles what has come, `wait(ms)` waits for something, `running()`
   lists the processes, `setWatcher(watcher)` lets an event loop wake it instead of ticks.
-- `remote.RemoteSettings`: `most` processes (12), above which tabs of one site share one, and never two sites; `spare`: one stands ready;
+- `remote.RemoteSettings`: `most` processes (12), above which tabs of one site share one, and never two sites; `mostRuled` (8): more for pages under the
+  rules of a sandbox, which never share; when all are taken, a further one shows an error page; `share`: see "Tabs that share a process"; `spare`: one stands ready;
   `memory`: what a page process may hold; `home`: the user's home folder when it is not the system's; `limits`: see below; `hosts`, `hostHint`: the hosts that may be asked, as `HostList.add` of `fezzik.net` takes them. **Without them none is asked**; `setHosts` changes them.
 - `local.LocalEngine(engine)`: the same interfaces over `fezzik.engine` in this process.
 - `port`: the interfaces `PageEngine`, `EmbeddedPage` and `EngineMaker`. `evaluate` and `find` answer through a function.
@@ -25,7 +26,7 @@ Then, in the browser process:
   for each.
 - Web sockets and bodies that come in parts are streams (`lines`, `page_lines`): the page reads them while the server sends, and a server waits when
   the page does not read. They need a fetcher that `offersStreams`, as `PoolFetcher` does.
-- `linux.LinuxProcesses(keepOutput)`, `macos.MacProcesses(keepOutput)`, `windows.WindowsProcesses()`: the `ProcessSystem`.
+- `linux.LinuxProcesses(keepOutput)`, `macos.MacProcesses(keepOutput)`, `windows.WindowsProcesses()`: the `ProcessSystem`. The last two refuse to start any (Not yet).
 
 ## What a page process is not believed
 
@@ -46,18 +47,34 @@ documents each page has, from the answers that it delivered itself. By that it c
   for the tab from another site goes to another process. Only a GET for the address that the user named counts as the user's own, and one that a page of
   another site brought the user to does not, also when the user loads it again; what goes to a server without its consent has the methods and headers that
   Fetch allows for it;
+- redirects: of the way that servers send a request on, the page's process hears origins only, for its policy; of a redirect that nobody follows it
+  hears neither address nor headers. An address has at most 64 KB, the headers of a request 256 KB;
+- the application's own scheme: a process gets what `Embedder.serve` answers for addresses of its own origin, and otherwise only an answer that
+  allows it by `Access-Control-Allow-Origin`. This goes for scripts, styles, pictures and frames alike;
 - addresses: whatever a page names is parsed first and handed on written out in full; what is no address, `view-source:` and paths of Windows are refused;
 - the address of the tab: the one that the browser delivered, or a change of it within the origin. A name and a password in it are never shown;
 - trust (`PageOptions.trustedOrigins`), permissions and the clipboard: by the origin of the tab. A page with trusted origins has a process for its one origin.
-  A process that has shown a frame of another site, or of another origin when it is for one, has none of them any more, and gets no further page;
-- questions: 8 of a page wait at a time. Each is answered once, under a number of the browser's;
+  A process that has shown a frame of another site, or of another origin when it is for one, has none of them any more, and gets no further page.
+  Permissions and the clipboard are for a process that has only ever had documents of one origin: a frame of a sub-domain ends them. A tab that goes
+  to another origin of its site gets a new process for that, as long as there are fewer than `most` and it is alone in its own;
+- windows and choices: one window, and one choice (files, a list, a date, a colour), for each press of a button or a key that the browser itself saw,
+  within 5 s;
+- downloads: a page may start one by itself after the user went somewhere, and then one for each such press. A process has 16 places for files that are not
+  filled yet, which are free again when it ends;
+- redirects: a page has 10 s to say whether a request may follow one, else it ends. When all network processes are taken, a request that stands still loses its
+  place to another site: after 1 s when it waits for the page, after 10 s when it waits for the server;
+- dialogs: the browser counts them. After `stopDialogs` none comes, and no other question or list, until the user, not the page, takes the tab to another address;
+- the places where an origin keeps IndexedDB and caches: one process at a time has each (`ClaimPlace`), and no other reads or writes there until it gives it
+  back, has no document of the origin any more, or ends. When the user clears a partition, the owner hears of it before it may write again;
+- questions: 8 of a page wait at a time. That a script does not end, the browser says in its own words. Each is answered once, under a number of the browser's;
 - the history: while the user is on the way to another address, the page cannot send the tab elsewhere; of what the page itself wants one navigation is on
   its way at a time;
 - the clipboard: one copy shortly after input in the page that is shown, and one paste shortly after the key for it. For a menu call `paste(text)`;
 - what it takes: answers go through the socket in pieces, and a process that does not read gets no more of them. 256 MB may lie in the browser for one process
   and 512 MB for all, a request's body has at most 32 MB (64 MB under way for a process, 128 MB for all), an answer 128 MB, and 16 streams are open for all
   pages of a site (`RemoteSettings.limits`). One that asks on without reading is ended, and so is one that holds more memory than
-  `RemoteSettings.memory` (4 GB); a network process may hold `NetSettings.memory` (2 GB). Of shared memory a page gets its pictures, which are used again at other sizes, and at most 256 MB of fonts, the same for all.
+  `RemoteSettings.memory` (4 GB); a network process may hold `NetSettings.memory` (1 GB). 256 requests of a process may be
+  under way. When all hold too much together, the largest process of the site that holds most goes. Of shared memory a page gets its pictures, which are used again at other sizes, and at most 256 MB of fonts, the same for all.
 
 A process that breaks a rule of the messages, dies, or says nothing for 30 s ends alone. Its tabs show an error page with a link to reload, at most three times a
 minute by themselves. A network process has no files, and works for the servers of one
@@ -65,6 +82,21 @@ site only, so it never has the cookies of another; what it says of cookies count
 knows by itself: a network process that names another address ends, and so does one that makes another request of a redirect.
 
 `Embedder.readFile` and `readFileFor` run in the browser process: use `Files.read` and `Files.readFor` of `fezzik.files`, which open plain files only, up to a size.
+
+## Tabs that share a process
+
+Tabs of one origin and partition share a process, so that they have one IndexedDB. By origin and not by site, because permissions and the clipboard belong to
+a process that has only ever had documents of one origin: tabs of two origins of a site would take them from each other. A process takes no further tab
+
+- once it has had a document or a frame of another origin, or a text of the embedder;
+- when it, or the new tab, is under the rules of a sandbox;
+- while it does not answer, or when it holds half of the memory that it may.
+
+What it costs: a script that is busy in one tab holds up the others of its origin, they end together, and they have the memory of one process. The setting
+`share` turns it off. Above `most` processes the tabs of one site share, but never one under the rules of a sandbox. A tab that goes on to another origin leaves the
+others for a process of its own while there is room; a page and the windows that it opened stay together.
+
+Where one origin still has two processes, one of them has the database; the other waits for it a short while and is told when it is free.
 
 ## Checked
 
@@ -77,13 +109,19 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
 
 ## Not yet
 
-- macOS and Windows have only been type-checked. Windows polls every 4 ms.
+- In a style sheet of another site that was redirected, an address that starts with `/` resolves against the server that the page asked for, not the last
+  one; so does every
+  address when the page asked its own server, and what a script of another site imports by a relative address after a redirect. Other relative addresses of a sheet are right (`moved`).
+- macOS and Windows have only been type-checked, so no helper starts there: `ProcessSystem.refusal()` says why, and `start` answers with it. A program asks it first
+  and shows its pages in its own process then. To try them: `MacProcesses(keepOutput, isTrial = true)`, `WindowsProcesses(isTrial = true)`. Windows polls every 4 ms.
 - Frames get no processes of their own.
+- A file (`Content-Disposition: attachment`) from another origin of the same site goes to the process of the page that asked for it.
+- `document.domain = ...` changes nothing and throws nothing.
 - An opener is lost when its window goes to another site; `location.replace` to another site adds an entry; scroll positions and form contents do not
   survive a change of process.
 - 1.2 MB over a web socket and back take about 1 s: bytes are copied one by one (loup#2291).
 - Audio, the accessibility tree and Loup's grants do not reach a sandboxed page.
-- Two processes of one origin do not see each other's changes to an open IndexedDB.
+- Two processes of one origin cannot have its IndexedDB at the same time. Later the browser process is to own the databases, and page processes ask it.
 - Uploads of a page beyond 32 MB, and what it stores or downloads by itself beyond 64 MB, fail. An embedder that looks at requests gets their bodies as
   `bytes`, which take eight times their size in a native build for that moment. https promises (HSTS) are forgotten when the browser ends. A network process keeps its HTTP cache to itself.
 

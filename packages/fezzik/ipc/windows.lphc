@@ -16,7 +16,7 @@ from .wire import (IpcFramer, frame);
 extern native "kernel32" func GetLastError(): uint32;
 extern native "kernel32" func GetCurrentProcess(): int;
 extern native "kernel32" func GetCurrentProcessId(): uint32;
-extern native "kernel32" func QueryPerformanceCounter(out: int): int32;
+extern native "bcrypt" func BCryptGenRandom(algorithm: int, out: int, n: uint32, flags: uint32): int32;
 extern native "kernel32" func GetTickCount64(): int;
 extern native "kernel32" func Sleep(ms: uint32): void;
 extern native "kernel32" func CloseHandle(h: int): int32;
@@ -85,8 +85,14 @@ func mapped(h: int, frozen: bool): Result[SharedMemory, string] {
         return Err(i"shared memory cannot be mapped: error {$ e $}");
     }
     let about = newBlock(48);
-    let size = if (VirtualQuery(at, about, 48) == 0) { 0 } else { get64(about + 24) };
+    # MEM_COMMIT: pages that are only reserved would end their reader.
+    let size = if (VirtualQuery(at, about, 48) == 0 or get32(about + 32) != 4096) { 0 } else { get64(about + 24) };
     freeBlock(about);
+    if (size < 1) {
+        UnmapViewOfFile(at);
+        CloseHandle(h);
+        return Err("a handle is no memory that can be read");
+    }
     return Ok(WindowsMemory(h, at, size, frozen));
 }
 
@@ -114,6 +120,7 @@ class WindowsMemory implements SharedMemory {
         return true;
     }
 
+    pub func octet(at: int): int { return if (self.base == 0 or at < 0 or at >= self.bytes_) { 0 } else { get8(self.base + at) }; }
     pub func load(at: int, count: int): bytes {
         if (self.base == 0 or at < 0 or count < 0 or count > self.bytes_ - at) { return b""; }
         let from_ = self.base + at;
@@ -195,8 +202,10 @@ func partOf(b: bytes, n: int): bytes {
 
 pub class WindowsTransport implements Transport {
     var pipe: int;
-    # The process at the other end, for its handles; 0 in the helper.
-    let peer: int;
+    # The process at the other end, for its handles: a handle of its own, since the number of one that somebody else closes may soon be another process. 0 in the
+    # helper.
+    var peer: int;
+    let isHost: bool;
     let framer: IpcFramer;
     var fault_: string;
     var leaving: list[Leaving];
@@ -204,12 +213,13 @@ pub class WindowsTransport implements Transport {
     var kept: int;
     var room: int;
 
-    ## Owns `pipe`, not `peer`.
+    ## Owns `pipe`; of `peer` it makes a copy.
     pub func constructor(pipe: int, peer: int) {
         self.pipe = pipe;
-        self.peer = peer;
+        self.isHost = peer != 0;
+        self.peer = if (peer == 0) { 0 } else { another(peer, 0) };
         self.framer = IpcFramer(8);
-        self.fault_ = "";
+        self.fault_ = if (peer != 0 and self.peer == 0) { "the process at the other end cannot be reached" } else { "" };
         self.leaving = [];
         self.first = 0;
         self.kept = 0;
@@ -219,12 +229,16 @@ pub class WindowsTransport implements Transport {
         SetNamedPipeHandleState(pipe, self.room, 0, 0);
     }
 
-    pub safe modifier func expect(limits: list[int]): void { self.framer.expect(limits); }
+    pub safe modifier func expect(limits: list[int], handles: list[int]): void { self.framer.expect(limits, handles); }
+    safe modifier func forget(): void {
+        if (self.peer != 0) { CloseHandle(self.peer); }
+        self.peer = 0;
+    }
 
     pub safe modifier func send(p: Packet): Result[void, string] {
-        if (self.pipe == 0) {
+        if (self.pipe == 0 or (self.isHost and self.peer == 0)) {
             closeAll(p.handles);
-            return Err("the connection is closed");
+            return Err(if (self.pipe == 0) { "the connection is closed" } else { self.fault_ });
         }
         var numbers: list[int] = [];
         for (h in p.handles) {
@@ -235,7 +249,7 @@ pub class WindowsTransport implements Transport {
         }
         for (h in p.handles) {
             var v = h.descriptor();
-            if (self.peer != 0) {
+            if (self.isHost) {
                 # DUPLICATE_SAME_ACCESS
                 if (DuplicateHandle(GetCurrentProcess(), v, self.peer, self.room, 0 as uint32, 0 as int32, 2 as uint32) as int == 0) { v = 0; } else { v = get64(self.room); }
                 h.close();
@@ -330,12 +344,12 @@ pub class WindowsTransport implements Transport {
                 let b = p.body[n + 8 * k + i] as int;
                 if (i < 4) { v = v | (b << (8 * i)); } else if (b != 0) { large = true; }
             }
-            # Negative ones stand for a process or a thread itself.
-            if (v == 0 or large) {
+            # Negative ones, of 32 bits too, stand for a process, a thread or a token itself; and the system ignores the two lowest bits.
+            if (v == 0 or large or v >= 2147483648 or v % 4 != 0) {
                 closeAll(handles);
                 return self.wrong("a handle has no right number");
             }
-            if (self.peer != 0) {
+            if (self.isHost) {
                 # DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS
                 if (DuplicateHandle(self.peer, v, GetCurrentProcess(), self.room, 0 as uint32, 0 as int32, 3 as uint32) as int == 0) {
                     closeAll(handles);
@@ -367,6 +381,7 @@ pub class WindowsTransport implements Transport {
         if (self.pipe == 0 or self.first < self.leaving.length()) { return Err("the connection is in use or closed"); }
         let h = self.pipe;
         self.pipe = 0;
+        self.forget();
         freeBlock(self.room);
         self.room = 0;
         return Ok(WindowsHandle(h));
@@ -376,6 +391,7 @@ pub class WindowsTransport implements Transport {
         if (self.pipe == 0) { return; }
         CloseHandle(self.pipe);
         self.pipe = 0;
+        self.forget();
         self.leaving = [];
         self.first = 0;
         freeBlock(self.room);
@@ -385,10 +401,15 @@ pub class WindowsTransport implements Transport {
 
 ## Two connected ends of a pipe: the first for this process, the second for `startSandboxed` and then to be closed here.
 pub func pipePair(): Result[(int, int), string] {
-    let count = newBlock(8);
-    QueryPerformanceCounter(count);
-    let name = newWideText(i"\\\\.\\pipe\\fezzik.{$ GetCurrentProcessId() as int $}.{$ get64(count) $}");
-    freeBlock(count);
+    # A name that nobody can take before. BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    let chance = newBlock(16);
+    let known = BCryptGenRandom(0, chance, 16 as uint32, 2 as uint32) as int == 0;
+    let name = newWideText(i"\\\\.\\pipe\\fezzik.{$ GetCurrentProcessId() as int $}.{$ get32(chance) $}.{$ get32(chance + 4) $}.{$ get32(chance + 8) $}.{$ get32(chance + 12) $}");
+    freeBlock(chance);
+    if (!known) {
+        freeBlock(name);
+        return Err("no connection can be made: the system gives no random numbers");
+    }
     # PIPE_ACCESS_DUPLEX, FILE_FLAG_FIRST_PIPE_INSTANCE: nobody else has the name. PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS; one instance.
     let a = CreateNamedPipeW(name, 524291 as uint32, 9 as uint32, 1 as uint32, 1048576 as uint32, 1048576 as uint32, 0 as uint32, 0);
     # GENERIC_READ, GENERIC_WRITE; OPEN_EXISTING

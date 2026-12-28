@@ -8,7 +8,7 @@ from fezzik.engine.area import (StorageArea);
 from fezzik.engine.storage import (PageStorage);
 from fezzik.font.fontset import (FaceEntry, FontProvider);
 from fezzik.ipc.messages import (FontData, IpcFace);
-from fezzik.ipc.packed import (Packed, packed);
+from fezzik.compress.packed import (Packed, packed);
 from fezzik.ipc.shared import (SharedBytes);
 from fezzik.ipc.transport import (MemorySource);
 from fezzik.net.cookies import (CookieJar);
@@ -25,6 +25,8 @@ const MOST_SHARED_BYTES: int = 268435456;
 ## What the pages of one origin may keep, with its keys. `fezzik.storage` in the page's process has a lower limit of its own, and says so to scripts.
 const MOST_KEPT: int = 1207959552;
 const KEY_COST: int = 64;
+## The places of an origin that have one owner at a time: what comes after `originPrefix`. An owner keeps in its memory which pages are in use there.
+const PLACES: list[string] = ["idb", "cache"];
 
 # The sizes of what one origin keeps.
 class KeptSizes {
@@ -44,6 +46,21 @@ class KeptSizes {
         self.sizes.remove(key);
     }
     pub func of(key: string): int { return self.sizes.get(key) ?? 0; }
+}
+
+# The process that has a place.
+class PlaceOwner {
+    pub let serial: int;
+    ## The place was cleared, and it does not know yet.
+    pub var isStale: bool;
+    ## The processes that asked for it since.
+    pub let waiting: list[int];
+    pub func constructor(serial: int) {
+        self.serial = serial;
+        self.isStale = false;
+        self.waiting = [];
+    }
+    pub safe modifier func setStale(on: bool): void { self.isStale = on; }
 }
 
 # Lends `PageStorage` the one backend that the home has already.
@@ -69,6 +86,9 @@ pub class PartitionHome {
     let noCookies: CookieJar;
     var kept: dict[string, KeptSizes];
     var most: int;
+    var places: dict[string, PlaceOwner];
+    # Places that were taken back from a process, while nobody else had them since: it still knows what is there.
+    var rested: dict[string, int];
 
     pub func constructor(name: string, embedder: Embedder, rules: HostRules) {
         self.name = name;
@@ -79,6 +99,8 @@ pub class PartitionHome {
         self.noCookies = CookieJar();
         self.kept = {};
         self.most = MOST_KEPT;
+        self.places = {};
+        self.rested = {};
         safe { self.setHosts(rules); }
         self.storage.loadCookies(self.jar(), embedder.now());
     }
@@ -93,6 +115,86 @@ pub class PartitionHome {
 
     ## Another limit for an origin.
     pub safe modifier func setMostKept(n: int): void { self.most = n; }
+
+    # The place that a key, or the beginning of keys, is in; "": it is in none.
+    pub func placeOf(key: string): string {
+        let parts = key.split("/");
+        if (parts.length() < 7 or !PLACES.contains(parts[5])) { return ""; }
+        return parts.slice(0, 6).join("/") + "/";
+    }
+    ## Gives a place to a process, unless another has it.
+    pub safe modifier func claim(prefix: string, serial: int): bool {
+        if (self.placeOf(prefix) != prefix) { return false; }
+        match (self.places.get(prefix)) {
+            Some(o) => {
+                if (o.serial == serial) { return true; }
+                if (!o.waiting.contains(serial)) { o.waiting.push(serial); }
+                return false;
+            }
+            None => {}
+        }
+        self.places[prefix] = PlaceOwner(serial);
+        self.rested.remove(prefix);
+        return true;
+    }
+    ## Takes a place from a process that has no document for it any more.
+    pub safe modifier func takeBack(prefix: string, serial: int): list[int] {
+        # One that has not heard yet that the user cleared it knows nothing of worth.
+        let isStale = match self.places.get(prefix) {
+            Some(o) => o.isStale,
+            None => true,
+        };
+        let out = self.release(prefix, serial);
+        if (!isStale) { self.rested[prefix] = serial; }
+        return out;
+    }
+    ## Gives it again, without being asked, when nothing has changed there since.
+    pub safe modifier func resume(prefix: string, serial: int): bool {
+        return (self.rested.get(prefix) ?? -1) == serial and !self.places.containsKey(prefix) and self.claim(prefix, serial);
+    }
+    ## The process that a place was taken from and that still knows what was there; -1: none.
+    pub func restsWith(prefix: string): int { return self.rested.get(prefix) ?? -1; }
+    pub func resting(): list[(string, int)] {
+        var out: list[(string, int)] = [];
+        for (p in self.rested.keys()) { out.push((p, self.rested[p])); }
+        return out;
+    }
+    ## The process has ended.
+    pub safe modifier func forget(serial: int): void { for (p in self.rested.keys()) { if (self.rested[p] == serial) { self.rested.remove(p); } } }
+    ## Those that asked for it meanwhile are to be told.
+    pub safe modifier func release(prefix: string, serial: int): list[int] {
+        match (self.places.get(prefix)) {
+            Some(o) => {
+                if (o.serial == serial) {
+                    let out = o.waiting;
+                    self.places.remove(prefix);
+                    return out;
+                }
+            }
+            None => {}
+        }
+        return [];
+    }
+    ## Whether a process may touch a key as far as the places go.
+    pub func isFree(key: string, serial: int): bool {
+        if (self.places.len() == 0) { return true; }
+        return match self.places.get(self.placeOf(key)) {
+            Some(o) => o.serial == serial and !o.isStale,
+            None => true,
+        };
+    }
+    ## The places that are taken, and by whom.
+    pub func owned(): list[(string, int)] {
+        var out: list[(string, int)] = [];
+        for (p in self.places.keys()) { out.push((p, self.places[p].serial)); }
+        return out;
+    }
+    pub safe modifier func setStale(prefix: string, serial: int, on: bool): void {
+        match (self.places.get(prefix)) {
+            Some(o) => { if (o.serial == serial) { o.setStale(on); } }
+            None => {}
+        }
+    }
 
     # What is there is read once: a backend does not tell sizes.
     safe modifier func sizesOf(prefix: string): KeptSizes {
@@ -135,6 +237,7 @@ pub class PartitionHome {
     pub safe func save(): void { self.storage.save(self.jar()); }
     pub safe modifier func clear(): void {
         self.kept = {};
+        self.rested = {};
         let jar = self.jar();
         jar.clear("");
         match (self.session) {

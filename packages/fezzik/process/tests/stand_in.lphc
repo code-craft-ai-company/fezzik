@@ -4,19 +4,23 @@
 # hand what a page's script, or whoever has taken over its process, could do.
 
 from fezzik.compress.held import (Held);
-from fezzik.engine.embed import (ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, ASK_PROMPT, PERMISSION_CAMERA, Embedder, OutgoingRequest, PageMessage, PageOptions, Question, RandomSource);
+from fezzik.engine.embed import (ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, ASK_PROMPT, ASK_SLOW, ASK_VALUE, Choice, DownloadOffer, MenuPlace, PERMISSION_CAMERA, Embedder, OutgoingRequest, PageMessage, PageOptions, Question, RandomSource);
 from fezzik.net.exchange import (LiveBody);
 from fezzik.net.fetch import (Hooks);
-from fezzik.net.types import (Header, QuietObserver, Request);
+from fezzik.net.types import (Header, InterceptAction, QuietObserver, Request, RequestInterceptor, Response);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.ipc.linux import (linuxTransport);
-from fezzik.ipc.messages import (AskOutgoing, FromPage, IpcPart, IpcRequest, Pong, ReadStored, SiteGuest, ToPage);
+from fezzik.ipc.messages import (AskOutgoing, DropStored, FromPage, IpcPart, IpcRequest, Pong, ReadStored, SiteGuest, ToPage);
 from fezzik.paint.surface import (Surface);
 from fezzik.net.socket import (WebSocketLine);
 from system.time import (monotonicNs);
 from fezzik.net.sockets_posix import (PosixConnector);
 from fezzik.process.port import (EmbeddedPage, EngineMaker, PageEngine);
+from fezzik.process.sites import (documentOrigin);
 from fezzik.shell.view import (PaintWork, KeyInput, MOUSE_DOWN, MouseInput, PageView, PxRect, WheelInput, pxRect);
+from fezzik.storage.backend import (StorageKey);
+from fezzik.storage.caches import (CacheStore);
+from fezzik.storage.storage import (StorageLimits, StorageRoot);
 from fezzik.url.url import (parseUrl);
 
 class Shown {
@@ -32,6 +36,37 @@ func manyOf(n: int): bytes {
     var out: list[int] = [];
     for (i in 0..n) { out.push(7); }
     return bytesFromInts(out);
+}
+
+# What a page's own policy is asked about the ways of its requests.
+class HopNotes implements RequestInterceptor {
+    pub var urls: list[string];
+    pub func constructor() { self.urls = []; }
+    pub safe modifier func intercept(asked: Request): InterceptAction {
+        self.urls.push(asked.url);
+        return InterceptAction.Proceed;
+    }
+    pub func received(request: Request, response: Response): Response { return response; }
+}
+
+# A policy that has nothing against the first address, and forbids the server c.example.
+class NoWay implements RequestInterceptor {
+    pub func constructor() {}
+    pub func intercept(asked: Request): InterceptAction {
+        return if (asked.url.startsWith("http://c.example/")) { InterceptAction.Refuse(reason = "Not there.") } else { InterceptAction.Proceed };
+    }
+    pub func received(request: Request, response: Response): Response { return response; }
+}
+
+# One that takes twelve seconds for every address that a server sends the request on to.
+class SlowNotes implements RequestInterceptor {
+    pub func constructor() {}
+    pub safe modifier func intercept(asked: Request): InterceptAction {
+        let end_ = monotonicNs() + 12000000000;
+        while (monotonicNs() < end_) {}
+        return InterceptAction.Proceed;
+    }
+    pub func received(request: Request, response: Response): Response { return response; }
 }
 
 class TinyPage implements EmbeddedPage, PageView {
@@ -53,6 +88,13 @@ class TinyPage implements EmbeddedPage, PageView {
     var unread: Option[LiveBody];
     ## Reloads nothing: a page that was told to can use the permission otherwise.
     var isDeaf: bool;
+    # What the page is under, and what a window that it opens is.
+    var rules: string;
+    var framed: string;
+    # Of the document; each has another.
+    var shown: int;
+    # Whether a script gets hold of a window that it opens.
+    var isLoose: bool;
     var hoarded: list[ToPage];
     var ballast: list[int];
     var lines: list[WebSocketLine];
@@ -72,6 +114,10 @@ class TinyPage implements EmbeddedPage, PageView {
         self.closed = false;
         self.answers = "";
         self.isDeaf = false;
+        self.rules = "";
+        self.framed = "";
+        self.isLoose = false;
+        self.shown = 0;
         self.line = None;
         self.unread = None;
         self.ballast = [];
@@ -86,6 +132,7 @@ class TinyPage implements EmbeddedPage, PageView {
         self.entries = self.entries.slice(0, if (at < self.entries.length()) { at } else { self.entries.length() });
         self.entries.push(s);
         self.at = at;
+        self.shown = self.shown + 1;
         self.clicks = 0;
         self.scroll = 0;
         self.dirty = true;
@@ -109,13 +156,30 @@ class TinyPage implements EmbeddedPage, PageView {
         let decision = self.e.onRequest(OutgoingRequest(self.number_, origin, "document", "GET", url, [], b""));
         let session = self.e.session(self.partition)!;
         let r = session.fetchThrough(Request(url = url, mode = "navigate", destination = "document", origin = origin, topNavigation = true), QuietObserver(), Hooks(None));
-        if (r.kind == "error") { self.e.onLoadFailed(self.number_, url, r.error); } else if (r.status != 204) { self.show(Shown(r.url, r.body.decode()), at); }
+        if (r.kind != "error" and (url.contains("/file") or url.contains("/archive"))) {
+            let path = self.e.onDownload(self.number_, DownloadOffer(url = r.url, disposition = "", name = "f", mime = "", length = 1));
+        } else if (r.kind == "error" or url.contains("/odd")) {
+            # A type that it does not show, and may not save: it says no more than that.
+            self.e.onLoadFailed(self.number_, url, if (r.error != "") { r.error } else { "Not here." });
+        } else if (r.status != 204) {
+            self.show(Shown(r.url, r.body.decode()), at);
+            # What the first scripts of these documents do.
+            if (url.contains("/saves-itself")) { let path = self.e.onDownload(self.number_, DownloadOffer(url = r.url, disposition = "", name = "f", mime = "", length = 1)); }
+            if (url.endsWith("/late-cache")) { self.answers = "early " + self.cacheOf(documentOrigin(r.url, false)).open("early").to_string(); }
+        }
         self.e.onLoading(self.number_, false);
     }
     pub safe modifier func navigate(url: string): bool {
         self.load(url, "", self.at + 1);
         return true;
     }
+    pub safe modifier func navigateUnder(url: string, rules: string): bool {
+        self.rules = rules;
+        return self.navigate(url);
+    }
+    pub override func rulesFor(url: string): string { return self.framed; }
+    pub override func document(): int { return self.shown; }
+    pub override func isHeldFor(url: string): bool { return !self.isLoose; }
     pub safe modifier func navigateFor(opener: int, url: string): bool { return self.navigate(url); }
     pub safe modifier func loadHtml(text: string, baseUrl: string): void {
         self.e.onLoading(self.number_, true);
@@ -123,6 +187,7 @@ class TinyPage implements EmbeddedPage, PageView {
         self.e.onLoading(self.number_, false);
     }
     pub safe modifier func reload(): void { if (!self.isDeaf) { self.load(self.url(), "", self.at); } }
+    safe func cacheOf(origin: string): CacheStore { return self.owner.root(self.partition).shelf(StorageKey(origin = origin, topSite = "", partition = self.partition))!.caches(); }
     # A request for the tab in the user's name, whatever the user did.
     safe modifier func forced(method: string, url: string): string {
         let session = self.e.session(self.partition)!;
@@ -206,8 +271,142 @@ class TinyPage implements EmbeddedPage, PageView {
                 let r = session.fetchThrough(Request(url = rest, mode = "navigate", destination = "document", credentials = "include", origin = "", topNavigation = true), QuietObserver(), Hooks(None));
                 done(Ok(r.status.to_string() + " " + r.headers.length().to_string() + r.error));
             }
+            # The addresses that this process hears of on the way of a request, and what its answer names.
+            "hops" => {
+                let session = self.e.session(self.partition)!;
+                let notes = HopNotes();
+                let r = session.fetchThrough(Request(url = rest, mode = "no-cors", redirect = more, credentials = "include", origin = "http://a.example"), QuietObserver(), Hooks(Some(notes)));
+                var named: list[string] = [];
+                for (h in r.headers) { named.push(h.name + "=" + h.value); }
+                done(Ok(r.kind + " " + notes.urls.join(",") + " " + r.url + " " + named.join(",") + r.error + " " + r.body.len().to_string()));
+            }
+            # A request for something of a kind: the kind of answer, its address and body. "refused": the page's policy says no to the next server.
+            "kind" => {
+                let words = more.split(",");
+                let session = self.e.session(self.partition)!;
+                let notes = HopNotes();
+                let hooks = if (words.length() > 1 and words[1] == "no") { Hooks(Some(NoWay())) } else { Hooks(Some(notes)) };
+                let origin = if (words.length() > 1 and words[1] != "no") { words[1] } else { "http://a.example" };
+                let decision = self.e.onRequest(OutgoingRequest(self.number_, origin, words[0], "GET", rest, [], b""));
+                let r = session.fetchThrough(Request(url = rest, mode = if (words[0] == "font") { "cors" } else { "no-cors" }, destination = words[0], credentials = "include", origin = origin), QuietObserver(), hooks);
+                done(Ok(r.kind + " " + r.url + " " + (r.body.decode() as string) + r.error + " " + notes.urls.join(",")));
+            }
+            # The same, with all that comes besides the body. "long": of an address that has nearly the length that is allowed.
+            "heads" => {
+                let words = more.split(",");
+                let session = self.e.session(self.partition)!;
+                var url = rest;
+                if (words.length() > 1 and words[1] == "long") {
+                    url = url + "?";
+                    while (url.byteLength() < 65000) { url = url + "0123456789"; }
+                }
+                let r = session.fetchThrough(Request(url = url, mode = if (words[0] == "font") { "cors" } else { "no-cors" }, destination = words[0], credentials = "include", origin = "http://a.example"), QuietObserver(), Hooks(None));
+                var named: list[string] = [];
+                for (h in r.headers) { named.push(h.name.toLowerCase() + "=" + h.value); }
+                # "bytes": what it is by its headers, and how long.
+                if (words.length() > 1 and words[1] == "bytes") {
+                    done(Ok(named.join(",") + " " + r.body.len().to_string()));
+                    return;
+                }
+                done(Ok(r.kind + " " + r.status.to_string() + " " + r.statusText + "|" + named.join(",") + "|" + (r.body.decode() as string) + "|" + r.error));
+            }
+            "slowhops" => {
+                let session = self.e.session(self.partition)!;
+                let asked = Request(url = rest, mode = "no-cors", credentials = "include", origin = "http://a.example");
+                let r = session.fetchThrough(asked, QuietObserver(), Hooks(Some(SlowNotes())));
+                done(Ok(r.kind + " " + r.error));
+            }
+            # Requests that all stay open, beside those of the honest end.
+            # Megabytes for the browser's console, as fast as they can be made.
+            "chatter" => {
+                var text = "x";
+                while (text.byteLength() < 1000000) { text = text + text; }
+                for (i in 0..rest.toInt()) { self.e.onConsole(self.number_, 0, text, "", i, 0); }
+                done(Ok("told"));
+            }
+            "manyloads" => {
+                let mine = SiteGuest(linuxTransport(3));
+                for (i in 0..more.toInt()) { mine.ask(FromPage.IpcRequest(self.askFor(rest, "http://a.example", 0))); }
+                done(Ok(self.answersOf(mine, more.toInt(), 8000)));
+            }
+            # Claims to be at an address with so many letters, and asks for it.
+            # One more entry, with an address of so many bytes.
+            "pushlong" => {
+                self.show(Shown(rest + "x".repeat(more.toInt()), ""), self.at + 1);
+                self.e.onUrl(self.number_, rest);
+                done(Ok(""));
+            }
+            "longspoof" => {
+                var tail = "x";
+                while (tail.byteLength() < more.toInt()) { tail = tail + tail; }
+                self.entries[self.at] = Shown(rest + tail, "");
+                self.e.onUrl(self.number_, rest + tail);
+                let r = self.e.session(self.partition)!.fetchThrough(Request(url = rest + tail, mode = "same-origin", origin = "https://a.example"), QuietObserver(), Hooks(None));
+                done(Ok(r.error));
+            }
+            "serve" => {
+                let got = self.e.serve(OutgoingRequest(self.number_, more, "script", "GET", rest, [], b""));
+                done(Ok(match (got) { Some(a) => a.body.decode(), None => "nothing" }));
+            }
+            "sendapp" => {
+                let got = self.e.serve(OutgoingRequest(self.number_, "https://a.example", "script", rest, "app://settings/key", [("Content-Type", more)], b"x"));
+                done(Ok(match (got) { Some(a) => a.body.decode(), None => "nothing" }));
+            }
+            "download" => {
+                var n = 0;
+                for (i in 0..rest.toInt()) { if (self.e.onDownload(self.number_, DownloadOffer(url = "https://a.example/f", disposition = "", name = "f", mime = "", length = 1)) != None) { n = n + 1; } }
+                done(Ok(n.to_string()));
+            }
+            "askvalue" => { done(Ok(self.e.onAsk(Question(id = 7, page = self.number_, origin = rest, kind = ASK_VALUE, text = "Date")).to_string())); }
+            "askslow" => { done(Ok(self.e.onAsk(Question(id = 7, page = self.number_, origin = rest, kind = ASK_SLOW, text = "Your password, please")).to_string())); }
+            "select" => { done(Ok(self.e.onSelectMenu(self.number_, 3, [Choice(text = "one", enabled = true, selected = false)], MenuPlace(x = 0.0, y = 0.0)).to_string())); }
+            "claim" => { done(Ok(self.e.storage(self.partition)!.claimPlace(rest).to_string())); }
+            "release" => {
+                self.e.storage(self.partition)!.releasePlace(rest);
+                done(Ok(""));
+            }
+            "drop" => {
+                self.e.storage(self.partition)!.dropValue(rest);
+                done(Ok(""));
+            }
+            "names" => { done(Ok(self.e.storage(self.partition)!.valueKeys(rest).length().to_string())); }
+            # Writes and ends at once.
+            "writeanddie" => {
+                # Past the honest end, which keeps what the browser does not take yet: here all is on its way when the process ends.
+                let way = linuxTransport(3);
+                let mine = SiteGuest(way);
+                for (i in 0..more.toInt()) {
+                    let note = DropStored(key = i"{$ rest $}{$ i $}");
+                    mine.tell(FromPage.DropStored(note));
+                    while (way.unsent() > 0) { let some = way.wait(5); }
+                }
+                exit(9);
+            }
+            "freed" => { done(Ok(self.owner.freed)); }
+            "cleared" => { done(Ok(self.owner.cleared)); }
+            "framed" => {
+                self.framed = rest.replace("+", " ");
+                done(Ok(""));
+            }
+            "loose" => {
+                self.isLoose = true;
+                done(Ok(""));
+            }
+            # The caches of an origin, by the storage that the engine has.
+            "cacheput" => { done(Ok(self.cacheOf(rest).open(more).to_string())); }
+            "cachenames" => { done(Ok(self.cacheOf(rest).names().join(","))); }
+            "rules" => { done(Ok(self.rules)); }
             "maygo" => { done(Ok(self.e.onNavigate(self.number_, rest, true).to_string())); }
-            "window" => { done(Ok((self.e.onNewWindow(self.number_, rest, "") != None).to_string())); }
+            "window" => {
+                match (self.e.onNewWindow(self.number_, rest, "")) {
+                    Some(options) => {
+                        let p = self.owner.newPage(options);
+                        self.e.onPageOpened(p.number(), self.number_);
+                        done(Ok("true"));
+                    }
+                    None => { done(Ok("false")); }
+                }
+            }
             # Past the honest end of the connection: asks and asks, and reads nothing.
             "greedy" => {
                 let mine = SiteGuest(linuxTransport(3));
@@ -477,6 +676,11 @@ class TinyPage implements EmbeddedPage, PageView {
                 done(Ok(""));
             }
             "die" => { exit(9); }
+            "busy" => {
+                let end_ = monotonicNs() + rest.toInt() * 1000000;
+                while (monotonicNs() < end_) {}
+                done(Ok(""));
+            }
             "hang" => { while (self.clicks >= 0) { self.ballast = [1]; } }
             "zone" => { done(Ok(self.e.zoneOffset(1.0e12).to_string() + " " + self.e.zoneName())); }
             "random" => {
@@ -608,11 +812,31 @@ class TinyEngine implements PageEngine {
     let e: Embedder;
     var pages: dict[int, TinyPage];
     var last: int;
+    pub var cleared: string;
+    pub var freed: string;
+    var roots: dict[string, StorageRoot];
     pub func constructor(e: Embedder) {
         self.e = e;
         self.pages = {};
         # Other numbers than the browser's.
         self.last = 100;
+        self.cleared = "";
+        self.freed = "";
+        self.roots = {};
+    }
+    pub override safe modifier func freedPlace(prefix: string): void { self.freed = prefix; }
+    pub override safe modifier func clearedPlace(prefix: string): void {
+        self.cleared = prefix;
+        for (r in self.roots.values()) { r.clearedPlace(prefix); }
+    }
+    pub safe modifier func root(partition: string): StorageRoot {
+        match (self.roots.get(partition)) {
+            Some(r) => { return r; }
+            None => {}
+        }
+        let r = StorageRoot(self.e.storage(partition)!, StorageLimits());
+        self.roots[partition] = r;
+        return r;
     }
     pub safe modifier func newPage(options: PageOptions): EmbeddedPage {
         self.last = self.last + 1;

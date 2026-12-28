@@ -4,7 +4,7 @@
 # of the address that it asks, and what it says of cookies counts for that address alone.
 
 from fezzik.ipc.messages import (AllowHosts, AskHop, CancelFetch, Fetch, Fetched, FromWorker, HopVerdict, IpcCookie, LineClose, LineOpened, LineSend, LineTaken, OpenLine, ToWorker, WorkerHost, WorkerSetup);
-from fezzik.ipc.packed import (Packed);
+from fezzik.compress.packed import (Packed);
 from fezzik.ipc.transport import (MemorySource);
 from fezzik.net.connect import (ProxySettings);
 from fezzik.net.cookies import (Cookie);
@@ -18,12 +18,12 @@ from fezzik.url.url import (hostOf, parseUrl);
 from system.time import (monotonicNs);
 from .allowed import (HostRules);
 from .convert import (LABEL, closeShared, cookieIn, cookieOut, cutText, headersIn, headersOut, shareOut, sharePacked);
-from .fetching import (Fetcher);
+from .fetching import (Fetcher, PUMP_MS);
 from .lines import (PageLine, ServerLine);
 from .home import (PartitionHome);
 from .site_load import (SiteLoad);
 from .sites import (isSameDocument, placeOf);
-from .system import (ProcessSystem, ROLE_NETWORK, STILL_RUNS, StartedHelper);
+from .system import (ProcessSystem, ROLE_NETWORK, STILL_RUNS, StartedHelper, endingText);
 from .watch import (HelperWatch);
 from .one_request import (OneRequest);
 
@@ -42,6 +42,12 @@ const MOST_REQUESTS: int = 200;
 const IDLE_MS: int = 60000;
 ## A request that was given up has to end in this time.
 const CANCEL_MS: int = 3000;
+## So long a page's process may take to say whether a redirect may be followed: a page under load answers after a second or two, and a place is not held longer.
+const VERDICT_MS: int = 10000;
+## When another site waits for a place, one is taken from a request whose page has not answered for so long: an honest page answers within a frame or two.
+const SLOW_VERDICT_MS: int = 1000;
+## And from one whose server has said nothing for so long: a slow server answers sooner, and only a site with more places than others loses one.
+const SILENT_MS: int = 10000;
 ## Processes that are taken by an open stream, besides those that fetch.
 const MOST_LINES: int = 128;
 
@@ -56,7 +62,7 @@ pub struct NetSettings {
     ## Whether its connections can tell when data is there (`Connector.tells`): without that no socket or stream is kept open.
     pub let streams: bool = true;
     ## Bytes of memory for one process.
-    pub let memory: int = 2147483648;
+    pub let memory: int = 1073741824;
 }
 
 func hostOfUrl(url: string): string {
@@ -86,6 +92,8 @@ interface Onward {
     func unsent(): int;
 }
 
+const NET_OVER: string = "The network process has ended.";
+
 class NetProcess implements ServerLine {
     pub let serial: int;
     pub let helper: StartedHelper;
@@ -108,8 +116,19 @@ class NetProcess implements ServerLine {
     var body: Packed;
     var carried: int;
     var why: string;
+    ## How it ended, for a log.
+    pub var cause: string;
+    # What it did that ends it.
+    var failed: string;
     ## The request was given up then; -1: it was not.
     pub var cancelled: int;
+    # Since when the page's process is asked about a redirect, and under which number the network process waits; -1: it is not.
+    var judged: int;
+    var judgedId: int;
+    # When it last had something to do or to say.
+    var heard: int;
+    ## It may have more to say than it was listened to.
+    pub var isCut: bool;
     ## A stream is open; and who hears it, once the page has its number.
     pub var isLive: bool;
     var hears: PageLine?;
@@ -121,6 +140,7 @@ class NetProcess implements ServerLine {
         self.next = next;
         self.sent = Request(url = "");
         self.worksFor = "";
+        self.cause = "";
         self.serial = serial;
         self.helper = helper;
         self.host = WorkerHost(helper.channel());
@@ -133,8 +153,13 @@ class NetProcess implements ServerLine {
         self.at = "";
         self.body = Packed();
         self.carried = 0;
-        self.why = "The network process has ended.";
+        self.why = NET_OVER;
+        self.failed = "";
         self.cancelled = -1;
+        self.judged = -1;
+        self.judgedId = 0;
+        self.heard = nowMs();
+        self.isCut = false;
         self.isLive = false;
         self.hears = None;
         self.liveUrl = "";
@@ -181,6 +206,8 @@ class NetProcess implements ServerLine {
         self.number = number;
         self.requests = self.requests + 1;
         self.cancelled = -1;
+        self.judged = -1;
+        self.heard = nowMs();
         self.body = Packed();
         self.at = hostOfUrl(r.url);
         self.lastHost = self.at;
@@ -241,7 +268,8 @@ class NetProcess implements ServerLine {
     ## The server sends the request on. The page's policy is asked first, which may take a while.
     safe modifier func hop(id: int, m: AskHop): void {
         # A redirect keeps the method or makes it a GET, and takes headers away. A process that was taken over cannot send another request than the page's.
-        if (m.method != self.sent.method and m.method != "GET") {
+        if (self.judged >= 0 or (m.method != self.sent.method and m.method != "GET")) {
+            self.failed = "it made another request of a redirect";
             self.host.close();
             return;
         }
@@ -256,6 +284,8 @@ class NetProcess implements ServerLine {
                 next.url = m.url;
                 next.headers = heldBy(self.sent.headers, headersIn(given));
                 if (m.method != self.sent.method) { l.dropBody(); }
+                self.judged = nowMs();
+                self.judgedId = id;
                 l.lookAt(next, func(what: InterceptAction): void { safe { me.verdict(id, l, what); } });
             }
             None => { self.refuse(id, "Stopped."); }
@@ -265,7 +295,34 @@ class NetProcess implements ServerLine {
         let note = HopVerdict(yes = false, reason = cutText(why, LABEL), credentials = "omit", method = "GET", url = "", headers = [], cookies = []);
         self.host.answer(id, ToWorker.HopVerdict(note));
     }
+    ## Whether its request stands still, as the page or the server says nothing: then it can make room.
+    pub func isStuck(): bool {
+        if (self.load == None) { return false; }
+        let now = nowMs();
+        return if (self.judged >= 0) { now - self.judged > SLOW_VERDICT_MS } else { now - self.heard > SILENT_MS };
+    }
+    # The page's process has not said whether the request may go on: it may not.
+    safe modifier func giveUp(): void {
+        let left = self.load;
+        let id = self.judgedId;
+        self.judged = -1;
+        self.load = None;
+        self.cancelled = nowMs();
+        self.refuse(id, "Stopped.");
+        match (left) {
+            Some(l) => { l.fail("The page did not say in time whether a redirect may be followed."); }
+            None => {}
+        }
+    }
     safe modifier func verdict(id: int, load: SiteLoad, what: InterceptAction): void {
+        # It comes too late when the request was given up.
+        let isHere = match self.load {
+            Some(l) => l.isSame(load) and self.judged >= 0 and self.judgedId == id,
+            None => false,
+        };
+        if (!isHere) { return; }
+        self.judged = -1;
+        self.heard = nowMs();
         match (what) {
             InterceptAction.Change(asked) => {
                 var r = self.secured(asked);
@@ -359,6 +416,7 @@ class NetProcess implements ServerLine {
 
     # It says what cannot be: it ends.
     safe modifier func fails(load: SiteLoad?): void {
+        self.failed = "it said what cannot be";
         self.host.close();
         match (load) {
             Some(l) => { l.fail("The network process failed."); }
@@ -408,8 +466,18 @@ class NetProcess implements ServerLine {
 
     ## Handles what has come. False: the process is of no more use.
     pub safe modifier func pump(): bool {
-        while (self.host.ended() == "") { if (!self.step()) { break; } }
+        let start = nowMs();
+        self.isCut = false;
+        while (self.host.ended() == "") {
+            if (nowMs() - start >= PUMP_MS) {
+                self.isCut = true;
+                break;
+            }
+            if (!self.step()) { break; }
+        }
+        if (self.isCut) { return true; }
         if (self.host.ended() == "") { let some = self.host.wait(0); }
+        if (self.judged >= 0 and nowMs() - self.judged > VERDICT_MS) { self.giveUp(); }
         let isLate = self.cancelled >= 0 and nowMs() - self.cancelled > CANCEL_MS;
         return self.host.ended() == "" and self.helper.ending() == STILL_RUNS and !isLate;
     }
@@ -418,6 +486,7 @@ class NetProcess implements ServerLine {
     safe modifier func step(): bool {
         match (self.host.receive()) {
             Some(got) => {
+                self.heard = nowMs();
                 self.take(got.id, got.message);
                 return true;
             }
@@ -456,6 +525,7 @@ class NetProcess implements ServerLine {
 
     pub safe modifier func cancel(): void {
         self.load = None;
+        self.judged = -1;
         self.cancelled = nowMs();
         self.host.tell(ToWorker.CancelFetch(CancelFetch(number = self.number)));
     }
@@ -465,8 +535,11 @@ class NetProcess implements ServerLine {
     pub safe modifier func end(): void {
         let left = self.load;
         self.load = None;
+        let ran = self.helper.ending() == STILL_RUNS;
+        let fault = self.host.ended();
         self.host.close();
         self.helper.kill();
+        self.cause = endingText(self.helper.ending(), ran, fault, if (self.failed != "") { self.failed } else if (ran and fault == "" and self.why == NET_OVER) { "" } else { self.why });
         if (self.isLive) { self.lineOver(1006, self.why, false); }
         match (left) {
             Some(l) => { l.fail(self.why); }
@@ -498,10 +571,13 @@ pub class PoolFetcher implements Fetcher, Onward {
     var opened: int;
     var rules: HostRules;
     var watch: HelperWatch?;
+    ## How the last processes ended, for a log. An address is never in it.
+    pub var endings: list[string];
     var looked: int;
 
     pub func constructor(system: ProcessSystem, settings: NetSettings, most: int) {
         self.looked = 0;
+        self.endings = [];
         self.system = system;
         self.settings = settings;
         self.most = if (most < 1) { 1 } else { most };
@@ -563,6 +639,14 @@ pub class PoolFetcher implements Fetcher, Onward {
             if (self.processes.length() - lines >= self.most or lines >= MOST_LINES) {
                 # One of another partition or site that has nothing to do makes room.
                 for (p in self.processes) { if (!p.isBusy()) { found = Some(p); } }
+                if (found == None and lines >= MOST_LINES) { found = self.spareLine(w.load.site()); }
+                if (found == None and self.processes.length() - lines >= self.most) {
+                    found = self.stuck(w.load.site());
+                    match (found) {
+                        Some(p) => { p.stop("Others needed its place."); }
+                        None => {}
+                    }
+                }
                 match (found) {
                     Some(p) => { self.drop(p); }
                     None => { return false; }
@@ -583,6 +667,36 @@ pub class PoolFetcher implements Fetcher, Onward {
             self.drop(p);
         }
         return true;
+    }
+
+    # With all places for streams taken: one of the site that has the most of them, unless `site` itself would then have as many.
+    func spareLine(site: string): NetProcess? {
+        var counts: dict[string, int] = {};
+        for (p in self.processes) { if (p.isLive) { counts[p.worksFor] = (counts.get(p.worksFor) ?? 0) + 1; } }
+        var found: NetProcess? = None;
+        var most = (counts.get(site) ?? 0) + 1;
+        for (p in self.processes) {
+            if (p.isLive and (counts.get(p.worksFor) ?? 0) > most) {
+                most = counts.get(p.worksFor) ?? 0;
+                found = Some(p);
+            }
+        }
+        return found;
+    }
+
+    # With all places for requests taken: one that stands still, of the site that has the most, unless `site` itself would then have as many.
+    func stuck(site: string): NetProcess? {
+        var counts: dict[string, int] = {};
+        for (p in self.processes) { if (!p.isLive and p.isBusy()) { counts[p.worksFor] = (counts.get(p.worksFor) ?? 0) + 1; } }
+        var found: NetProcess? = None;
+        var most = (counts.get(site) ?? 0) + 1;
+        for (p in self.processes) {
+            if (!p.isLive and p.isStuck() and (counts.get(p.worksFor) ?? 0) > most) {
+                most = counts.get(p.worksFor) ?? 0;
+                found = Some(p);
+            }
+        }
+        return found;
     }
 
     safe modifier func open(home: PartitionHome, place: string): Result[NetProcess, string] {
@@ -622,6 +736,8 @@ pub class PoolFetcher implements Fetcher, Onward {
         }
         let gone = process;
         gone.end();
+        self.endings.push(i"network process {$ gone.serial $}: " + gone.cause);
+        if (self.endings.length() > 50) { let last = self.endings.slice(1, self.endings.length()); self.endings = last; }
     }
 
     pub safe modifier func setHosts(rules: HostRules): void {
@@ -684,10 +800,15 @@ pub class PoolFetcher implements Fetcher, Onward {
         return n;
     }
     pub func offersStreams(): bool { return self.settings.streams; }
+    pub func endedHelpers(): list[string] { return self.endings; }
     pub safe modifier func setWatch(watch: HelperWatch): void { self.watch = Some(watch); }
     pub func isBusy(): bool {
         if (self.queue.length() > 0) { return true; }
         for (p in self.processes) { if (p.isBusy()) { return true; } }
+        return false;
+    }
+    pub func isCut(): bool {
+        for (p in self.processes) { if (p.isCut) { return true; } }
         return false;
     }
     pub func helpers(): list[StartedHelper] {

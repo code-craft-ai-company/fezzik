@@ -20,6 +20,8 @@ Shuts a helper process in, so that a hostile page that takes it over is meant to
 
 - `startSelf(arguments, channel, keepOutput): Result[int, string]` — starts this program again; `channel` becomes its descriptor 3
   (`CHANNEL_DESCRIPTOR`). It gets no environment and, unless `keepOutput`, no output: a terminal can be read through its output descriptor.
+  Nor does it get anything else that is open. On Linux 5.11 and later this marks every descriptor of the calling process from 4 on as one that no program
+  started by it gets; an application that means to hand one on to a program of its own has to give it a new mark after that.
 - `helperEnd(pid, wait): int?`, `endHelper(pid)`.
 
 On Windows `startSandboxed(profile, arguments, channel): Result[WindowsHelper, string]` starts and shuts in at once; `channelOf(arguments)`, `helperEnd`, `endHelper`,
@@ -33,12 +35,13 @@ On Windows `startSandboxed(profile, arguments, channel): Result[WindowsHelper, s
 |---|---|---|
 | Linux, x86-64 and arm64 | no new privileges; no capabilities; a system call filter that names what is allowed; not traceable; no core file; 1024 descriptors; 8 GB of address space (page, decoder); for the network process Landlock | namespaces of its own (page, decoder); Landlock (page, decoder) |
 | macOS | Seatbelt, nothing allowed by default; no limit on memory | |
-| Windows | an AppContainer of its own without capabilities; nothing of the environment but `SystemRoot`; a job of one process, with 8 GB of memory (page, decoder); no child processes | no new code; strict handle checks |
+| Windows | an AppContainer of its own without capabilities, and without the rights that all apps have (page, decoder); nothing of the environment but `SystemRoot`; a job of one process, with 8 GB of memory (page, decoder); no child processes | no new code; strict handle checks; no extensions; libraries of this machine only |
 
 **Checked:** Linux x86-64, kernel 6.18, as root with and without capabilities. `tools/hostile` tries 40 things in each profile: files, sockets, processes, tracing,
 devices, memory that runs. It first does those that are harmless without a sandbox, to show that they work there. The refusals of the system
 were tried too, with `strace` faults: without Landlock, filter, capabilities call or closed descriptors the answer is an error, as it should be.
-arm64: the filter's rules by `tests/`, not on a machine. **macOS and Windows have never run**: they type-check.
+arm64: the filter's rules by `tests/`, not on a machine. **macOS and Windows have never run**: they are type-checked, no more, and
+`fezzik.process` starts no helper there.
 
     cd tools/hostile && loup-bootstrap build --target native -o hostile && ./hostile
 
@@ -47,9 +50,11 @@ arm64: the filter's rules by `tests/`, not on a machine. **macOS and Windows hav
 - Threads in a helper. The filter refuses them.
 - Linux: what files are called and how large they are can still be seen by the network process (Landlock does not hide it). Host names resolve
   by DNS over the network only: no local resolver over a Unix socket.
-- macOS: a helper does not end with its parent, only with its channel.
+- macOS: a helper does not end with its parent, only with its channel. Built for arm64 only.
+- The network process may ask servers on this machine as well.
 - Windows: files for the network process; keeping helpers from the window system (they are the same program, which links user32); a browser that itself
-  runs in a job may be refused the desktop limits, and then no helper starts. The program has to be where AppContainers may read it.
+  runs in a job may be refused the desktop limits, and then no helper starts. While `startSandboxed` runs,
+  no other thread may start a program that inherits handles. The program has to be where AppContainers may read it.
 - A GPU profile.
 
 ## Sources

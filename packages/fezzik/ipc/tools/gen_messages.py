@@ -309,9 +309,10 @@ def generate(s):
         out += [f"pub func messagesOf{direction}(): Direction {{"]
         out += wrap("let names = [", ['""'] + [f'"{m}"' for m in number], "];", "    ")
         out += wrap("let limits = [", [str(x) for x in limits], "];", "    ")
+        out += wrap("let handles = [", [str(x) for x in [0] + [sum(t.handles for _, t, _ in f) for _, f, _ in messages]], "];", "    ")
         out += wrap("let asks = [", ["0"] + [str(there[s.asks[m][0]]) if m in s.asks else "0" for m in number], "];", "    ")
         out += wrap("let answers = [", ["false"] + ["true" if m in answers else "false" for m in number], "];", "    ")
-        out += ["    return Direction(names = names, limits = limits, asks = asks, answers = answers);", "}", ""]
+        out += ["    return Direction(names = names, limits = limits, handles = handles, asks = asks, answers = answers);", "}", ""]
     for name, host, guest in s.connections:
         for role, sends, gets in (("Host", host, guest), ("Guest", guest, host)):
             out += end(name, role, sends, gets)

@@ -20,8 +20,8 @@ from fezzik.sandbox.profile import (networkProfile);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.tls.host import (Entropy);
 from fezzik.url.url import (hostOf, parseUrl);
-from .convert import (LABEL, cookieIn, cookieOut, cutText, headersIn, headersOut, takeShared);
-from .system import (ProcessSystem);
+from .convert import (LABEL, cookieIn, cookieOut, cutText, headersIn, headersOut, takePacked);
+from .system import (EXIT_SANDBOX, EXIT_SEND, EXIT_THROWN, ProcessSystem, exitFor);
 
 const PART: int = 1048576;
 const MOST_COOKIES: int = 1000;
@@ -110,6 +110,11 @@ class WorkerLoad implements RequestInterceptor, LoadObserver {
                         let headers = v.headers;
                         c.take(given, HostClock().unixMillis());
                         var next = asked;
+                        # A request that became a GET has no body.
+                        if (v.method != asked.method) {
+                            next.body = b"";
+                            next.isLent = false;
+                        }
                         next.method = v.method;
                         next.url = v.url;
                         next.headers = headersIn(headers);
@@ -120,7 +125,7 @@ class WorkerLoad implements RequestInterceptor, LoadObserver {
                 }
             }
             Err(e) => {
-                exit(0);
+                exit(exitFor(e));
                 return InterceptAction.Refuse(reason = e);
             }
         }
@@ -148,7 +153,7 @@ class WorkerLoad implements RequestInterceptor, LoadObserver {
                     _ => { self.isOver = true; }
                 }
             }
-            None => { if (self.guest.ended() != "") { exit(0); } }
+            None => { if (self.guest.ended() != "") { exit(exitFor(self.guest.ended())); } }
         }
         return !self.isOver;
     }
@@ -161,6 +166,7 @@ func pieceOf(data: bytes, from_: int, to: int): bytes {
 }
 
 # The connector, and what it opened last: the loop has to wait for that connection.
+# It has no `dial`: this process does one thing at a time and may wait.
 class NotingConnector implements Connector {
     let inner: Connector;
     pub var last: Connection?;
@@ -215,12 +221,14 @@ class NetworkRole {
         lent.take(given, HostClock().unixMillis());
         let headers = f.headers;
         let body = f.body;
-        let request = Request(method = f.method, url = f.url, headers = headersIn(headers), body = takeShared(body), mode = f.mode, credentials = f.credentials, cache = f.cache,
+        let request = Request(method = f.method, url = f.url, headers = headersIn(headers), isLent = body != None, mode = f.mode, credentials = f.credentials, cache = f.cache,
             redirect = f.redirect, destination = f.destination, origin = f.origin, topLevelUrl = f.topLevelUrl, referrer = f.referrer, referrerPolicy = f.referrerPolicy,
             topNavigation = f.topNavigation, inParts = f.inParts);
         let load = WorkerLoad(self.guest, f.number, lent, self.session);
-        let r = self.answerTo(request, load);
         let s = self.session;
+        s.lendBody(takePacked(body));
+        let r = self.answerTo(request, load);
+        s.lendBody(None);
         let live = s.takeLive();
         match (live) {
             Some(l) => {
@@ -250,7 +258,7 @@ class NetworkRole {
         while (at < n) {
             let end_ = if (at + PART < n) { at + PART } else { n };
             let note = AnswerPart(data = pieceOf(r.body, at, end_));
-            if (self.guest.tell(FromWorker.AnswerPart(note)).is_err()) { exit(0); }
+            if (self.guest.tell(FromWorker.AnswerPart(note)).is_err()) { self.stop(); }
             at = end_;
         }
         let lent = self.cookies;
@@ -258,7 +266,7 @@ class NetworkRole {
         let m = Fetched(number = number, status = r.status, statusText = cutText(r.statusText, LABEL), url = r.url, headers = headersOut(r.headers), kind = r.kind,
             error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, length = n, cookies = changed, gone = gone, live = live);
         # An answer that cannot be sent as it is would leave the browser waiting; without this process it goes on.
-        if (self.guest.tell(FromWorker.Fetched(m)).is_err()) { exit(4); }
+        if (self.guest.tell(FromWorker.Fetched(m)).is_err()) { self.stop(); }
     }
 
     # ---- streams
@@ -269,7 +277,7 @@ class NetworkRole {
         while (true) {
             let end_ = if (at + PART < n) { at + PART } else { n };
             let note = LineData(isText = isText, more = end_ < n, data = pieceOf(data, at, end_));
-            if (self.guest.tell(FromWorker.LineData(note)).is_err()) { exit(0); }
+            if (self.guest.tell(FromWorker.LineData(note)).is_err()) { self.stop(); }
             at = end_;
             if (at >= n) { break; }
         }
@@ -277,13 +285,21 @@ class NetworkRole {
     }
     safe modifier func over(code: int, reason: string, clean: bool): void {
         let note = LineOver(code = code, reason = cutText(reason, LABEL), clean = clean);
-        if (self.guest.tell(FromWorker.LineOver(note)).is_err()) { exit(4); }
+        if (self.guest.tell(FromWorker.LineOver(note)).is_err()) { self.stop(); }
     }
+    # The browser cannot be told: it is gone, or this message is none that can be sent.
+    func stop(): void {
+        let fault = self.guest.ended();
+        if (fault != "") { exit(exitFor(fault)); }
+        println("A network process ends: its message cannot be sent.");
+        exit(EXIT_SEND);
+    }
+
     # Waits for the browser or the server; for the latter only when the page can take more.
     safe modifier func rest(hadSome: bool): void {
         # Also sends what the browser did not take before.
         let some = self.guest.wait(0);
-        if (self.guest.ended() != "") { exit(0); }
+        if (self.guest.ended() != "") { exit(exitFor(self.guest.ended())); }
         if (some or hadSome) { return; }
         self.system.waitBoth(self.parent, if (self.out < WINDOW) { self.connector.descriptor() } else { -1 }, 1000);
     }
@@ -352,7 +368,7 @@ class NetworkRole {
                 self.guest.tell(FromWorker.LineOpened(note));
             }
         }
-        if (self.guest.ended() != "") { exit(0); }
+        if (self.guest.ended() != "") { exit(exitFor(self.guest.ended())); }
     }
 
     safe modifier func talk(line: WebSocketLine): void {
@@ -453,7 +469,7 @@ pub safe func runNetworkProcess(system: ProcessSystem, connector: Connector, ent
         Ok(v) => {}
         Err(e) => {
             println(e);
-            return 3;
+            return EXIT_SANDBOX;
         }
     }
     let parent = system.parent(arguments);
@@ -462,22 +478,27 @@ pub safe func runNetworkProcess(system: ProcessSystem, connector: Connector, ent
     let session = NetworkSession(noting, trust, HostClock(), entropy);
     session.setHosts(HostList(""));
     let role = NetworkRole(guest, session, system, parent, noting, entropy);
-    while (true) {
-        match (guest.receive()) {
-            Some(got) => {
-                match (got.message) {
-                    ToWorker.WorkerSetup(m) => { setUp(session, trust, m); }
-                    ToWorker.AllowHosts(m) => { allow(session, m); }
-                    ToWorker.Fetch(m) => { role.fetch(m); }
-                    ToWorker.OpenLine(m) => { role.socket(m); }
-                    _ => {}
+    try {
+        while (true) {
+            match (guest.receive()) {
+                Some(got) => {
+                    match (got.message) {
+                        ToWorker.WorkerSetup(m) => { setUp(session, trust, m); }
+                        ToWorker.AllowHosts(m) => { allow(session, m); }
+                        ToWorker.Fetch(m) => { role.fetch(m); }
+                        ToWorker.OpenLine(m) => { role.socket(m); }
+                        _ => {}
+                    }
+                }
+                None => {
+                    if (guest.ended() != "") { return exitFor(guest.ended()); }
+                    let some = guest.wait(-1);
                 }
             }
-            None => {
-                if (guest.ended() != "") { return 0; }
-                let some = guest.wait(-1);
-            }
         }
+    } catch (Exception as e) {
+        println("A network process ends: " + e.message);
+        return EXIT_THROWN;
     }
     return 0;
 }

@@ -2,7 +2,7 @@
 
 # The process of a site's pages: enters its sandbox, makes its engine, and from then on does what the browser process says.
 
-from fezzik.ipc.messages import (Address, Evaluated, FrameReady, FromPage, IpcCaret, IpcFound, IpcRect, MOUSE_MOVE, ToPage, ToPageArrival);
+from fezzik.ipc.messages import (Pong, Address, Settled, Evaluated, FrameReady, FromPage, IpcCaret, IpcFound, IpcRect, MOUSE_MOVE, ToPage, ToPageArrival);
 from fezzik.ipc.shared import (SharedPicture);
 from fezzik.paint.surface import (Surface);
 from fezzik.sandbox.profile import (pageProfile);
@@ -12,7 +12,7 @@ from .convert import (LONG_URL, cutText, optionsIn);
 from .page_embedder import (MessageEmbedder, PageNumbers);
 from .page_link import (PageLink);
 from .port import (EmbeddedPage, EngineMaker, PageEngine);
-from .system import (ProcessSystem);
+from .system import (EXIT_THROWN, ProcessSystem);
 
 # Rectangles of a canvas that are not up to date; with more of them it is all of it.
 const MOST_STALE: int = 64;
@@ -71,6 +71,8 @@ class GuestPage {
     var at: int;
     var length: int;
     var url: string;
+    # The document that it had when it last had time.
+    var document: int;
 
     pub func constructor(number: int, page: EmbeddedPage, link: PageLink, embedder: MessageEmbedder) {
         self.embedder = embedder;
@@ -89,6 +91,7 @@ class GuestPage {
         self.at = 0;
         self.length = 0;
         self.url = "";
+        self.document = 0;
     }
 
     pub safe modifier func touch(): void { self.wish = 0; }
@@ -145,6 +148,7 @@ class GuestPage {
         self.wish = self.page.view().tick(now);
         if (self.page.isClosed()) { return; }
         self.paint();
+        self.settle(false);
         self.tellPlace();
         let c = self.page.view().caret();
         if (c != self.caret) {
@@ -157,6 +161,23 @@ class GuestPage {
             let note = IpcCaret(page = self.number, place = place);
             self.link.tell(FromPage.IpcCaret(note));
         }
+    }
+
+    # Tells what has become of an answer for the tab: a file, or a type that is not shown, leaves the document that is there.
+    ## `isLast`: the tab goes on to something else.
+    pub safe modifier func settle(isLast: bool): void {
+        let now = self.page.document();
+        let url = self.link.topOf(self.number);
+        if (url != "") {
+            let isShown = now != self.document;
+            if (!isShown and !isLast and self.page.isLoading()) { return; }
+            self.link.dropTop(self.number);
+            if (now >= 0) {
+                let note = Settled(page = self.number, url = cutText(url, LONG_URL), isShown = isShown);
+                self.link.tell(FromPage.Settled(note));
+            }
+        }
+        self.document = now;
     }
 
     # The address, and where it is among the page's own entries.
@@ -245,7 +266,9 @@ class PageRole implements PageNumbers {
     }
 
     ## Handles what has come, lets the pages work, and waits until there is more to do.
-    pub safe modifier func turn(): void {
+    pub safe modifier func turn(): void { self.turnFor(func(): bool { return false; }); }
+    ## The same for a script that waits for something: once that is there, it goes on and nothing waits here.
+    pub safe modifier func turnFor(done: fn(): bool): void {
         self.handle();
         let now = nowMs();
         var next = now + LONGEST_WAIT;
@@ -260,6 +283,7 @@ class PageRole implements PageNumbers {
                 None => {}
             }
         }
+        if (done()) { return; }
         let left = next - nowMs();
         self.link.wait(if (left < 0) { 0 } else { left });
     }
@@ -313,7 +337,19 @@ class PageRole implements PageNumbers {
         }
     }
 
-    func found(number: int): GuestPage? { return self.pages.get(number); }
+    pub func rulesOf(page: int, url: string): string {
+        match (self.found(self.outer(page))) {
+            Some(p) => { return p.page.rulesFor(url); }
+            None => { return ""; }
+        }
+    }
+    pub func isHeldBy(page: int, url: string): bool {
+        match (self.found(self.outer(page))) {
+            Some(p) => { return p.page.isHeldFor(url); }
+            None => { return true; }
+        }
+    }
+    pub func found(number: int): GuestPage? { return self.pages.get(number); }
 
     safe modifier func message(got: ToPageArrival): void {
         let number = pageOf(got.message);
@@ -322,6 +358,17 @@ class PageRole implements PageNumbers {
                 let options = m.options;
                 self.link.setStreams(m.streams);
                 self.add(m.page, self.engine.newPage(optionsIn(options)));
+                return;
+            }
+            ToPage.PlaceFree(m) => {
+                self.engine.freedPlace(m.prefix);
+                return;
+            }
+            ToPage.PlaceCleared(m) => {
+                self.link.setForgetting(m.prefix);
+                self.engine.clearedPlace(m.prefix);
+                self.link.setForgetting("");
+                self.link.answer(got.id, FromPage.Pong(Pong(number = 0)));
                 return;
             }
             _ => {}
@@ -357,7 +404,7 @@ class PageRole implements PageNumbers {
                 page.close();
                 if (page.isClosed()) { self.drop(p); }
             }
-            ToPage.Navigate(m) => { let good = page.navigate(m.url); }
+            ToPage.Navigate(m) => { let good = page.navigateUnder(m.url, m.rules); }
             ToPage.LoadHtml(m) => { page.loadHtml(m.html, m.baseUrl); }
             ToPage.Reload(m) => { page.reload(); }
             ToPage.Stop(m) => { page.stop(); }
@@ -452,6 +499,17 @@ pub safe func runPageProcess(system: ProcessSystem, maker: EngineMaker, argument
     let embedder = MessageEmbedder(link);
     let role = PageRole(link, maker.make(embedder), embedder);
     embedder.setNumbers(role);
-    while (true) { role.turn(); }
+    link.setSettler(func(page: int): void {
+        match (role.found(page)) {
+            Some(p) => { safe { p.settle(true); } }
+            None => {}
+        }
+    });
+    try {
+        while (true) { role.turn(); }
+    } catch (Exception as e) {
+        println("A page process ends: " + e.message);
+        return EXIT_THROWN;
+    }
     return 0;
 }

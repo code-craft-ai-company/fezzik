@@ -25,12 +25,15 @@ const MOST_KEPT: int = 33554432;
 ## Handles that wait to be sent: each is a descriptor of this process.
 const MOST_HANDLES_KEPT: int = 32;
 const MOST_LOOSE: int = 64;
-const CONTROL: int = 512;
+# More than the control data of one message on either system: Linux sends at most 253 descriptors at once, macOS at most 2048 bytes.
+const CONTROL: int = 8192;
 
 pub interface PosixSystem {
     ## The layouts of msghdr and cmsghdr, and the numbers beside them, are macOS's.
     func isMac(): bool;
     func errno(): int;
+    ## Makes one that has just come such that no started program inherits it, where the system has not done so by itself.
+    func keep(fd: int): void { return; }
     ## A second descriptor for the same thing, that no started program inherits; -1 when there is none.
     func copy(fd: int): int;
     ## The size of memory that nobody can make smaller, and when `frozen` nobody can write; -1 for anything else.
@@ -133,6 +136,7 @@ class PosixMemory implements SharedMemory {
         return true;
     }
 
+    pub func octet(at: int): int { return if (self.base == 0 or at < 0 or at >= self.bytes_) { 0 } else { get8(self.base + at) }; }
     pub func load(at: int, count: int): bytes {
         if (self.base == 0 or at < 0 or count < 0 or count > self.bytes_ - at) { return b""; }
         let from_ = self.base + at;
@@ -214,6 +218,8 @@ pub class PosixTransport implements Transport {
     var handlesKept: int;
     # Descriptors that came and belong to packets that are not whole yet.
     var loose: list[int];
+    # Whether any may come.
+    var mayTake: bool;
     # A chunk, a msghdr, an iovec, a control buffer and room for small things: one block.
     var room: int;
 
@@ -229,6 +235,7 @@ pub class PosixTransport implements Transport {
         self.kept = 0;
         self.handlesKept = 0;
         self.loose = [];
+        self.mayTake = false;
         self.room = newBlock(CHUNK + 56 + 16 + CONTROL + 32);
     }
 
@@ -238,7 +245,11 @@ pub class PosixTransport implements Transport {
     pub func hasUnsent(): bool { return self.kept > 0; }
     pub func unsent(): int { return self.kept; }
 
-    pub safe modifier func expect(limits: list[int]): void { self.framer.expect(limits); }
+    pub safe modifier func expect(limits: list[int], handles: list[int]): void {
+        self.framer.expect(limits, handles);
+        self.mayTake = false;
+        for (n in handles) { if (n > 0) { self.mayTake = true; } }
+    }
 
     pub safe modifier func send(p: Packet): Result[void, string] {
         if (self.fd < 0) {
@@ -350,7 +361,9 @@ pub class PosixTransport implements Transport {
                 }
                 None => { if (self.framer.fault != "") { return self.wrong(self.framer.fault); } }
             }
-            let m = self.message(CHUNK, CONTROL);
+            # Without room for them Linux drops descriptors and says so with MSG_CTRUNC. macOS puts them into this process first and drops their numbers then:
+            # there they have to be taken, to be closed.
+            let m = self.message(CHUNK, if (self.mayTake or self.mac) { CONTROL } else { 0 });
             # MSG_DONTWAIT; MSG_CMSG_CLOEXEC on Linux.
             let n = c_recvmsg(self.fd as int32, m, (if (self.mac) { 128 } else { 1073741888 }) as int32);
             if (n < 0) {
@@ -360,10 +373,12 @@ pub class PosixTransport implements Transport {
                 if (e == (if (self.mac) { 54 } else { 104 })) { return self.wrong("the other end is gone"); }
                 return if (e == (if (self.mac) { 35 } else { 11 })) { None } else { self.wrong(i"the connection failed: error {$ e $}") };
             }
-            if (n == 0) { return self.wrong("the other end is gone"); }
+            # First: on macOS a message without a byte can bring descriptors too, and they have to be closed.
             self.collect(get32(m + 40));
+            if (n == 0) { return self.wrong("the other end is gone"); }
             # MSG_CTRUNC: descriptors were lost.
             if ((get32(m + (if (self.mac) { 44 } else { 48 })) & (if (self.mac) { 32 } else { 8 })) != 0 or self.loose.length() > MOST_LOOSE) { return self.wrong("too many handles came"); }
+            if (!self.mayTake and self.loose.length() > 0) { return self.wrong("handles came, and none may"); }
             var i = 0;
             while (i < n) {
                 self.framer.push(get8(self.room + i));
@@ -404,7 +419,9 @@ pub class PosixTransport implements Transport {
             if (get32(c + p + head - 8) == (if (self.mac) { 65535 } else { 1 }) and get32(c + p + head - 4) == 1) {
                 var k = head;
                 while (k + 4 <= len) {
-                    self.loose.push(getSigned32(c + p + k));
+                    let came = getSigned32(c + p + k);
+                    self.system.keep(came);
+                    self.loose.push(came);
                     k = k + 4;
                 }
             }

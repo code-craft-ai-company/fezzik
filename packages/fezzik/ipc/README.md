@@ -14,7 +14,7 @@ Messages between Fezzik's processes, and pictures and bytes in memory that two o
 A sandboxed process cannot make shared memory. Its bytes come in parts of up to 1 MB (`IpcPart`, `AnswerPart`) before the message that names their `length`.
 The browser sends the bytes of its answers the same way (`Portion`, with the id of the ask): whether a page gives shared memory back nobody could tell.
 
-`fezzik.ipc.packed` — `Packed`: bytes that lie for a while, one byte of memory for each; `bytes` takes eight in a native build. `packed(data)`, `bytesOfPacked(p)`,
+`Packed` of `fezzik.compress.packed`: bytes that lie for a while, one byte of memory for each; `bytes` takes eight in a native build. `packed(data)`, `bytesOfPacked(p)`,
 `partOfPacked(p, from_, count)`.
 
 `fezzik.ipc.messages` — for each connection X the classes `XHost(transport)` and `XGuest(transport)`:
@@ -24,7 +24,8 @@ The browser sends the bytes of its answers the same way (`Portion`, with the id 
 - `XGuest.askNow(message, ms)` waits for the answer; what else comes lies by. The host has no such call: a hostile guest could hold it up.
 
 **A wrong message ends its connection, never the browser.** Each length, number, enum, flag, text (UTF-8), handle and the end of the message is checked; so is that
-an answer was asked for, once, by that id. Too long a message is refused at its head. The owner sees `ended()` and ends the helper.
+an answer was asked for, once, by that id. Too long a message, and one with handles that
+its kind does not bring, is refused at its head. The browser takes none at all from a helper. The owner sees `ended()` and ends the helper.
 What a *right* message says is still a claim: that the page belongs to that process, that the origin is of its site. The browser checks that.
 
 `fezzik.ipc.shared` — `newPicture(source, width, height)`: `SharedPicture` with `put` and `take` of a rectangle of a `Bitmap`; `shareBytes(source, data)`: `SharedBytes`,
@@ -36,14 +37,18 @@ the connection has failed; `fault()` tells which, "" for the first. `unsent()`: 
 - `local`: `localPair()`, `LocalMemorySource()`. `LocalTransport.whileWaiting(pump)` names who works while this end waits.
 - `linux`: `socketPair()`, `linuxTransport(descriptor)`, `linuxPair()`, `LinuxMemorySource()`; `macos`: `socketPair()`, `macTransport`, `MacMemorySource`; over `posix`.
   `PosixTransport.descriptor()` is for an event loop.
-- `windows`: `pipePair()`, `WindowsTransport(pipe, peer process)`, `WindowsMemorySource()`.
+- `windows`: `pipePair()`, `WindowsTransport(pipe, peer process)`, which makes a handle of its own for that process, `WindowsMemorySource()`.
+
+Descriptors that are made or received here are not inherited by programs that this one starts. On macOS they are marked in a second call: until then no other
+thread may start one.
 
 ## Checked
 
 `tests/`: each message there and back, cut at every byte, lengthened, and changed at every byte in three ways; the order of asks and answers; the stream. Interpreted, and
 native with both compilers (`tools/native_test.py`, `--own`). `tools/native`: each message, big bodies and wrong memory over real sockets and memfd on Linux.
 Both are clean under valgrind. `tools/demo`: a browser, a sandboxed page process, 20 shared pictures of 1280 × 720 there
-and back in about 0.2 s without LTO; and a page process that lies and is cut off. **macOS (arm64) and Windows have never run**: they type-check.
+and back in about 0.2 s without LTO; and a page process that lies and is cut off. **The parts for macOS (arm64) and Windows have never run**: they are type-checked, no more,
+and whoever uses them starts no helper there (`ProcessSystem.refusal` in `fezzik.process`).
 
 ## What a native Loup program can do today
 
