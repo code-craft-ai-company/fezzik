@@ -84,12 +84,15 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `for (l in d.values())` where the values are lists (bootstrap) | `for (k in d.keys()) { for (x in d[k]) { … } }` |
 | `let v = if (c) { textOrNone() } else { other() }` (bootstrap) | a method that puts the text into a field and answers a bool |
 | `match (word()) { "a" => … }` on a string | `let w = word(); match (w) { … }` |
+| `return if (c) { None } else { Some(t) }`, either way round, where `t` is a new text, or any list, tuple or bytes: `t` (loup#2595). Clean: objects, numbers, a text straight from a field or list | `if (c) { return None; } return Some(t);`; a list or tuple that a call makes goes into a local first |
+| `f(p.items)`, `o.f(p.body)`, `C(p.items)`, a list, dict or bytes, where that is the last use of a `p` that came out of a `Result` or an enum (`unwrap()`, `Ok(p) =>`, `Err(p) =>`, `E.V(p) =>`), also `p.x.items` (bootstrap) | a name first: `let items = p.items; f(items);`. Clean: texts, tuples, objects, what comes out of an Option |
 | `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
 | `s.byteAt(i)`, `s.scalars()` where `s` is not a parameter or a field (bootstrap, loup#2187) | `byteIn(s, i)`, `scalarsIn(s)` of `fezzik.base.bytes` |
 | `var s = piece; s = f(s)` and `x = self.c.f(x)` with texts and objects (bootstrap) | `let next = f(s);` |
 | `remove` or `pop` on a list or dict of structs or tuples that hold a text, list or object: the value taken out | a list or dict of a `final class` |
 | `remove` on a dict of an interface's values, or of functions (bootstrap) | a small `final class` in the dict that holds the value. `clear` and `d = {}` are clean |
 | a closure made in a closure and given straight to a method, `func() { o.each(func(x) { … m … }); }`: all that `m` holds (bootstrap) | a name first: `let act = func(x) { … m … }; o.each(act);` |
+| a closure given straight to a method of an object in an inherited field, `self.vm.run(func() { … })` where a parent class declares `vm`, or `let v = self.vm; v.run(func() { … })`: the closure and all that it holds (bootstrap) | a name first, as above |
 | `l.close(code, m.reason)` in a `match` arm over an enum's payload `m`, where `close` sets a field that is called `reason` too: the payload of every such message (Loup's own) | `let why = m.reason; l.close(code, why);` |
 | `[k for (k in l) if (c)]` and `{k: d[k] for (k in d.keys())}` where `l` or `d` is a parameter: the parameter (bootstrap). One that names `self` crashes, with both compilers | a loop |
 | `f() == g()` on new objects | `let a = f(); a == b` |
@@ -101,6 +104,10 @@ Loup counts references, so objects that hold each other stay for ever unless one
 that holds its owner. Who makes such a circle gives it a `close()` that cuts it (`Document`, `Events`, `Forms`, the observers), and whoever ends the
 document calls them all. The callback that is running needs a name of its own when `close` replaces it: `let held = self.callbacks[i]; held.call();`.
 
+Give a variable, parameter or field the type of the class that declares the method you call, or of the last class of the chain. A class in
+between that only inherits the method and has a subclass of its own never frees the texts and lists that the call gets or answers; if you hold such
+a type, call through a function whose parameter has the declaring class's type.
+
 Names of methods matter as well: a text, bytes or a list that is given to a method through an interface is not freed when any other class
 has a method of the same name (`write`, `read`, `store`) that takes a number or nothing in that place; an answer is not freed when the other method
 answers a number or a text. Give a method that takes such a value often a name that no other class has, as `keepValue` of `StorageBackend`,
@@ -109,9 +116,13 @@ or put the value into an object of a final class (`Held`). Both compilers do thi
 With the bootstrap compiler a function that returns the list it got from `split` loses that list at each call. Push its items into a list of the
 function's own and return that one, or call `split` where the items are used.
 
+In a closure, give a `let` its type when it takes an element of a list by way of three or more fields and a list or dict of that element is used after
+it: `let last: Frame = r.page.top.children[6]; last.children[0].hasPicture()`. Without `: Frame` the bootstrap compiler reads the list's own first
+word as its element, and the program crashes.
+
 **Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
 `self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
-surely wrong, `--all` every use; `tools/losses.py` finds `remove`, `pop`, the closures and the comprehensions of the table above; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
+surely wrong, `--all` every use; `tools/losses.py` finds `remove`, `pop`, the closures, the comprehensions, the `Some(…)` in an `if` and the `f(p.items)` of the table above; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
 
     tools/soak/run [OPERATION...]        # what each time leaves behind
     tools/soak/run --engine ADDRESS...   # the same for loads in the real engine, with scripts
@@ -162,6 +173,7 @@ The extension states the mode (maintainer, 2026-12-24). Fezzik is a compiled pro
 Tests are `.lpscr`; `tools/native_test.py` compiles them.
 
 Every class, struct, enum and interface has a name of its own in the whole program; `tools/type_names.py` finds those that do not.
+No field has the name of a field of a parent class; `tools/fields.py` finds those that do, and runs before each publication.
 
 ## Building fast
 

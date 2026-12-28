@@ -4,7 +4,7 @@
 
 from fezzik.dom.syntax import (asciiLower);
 from fezzik.encoding.decode import (decodeText);
-from fezzik.engine.clone import (quoted);
+from fezzik.engine.clone import (hasBlob, quoted);
 from fezzik.engine.embed import (LOG_ERROR);
 from fezzik.engine.js_events import (HostCallback);
 from fezzik.engine.js_net import (FetchCallback, joinedHeader);
@@ -12,30 +12,37 @@ from fezzik.engine.js_sockets import (JsSockets);
 from fezzik.engine.js_tables import (IF_ErrorEvent, IF_Worker, SLOT_ErrorEvent_colno, SLOT_ErrorEvent_filename, SLOT_ErrorEvent_lineno,
     SLOT_ErrorEvent_message);
 from fezzik.engine.js_worker_mail import (MAIL_ASK_MODULE, MAIL_ASK_SCRIPT, MAIL_ASK_ZONE, MAIL_CONSOLE, MAIL_ERROR, MAIL_MESSAGE, MAIL_REPLY,
-    MAIL_RUN, MAIL_RUN_MODULE, MAIL_SEED, MAIL_SETTINGS, WorkerLine, WorkerMail, WorkerThreads);
+    MAIL_RUN, MAIL_RUN_MODULE, MAIL_SEED, MAIL_SETTINGS, MOST_WAITING, WorkerLine, WorkerMail, WorkerThreads);
 from fezzik.engine.scripting import (ScriptHost, ScriptRequest, ScriptResponse);
 from fezzik.js.engine import (JsLimits);
 from fezzik.js.objects import (D1, O_ARRAY, O_BUFFER);
 from fezzik.js.value import (NULL, UNDEF, isObj, ofInt);
-from fezzik.net.types import (trimHttp);
+from fezzik.net.csp import (policiesOf);
+from fezzik.net.types import (Header, trimHttp);
 from fezzik.url.url import (Url, hostOf);
 
 # How long the page sleeps between two looks at its workers, ms: short after a message, then longer.
 const SOON: float = 1.0;
 const SELDOM: float = 100.0;
+# How long a page that closes waits for all its workers together, ms.
+const LONGEST_END: float = 200.0;
 
 class PageWorkerState {
     pub let object: int;
     pub let target: int;
     pub let isModule: bool;
     pub var line: WorkerLine? = None;
-    ## Messages to a worker whose script is still loading.
+    ## Of an origin of its own, which nothing else has.
+    pub let opaque: bool;
+    ## Messages to a worker whose script is still loading, and their bytes.
     pub var early: list[string] = [];
+    pub var earlyBytes: int = 0;
     pub var ended: bool = false;
-    pub func constructor(object: int, target: int, isModule: bool) {
+    pub func constructor(object: int, target: int, isModule: bool, opaque: bool) {
         self.object = object;
         self.target = target;
         self.isModule = isModule;
+        self.opaque = opaque;
     }
 }
 
@@ -50,7 +57,7 @@ pub abstract class JsWorkers : JsSockets {
 
     pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }
 
-    # The threads end before the page does, and so before the process: what modules hold is released with it.
+    # The threads end before the page does; one that is late ends by itself, and touches nothing of the page.
     pub override safe modifier func shut(): void {
         let all = self.workerStates;
         for ((t, s) in all.entries()) {
@@ -59,13 +66,18 @@ pub abstract class JsWorkers : JsSockets {
                 None => {}
             }
         }
+        var until = 0.0;
+        match (self.threads) {
+            Some(x) => { until = x.clock() + LONGEST_END; }
+            None => {}
+        }
         for ((t, s) in all.entries()) {
             match (s.line) {
-                Some(l) => { l.join(); }
+                Some(l) => { l.leave(until); }
                 None => {}
             }
         }
-        for (l in self.leaving) { l.join(); }
+        for (l in self.leaving) { l.leave(until); }
         self.workerStates = {};
         self.leaving = [];
         super.shut();
@@ -90,9 +102,11 @@ pub abstract class JsWorkers : JsSockets {
         }
         if (self.workerStates.length() + self.leaving.length() >= most) { self.fail("QuotaExceededError", "The page has too many workers."); }
         var address = "";
+        var opaque = false;
         match (self.urlFrom(url)) {
             Some(u) => {
                 address = u.href();
+                opaque = u.scheme == "data";
                 # The host's origin is "null" for an opaque one, which no address has here, and that of an embedder's own scheme.
                 if (u.scheme != "data" and u.tupleOrigin() != self.host.origin()) { self.fail("SecurityError", "Script at '" + address + "' cannot be accessed from origin '" + self.host.origin() + "'."); }
             }
@@ -101,28 +115,38 @@ pub abstract class JsWorkers : JsSockets {
         var name = "";
         var kind = "classic";
         if (isObj(options)) {
-            let n = self.vm.get(options, self.vm.key("name"));
+            let n = self.got(options, self.vm.key("name"));
             if (n != UNDEF) { name = self.vm.toText(n); }
-            let k = self.vm.get(options, self.vm.key("type"));
+            let k = self.got(options, self.vm.key("type"));
             if (k != UNDEF) { kind = self.vm.toText(k); }
         }
         if (kind != "classic" and kind != "module") { self.vm.throwType("The provided value '" + kind + "' is not a valid enum value of type WorkerType."); }
         let o = self.newTargetObject(IF_Worker);
         let t = self.vm.word(o, D1);
-        let s = PageWorkerState(o, t, kind == "module");
+        let s = PageWorkerState(o, t, kind == "module", opaque);
         self.workerStates[t] = s;
         self.hold(o);
-        let asked = self.host.fetch(ScriptRequest(url = address, mode = "same-origin"), FetchCallback(func(r: ScriptResponse): void {
+        let asked = self.host.fetch(ScriptRequest(url = address, mode = "same-origin", destination = "worker"), FetchCallback(func(r: ScriptResponse): void {
             let act = func(): int {
                 if (s.ended) { return UNDEF; }
-                let why = refusal(r, true);
+                var why = refusal(r, true);
+                if (why == "" and !opaque) {
+                    match (w.urlFrom(r.url)) {
+                        Some(u) => { if (u.tupleOrigin() != w.host.origin()) { why = "it came from another origin."; } }
+                        None => { why = "its address is not valid."; }
+                    }
+                }
                 if (why != "") {
                     w.host.console(LOG_ERROR, "The worker '" + address + "' did not start: " + why, w.host.url(), 0, 0);
                     w.endWorker(s);
                     w.tellPlain(o, "error");
                     return UNDEF;
                 }
-                w.startWorker(s, r, name);
+                if (!w.startWorker(s, r, name)) {
+                    w.host.console(LOG_ERROR, "The worker '" + address + "' did not start: there are too many.", w.host.url(), 0, 0);
+                    w.endWorker(s);
+                    w.tellPlain(o, "error");
+                }
                 return UNDEF;
             };
             w.enter(act);
@@ -130,11 +154,12 @@ pub abstract class JsWorkers : JsSockets {
         return o;
     }
 
-    safe func startWorker(worker: PageWorkerState, r: ScriptResponse, name: string): void {
+    safe func startWorker(worker: PageWorkerState, r: ScriptResponse, name: string): bool {
         let s = worker;
         match (self.threads) {
             Some(x) => {
                 let l = x.start();
+                if (!l.began()) { return false; }
                 s.line = Some(l);
                 let seed = self.host.entropy(16);
                 match (seed) {
@@ -145,14 +170,25 @@ pub abstract class JsWorkers : JsSockets {
                     }
                     None => {}
                 }
-                var good = l.post(MAIL_SETTINGS, self.settingsOf(s, r.url, name));
+                var good = l.post(MAIL_SETTINGS, (if (self.workerEvals(s, r)) { "+" } else { "-" }) + self.settingsOf(s, r.url, name));
                 good = l.post(if (s.isModule) { MAIL_RUN_MODULE } else { MAIL_RUN }, decodeText(r.body, "utf-8"));
                 for (m in s.early) { good = l.post(MAIL_MESSAGE, m); }
                 s.early.clear();
                 self.lookSoon();
+                return true;
             }
-            None => {}
+            None => { return false; }
         }
+    }
+
+    # A worker from a server has the policy of its own answer, any other that of the page.
+    safe func workerEvals(s: PageWorkerState, r: ScriptResponse): bool {
+        if (!(r.url.startsWith("http:") or r.url.startsWith("https:"))) { return self.host.allowsEval(); }
+        var headers: list[Header] = [];
+        for ((name, value) in r.headers) { headers.push(Header(name = name, value = value)); }
+        let all = policiesOf(headers);
+        for (p in all) { if (!p.reportOnly and !p.allowsEval()) { return false; } }
+        return true;
     }
 
     safe func settingsOf(s: PageWorkerState, url: string, name: string): string {
@@ -172,11 +208,12 @@ pub abstract class JsWorkers : JsSockets {
     pub override safe func Worker_postMessage(t: int, o: int, message: int, transfer: int): void {
         let vm = self.vm;
         var moved = transfer;
-        if (isObj(transfer) and !vm.isKind(transfer, O_ARRAY)) { moved = vm.get(transfer, vm.key("transfer")); }
+        if (isObj(transfer) and !vm.isKind(transfer, O_ARRAY)) { moved = self.got(transfer, vm.key("transfer")); }
         var buffers: list[int] = [];
         if (isObj(moved)) { buffers = vm.listOf(moved); }
         for (b in buffers) { if (!vm.isKind(b, O_BUFFER)) { self.fail("DataCloneError", "Only an ArrayBuffer can be transferred to or from a worker."); } }
         let text = self.cloneOf(message);
+        if (hasBlob(text)) { self.fail("DataCloneError", "A worker has no Blobs."); }
         for (b in buffers) { vm.detachBuffer(b); }
         let s = self.workerStates.get(t);
         match (s) {
@@ -186,7 +223,11 @@ pub abstract class JsWorkers : JsSockets {
                         if (!l.post(MAIL_MESSAGE, text)) { vm.throwRange("Too many messages wait for the worker"); }
                         self.lookSoon();
                     }
-                    None => { x.early.push(text); }
+                    None => {
+                        if (x.earlyBytes + text.byteLength() > MOST_WAITING) { vm.throwRange("Too many messages wait for the worker"); }
+                        x.earlyBytes = x.earlyBytes + text.byteLength();
+                        x.early.push(text);
+                    }
                 }
             }
             None => {}
@@ -200,7 +241,7 @@ pub abstract class JsWorkers : JsSockets {
         }
     }
 
-    # Its thread is joined when it has ended, or when the page closes.
+    # Its thread is let go when it has ended, or when the page closes.
     safe func endWorker(worker: PageWorkerState): void {
         let s = worker;
         if (s.ended) { return; }
@@ -239,13 +280,13 @@ pub abstract class JsWorkers : JsSockets {
     safe func look(): void {
         let m = self;
         var any = false;
+        let until = self.host.now() + 8.0;
         for (s in self.workerStates.values()) {
             match (s.line) {
                 Some(l) => {
                     # The end is asked for first: then nothing comes after the last message taken.
                     let done = l.isDone();
                     var came = false;
-                    let until = self.host.now() + 8.0;
                     while (!s.ended and !self.isClosed()) {
                         let mail = WorkerMail(0, "");
                         if (!l.takeInto(mail)) { break; }
@@ -261,7 +302,7 @@ pub abstract class JsWorkers : JsSockets {
             }
         }
         var still: list[WorkerLine] = [];
-        for (l in self.leaving) { if (l.isDone()) { l.join(); } else { still.push(l); } }
+        for (l in self.leaving) { if (l.isDone()) { l.leave(0.0); } else { still.push(l); } }
         m.leaving = still;
         if (self.lookTimer != 0 or (self.workerStates.length() == 0 and still.length() == 0)) { return; }
         let longer = self.lookWait * 1.5;
@@ -313,7 +354,7 @@ pub abstract class JsWorkers : JsSockets {
     }
     safe func fetchFor(s: PageWorkerState, url: string, mode: string): void {
         let w = self;
-        let asked = self.host.fetch(ScriptRequest(url = url, mode = mode), FetchCallback(func(r: ScriptResponse): void {
+        let asked = self.host.fetch(ScriptRequest(url = url, mode = mode, destination = "script", opaque = s.opaque), FetchCallback(func(r: ScriptResponse): void {
             if (s.ended or w.isClosed()) { return; }
             let why = refusal(r, mode == "cors");
             w.replyTo(s, if (why != "") { "-The script '" + url + "' failed to load: " + why } else { "+" + decodeText(r.body, "utf-8") });

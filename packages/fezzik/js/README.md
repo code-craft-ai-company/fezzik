@@ -24,8 +24,7 @@ How a compiler uses `Scopes` stands at the top of `scope.lphc`.
 Trees and patterns that nest too deep are errors (500 levels for source, 200 groups for a pattern). The step limit of `runRegExp` counts single operations: 10^8 of them
 take a few seconds in a native build.
 
-Not yet in the front end: `using` declarations; decorators; `import defer` and `import source`; the seven properties of strings of the flag `v`
-(`\p{RGI_Emoji}` and the like: a syntax error); lone surrogates in the source text itself (a Loup string cannot hold them; escapes work).
+Not yet in the front end: decorators; `import defer` and `import source`; lone surrogates in the source text itself (a Loup string cannot hold them; escapes work).
 
 Sources of the front end: ECMAScript 2025 with Annex B. `regexp_unicode_data.lphc` is made by `tooling/gen_unicode.py` from the Unicode Character Database 17.0
 (Unicode License V3).
@@ -42,7 +41,7 @@ A value is an `int`. `fezzik.js.value` has the tests (`isObj`, `isStr`, `isNum`,
 | `JsEngine(host: JsHost, limits: JsLimits)` | `JsLimits {heapWords, steps, stack, nesting}`, all with defaults; `QuietHost()` is a host for tests |
 | `newRealm(): int`, `newRealmWith(globalClass, payload)` | a global object with all built-ins, or one of a host class; `globalOf(realm)`, `setGlobalThis(realm, o)`, `enterRealm(realm)` |
 | `evalScript(realm, source, name): JsResult` | `JsResult {ok, value, message, stack, stopped}` |
-| `evalScriptAt(realm, source, name, line)` | the same for a source that begins at a line of its file; a failed `JsResult` has `source`, `line` and `column` of the error too |
+| `evalScriptAt(realm, source, name, line)` | the same for a source that begins at a line of its file; a failed `JsResult` has `source`, `line` and `column`: where the error was made, or where a value that is no Error was thrown; line 0 when that is not known |
 | `evalModule(realm, url, source: Option[string]): JsResult` | the value is a promise for the namespace; `provideModule(url, source)` when the host said `ModuleSource.Later` |
 | `callFunction(f, this, args): JsResult`, `constructObject(f, args)` | |
 | `attempt_(realm, f: fn(): int): JsResult` | runs Loup code that uses the throwing functions below |
@@ -55,8 +54,11 @@ A value is an `int`. `fezzik.js.value` has the tests (`isObj`, `isStr`, `isNum`,
 | `parseJsonText(text): int`, `jsonOf(v): Option[string]`, `inspectValue(v): string` | the last as `console.log` shows it |
 | `setZoneName(name)` | the IANA name of the zone that `JsHost.zoneOffset` tells of; "UTC" at first |
 | `runJobs()` | promise jobs, unhandled rejections, and, outside of all scripts, garbage collection |
+| `countWork(n)` | in a host function: n units of the embedder's own work, such as nodes looked at. They are steps, and `JsHost.interrupted` is asked every 4,096 units (`HOST_LOOK`) at the latest; throws `JsStop` when the script is to end, so call it where nothing is half done |
+| `entries: int` | grows by one whenever scripts begin to run from outside; the same number in two calls of `interrupted` means the same stretch of work |
 | `root(v): Root` | keeps v alive: `value()`, `set_(v)`, `release()`; or `addTracer(f)` with `mark(v)` |
 | `promiseState(p): (int, int)`, `newPromise()`, `resolvePromise(p, v)`, `rejectPromise(p, v)`, `whenSettled(p, f)` | states 0 pending, 1 fulfilled, 2 rejected |
+| `placeOfRejection(p): JsPlace` | the script, line and column that rejected a promise |
 | `hostFunction(name, length, f): int`, `defineFunction(o, name, length, f)`, `defineAccessorOn(o, name, get, set)` | `f(engine, this, args: list[int]): int` |
 | `HostClass(engine, name, parent)` | `method`, `getter`, `setter`, `staticMethod`, `constant`, `symbolMethod(engine.sIterator, …)`; fields `construct`, `length`, `access: HostAccess` (indexed and named), `overrides`, `trace`, `finalizer`, `hidden` |
 | `defineClass(c): int`, `showClass(c)` | the second puts the constructor on the current realm's global object |
@@ -68,7 +70,9 @@ These run in a host function or in `attempt_`; what a script throws passes throu
 `throwType(message)`, `throwRange(message)`, `throwError(I_…, message)`, `throwValue(v)`, `show(v)`. An index `i` as a key is `indexKey(i)`.
 
 How long a value lives: everything made or returned since the last `runJobs()` that was called outside of all scripts is safe. What must live longer needs
-a `Root`, a tracer, or to be reachable from the global object. A host object lives while a script or a tracer reaches it: mark the wrappers that must keep their identity.
+a `Root`, a tracer, or to be reachable from the global object. A host function's values are safe until it returns; one that only a script or a table of yours had, and that
+a script may drop meanwhile, needs `keepTemp(v)` first (what `get`, `call` and `ownKeys` answer has it, and so have the object and value of a setter, the function, `this` and
+arguments of `call`, and both of `resolvePromise`). In a loop over a list of pairs the later pairs are yours to keep. A host object lives while a script or a tracer reaches it: mark the wrappers that must keep their identity.
 
 ## How it is made
 
@@ -76,6 +80,7 @@ a `Root`, a tracer, or to be reachable from the global object. A host object liv
 |---|---|
 | `value`, `heap`, `strings`, `bigint`, `objects`, `exotics` | values, the collector, UTF-16 strings with ropes and atoms, shapes and properties, proxies, array and typed array elements |
 | `bytecode`, `compiler`, `machine`, `interp`, `modules` | register code, made from the tree when a function first runs; frames, calls, coroutines and jobs; the loop with inline caches; scripts, `eval` and modules |
+| `temporal_math`, `temporal_text`, `temporal`, `temporal_span` | Temporal: days and rounding, its texts, its objects and options, differences and sums |
 | `builtins*`, `normalize*`, `engine` | the built-in objects; Unicode normalisation and collation; the public API |
 
 A value is one int (NaN-boxing): the bits of a double, or, in the range of the negative NaNs, a small integer or a tag and an address; so values need no allocation, equal
@@ -92,12 +97,32 @@ no `throw e;` in an `if` of a `catch`.
 
 Limits: `JsLimits`, 2000 levels of JSON, 1500 of an expression, 500 MB of source at once.
 
+Steps (`JsLimits.steps`, after which `JsHost` is asked) are calls and turns of loops; built-in functions, regular expressions, the collector and long texts and
+numbers count their work as steps too (`Heap.work`, `Heap.spend`). An embedder counts its own, such as nodes looked at, with `countWork(n)`. So any function of the engine that reads a text or a number may end in `JsStop`.
+
+Intl knows the languages of `intl_data.lphc` (en, de, fr, es, it, pt, nl, sv, da, nb, fi, pl, cs, sk, hu, ro, bg, hr, el, tr, ru, uk, he, ar, fa, hi, bn, th, vi, id, ja, ko,
+zh), all others get English; the time zones of the IANA database; collation by letters, accents and case with the languages' own letters.
+
+## Tools
+
+| | |
+|---|---|
+| `tools/conformance.py` | LibJS's own test files, natively, in one process |
+| `tools/test262.py` | the ECMAScript conformance tests, natively |
+| `tools/conformance.py packages/fezzik/js/tools/deep` | things nested 100,000 deep: each must end with an answer or an error, and none with the process on a stack of 8 MB |
+| `tools/speed.py` | how long small programs take |
+| `tools/held.py` | runs the tests of a package, or one of the two above, with a heap that collects at almost every safe point and tells of values that nobody held, and of cells of another kind than asked for (`CHECK_HELD` in `heap.lphc`); `held.py nomemory` lets every allocation of many pieces of work fail in turn: every change of built-ins or bindings should pass it |
+| `tools/soak.py` | what memory grows by over many rounds, each part in a process of its own; `--valgrind` for losses and wrong reads |
+| `tools/intl_data.mjs`, `locale_data.mjs`, `emoji_data.mjs`, `zone_data.py` | make the modules of those names |
+
+Their results for this version are not here yet: the runs of LibJS's tests and of test262 are still to be made.
+
 ## Not yet
 
-- Proper tail calls.
-- `caller` and `arguments` of functions.
+- Proper tail calls; `caller` and `arguments` of functions.
 - SharedArrayBuffer (Atomics work on plain buffers; nothing can wait), decorators.
-- Intl has 60 locales (CLDR 48), collation, and time zones since 1970. No DisplayNames or DurationFormat.
+- Temporal: calendars other than iso8601, gregory, buddhist, roc and japanese; offsets of zones finer than a minute, and before 1970; `toLocaleString` of a duration.
+- Intl has 60 locales (CLDR 48). No DisplayNames or DurationFormat; the full tables of the Unicode Collation Algorithm.
 
 Sources of the runtime: written from ECMAScript 2025 and ECMA-402, not ported from LibJS. `normalize_data.lphc` is made by `tooling/gen_normalize.py` from the Unicode
 Character Database (Unicode License V3).

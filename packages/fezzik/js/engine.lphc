@@ -34,6 +34,9 @@ from fezzik.js.builtins_console import (installConsole, inspect);
 from fezzik.js.builtins_temporal import (installTemporal);
 from fezzik.js.builtins_intl import (installIntl, localeNumber, localeDate, compareTexts);
 
+## The units of `countWork` after which the host is asked whether to go on.
+pub const HOST_LOOK: int = 4096;
+
 ## What the engine asks of whoever embeds it.
 pub interface JsHost {
     ## Milliseconds since 1970.
@@ -74,7 +77,7 @@ pub struct JsResult {
     ## Of what was thrown: "TypeError: …", and the same with the calls.
     pub let message: string = "";
     pub let stack: string = "";
-    ## Where the error was made; line 0 when that is not known.
+    ## Where the error was made, or, when no Error was thrown, where that was; line 0 when that is not known.
     pub let source: string = "";
     pub let line: int = 0;
     pub let column: int = 0;
@@ -171,16 +174,28 @@ pub class HostClass {
     }
 }
 
+## Which engine runs now, of those on one thread that can call each other.
+pub final class Levels {
+    pub var running: JsEngine? = None;
+    pub func constructor() {}
+}
+
 ## Several realms that share a heap, so that values pass between them. Values are ints: see value.lphc.
 pub class JsEngine : Modules {
     let host: JsHost;
     let limits: JsLimits;
+    ## Shared between engines that can call each other: each goes on from the counts of the one that called it.
+    pub var levels: Levels = Levels();
     var realms: int = 0;
     var used: int = 0;
     var slice: int = 0;
     var inside: int = 0;
     ## The fault that ended all scripts of this engine, or "".
     pub var fault: string = "";
+    ## Grows by one whenever scripts begin to run from outside: a call, or all the jobs of one `runJobs`. What JsHost.interrupted sees
+    ## with the same number is one stretch of work, however long the pauses between its questions are.
+    pub var entries: int = 0;
+    var hostWork: int = 0;
     var freeRoots: list[int] = [];
     var hostFunctions: list[fn(JsEngine, int, list[int]): int] = [];
     var classes: list[HostClass] = [];
@@ -231,9 +246,11 @@ pub class JsEngine : Modules {
                 m.realm = r;
                 for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics.push(UNDEF); }
                 m.closedRealms.push(0);
+                m.realmReached.push(0);
                 m.realmNatives.push(-1);
             }
         }
+        if (self.matchedRealm == r) { safe { m.matchedRealm = -1; } }
         let first = r == 0 and self.numberOfHostCall < 0;
         var begin = self.natives.length();
         if (self.freeNatives.length() > 0) {
@@ -314,6 +331,7 @@ pub class JsEngine : Modules {
         let m = self;
         if (self.closedRealms[realm] != 0) { return; }
         m.closedRealms[realm] = 1;
+        safe { m.anyClosing = true; }
         if (self.realm == realm) {
             for (var r = 0; r < self.realms; r = r + 1) {
                 if (self.closedRealms[r] == 0) {
@@ -327,9 +345,13 @@ pub class JsEngine : Modules {
     # After marking: which closed realms are gone.
     func dropRealms(): void {
         let m = self;
+        if (!self.anyClosing) { return; }
+        var left_ = false;
         for (var r = 0; r < self.realms; r = r + 1) {
+            m.realmReached[r] = 0;
             if (self.closedRealms[r] == 2) {
                 m.closedRealms[r] = 1;
+                left_ = true;
             } else if (self.closedRealms[r] == 1) {
                 m.closedRealms[r] = 3;
                 m.freeRealms.push(r);
@@ -354,6 +376,7 @@ pub class JsEngine : Modules {
                 safe { m.realmPinned = left; }
             }
         }
+        safe { m.anyClosing = left_; }
     }
 
     pub override func dropDead(): void {
@@ -408,19 +431,46 @@ pub class JsEngine : Modules {
     func enterWith(realm: int, f: fn(): int): JsResult {
         let m = self;
         if (self.fault != "") { return JsResult(ok = false, message = "", stopped = true); }
+        let depth = self.depth;
+        let links = self.links;
+        let levels = self.levels;
+        let caller = levels.running;
+        match (caller) {
+            Some(c) => {
+                safe {
+                    if (c.depth > m.depth) { m.depth = c.depth; }
+                    if (c.links > m.links) { m.links = c.links; }
+                }
+            }
+            None => {}
+        }
+        safe { levels.running = Some(self); }
+        var answer = JsResult(ok = false, message = "", stopped = true);
+        try {
+            answer = self.enterHere(realm, f);
+        } finally {
+            safe {
+                m.depth = depth;
+                m.links = links;
+                levels.running = caller;
+            }
+        }
+        return answer;
+    }
+
+    # The text of an error is made in here as well: that needs memory, and may fail.
+    func enterHere(realm: int, f: fn(): int): JsResult {
+        let m = self;
         let top = self.top;
         let sp = self.sp;
-        let depth = self.depth;
         let was = self.realm;
         let callee = self.callee;
         let target = self.target;
+        let temps = self.tempTop;
         safe {
             m.inside = m.inside + 1;
             # The jobs that one call of runJobs runs belong together.
-            if (m.inside == 1 and !m.pumping) {
-                m.used = 0;
-                m.nextSlice();
-            }
+            if (m.inside == 1 and !m.pumping) { m.newEntry(); }
             m.realm = realm;
         }
         var stopped = false;
@@ -437,32 +487,46 @@ pub class JsEngine : Modules {
         } catch (BaseException as e) {
             ok = false;
             stopped = true;
-            safe {
-                m.fault = "Internal error: " + e.message;
-                # For scripts around this one: they end at their next step.
-                m.steps = 0;
-            }
+            self.endWith(e.message);
         }
         safe {
             m.top = top;
             m.sp = sp;
-            m.depth = depth;
             m.realm = was;
             m.callee = callee;
             m.target = target;
             m.thrown = UNDEF;
             m.inside = m.inside - 1;
         }
-        self.keepTemp(v);
-        if (ok) { return JsResult(ok = true, value = v); }
-        if (stopped) { return JsResult(ok = false, message = if (self.fault != "") { self.fault } else { "The script was stopped" }, stopped = true); }
-        return self.failure(v);
+        # What the scripts made is no longer needed, but for v. (Only when they are nearly full: the embedder may have put more aside in f.)
+        if (self.tempTop > 8000000) { self.dropTemps(temps, UNDEF); }
+        var answer = JsResult(ok = false, message = "The script was stopped", stopped = true);
+        try {
+            self.keepTemp(v);
+            if (ok) { answer = JsResult(ok = true, value = v); } else if (!stopped) { answer = self.failure(v); }
+        } catch (JsThrow as e) {
+            safe { m.thrown = UNDEF; }
+        } catch (JsStop as e) {
+        } catch (BaseException as e) { self.endWith(e.message); }
+        if (answer.stopped and self.fault != "") { answer = JsResult(ok = false, message = self.fault, stopped = true); }
+        return answer;
+    }
+
+    func endWith(message: string): void {
+        let m = self;
+        safe {
+            m.fault = "Internal error: " + message;
+            # For scripts around this one: they end at their next step.
+            m.steps = 0;
+            m.rejections = [];
+        }
+        self.dropJobs();
     }
 
     func failure(v: int): JsResult {
         let isError = self.isKind(v, O_ERROR);
         let message = errorTextIn(self, v);
-        let p = self.placeOfError(v);
+        let p = if (isError or v == self.problem or self.thrownCode < 0) { self.placeOfError(v) } else { self.whereIs(self.thrownCode, self.thrownPc) };
         var stack = message;
         if (isError) { stack = stackTextIn(self, v); }
         return JsResult(ok = false, value = v, message = message, source = p.name, line = p.line, column = p.column, stack = stack);
@@ -525,10 +589,12 @@ pub class JsEngine : Modules {
     pub func runJobs(): void {
         let m = self;
         if (self.pumping) { return; }
-        if (self.inside == 0) {
-            safe { m.used = 0; }
-            self.nextSlice();
+        if (self.fault != "") {
+            safe { m.rejections = []; }
+            self.dropJobs();
+            return;
         }
+        if (self.inside == 0) { self.newEntry(); }
         safe { m.pumping = true; }
         try {
             self.pump();
@@ -614,7 +680,11 @@ pub class JsEngine : Modules {
     ## Lets the running script collect garbage at its next call or turn of a loop.
     pub func collectSoon(): void {
         let m = self;
-        safe { m.fresh = m.due + 1; }
+        if (self.fresh > self.due) { return; }
+        safe {
+            m.asked = m.due + 1 - m.fresh;
+            m.fresh = m.due + 1;
+        }
     }
 
     ## Why a source is no script (or module), or None. Nothing runs.
@@ -631,6 +701,35 @@ pub class JsEngine : Modules {
 
     ## How a promise stands: 0 pending, 1 fulfilled, 2 rejected; and its value.
     pub func promiseState(p: int): (int, int) { return if (self.isKind(p, O_PROMISE)) { (self.word(p, D0), self.word(p, D1)) } else { (FULFILLED, p) }; }
+
+    func newEntry(): void {
+        let m = self;
+        safe {
+            m.entries = m.entries + 1;
+            m.used = 0;
+            m.hostWork = 0;
+        }
+        self.nextSlice();
+    }
+
+    ## Counts n units of the embedder's own work for the script that runs, such as nodes looked at. Each unit is a step, and the host is
+    ## asked every HOST_LOOK units at the latest; so `countWork(HOST_LOOK)` asks at once. Throws JsStop when the script is to end: call it
+    ## where nothing is half done. Outside of all scripts it does nothing.
+    pub func countWork(n: int): void {
+        if (self.inside == 0) { return; }
+        let m = self;
+        safe { m.hostWork = m.hostWork + n; }
+        if (self.hostWork < HOST_LOOK) { return; }
+        safe {
+            m.steps = m.steps - m.hostWork;
+            m.hostWork = 0;
+        }
+        if (self.steps <= 0) {
+            self.tick();
+        } else if (self.host.interrupted()) {
+            throw JsStop("stopped");
+        }
+    }
 
     func nextSlice(): void {
         let m = self;

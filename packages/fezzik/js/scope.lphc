@@ -331,7 +331,8 @@ pub class Scopes {
 
     # Goes through the walk again, now that all declarations are known, and says of each reference what it means. `names`: the
     # texts of the Ast. Answers the first private name that no class has, as its node, or -1.
-    pub safe modifier func resolve(ast: Ast, events: list[int], sort_: int, privateNames: list[string], targets: dict[int, bool]): int {
+    # `outermost`: nothing but the global scope is around the code.
+    pub safe modifier func resolve(ast: Ast, events: list[int], sort_: int, outermost: bool, privateNames: list[string], targets: dict[int, bool]): int {
         # How often a parameter is assigned, its declaration included, where that matters.
         var written: dict[int, int] = {};
         var asks = false;
@@ -395,7 +396,7 @@ pub class Scopes {
                 if (k == N_PRIVATE_NAME) {
                     if (!privateNames.contains(ast.texts[name])) { return n; }
                     self.refBinding[n] = REF_DYNAMIC;
-                } else if (sort_ >= SLOPPY_EVAL or (plain and unknown[here] > 0)) {
+                } else if ((sort_ >= SLOPPY_EVAL and !(outermost and plain)) or (plain and unknown[here] > 0)) {
                     self.refBinding[n] = REF_DYNAMIC;
                 } else {
                     self.refBinding[n] = REF_GLOBAL;
@@ -547,6 +548,10 @@ class Walker {
     var passed: dict[int, bool];
     # Private names: 1 getter, 2 setter, 4 others, 8 static.
     var privates: dict[int, int];
+    # Async functions and generators in blocks: nothing else may have their names.
+    var once: list[int];
+    # The scopes of classes whose `extends` is being walked: their private names do not count there.
+    var heirs: list[int];
     # Functions in sloppy blocks: the node of the declaration, and its scope.
     # The names that are assigned, by node.
     pub var targets: dict[int, bool] = {};
@@ -572,6 +577,8 @@ class Walker {
         let none: dict[int, bool] = {};
         self.passed = none;
         self.privates = {};
+        self.once = [];
+        self.heirs = [];
         self.hoists = [];
         self.hoistScopes = [];
         self.hoistVariables = [];
@@ -767,6 +774,7 @@ class Walker {
                 return;
             }
             if (k == N_BINDING or k == N_PRIVATE_NAME) {
+                if (k == N_PRIVATE_NAME and self.heirs.length() > 0) { self.notInherited(n); }
                 self.refer(n);
                 return;
             }
@@ -983,11 +991,13 @@ class Walker {
         } else {
             let old = self.find(self.scope, name);
             let flags = self.ast.fnFlags[self.ast.d[self.ast.b[n]]];
-            if (old >= 0 and (flags & (FN_ASYNC | FN_GENERATOR)) != 0) {
+            let special = (flags & (FN_ASYNC | FN_GENERATOR)) != 0;
+            if (old >= 0 and (special or self.once.contains(old))) {
                 self.twice(name, self.ast.start[binding]);
                 return;
             }
             self.declareLexical(name, B_FUNCTION, self.ast.start[binding], 0);
+            if (special) { self.once.push(self.find(self.scope, name)); }
             if (self.ast.c[n] >= 0) {
                 self.hoists.push(n);
                 self.hoistScopes.push(self.scope);
@@ -1120,7 +1130,9 @@ class Walker {
             if (name < 0) { continue; }
             if (self.ast.kind[name] == N_PRIVATE_NAME) { self.privateName(name, self.ast.c[e], self.ast.d[e] & 1); }
         }
+        self.heirs.push(self.scope);
         self.maybe(self.ast.b[n]);
+        self.heirs.pop();
         self.maybe(self.ast.classConstructor[k]);
         for (var i = 0; i < count; i = i + 1) {
             let e = self.ast.kids[first + i];
@@ -1132,6 +1144,18 @@ class Walker {
         }
         self.leave();
         self.strict = strict;
+    }
+
+    safe modifier func notInherited(n: int): void {
+        let name = self.ast.a[n];
+        var s = self.scope;
+        while (s >= 0) {
+            if (self.find(s, name) >= 0) {
+                if (self.heirs.contains(s)) { self.fail("Private field '" + self.ast.texts[name] + "' must be declared in an enclosing class", self.ast.start[n]); }
+                return;
+            }
+            s = self.out.scopeParent[s];
+        }
     }
 
     safe modifier func privateName(n: int, sort_: int, isStatic: int): void {
@@ -1201,7 +1225,7 @@ class Walker {
 }
 
 # (The answer is an object and not a Result: natively that would lose the tree of every script.)
-safe func run(ast: Ast, sort_: int, privateNames: list[string]): Scopes {
+safe func run(ast: Ast, sort_: int, outermost: bool, privateNames: list[string]): Scopes {
     let out = Scopes(ast.kind.length(), ast.fnNode.length());
     let w = Walker(ast, out, sort_);
     w.program();
@@ -1209,7 +1233,7 @@ safe func run(ast: Ast, sort_: int, privateNames: list[string]): Scopes {
     var at = w.problemAt;
     if (message == "") {
         out.setNodes(w.scopeNodes());
-        let wrong = out.resolve(ast, w.events, sort_, privateNames, w.targets);
+        let wrong = out.resolve(ast, w.events, sort_, outermost, privateNames, w.targets);
         if (wrong >= 0) {
             message = "Private field '" + ast.texts[ast.a[wrong]] + "' must be declared in an enclosing class";
             at = ast.start[wrong];
@@ -1240,18 +1264,18 @@ safe func outcome(s: Scopes): Result[Scopes, ParseProblem] {
 pub safe func scopesOf(ast: Ast): Scopes {
     let none: list[string] = [];
     let sort_ = if (ast.kind[ast.root] == N_MODULE) { MODULE } else { SCRIPT };
-    return run(ast, sort_, none);
+    return run(ast, sort_, true, none);
 }
 
 ## Resolves the names of the code of an eval. What it does not declare itself is REF_DYNAMIC. strict: its own strictness, `fnFlags[0]`
 ## tells it. privateNames: those of the classes around the call, with their `#`.
 pub safe func analyzeEval(ast: Ast, strict: bool, privateNames: list[string]): Result[Scopes, ParseProblem] {
-    let s = scopesOfEval(ast, strict, privateNames);
+    let s = scopesOfEval(ast, strict, false, privateNames);
     return outcome(s);
 }
 
-## The same as an object that has `problem` when it failed.
-pub safe func scopesOfEval(ast: Ast, strict: bool, privateNames: list[string]): Scopes {
+## The same as an object that has `problem` when it failed. outermost: an indirect eval, whose unknown names are REF_GLOBAL.
+pub safe func scopesOfEval(ast: Ast, strict: bool, outermost: bool, privateNames: list[string]): Scopes {
     let sort_ = if (strict or (ast.fnFlags[0] & FN_STRICT) != 0) { STRICT_EVAL } else { SLOPPY_EVAL };
-    return run(ast, sort_, privateNames);
+    return run(ast, sort_, outermost, privateNames);
 }

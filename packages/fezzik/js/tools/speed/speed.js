@@ -32,6 +32,10 @@ time('closures', () => [...Array(100000).keys()].map(x => x * 2).filter(x => x %
 time('sort 50k', () => { const a = []; let x = 1; for (let i = 0; i < 50000; i++) { x = (x * 1103515245 + 12345) & 0x7fffffff; a.push(x); } a.sort((p, q) => p - q); return a[100]; });
 time('map 100k', () => { const m = new Map(); for (let i = 0; i < 100000; i++) m.set('k' + i, i); let s = 0; for (const [k, v] of m) s += v; return s; });
 time('regexp', () => 'the quick brown fox '.repeat(2000).replace(/(\w+) (\w+)/g, '$2 $1').length);
+time('spread', () => { const f = (a, b, c) => a + b + c, v = [1, 2, 3]; let n = 0; for (let i = 0; i < 200000; i++) n += f(...v); return n; });
+time('rest', () => { const f = (a, ...r) => a + r.length; let n = 0; for (let i = 0; i < 200000; i++) n += f(i, 1, 2, 3); return n; });
+time('apply', () => { function f(a, b) { return a + b; } function g() { return f.apply(this, arguments); } let n = 0; for (let i = 0; i < 200000; i++) n += g(i, 1); return n; });
+time('copies', () => { let n = 0; const v = Array.from({ length: 100 }, (_, i) => ({ i })); for (let i = 0; i < 10000; i++) n += [...v].length + Array.from(v).length; return n; });
 time('json', () => { const o = []; for (let i = 0; i < 10000; i++) o.push({ id: i, name: 'n' + i, v: [1, 2, 3] }); return JSON.stringify(JSON.parse(JSON.stringify(o))).length; });
 time('try 100k', () => { let n = 0; for (let i = 0; i < 100000; i++) try { if (i % 10 == 0) throw i; } catch (e) { n++; } return n; });
 time('objects 300k', () => { let last; for (let i = 0; i < 300000; i++) last = { i, j: i + 1, k: [i] }; return last.j; });

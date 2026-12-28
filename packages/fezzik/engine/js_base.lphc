@@ -9,24 +9,28 @@
 # The layers, one abstract class above the other, for Loup has no classes in parts: JsBase, JsBindings (made by tools/gen_js_bindings.py),
 # JsClone, JsEvents, JsNodes, JsLists, JsHtml, JsStyle, JsData, JsNet, JsCanvas, JsWindow, JsWorld.
 
+from fezzik.css.sheet import (StyleSheet);
 from fezzik.dom.custom import (isCustomName);
 from fezzik.dom.document import (Document, DomProblem, HTML_URI, MATHML_URI, SVG_URI);
 from fezzik.dom.events import (Event, Events, Listener, WINDOW);
 from fezzik.dom.forms import (Forms);
 from fezzik.dom.syntax import (asciiLower, parseInteger);
-from fezzik.dom.view import (Box);
+from fezzik.dom.view import (Box, Place);
+from fezzik.engine.area import (StorageArea);
 from fezzik.engine.embed import (LOG_ERROR);
 from fezzik.engine.js_tables import (IF_Attr, IF_Comment, IF_DOMException, IF_DocumentFragment, IF_DocumentType, IF_Element, IF_EventTarget,
     IF_HTMLDocument, IF_HTMLElement, IF_HTMLUnknownElement, IF_MathMLElement, IF_Node, IF_ProcessingInstruction, IF_Range, IF_SVGElement, IF_SVGSVGElement,
     IF_ShadowRoot, IF_Text, IF_Window, IF_XMLDocument, INTERFACES, enumText, interfaceOfTag, interfaceText, isExotic, slotsText);
-from fezzik.engine.scripting import (ErrorReport, ScriptHost);
+from fezzik.engine.scripting import (ErrorReport, Pixels, ScriptHost, ScriptSocket, SocketListener);
 from fezzik.js.engine import (JsEngine, JsHost, JsLimits, JsResult);
 from fezzik.js.heap import (FINAL);
 from fezzik.js.interp import (Interp);
 from fezzik.js.modules import (ModuleSource);
-from fezzik.js.objects import (A_ALL, A_CONF, A_ENUM, A_HIDDEN, D0, D1, D2, D3, D4, D5, F_CTOR, F_EXOTIC, I_ARRAY, I_ARRAY_VALUES, I_ERROR, I_GLOBAL,
+from fezzik.js.objects import (A_ALL, A_CONF, A_ENUM, A_HIDDEN, D0, D1, D2, D3, D4, D5, F_CTOR, F_EXOTIC, I_ARRAY, I_ARRAY_VALUES, I_ERROR, I_EVAL_ERROR,
     I_OBJECT, O_ERROR, O_HOST, O_NATIVE, PASS);
 from fezzik.js.value import (ADDR, FALSE, HOLE, NULL, TRUE, UNDEF, isCell, isNullish, isObj, isStr, isSym, ofBool, ofFloat, ofInt, ofNum);
+from fezzik.media.player import (Player);
+from fezzik.storage.indexed import (IndexedDb);
 from fezzik.url.url import (Url);
 
 ## The class number of the object between Window.prototype and EventTarget.prototype, which has the named elements and the frames.
@@ -66,6 +70,50 @@ struct Reflected {
 }
 
 ## The engine, which asks the world for what the objects of the platform have.
+## Numbers whose objects a collection has freed.
+pub final class GoneOnes {
+    pub let numbers: list[int];
+    var known: dict[int, bool] = {};
+
+    pub func constructor(numbers: list[int]) {
+        self.numbers = numbers;
+        for (n in numbers) { self.known[n] = true; }
+    }
+    pub safe func hasGone(n: int): bool { return self.known.containsKey(n); }
+}
+
+## Objects by number, for tables whose entries go one by one at any time: a dict's `remove` costs as much as the dict is large. So an entry
+## that goes becomes 0, and a new dict is made when half of them are.
+pub final class NumberMap {
+    var values: dict[int, int] = {};
+    var holes: int = 0;
+
+    pub func constructor() {}
+
+    ## 0 for none.
+    pub safe func numberAt(n: int): int { return self.values.get(n) ?? 0; }
+    pub safe func putNumber(n: int, v: int): void {
+        let m = self;
+        safe {
+            if (m.values.containsKey(n) and m.numberAt(n) == 0) { m.holes = m.holes - 1; }
+            m.values[n] = v;
+        }
+    }
+    pub safe func dropNumber(n: int): void {
+        let m = self;
+        if (self.numberAt(n) == 0) { return; }
+        safe {
+            m.values[n] = 0;
+            m.holes = m.holes + 1;
+            if (m.holes > 64 and m.holes * 2 > m.values.length()) {
+                m.values = {k: v for (k, v) in m.values.entries() if v != 0};
+                m.holes = 0;
+            }
+        }
+    }
+    pub safe func markNumbers(vm: WebVm): void { for ((k, v) in self.values.entries()) { if (v != 0) { vm.keep(v); } } }
+}
+
 pub class WebVm : JsEngine {
     var world: JsBase? = None;
     var ctorNative: int = -1;
@@ -121,8 +169,7 @@ pub class WebVm : JsEngine {
         }
     }
     safe func evalError(message: string): int {
-        let c = self.get(self.intrinsic(I_GLOBAL), self.key("EvalError"));
-        return self.throwValue(self.construct(c, [self.str(message)], c));
+        return self.throwValue(self.newError(I_EVAL_ERROR, message));
     }
     pub override safe func directEval(source: int, env: int, strict: bool, place: int, t: int): int {
         self.needEval();
@@ -210,6 +257,14 @@ pub class WebVm : JsEngine {
         }
     }
 
+    pub override safe func collect(keep: int): void {
+        super.collect(keep);
+        match (self.world) {
+            Some(w) => { w.swept(); }
+            None => {}
+        }
+    }
+
     ## Where in the scripts an error was made, or the running call is: file, line and column.
     pub safe func placeOf(error: int): (string, int, int) {
         if (self.isKind(error, O_ERROR) and isCell(self.word(error, D0))) {
@@ -217,6 +272,18 @@ pub class WebVm : JsEngine {
             if (self.sizeOf(d) > 2) { return self.position(self.mem[d + 1], self.mem[d + 2]); }
         }
         return ("", 0, 0);
+    }
+
+    ## Before the host waits for the user: scripts of other pages, which go on meanwhile, count their calls from none. `stepBack` gets the answer.
+    pub safe func stepAside(): JsEngine? {
+        let levels = self.levels;
+        let before = levels.running;
+        safe { levels.running = None; }
+        return before;
+    }
+    pub safe func stepBack(before: JsEngine?): void {
+        let levels = self.levels;
+        safe { levels.running = before; }
     }
 }
 
@@ -295,7 +362,15 @@ class VmHost implements JsHost {
     pub safe func interrupted(): bool {
         match (self.world) {
             # Asking may run the window's loop, which can close the document.
-            Some(w) => { return w.isClosed() or w.host.shouldStop() or w.isClosed(); }
+            Some(w) => {
+                if (w.isClosed()) { return true; }
+                let before = w.vm.stepAside();
+                try {
+                    return w.host.shouldStop() or w.isClosed();
+                } finally {
+                    w.vm.stepBack(before);
+                }
+            }
             None => { return true; }
         }
     }
@@ -371,6 +446,8 @@ pub abstract class JsBase {
     pub var listeners: dict[int, list[JsListener]] = {};
     # Objects that something under way still needs.
     var busy: list[int] = [];
+    # What the sweep that runs has freed, by interface.
+    var goneBy: dict[int, list[int]] = {};
     var keys: dict[string, int] = {};
     var lastNumber: int = 0;
     var calls: int = 0;
@@ -418,7 +495,8 @@ pub abstract class JsBase {
     pub abstract safe func traceLayers(): void;
     ## Marks what the object with this number holds, or lets go of what it had.
     pub abstract safe func traceData(i: int, t: int): void;
-    pub abstract safe func releaseData(i: int, t: int): void;
+    ## The objects of an interface that a collection has freed: called once for each interface, after the sweep and before any script.
+    pub abstract safe func releaseData(i: int, gone: GoneOnes): void;
     pub abstract safe func dressWindow(): void;
     pub abstract safe func elementPrototype(n: int): int;
 
@@ -723,7 +801,7 @@ pub abstract class JsBase {
         let vm = self.vm;
         if (vm.target == UNDEF or !isObj(vm.callee) or vm.target == self.ctors[i]) { return self.prototype(i); }
         if (vm.kind(vm.callee) != O_NATIVE or vm.word(vm.callee, D0) != self.nCtor or vm.word(vm.callee, D2) != i) { return self.prototype(i); }
-        let p = vm.get(vm.target, vm.kPrototype);
+        let p = self.got(vm.target, vm.kPrototype);
         return if (isObj(p)) { p } else { self.prototype(i) };
     }
 
@@ -760,7 +838,10 @@ pub abstract class JsBase {
         if (n < 0) { return NULL; }
         while (self.wrapOf.length() <= n) { self.wrapOf.push(0); }
         let known = self.wrapOf[n];
-        if (known != 0) { return known; }
+        if (known != 0) {
+            self.vm.keepTemp(known);
+            return known;
+        }
         let i = self.interfaceOfNode(n);
         var proto = 0;
         if (i >= IF_HTMLElement and i <= self.lasts[IF_HTMLElement]) { proto = self.elementPrototype(n); }
@@ -807,7 +888,9 @@ pub abstract class JsBase {
     pub safe func hidden(o: int, name: string): int {
         let h = if (o == self.window) { self.windowThings } else { self.vm.word(o, D3) };
         if (!isObj(h)) { return UNDEF; }
-        return self.vm.get(h, self.keyed(name));
+        let v = self.vm.get(h, self.keyed(name));
+        self.vm.keepTemp(v);
+        return v;
     }
 
     pub safe func setHidden(o: int, name: string, v: int): void {
@@ -835,14 +918,21 @@ pub abstract class JsBase {
         return k;
     }
 
+    ## Tells the collector of bytes outside of its heap that go with an object, so that it does not wait too long.
+    pub safe func weighs(bytes_: int): void {
+        let vm = self.vm;
+        safe { vm.fresh = vm.fresh + bytes_ / 8; }
+    }
     ## Keeps an object while something is under way.
     pub safe func hold(o: int): void { self.busy.push(o); }
 
     ## It still lives until the caller is done, whatever scripts run before that.
     pub safe func letGo(o: int): void {
-        let i = self.busy.indexOf(o);
+        var i = self.busy.length() - 1;
+        while (i >= 0 and self.busy[i] != o) { i = i - 1; }
         if (i < 0) { return; }
         let gone = self.busy.remove(i);
+        self.vm.keepTemp(o);
         self.vm.keepTemp(o);
     }
 
@@ -882,7 +972,7 @@ pub abstract class JsBase {
         var i = 0;
         for (s in self.slotsOf(vm.word(o, D0))) {
             if (!s.name.startsWith("_")) {
-                let v = vm.get(init, self.keyed(s.name));
+                let v = self.got(init, self.keyed(s.name));
                 if (v != UNDEF) { vm.writeOwn(row, ofInt(i), self.converted(v, s.kind)); }
             }
             i = i + 1;
@@ -931,6 +1021,31 @@ pub abstract class JsBase {
     pub safe func textOrNone(v: int): string? { return if (isNullish(v)) { None } else { Some(self.vm.toText(v)) }; }
     pub safe func textOrEmpty(v: int): string { return if (v == NULL) { "" } else { self.vm.toText(v) }; }
 
+    pub safe func tellUser(message: string): void {
+        let before = self.vm.stepAside();
+        try {
+            self.host.alert(message);
+        } finally {
+            self.vm.stepBack(before);
+        }
+    }
+    pub safe func askUser(message: string): bool {
+        let before = self.vm.stepAside();
+        try {
+            return self.host.confirm(message);
+        } finally {
+            self.vm.stepBack(before);
+        }
+    }
+    pub safe func askUserText(message: string, initial: string): string? {
+        let before = self.vm.stepAside();
+        try {
+            return self.host.prompt(message, initial);
+        } finally {
+            self.vm.stepBack(before);
+        }
+    }
+
     pub safe func textOrNull(s: string?): int {
         match (s) {
             Some(t) => { return self.vm.str(t); }
@@ -973,6 +1088,18 @@ pub abstract class JsBase {
         return out;
     }
 
+    ## What a page's object gives, and what a page's function answers: it may stand nowhere else, so it is kept until the caller is done.
+    pub safe func got(o: int, key: int): int {
+        let v = self.vm.get(o, key);
+        self.vm.keepTemp(v);
+        return v;
+    }
+    pub safe func called(f: int, this_: int, args: list[int]): int {
+        let v = self.vm.call(f, this_, args);
+        self.vm.keepTemp(v);
+        return v;
+    }
+
     ## The own keys of an object, safe while scripts run: a getter may take the later ones out.
     pub safe func keysOf(o: int): list[int] {
         self.vm.keepTemp(o);
@@ -987,12 +1114,10 @@ pub abstract class JsBase {
         return out;
     }
 
-    ## A member of a dictionary; UNDEF when it has none. It lives until the caller is done, whatever the page does with the dictionary.
+    ## A member of a dictionary; UNDEF when it has none.
     pub safe func option(o: int, name: string): int {
         if (!isObj(o)) { return UNDEF; }
-        let v = self.vm.get(o, self.keyed(name));
-        self.vm.keepTemp(v);
-        return v;
+        return self.got(o, self.keyed(name));
     }
     pub safe func optionBool(o: int, name: string): bool { return self.vm.toBool(self.option(o, name)); }
     pub safe func optionText(o: int, name: string, other: string): string {
@@ -1093,6 +1218,72 @@ pub abstract class JsBase {
     }
 
     ## Runs scripts from outside: whatever they throw is reported. UNDEF then.
+    # ---------------------------------------------------------------- objects of the host
+
+    # The other layers ask for them here. Loup 1.36.1 never frees what an interface answers in an Option when the interface is in an inherited
+    # field, nor what is only passed on (loup#4527).
+    pub safe func contentBoxOf(node: int): Box? {
+        match (self.host.contentBox(node)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func paddingBoxOf(node: int): Box? {
+        match (self.host.paddingBox(node)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func playerOf(node: int): Player? {
+        match (self.host.mediaOf(node)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func sheetFor(node: int): StyleSheet? {
+        match (self.host.sheetOf(node)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func placeAtPoint(x: float, y: float): Place? {
+        match (self.host.caretFromPoint(x, y)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func areaOf(session: bool): StorageArea? {
+        match (self.host.storage(session)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func storesOf(): IndexedDb? {
+        match (self.host.databases()) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func pixelsAt(node: int): Pixels? {
+        match (self.host.pixelsOf(node)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+    pub safe func lineTo(address: string, names: list[string], calls: SocketListener): ScriptSocket? {
+        match (self.host.openSocket(address, names, calls)) {
+            Some(x) => { return Some(x); }
+            None => { return None; }
+        }
+    }
+
+    ## Runs Loup code that may throw as scripts do. The other layers ask for it here: Loup 1.36.1 never frees a closure written into a call of
+    ## a method of an inherited field's object, nor what it holds.
+    pub safe func tried(f: fn(): int): JsResult { return self.vm.attempt_(0, f); }
+
+    ## When a promise is settled; asked here for the same reason.
+    pub safe func whenDone(p: int, f: fn(bool, int): void): void { self.vm.whenSettled(p, f); }
+
     pub safe func enter(f: fn(): int): int { return self.enterQuiet(f).value; }
 
     ## The same, and says whether it went well.
@@ -1273,30 +1464,55 @@ pub abstract class JsBase {
         self.traceData(i, t);
     }
 
-    ## An object is gone; the engine may not be used here.
-    pub safe func released(i: int, t: int): void {
+    ## An object is gone. Only noted: the engine sweeps, and taking entries out one by one costs the square of their number.
+    pub safe func released(i: int, t: int): void { if (self.goneBy.containsKey(i)) { self.goneBy[i].push(t); } else { self.goneBy[i] = [t]; } }
+
+    ## After each collection, before anything else asks a table.
+    pub safe func swept(): void {
+        let m = self;
+        if (self.goneBy.length() == 0) { return; }
+        let all = self.goneBy;
+        safe { m.goneBy = {}; }
+        for ((i, numbers) in all.entries()) { self.releaseAll(i, GoneOnes(numbers)); }
+    }
+    pub safe func releaseAll(i: int, gone: GoneOnes): void {
+        let m = self;
         if (i >= INTERFACES) { return; }
-        if ((self.flags[i] & 1) != 0) { if (t < self.wrapOf.length()) { self.wrapOf[t] = 0; } }
-        if (i <= self.lasts[IF_EventTarget] and self.listeners.containsKey(t)) {
-            for (l in self.listeners[t]) {
-                l.kill();
-                if (l.isHandler) { self.events.setHandler(t, l.type_, None); }
+        if ((self.flags[i] & 1) != 0) { for (t in gone.numbers) { if (t < self.wrapOf.length()) { self.wrapOf[t] = 0; } } }
+        if (i <= self.lasts[IF_EventTarget]) {
+            var heard = false;
+            var targets: list[int] = [];
+            for (t in gone.numbers) {
+                if (!self.listeners.containsKey(t)) { continue; }
+                heard = true;
+                for (l in self.listeners[t]) {
+                    l.kill();
+                    if (l.isHandler and t >= WINDOW) { self.events.setHandler(t, l.type_, None); }
+                }
+                if (t < WINDOW) { targets.push(t); }
             }
-            self.listeners.remove(t);
-            if (t < WINDOW) { self.events.forget([t]); }
+            if (heard) { safe { m.listeners = {n: v for (n, v) in m.listeners.entries() if !gone.hasGone(n)}; } }
+            if (targets.length() > 0) { self.events.forget(targets); }
         }
-        self.releaseData(i, t);
+        self.releaseData(i, gone);
     }
 
     ## Numbers that stand for no node any more.
     pub safe func forgetNodes(nodes: list[int]): void {
+        let m = self;
+        var heard = false;
         for (n in nodes) {
             if (n < self.wrapOf.length()) { self.wrapOf[n] = 0; }
-            if (self.xmlKinds.containsKey(n)) { self.xmlKinds.remove(n); }
             if (self.listeners.containsKey(n)) {
+                heard = true;
                 for (l in self.listeners[n]) { l.kill(); }
-                self.listeners.remove(n);
             }
+        }
+        if (!heard and self.xmlKinds.length() == 0) { return; }
+        let gone = GoneOnes(nodes);
+        safe {
+            m.listeners = {n: v for (n, v) in m.listeners.entries() if !gone.hasGone(n)};
+            m.xmlKinds = {n: v for (n, v) in m.xmlKinds.entries() if !gone.hasGone(n)};
         }
     }
 }

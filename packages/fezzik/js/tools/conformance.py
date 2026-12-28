@@ -63,6 +63,8 @@ def main():
             name, why = l[6:], []
         elif l.startswith("FAIL "):
             why.append(l)
+        elif l.startswith("STALE "):
+            print(l + " in " + name)    # see held.py
         elif l.startswith("FILE "):
             p, f, s = map(int, l.split()[-4:-1])
             passed, failed, skipped = passed + p, failed + f, skipped + s

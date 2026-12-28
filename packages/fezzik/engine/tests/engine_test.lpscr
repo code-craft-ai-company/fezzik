@@ -8,6 +8,7 @@ from fezzik.engine.zone import (UtcZone, isZoneName, zoneOf);
 from fezzik.engine.clone import (bytesOf);
 from fezzik.engine.embed import (ASK_CONFIRM, ASK_PERMISSION, ASK_PROMPT, PERMISSION_CAMERA, Answer, Embedder, OutgoingRequest, PageMessage, PageOptions, Question);
 from fezzik.engine.engine import (Engine);
+from fezzik.engine.frame import (Frame);
 from fezzik.engine.host_embedder import (HostEmbedder, MOST_OF_FILE);
 from fezzik.engine.modules import (namedModules);
 from fezzik.engine.page import (Page);
@@ -116,10 +117,18 @@ class TinyLanguage implements ScriptLanguage {
 }
 
 # A server on the web that answers after a while, and /never not at all.
+# How many connections were closed.
+class Closings {
+    pub var count: int = 0;
+    pub safe modifier func add(): void { self.count = self.count + 1; }
+}
+
 class SlowServer implements Connection {
+    let closings: Closings;
     var polls: int;
     var silent: bool;
-    pub func constructor() {
+    pub func constructor(closings: Closings) {
+        self.closings = closings;
         self.polls = 0;
         self.silent = false;
     }
@@ -132,23 +141,25 @@ class SlowServer implements Connection {
         return Held(bytesOf("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/javascript\r\nContent-Length: 8\r\n\r\nsay late"));
     }
     pub safe modifier func sendRaw(data: Held): void { if (data.data.decode().contains(" /never ")) { self.silent = true; } }
-    pub func close(): void {}
+    pub safe func close(): void { self.closings.add(); }
 }
 
 class SlowDialing implements Dialing {
-    pub func constructor() {}
+    let closings: Closings;
+    pub func constructor(closings: Closings) { self.closings = closings; }
     pub func poll(): int { return 1; }
     pub func why(): string { return ""; }
-    pub func connection(): Connection { return SlowServer(); }
+    pub func connection(): Connection { return SlowServer(self.closings); }
     pub func drop(): void {}
 }
 
 class SlowWeb implements Connector {
-    pub func constructor() {}
+    let closings: Closings;
+    pub func constructor(closings: Closings) { self.closings = closings; }
     pub func connect(host: string, port: int): Connection { throw IoError("this would wait"); }
     pub override func tells(): bool { return true; }
     pub override func canDial(): bool { return true; }
-    pub override func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { return SlowDialing(); }
+    pub override func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { return SlowDialing(self.closings); }
 }
 
 class SomeTime implements Clock {
@@ -167,6 +178,7 @@ class Site : Embedder {
     pub let pages: dict[string, string];
     pub let notes: Notes;
     pub let clock: list[float];
+    pub let closings: Closings;
     pub let asked: list[Question];
     # What the user does while a script waits. None: this embedder cannot wait.
     pub var meanwhile: Option[fn(): void];
@@ -174,6 +186,7 @@ class Site : Embedder {
         self.pages = {};
         self.notes = notes;
         self.clock = [0.0];
+        self.closings = Closings();
         self.asked = [];
         self.meanwhile = None;
     }
@@ -182,7 +195,7 @@ class Site : Embedder {
         return self.clock[0];
     }
     pub override func now(): float { return 1.7e12 + self.clock[0]; }
-    pub override func session(partition: string): NetworkSession? { return Some(NetworkSession(SlowWeb(), TrustStore(), SomeTime(), SystemEntropy())); }
+    pub override func session(partition: string): NetworkSession? { return Some(NetworkSession(SlowWeb(self.closings), TrustStore(), SomeTime(), SystemEntropy())); }
     pub override func ownsScheme(scheme: string): bool { return scheme == "app"; }
     pub override func isStandardScheme(scheme: string): bool { return scheme == "app"; }
     pub override safe func serve(request: OutgoingRequest): Answer? {
@@ -404,6 +417,28 @@ func case_a_slow_server_holds_nothing_up(): void {
     }
 }
 
+func case_what_was_asked_for_ends_with_the_page(): void {
+    safe {
+        let r = PageRig({"a": "<title>a</title><body>", "b": "<title>b</title><body>"});
+        r.open("a");
+        expectEq(r.notes.take(), "load app://x/a", "");
+        let host = r.page.hostOfFrame(r.page.top.number)!;
+        host.fetch(ScriptRequest(url = "http://s.test/one"), Answered(r.notes));
+        host.fetch(ScriptRequest(url = "http://s.test/two"), Answered(r.notes));
+        r.wait(1000.0);
+        expectEq(r.notes.take(), "answered 200|answered 200", "each has its answer");
+        host.fetch(ScriptRequest(url = "http://s.test/never"), Answered(r.notes));
+        r.wait(100.0);
+        host.fetch(ScriptRequest(url = "http://s.test/three"), Answered(r.notes));
+        let before = r.site.closings.count;
+        r.open("b");
+        expect(r.site.closings.count > before, "the connection is closed");
+        host.fetch(ScriptRequest(url = "http://s.test/four"), Answered(r.notes));
+        r.wait(1000.0);
+        expectEq(r.notes.take(), "load app://x/b", "and nobody is called any more");
+    }
+}
+
 func case_the_modules_that_a_script_names(): void {
     let text = "import a from './a.js';import{b,c as d}from\"/b.js\"; import * as e from 'e'\nexport*from'./f.js'; import './a.js';" +
         "export const important = 'x'; reimport 'no.js'; import('./later.js'); import.meta.url; export function f() { return 'g.js'; }";
@@ -422,6 +457,50 @@ func case_places_inside_an_svg(): void {
         expect(spot.path != None, "a path");
         expect(host.boundingBox(r.node("s")).width == 200.0, "the svg itself is a box of layout");
         expect(host.svgSpot(r.page.top.content!.doc.body()) == None, "no svg");
+    }
+}
+
+func case_a_frame_out_of_sight_has_no_picture(): void {
+    safe {
+        let near = "position:absolute;left:0;width:40px;height:20px;border:0;top:";
+        let r = PageRig({"a": "<title>a</title><style>@keyframes m { 0%, 50% { transform: translateY(5000px) } 60%, 100% { transform: translateY(0) } } #m { animation: m 1s linear both }</style><body style='margin:0;height:9000px'>" +
+            "<iframe src=n style='" + near + "0'></iframe><iframe src=n style='" + near + "4000px'></iframe><iframe id=h src=n style='" + near + "40px'></iframe>" +
+            "<iframe src=n style='position:fixed;left:0;top:80px;width:40px;height:20px;border:0'></iframe>" +
+            "<div id=s style='position:absolute;left:0;top:120px;width:60px;height:20px;overflow:hidden'><div style='height:5000px'></div><iframe src=n style='width:40px;height:20px;border:0;display:block'></iframe></div>" +
+            "<div id=m style='position:absolute;left:0;top:160px'><iframe src=n style='width:40px;height:20px;border:0;display:block'></iframe></div>" +
+            "<iframe src=o style='" + near + "4100px'></iframe>",
+            "n": "<!DOCTYPE html><body style='background:red'>", "o": "<!DOCTYPE html><body style='margin:0'><iframe src=n style='width:30px;height:15px;border:0;display:block'></iframe>"});
+        r.open("a");
+        let s = Surface(400, 300);
+        let c = r.page.top.content!;
+        let doc = c.doc;
+        # What has a picture; after it what is red on the screen, at these heights.
+        let seen = func(): string {
+            let all = PaintWork([pxRect(0, 0, 400, 300)]);
+            r.page.paint(edits: s, edits: all);
+            var out = "";
+            for (f in r.page.top.children) { out = out + (if (f.hasPicture()) { "1" } else { "0" }); }
+            let last: Frame = r.page.top.children[6];
+            out = out + (if (last.children[0].hasPicture()) { "+1 " } else { "+0 " });
+            for (y in [10, 50, 90, 130, 170, 110]) { out = out + (if (s.bitmap.at(y * 400 + 10) == 4294901760) { "r" } else { "-" }); }
+            return out;
+        };
+        expectEq(seen(), "1011000+0 rrr---", "at the top");
+        expect(r.page.top.children[1].width == 40, "a frame out of sight knows its size");
+        let hide = doc.setAttribute(r.node("h"), "style", "display:none");
+        expectEq(seen(), "1001000+0 r-r---", "display:none");
+        let hidden = doc.setAttribute(r.node("h"), "style", near + "40px;visibility:hidden");
+        expectEq(seen(), "1001000+0 r-r---", "visibility:hidden");
+        let show = doc.setAttribute(r.node("h"), "style", near + "40px");
+        expectEq(seen(), "1011000+0 rrr---", "and back");
+        let inner = c.rendering.scrollTo(r.node("s"), 0, 6000 * 64);
+        expectEq(seen(), "1011100+0 rrrr--", "scrolled into sight in a box");
+        r.wait(1100.0);
+        expectEq(seen(), "1011110+0 rrrrr-", "moved into sight by a transform");
+        let down = c.rendering.scrollTo(0, 0, 3990 * 64);
+        expectEq(seen(), "0101001+1 r-r--r", "far down: the fixed one stays, and a frame in a frame comes");
+        let up = c.rendering.scrollTo(0, 0, 0);
+        expectEq(seen(), "1011110+0 rrrrr-", "at the top again");
     }
 }
 
@@ -691,8 +770,10 @@ func test_engine(): void {
     case_the_modules_that_a_script_names();
     case_the_time_of_a_script();
     case_a_slow_server_holds_nothing_up();
+    case_what_was_asked_for_ends_with_the_page();
     case_places_inside_an_svg();
     case_every_new_sheet_is_drawn();
+    case_a_frame_out_of_sight_has_no_picture();
     case_whose_answers_a_script_may_read();
     case_a_new_frame_has_a_document_at_once();
     case_an_animation_draws_only_its_place();

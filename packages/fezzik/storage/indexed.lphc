@@ -259,6 +259,14 @@ final class AskedQueue {
 const MAX_GENERATED: int = 9007199254740992;
 # Bytes of a database's records that stay in memory while nothing uses them.
 const KEPT_PAGES: int = 16777216;
+# Their lists are all read when the first page of the origin asks for one.
+const MOST_DATABASES: int = 10000;
+# Bytes of the names and key paths of a database: each transaction that writes writes them again.
+const MOST_OF_NAMES: int = 16777216;
+# Bytes of requests that wait for their transaction.
+const MOST_WAITING: int = 268435456;
+
+func usedUp(): IdbError { return IdbError("QuotaExceededError", "The origin has used its storage."); }
 
 pub class IndexedDb {
     let backend: StorageBackend;
@@ -450,9 +458,15 @@ pub class IndexedDb {
 
     safe func measure(): void {
         var n = 0;
-        for (d in self.databases) { n = n + d.size(); }
+        for (d in self.databases) { n = n + d.size() + d.namesSize(); }
         self.usage.setDatabases(n);
     }
+
+    # Whether a database has no room for names of so many bytes more.
+    func isFull(d: IdbDatabase, more: int): bool { return more > 0 and (more > self.usage.room() or d.namesSize() + more > MOST_OF_NAMES); }
+
+    ## The bytes of requests that may wait for their transactions: what cannot be stored need not wait either.
+    pub func mostWaiting(): int { return if (self.usage.quota < MOST_WAITING) { self.usage.quota } else { MOST_WAITING }; }
 
     # ---- Pages and what they hear ----
 
@@ -684,8 +698,14 @@ pub class IndexedDb {
                     Some(d) => { self.startUpgrade(a, d, old, want); }
                     None => {
                         let d = IdbDatabase(self.nextDatabase, q.name);
+                        if (self.databases.length() >= MOST_DATABASES or d.namesSize() > MOST_OF_NAMES or d.namesSize() > self.usage.room()) {
+                            q.pop();
+                            self.tellFailed(a.client, a.id, "QuotaExceededError", "The origin has used its storage.");
+                            return true;
+                        }
                         s.nextDatabase = self.nextDatabase + 1;
                         self.databases.push(d);
+                        self.measure();
                         self.startUpgrade(a, d, old, want);
                     }
                 }
@@ -907,7 +927,10 @@ pub class IndexedDb {
                 self.removeConnection(t.connection);
                 self.tellFailed(t.client, t.request, "AbortError", if (committed) { "The connection was closed." } else { "The version change transaction was aborted." });
             }
-            if (d.version == 0) { self.forget(d); }
+            if (d.version == 0) {
+                self.forget(d);
+                self.measure();
+            }
             for (q in self.queues) { if (q.name == d.name) { q.pop(); } }
             self.advance(d.name);
         } else {
@@ -960,7 +983,9 @@ pub class IndexedDb {
                 let d = t.database;
                 if (d.storeNamed(name).is_some()) { return Err(IdbError("ConstraintError", "An object store with the name '" + name + "' already exists.")); }
                 let s = IdbStore(d.number(), name, path, autoIncrement, RowMap(self.backend, self.place(d.id)));
+                if (self.isFull(d, s.namesSize())) { return Err(usedUp()); }
                 d.addStore(s);
+                self.measure();
                 return Ok(s.id);
             }
             Err(e) => { return Err(e); }
@@ -993,7 +1018,11 @@ pub class IndexedDb {
                 }
                 let mine = d.store(store);
                 match (mine) {
-                    Some(s) => { s.rename(name); }
+                    Some(s) => {
+                        if (self.isFull(d, name.byteLength() - s.name.byteLength())) { return Some(usedUp()); }
+                        s.rename(name);
+                        self.measure();
+                    }
                     None => { return Some(IdbError("InvalidStateError", "The object store has been deleted.")); }
                 }
                 return None;
@@ -1014,7 +1043,9 @@ pub class IndexedDb {
                     Some(t) => {
                         let d = t.database;
                         let x = IdbIndex(d.number(), name, path, onlyOnce, multiEntry, RowMap(self.backend, self.place(d.id)));
+                        if (self.isFull(d, x.namesSize())) { return Err(usedUp()); }
                         s.addIndex(x);
+                        self.measure();
                         return Ok(x.id);
                     }
                     None => { return Err(IdbError("TransactionInactiveError", "The transaction has finished.")); }
@@ -1039,6 +1070,7 @@ pub class IndexedDb {
 
     pub safe func renameIndex(transaction: int, store: int, index: int, name: string): IdbError? {
         let there = self.storeIn(transaction, MODE_UPGRADE, store);
+        let running = self.transactionOf(transaction);
         match (there) {
             Ok(s) => {
                 let same = s.indexNamed(name);
@@ -1048,7 +1080,14 @@ pub class IndexedDb {
                 }
                 let mine = s.index(index);
                 match (mine) {
-                    Some(x) => { x.rename(name); }
+                    Some(x) => {
+                        match (running) {
+                            Some(t) => { if (self.isFull(t.database, name.byteLength() - x.name.byteLength())) { return Some(usedUp()); } }
+                            None => {}
+                        }
+                        x.rename(name);
+                        self.measure();
+                    }
                     None => { return Some(IdbError("InvalidStateError", "The index has been deleted.")); }
                 }
                 return None;
@@ -1146,7 +1185,7 @@ pub class IndexedDb {
                     None => {}
                 }
                 for (r in refs) { more = more + 2 * (r.key.byteLength() + key.byteLength()); }
-                if (more > 0 and more > self.usage.room()) { return Some(IdbError("QuotaExceededError", "The origin has used its storage.")); }
+                if (more > 0 and more > self.usage.room()) { return Some(usedUp()); }
                 let damage = damageOf(s);
                 if (damage.is_some()) { return damage; }
                 let before = s.size();

@@ -13,6 +13,7 @@ from fezzik.storage.indexed import (DIRECTION_NEXT, DIRECTION_NEXT_UNIQUE, DIREC
     IDB_DELETED, IDB_FAILED, IDB_LISTED, IDB_LOST, IDB_OPENED, IDB_STARTED, IDB_UPGRADE_NEEDED, IDB_VERSION_CHANGE, IdbCursor, IdbEvent, IdbListener, IdbRecord, IndexedDb,
     MODE_READ, MODE_WRITE);
 from fezzik.storage.indexed_store import (IdbError, IndexKeys, KeyPath);
+from fezzik.storage.names import (compareNames, isMarkedName, nameOfUnits, unitsOfName);
 from fezzik.storage.quota import (OriginUsage);
 from fezzik.storage.rows import (Row, RowMap);
 from fezzik.storage.storage import (StorageLimits, StorageRoot);
@@ -246,6 +247,61 @@ safe func test_indexed_writes(): void {
     expect(again.db.count(t2, s, x, allKeys())! == 0, "clear");
 }
 
+func test_names(): void {
+    var all: list[string] = [];
+    for (units in [[], [97], [0xFFFD], [0xD83D, 0xDE00], [0xD800], [0xDC00], [0xDC00, 0xD800], [0xD800, 97], [0xDBFF, 0xDFFF], [0xDBFF, 0xDFFF, 0xDC00], [0xE000]]) {
+        let name = nameOfUnits(units);
+        expect(unitsOfName(name) == units, "a name and back");
+        expect(!all.contains(name), "a name of its own");
+        all.push(name);
+    }
+    expect(all[3] == "\u{1F600}" and !isMarkedName(all[2]) and isMarkedName(all[4]), "a name that is a text stays it");
+    all.sort(compareNames);
+    var order: list[string] = [];
+    for (name in all) {
+        let units = unitsOfName(name);
+        order.push(if (units.length() == 0) { "-" } else { units[0].to_string() + "/" + units.length().to_string() });
+    }
+    expect(order.join(" ") == "- 97/1 55296/1 55296/2 55357/2 56319/2 56319/3 56320/1 56320/2 57344/1 65533/1", "the order of code units: " + order.join(" "));
+}
+
+func refusal(r: Result[int, IdbError]): string {
+    return match (r) {
+        Ok(n) => "",
+        Err(e) => e.name
+    };
+}
+
+# Names and key paths count for the quota too, and the bytes come back.
+safe func test_sizes_of_names(): void {
+    let usage = OriginUsage(20000);
+    let ear = Ear();
+    let db = IndexedDb(MemoryBackend(), "db/", usage);
+    let client = db.join(ear);
+    expect(db.mostWaiting() == 20000, "what may wait");
+    db.open(client, long(30000), 1);
+    expect(ear.last().kind == IDB_FAILED and ear.last().error.name == "QuotaExceededError" and usage.databases == 0, "the name of a database");
+    db.open(client, "d", 1);
+    let t = ear.last().transaction;
+    let empty = usage.databases;
+    let path = KeyPath([long(30000)], false);
+    expect(refusal(db.createStore(t, long(30000), None, false)) == "QuotaExceededError", "of a store");
+    expect(refusal(db.createStore(t, "s", Some(path), false)) == "QuotaExceededError", "a key path");
+    let s = db.createStore(t, "s", None, false)!;
+    expect(refusal(db.createIndex(t, s, "i", path, false, false)) == "QuotaExceededError", "of an index");
+    let x = db.createIndex(t, s, "i", KeyPath(["a"], false), false, false)!;
+    let before = usage.databases;
+    expect(before > empty, "they count");
+    expect(nameOf(db.renameStore(t, s, long(30000))) == "QuotaExceededError" and nameOf(db.renameIndex(t, s, x, long(30000))) == "QuotaExceededError", "new names");
+    done(db.renameIndex(t, s, x, long(1001)));
+    expect(usage.databases == before + 1000, "a longer name");
+    done(db.renameIndex(t, s, x, "i"));
+    done(db.deleteStore(t, s));
+    expect(usage.databases == empty, "a store that is gone");
+    db.abort(t, IdbError("AbortError", ""));
+    expect(usage.databases == 0, "a database that is gone");
+}
+
 # Two transactions on stores of their own: what one has written so far is not kept with the other's.
 safe func test_indexed_side_by_side(): void {
     let b = MemoryBackend();
@@ -354,18 +410,21 @@ class Sharing implements StorageBackend {
     let all: MemoryBackend;
     let owners: Claims;
     let me: int;
+    # What the process lets go of is another's: nothing is deleted.
+    pub var isForgetting: bool = false;
     pub func constructor(all: MemoryBackend, owners: Claims, me: int) {
         self.all = all;
         self.owners = owners;
         self.me = me;
     }
+    pub safe modifier func setForgetting(on: bool): void { self.isForgetting = on; }
     func mayUse(key: string): bool {
         for ((prefix, owner) in self.owners.of.entries()) { if (key.startsWith(prefix) and owner != self.me) { return false; } }
         return true;
     }
     pub func loadValue(key: string): Held? { return if (self.mayUse(key)) { self.all.loadValue(key) } else { None }; }
     pub func keepValue(key: string, value: Held): bool { return self.mayUse(key) and self.all.keepValue(key, value); }
-    pub func dropValue(key: string): void { if (self.mayUse(key)) { self.all.dropValue(key); } }
+    pub func dropValue(key: string): void { if (!self.isForgetting and self.mayUse(key)) { self.all.dropValue(key); } }
     pub func valueKeys(prefix: string): list[string] {
         var out: list[string] = [];
         for (k in self.all.valueKeys(prefix)) { if (self.mayUse(k)) { out.push(k); } }
@@ -547,6 +606,35 @@ func test_caches(): void {
     let again = CacheStore(b, "c/", OriginUsage(1000));
     expect(again.names() == ["v1"] and again.requests("v1", None, CacheQuery()) == [a], "kept");
     expect(again.remove("v1", a, CacheQuery()) and again.find("v1", None, CacheQuery(), 0).len() == 0 and again.drop("v1") and b.items.len() == 1, "removed");
+}
+
+# A place that another process had meanwhile, and one that the user cleared.
+safe func test_caches_begin_anew(): void {
+    let all = MemoryBackend();
+    let owners = Claims();
+    let mine = Sharing(all, owners, 1);
+    let usage = OriginUsage(1000);
+    let c = CacheStore(mine, "c/", usage);
+    expect(c.open("one"), "mine");
+    mine.releasePlace("c/");
+    let second = Sharing(all, owners, 2);
+    expect(CacheStore(second, "c/", OriginUsage(1000)).open("two"), "another's");
+    second.releasePlace("c/");
+    mine.setForgetting(true);
+    c.clearAll();
+    mine.setForgetting(false);
+    expect(c.names() == ["one", "two"] and usage.caches == 38, i"what is there is read again: {$ usage.caches $} " + c.names().join(","));
+    # Until it has claimed the place anew, others may change it.
+    let third = Sharing(all, owners, 3);
+    expect(CacheStore(third, "c/", OriginUsage(1000)).open("three"), "a third one's");
+    third.releasePlace("c/");
+    expect(c.open("four") and owners.of.get("c/") == Some(1), "claimed anew");
+    let there = CacheStore(mine, "c/", OriginUsage(1000)).names().join(",");
+    expect(there == "one,two,three,four", "nothing is lost: " + there);
+    # The user clears it.
+    c.clearAll();
+    expect(c.names().len() == 0 and usage.caches == 0 and all.items.len() == 0, "cleared");
+    expect(c.open("five") and CacheStore(mine, "c/", OriginUsage(1000)).names() == ["five"], "and used again");
 }
 
 func long(n: int): string {

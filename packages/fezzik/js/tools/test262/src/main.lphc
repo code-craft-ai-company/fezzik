@@ -1,0 +1,194 @@
+@mode(host.native)
+
+# Runs the files that `list.txt` names. Its first line is the directory of test262; each further one is "path|mode|kind|phase|type|includes":
+# mode is s(cript), strict script (u), m(odule) or r(aw); kind is a when the test calls $DONE, or empty; phase and type are those of the
+# error that a negative test wants. Writes "BEGIN number" before and "PASS" or "FAIL why" after each. Made and read by ../test262.py.
+
+from fezzik.js.engine import (JsEngine, JsHost, JsLimits, JsResult);
+from fezzik.js.machine import (REJECTED);
+from fezzik.js.modules import (ModuleSource);
+from fezzik.js.objects import (keyIn);
+from fezzik.js.value import (NULL, UNDEF, isStr);
+from io.fs import (exists, readText);
+from system.time import (monotonicNs, realtimeNs);
+
+# Joins and normalizes: "/a/b/../c.mjs".
+func joined(directory: string, name: string): string {
+    let whole = if (name.startsWith("/")) { name } else { directory + "/" + name };
+    var parts: list[string] = [];
+    for (p in whole.split("/")) {
+        if (p == "" or p == ".") { continue; }
+        if (p == "..") {
+            if (parts.length() > 0) { parts.pop(); }
+            continue;
+        }
+        parts.push(p);
+    }
+    var out = "";
+    for (p in parts) { out = out + "/" + p; }
+    return out;
+}
+
+class RunnerHost implements JsHost {
+    var seed: int = 12345;
+    ## When the test has had its time.
+    pub var until: int = 0;
+    ## What the test printed.
+    pub var printed: string = "";
+
+    pub func constructor() {}
+
+    pub func now(): float { return (realtimeNs() / 1000000) as float; }
+    pub func random(): float {
+        let m = self;
+        safe { m.seed = (m.seed * 1103515245 + 12345) & 0x3FFFFFFF; }
+        return self.seed as float / 1073741824.0;
+    }
+    pub func zoneOffset(ms: float): int { return 0; }
+    pub func log(level: string, text: string): void { }
+    pub func resolveModule(specifier: string, referrer: string): Option[string] {
+        if (specifier.startsWith("/") or specifier.startsWith(".")) { return Some(joined(joined(referrer, ".."), specifier)); }
+        return None;
+    }
+    pub func loadModule(url: string): ModuleSource {
+        if (!exists(url)) { return ModuleSource.Failed(message = "Cannot find module " + url); }
+        let source = readText(url);
+        if (url.endsWith(".json")) { return ModuleSource.Json(text = source); }
+        return ModuleSource.Script(text = source);
+    }
+    pub func promiseRejection(promise: int, reason: int, handled: bool): void { }
+    pub func uncaught(error: JsResult): void { }
+    pub func interrupted(): bool { return monotonicNs() > self.until; }
+}
+
+func first(args: list[int]): int { return if (args.length() > 0) { args[0] } else { UNDEF }; }
+
+# `$262` and `print` of a realm.
+func giveFunctions(e: JsEngine, host: RunnerHost, realm: int): int {
+    let g = e.globalOf(realm);
+    let r = e.evalScript(realm, "globalThis.$262 = { global: globalThis, agent: {} }", "runner");
+    let o = r.value;
+    let out = host;
+    e.defineFunction(g, "print", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        let s = m.toText(first(args));
+        safe { out.printed = out.printed + s + "\n"; }
+        return UNDEF;
+    });
+    e.defineFunction(o, "gc", 0, func(m: JsEngine, t: int, args: list[int]): int {
+        m.collectSoon();
+        return UNDEF;
+    });
+    e.defineFunction(o, "detachArrayBuffer", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        m.detachBuffer(first(args));
+        return NULL;
+    });
+    e.defineFunction(o, "evalScript", 1, func(m: JsEngine, t: int, args: list[int]): int {
+        let s = m.toText(first(args));
+        let r = m.evalScript(realm, s, "evalScript");
+        if (!r.ok) { m.throwValue(r.value); }
+        return r.value;
+    });
+    e.defineFunction(o, "createRealm", 0, func(m: JsEngine, t: int, args: list[int]): int {
+        let made = m.newRealm();
+        return giveFunctions(m, out, made);
+    });
+    return o;
+}
+
+# The name of the constructor of what was thrown.
+func nameOf(e: JsEngine, realm: int, v: int): string {
+    let m = e;
+    var kept = e.root(v);
+    let r = e.attempt_(realm, func(): int { return m.get(m.get(v, keyIn(m, "constructor")), keyIn(m, "name")); });
+    safe { kept.release(); }
+    if (r.ok and isStr(r.value)) { return e.text(r.value); }
+    return "?";
+}
+
+# "" when the test did what it should, or why not.
+func runOne(e: JsEngine, host: RunnerHost, directory: string, edits harness: dict[string, string], parts: list[string], realm: int): string {
+    let mode = parts[1];
+    let path = directory + "/test/" + parts[0];
+    giveFunctions(e, host, realm);
+    if (mode != "r") {
+        for (name in parts[5].split(",")) {
+            if (name == "") { continue; }
+            if (!harness.contains(name)) { harness[name] = readText(directory + "/harness/" + name); }
+            let r = e.evalScript(realm, harness[name], name);
+            if (!r.ok) { return "harness " + name + ": " + r.message; }
+        }
+    }
+    var source = readText(path);
+    if (mode == "u") { source = "\"use strict\";\n" + source; }
+    var failed = false;
+    var thrown = UNDEF;
+    var message = "";
+    if (mode == "m") {
+        let r = e.evalModule(realm, path, Some(source));
+        # Jobs collect garbage; this keeps the promise, and what it holds.
+        var kept = e.root(r.value);
+        e.runJobs();
+        safe { kept.release(); }
+        if (r.stopped) { return if (e.fault != "") { e.fault } else { "stopped" }; }
+        if (!r.ok) {
+            failed = true;
+            thrown = r.value;
+            message = r.message;
+        } else {
+            let (state, v) = e.promiseState(r.value);
+            if (state == REJECTED) {
+                failed = true;
+                thrown = v;
+                message = e.show(v);
+            } else if (state == 0 and parts[2] == "") {
+                return "the module did not end";
+            }
+        }
+    } else {
+        let r = e.evalScript(realm, source, path);
+        if (r.stopped) { return if (e.fault != "") { e.fault } else { "stopped" }; }
+        if (!r.ok) {
+            failed = true;
+            thrown = r.value;
+            message = r.message;
+        }
+        var kept = e.root(thrown);
+        e.runJobs();
+        safe { kept.release(); }
+    }
+    if (parts[3] != "") {
+        if (!failed) { return "no " + parts[4]; }
+        let name = nameOf(e, realm, thrown);
+        return if (name == parts[4]) { "" } else { "threw " + name + ", not " + parts[4] };
+    }
+    if (failed) { return message; }
+    if (parts[2] == "a") {
+        if (host.printed.contains("Test262:AsyncTestFailure")) { return host.printed; }
+        if (!host.printed.contains("Test262:AsyncTestComplete")) { return if (monotonicNs() > host.until) { "stopped" } else { "$DONE was not called" }; }
+    }
+    return "";
+}
+
+safe func main(): int {
+    let lines = readText("list.txt").split("\n");
+    let directory = lines[0];
+    let host = RunnerHost();
+    let e = JsEngine(host, JsLimits());
+    var harness: dict[string, string] = {};
+    for (var i = 1; i < lines.length(); i = i + 1) {
+        if (lines[i] == "") { continue; }
+        println("BEGIN " + (i - 1).to_string());
+        host.until = monotonicNs() + 10000000000;
+        host.printed = "";
+        let realm = e.newRealm();
+        let why = runOne(e, host, directory, edits: harness, lines[i].split("|"), realm).replace("\n", " ");
+        println(if (why == "") { "PASS" } else { "FAIL " + (if (why.byteLength() > 300) { why.slice(0, 300) } else { why }) });
+        # No script runs after a fault: ../test262.py starts the next process.
+        if (e.fault != "") { return 1; }
+        host.until = monotonicNs() + 10000000000;
+        e.closeRealm(realm);
+        e.runJobs();
+    }
+    println("END");
+    return 0;
+}

@@ -26,7 +26,7 @@ from fezzik.engine.frame import (Frame, HISTORY_PUSH, HISTORY_REPLACE, MOST_OF_A
 from fezzik.engine.policy import (byDocument);
 from fezzik.engine.loading import (originOfUrl, randomOf);
 from fezzik.engine.pictures import (PICTURE_READY, PICTURE_WAITING);
-from fezzik.engine.scripting import (BoxList, Callback, ErrorReport, HostFunction, PictureState, RandomBytes, ReplyCallback, ResponseCallback, ScriptHost, ScriptRequest,
+from fezzik.engine.scripting import (BoxList, Callback, ErrorReport, HostFunction, PictureState, Pixels, RandomBytes, ReplyCallback, ResponseCallback, ScriptHost, ScriptRequest,
     ScriptResponse, ScriptSocket, ScriptSource, ScriptWorld, SocketListener, StorageArea, StreamListener, SvgSpot, VIEWPORT);
 from fezzik.engine.streams import (OpenStream, PageParts, PageSocket, PartsLoad, PartsOpener, SocketOpener);
 from fezzik.net.cookies import (CookieContext);
@@ -44,6 +44,9 @@ from loup.html.tree import (NS_SVG);
 
 # A page may use the clipboard this long after the user did something, ms.
 
+## Whether the document of frame `from_`, with the origin `own`, may look into the one of frame `number`, with the origin `other`.
+pub func mayLookInto(number: int, other: string, from_: int, own: string): bool { return number == from_ or (other == own and own != "null"); }
+
 ## What a document asks of the page that it is in.
 pub interface PageServices {
     func number(): int;
@@ -52,6 +55,8 @@ pub interface PageServices {
     func languageTags(): list[string];
     func frameByNumber(number: int): Frame?;
     func hostOfFrame(number: int): ScriptHost?;
+    ## Whether the document of a frame has the origin `origin`, or the frame is `from_` itself, and a world of `language`, which this makes.
+    func opensWorld(number: int, from_: int, origin: string, language: int): bool;
     ## `sender`: the document that sends it; "/" as the target stands for its own origin.
     func post(from_: Frame, sender: Content, to: int, data: string, targetOrigin: string): void;
     func isTrusted(origin: string): bool;
@@ -130,6 +135,7 @@ class FetchTask implements Callback, OpenStream {
         }
         self.over = true;
         self.load = None;
+        self.host.fetched();
         let answer = l.answer();
         self.done.call(answer);
     }
@@ -273,7 +279,10 @@ pub class FrameHost implements ScriptHost {
     }
 
     ## The document is closed: what is still loaded for it holds this.
-    pub safe modifier func close(): void { self.parts = {}; }
+    pub safe modifier func close(): void {
+        self.parts = {};
+        self.waiting = [];
+    }
 
     pub func contentNumber(): int { return self.content.number; }
 
@@ -602,17 +611,21 @@ pub class FrameHost implements ScriptHost {
     # ----- loading
     pub safe modifier func fetch(request: ScriptRequest, done: ResponseCallback): int {
         self.fetches = self.fetches + 1;
-        var left: list[FetchTask] = [];
-        for (t in self.waiting) { if (!t.isOver()) { left.push(t); } }
         let task = FetchTask(self, self.fetches, request, done);
-        left.push(task);
-        self.waiting = left;
         self.content.keepStream(task);
+        if (!task.isOver()) { self.waiting.push(task); }
         self.content.tasks.queueTask(task);
         return self.fetches;
     }
+    # What is over goes: it holds the script world that asked, and that holds this.
+    pub safe modifier func fetched(): void {
+        var left: list[FetchTask] = [];
+        for (t in self.waiting) { if (!t.isOver()) { left.push(t); } }
+        self.waiting = left;
+    }
     pub safe modifier func cancelFetch(number: int): void {
         for (t in self.waiting) { if (t.isNumber(number)) { t.drop(); } }
+        self.fetched();
         match (self.parts.get(number)) {
             Some(p) => { p.drop(); }
             None => {}
@@ -741,7 +754,11 @@ pub class FrameHost implements ScriptHost {
         if (origin == "null") { return None; }
         let s = self.frame_.partition().storage;
         let around = self.siteAround(origin);
-        return if (session) { s.sessionArea(self.services.number(), origin, around) } else { s.localArea(self.services.number(), origin, around) };
+        # Taken out and put in again: Loup 1.36.1 never frees an interface that is only passed on (loup#4527).
+        match (if (session) { s.sessionArea(self.services.number(), origin, around) } else { s.localArea(self.services.number(), origin, around) }) {
+            Some(a) => { return Some(a); }
+            None => { return None; }
+        }
     }
     pub override safe func partitionKey(): string {
         let origin = self.storageOrigin();
@@ -951,12 +968,15 @@ pub class FrameHost implements ScriptHost {
             None => { return -1; }
         }
     }
+    pub func looksInto(frame: int, language: int): bool {
+        return self.services.opensWorld(frame, self.frame_.number, self.content.policy.origin, language);
+    }
     pub func frameHost(frame: int): ScriptHost? {
         match (self.services.frameByNumber(frame)) {
             Some(f) => {
                 match (f.content) {
                     Some(c) => {
-                        if (f.number != self.frame_.number and (c.policy.origin != self.content.policy.origin or c.policy.origin == "null")) { return None; }
+                        if (!mayLookInto(f.number, c.policy.origin, self.frame_.number, self.content.policy.origin)) { return None; }
                         return self.services.hostOfFrame(frame);
                     }
                     None => { return None; }
@@ -1021,11 +1041,11 @@ pub class FrameHost implements ScriptHost {
         let p = self.content.rendering.controls.pictures.want(url);
         return PictureState(complete = p.state != PICTURE_WAITING, width = p.width as int, height = p.height as int, currentUrl = url);
     }
-    pub safe modifier func pixelsOf(node: int): (Bitmap, bool)? {
+    pub safe modifier func pixelsOf(node: int): Pixels? {
         let c = self.content;
         if (c.doc.isHtml(node, "canvas")) {
             match (c.rendering.controls.canvas(node)) {
-                Some(b) => { return Some((b, c.rendering.controls.isTainted(node))); }
+                Some(b) => { return Some(Pixels(b, c.rendering.controls.isTainted(node))); }
                 None => { return None; }
             }
         }
@@ -1034,7 +1054,7 @@ pub class FrameHost implements ScriptHost {
         let p = c.rendering.controls.pictures.want(url);
         if (p.state != PICTURE_READY) { return None; }
         match (p.bitmap(c.now() as int, 0.0, 0.0, 1.0, c.fonts)) {
-            Some(b) => { return Some((b, p.foreign)); }
+            Some(b) => { return Some(Pixels(b, p.foreign)); }
             None => { return None; }
         }
     }

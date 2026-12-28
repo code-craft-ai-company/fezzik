@@ -4,33 +4,63 @@
 
 from fezzik.base.bytes import (copiedBytes);
 from fezzik.engine.js_worker import (runWorker);
-from fezzik.engine.js_worker_line import (WorkerPipe, freeWorkerBlock, newWorkerBlock);
+from fezzik.engine.js_worker_line import (WorkerPipe, clockMs, freeWorkerBlock, newWorkerBlock, threadComes, threadGoes);
 from fezzik.engine.js_worker_mail import (WorkerLine, WorkerMail, WorkerThreads);
 from fezzik.js.engine import (JsLimits);
 from fezzik.sandbox.memory import (freeBlock, get64, newBlock, newCText);
 
+@symbol("pthread_attr_init") extern native "c" func c_attrInit(a: int): int32;
+@symbol("pthread_attr_setstacksize") extern native "c" func c_attrStack(a: int, size: int): int32;
+@symbol("pthread_attr_destroy") extern native "c" func c_attrDestroy(a: int): int32;
 @symbol("pthread_create") extern native "c" func c_threadCreate(out: int, attributes: int, start: int, argument: int): int32;
 @symbol("pthread_join") extern native "c" func c_threadJoin(thread: int, out: int): int32;
 @symbol("dlsym") extern native "c" func c_dlsym(library: int, name: int): int;
 
-# In a function of its own: a native build of the bootstrap compiler does not find `join` on a field that is an Option.
-func waitForEnd(thread: ThreadHandle[int]): int { return thread.join(); }
+# Of each worker: macOS gives a thread 512 KB by itself, and the limits of scripts' calls and nesting are made for more.
+const STACK_BYTES: int = 8388608;
+
+func threadMain(block: int): int { return runWorker(block); }
+
+# The thread's name for the system, or 0 when it does not start.
+func startThread(block: int): int {
+    let a = newBlock(128);
+    let t = newBlock(8);
+    let i = c_attrInit(a);
+    var id = 0;
+    if ((c_attrStack(a, STACK_BYTES) as int) == 0) { if ((c_threadCreate(t, a, addressOf(threadMain) as int, block) as int) == 0) { id = get64(t); } }
+    let d = c_attrDestroy(a);
+    freeBlock(a);
+    freeBlock(t);
+    return id;
+}
+func endThread(id: int, block: int): int {
+    let r = c_threadJoin(id, 0);
+    freeWorkerBlock(block);
+    threadGoes();
+    return 0;
+}
 
 class ThreadLine implements WorkerLine {
     let block: int;
     let pipe: WorkerPipe;
-    let thread: ThreadHandle[int];
-    var joined: bool = false;
+    # 0: not started, or left.
+    var id: int = 0;
 
     pub func constructor(limits: JsLimits) {
         let b = newWorkerBlock(limits.heapWords, limits.stack, limits.nesting);
         self.block = b;
         self.pipe = WorkerPipe(b, false);
-        self.thread = Thread.spawnWith(func(): int => runWorker(b));
+        if (threadComes()) {
+            let id = startThread(b);
+            self.id = id;
+            if (id == 0) { threadGoes(); }
+        }
+        if (self.id == 0) { freeWorkerBlock(b); }
     }
-    pub safe func post(kind: int, text: string): bool { return !self.joined and self.pipe.post(kind, text); }
+    pub safe func began(): bool { return self.id != 0; }
+    pub safe func post(kind: int, text: string): bool { return self.id != 0 and self.pipe.post(kind, text); }
     pub safe func takeInto(mail: WorkerMail): bool {
-        if (self.joined) { return false; }
+        if (self.id == 0) { return false; }
         let next = self.pipe.take();
         match (next) {
             Some(x) => {
@@ -42,18 +72,22 @@ class ThreadLine implements WorkerLine {
             None => { return false; }
         }
     }
-    pub safe func isDone(): bool { return self.joined or self.pipe.isDone(); }
-    pub safe func stop(): void { if (!self.joined) { self.pipe.stop(); } }
-    ## Waits for the thread's end.
-    pub safe func join(): void {
-        if (self.joined) { return; }
-        self.pipe.stop();
-        let r = waitForEnd(self.thread);
+    pub safe func isDone(): bool { return self.id == 0 or self.pipe.isDone(); }
+    pub safe func stop(): void { if (self.id != 0) { self.pipe.stop(); } }
+    pub safe func leave(until: float): void {
+        if (self.id == 0) { return; }
+        let id = self.id;
+        let b = self.block;
         let m = self;
-        safe { m.joined = true; }
-        freeWorkerBlock(self.block);
+        self.pipe.stop();
+        let done = self.pipe.waitDone(until);
+        safe { m.id = 0; }
+        # The other thread is Loup's, so that the program's end knows of it and leaves what it still reads.
+        if (done) { let r = endThread(id, b); } else { let keeper = Thread.spawnWith(func(): int => endThread(id, b)); }
     }
 }
+
+func waitForEnd(thread: ThreadHandle[int]): int { return thread.join(); }
 
 const MOST_WORKERS: int = 16;
 
@@ -94,9 +128,13 @@ pub class PosixWorkers implements WorkerThreads {
         freeBlock(t);
         return good;
     }
+    pub safe func clock(): float { return clockMs(1); }
     pub safe func start(): WorkerLine {
         if (!self.ready) {
             let m = self;
+            # Loup's runtime takes its locks from the first thread on that it started itself.
+            let first = Thread.spawnWith(func(): int => 0);
+            let r = waitForEnd(first);
             safe { m.ready = makeCharacters(); }
         }
         return ThreadLine(self.limits);

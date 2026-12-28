@@ -18,11 +18,9 @@ pub func installJson(vm: Interp): void {
     vm.define(vm.intrinsic(I_GLOBAL), keyIn(vm, "JSON"), o, A_HIDDEN);
     tag(vm, o, "JSON");
     method(vm, o, "parse", 2, func(vm: Interp, t: int, a: int, n: int): int {
-        let v = parseJson(vm, vm.toStr(vm.st[a]));
-        if (!vm.isCallable(vm.st[a + 1])) { return v; }
-        let root = vm.newObject();
-        vm.create(root, vm.emptyStr, v);
-        return revive(vm, root, vm.emptyStr, vm.st[a + 1], 0);
+        let s = vm.toStr(vm.st[a]);
+        if (!vm.isCallable(vm.st[a + 1])) { return parseJson(vm, s); }
+        return parseWith(vm, s, vm.st[a + 1]);
     });
     method(vm, o, "rawJSON", 1, func(vm: Interp, t: int, a: int, n: int): int { return rawJson(vm, vm.st[a]); });
     method(vm, o, "isRawJSON", 1, func(vm: Interp, t: int, a: int, n: int): int { return ofBool(isRaw(vm, vm.st[a])); });
@@ -55,10 +53,23 @@ func rawJson(vm: Interp, v: int): int {
 
 func isRaw(vm: Interp, v: int): bool { return vm.isKind(v, O_PRIMITIVE) and vm.word(v, D0) == RAW; }
 
+# For how many values a reviver can be told their text.
+const MOST_PLACES: int = 8000000;
+
+# Numbers of a place in `places`: where its text starts and ends, its first member, the next member of its parent, its key.
+const PLACE: int = 5;
+const P_FIRST: int = 2;
+const P_NEXT: int = 3;
+const P_KEY: int = 4;
+
 class JsonParser {
     let vm: Interp;
-    let us: list[int];
+    pub let us: list[int];
     var i: int = 0;
+    ## For a reviver: an array of the values in the order of their texts, and the place of each.
+    pub var noting: bool = false;
+    pub var notes: int = 0;
+    pub var places: list[int] = [];
 
     pub func constructor(vm: Interp, us: list[int]) {
         self.vm = vm;
@@ -66,7 +77,7 @@ class JsonParser {
     }
 
     pub modifier func whole(): int {
-        let v = self.value(0);
+        let v = self.noted(0, -1, UNDEF);
         self.space();
         if (self.i < self.us.length()) { return self.fail(); }
         return v;
@@ -94,6 +105,27 @@ class JsonParser {
         return v;
     }
 
+    # A value, noted when somebody wants to know its text; `before` is the place of the member before it.
+    modifier func noted(depth: int, before: int, key: int): int {
+        if (!self.noting) { return self.value(depth); }
+        self.space();
+        let at = self.places.length();
+        if (at > MOST_PLACES * PLACE) { return throwRangeIn(self.vm, "Out of memory"); }
+        for (x in [self.i, 0, -1, -1, key]) { self.places.push(x); }
+        if (before >= 0) { self.places[before + P_NEXT] = at; }
+        # In its place among the values before its members are.
+        self.vm.push(self.notes, UNDEF);
+        let v = self.value(depth);
+        self.places[at + 1] = self.i;
+        self.vm.create(self.notes, self.vm.indexKey(at / PLACE), v);
+        return v;
+    }
+
+    # The first member of the place that began last.
+    modifier func parentOf(at: int): void {
+        if (self.places.length() > at and at > 0) { self.places[at - PLACE + P_FIRST] = at; }
+    }
+
     modifier func value(depth: int): int {
         self.space();
         if (self.i >= self.us.length()) { return self.fail(); }
@@ -112,6 +144,8 @@ class JsonParser {
                 self.i = self.i + 1;
                 return o;
             }
+            let first = self.places.length();
+            var last = -1;
             while (true) {
                 self.space();
                 if (self.i >= self.us.length() or self.us[self.i] != 34) { return self.fail(); }
@@ -120,7 +154,10 @@ class JsonParser {
                 self.space();
                 if (self.i >= self.us.length() or self.us[self.i] != 58) { return self.fail(); }
                 self.i = self.i + 1;
-                self.vm.create(o, k, self.value(depth + 1));
+                let at = self.places.length();
+                self.vm.create(o, k, self.noted(depth + 1, last, k));
+                if (last < 0) { self.parentOf(first); }
+                last = at;
                 self.space();
                 if (self.i >= self.us.length()) { return self.fail(); }
                 let e = self.us[self.i];
@@ -137,8 +174,13 @@ class JsonParser {
                 self.i = self.i + 1;
                 return o;
             }
+            let first = self.places.length();
+            var last = -1;
             while (true) {
-                self.vm.push(o, self.value(depth + 1));
+                let at = self.places.length();
+                self.vm.push(o, self.noted(depth + 1, last, UNDEF));
+                if (last < 0) { self.parentOf(first); }
+                last = at;
                 self.space();
                 if (self.i >= self.us.length()) { return self.fail(); }
                 let e = self.us[self.i];
@@ -242,11 +284,74 @@ pub safe func parseJson(vm: Interp, s: int): int {
     return p.whole();
 }
 
-func revive(vm: Interp, holder: int, key: int, f: int, depth: int): int {
+# What a reviver may ask of the text.
+class Sources {
+    pub let vm: Interp;
+    let us: list[int];
+    let values: int;
+    let places: list[int];
+
+    pub func constructor(vm: Interp, us: list[int], values: int, places: list[int]) {
+        self.vm = vm;
+        self.us = us;
+        self.values = values;
+        self.places = places;
+    }
+
+    ## Whether v is still what the text at a place said.
+    pub func says(at: int, v: int): bool { return at >= 0 and self.vm.sameValue(self.vm.get(self.values, self.vm.indexKey(at / PLACE)), v); }
+
+    pub func first(at: int): int { return if (at < 0) { -1 } else { self.places[at + P_FIRST] }; }
+    pub func next(at: int): int { return if (at < 0) { -1 } else { self.places[at + P_NEXT] }; }
+
+    ## The last member with this key, looked for from `at` on; members mostly come in the order of the text.
+    pub func member(first: int, at: int, key: int, v: int): int {
+        var i = at;
+        var turned = false;
+        while (true) {
+            if (i < 0) {
+                if (turned) { return -1; }
+                turned = true;
+                i = first;
+                if (i < 0) { return -1; }
+            }
+            if (turned and i == at) { return -1; }
+            self.vm.spend(1);
+            if (self.places[i + P_KEY] == key and self.says(i, v)) { return i; }
+            i = self.places[i + P_NEXT];
+        }
+        return -1;
+    }
+
+    pub func context(at: int, v: int): int {
+        let o = self.vm.newObject();
+        if (at >= 0 and !isObj(v)) { self.vm.create(o, keyIn(self.vm, "source"), strOfUnitsIn(self.vm, self.us.slice(self.places[at], self.places[at + 1]))); }
+        return o;
+    }
+}
+
+safe func parseWith(vm: Interp, s: int, reviver: int): int {
+    var p = JsonParser(vm, unitsOfIn(vm, s));
+    p.noting = true;
+    p.notes = vm.newArray(0);
+    let v = p.whole();
+    let root = vm.newObject();
+    vm.create(root, vm.emptyStr, v);
+    let from_ = Sources(vm, p.us, p.notes, p.places);
+    return revive(vm, from_, root, vm.emptyStr, reviver, 0, 0);
+}
+
+# `place` is that of the value in the text, or -1.
+func revive(vm: Interp, from_: Sources, holder: int, key: int, f: int, place: int, depth: int): int {
     if (depth > MAX_DEPTH) { return throwRangeIn(vm, "Maximum call stack size exceeded"); }
     let v = vm.get(holder, key);
     vm.spend(1);
+    let at = if (from_.says(place, v)) { place } else { -1 };
     if (isObj(v)) {
+        if (at < 0) { vm.keepTemp(v); }
+        let first = from_.first(at);
+        var next = first;
+        let plain = vm.isArray(v);
         var keys: list[int] = [];
         if (vm.isArray(v)) {
             let n = vm.lengthOf(v);
@@ -257,11 +362,19 @@ func revive(vm: Interp, holder: int, key: int, f: int, depth: int): int {
             }
         }
         for (k in keys) {
-            let x = revive(vm, v, k, f, depth + 1);
+            var there = next;
+            if (!plain and first >= 0) {
+                let now = vm.ownValue(v, k);
+                there = from_.member(first, next, k, now);
+            }
+            if (there >= 0) { next = from_.next(there); }
+            vm.passLink();
+            let x = revive(vm, from_, v, k, f, there, depth + 1);
+            vm.leaveLink();
             if (x == UNDEF) { vm.deleteOwn(v, k); } else { vm.create(v, k, x); }
         }
     }
-    return vm.call2(f, holder, vm.keyValue(key), v);
+    return vm.call(f, holder, [vm.keyValue(key), v, from_.context(at, v)]);
 }
 
 class JsonWriter {
@@ -346,6 +459,14 @@ class JsonWriter {
         return v;
     }
 
+    # Writes what stands in an object: one more level.
+    modifier func within(holder: int, key: int): bool {
+        self.vm.passLink();
+        let written = self.write(holder, key, self.vm.get(holder, key));
+        self.vm.leaveLink();
+        return written;
+    }
+
     ## False when the value has no form in JSON; nothing is written then.
     pub modifier func write(holder: int, key: int, value: int): bool {
         let vm = self.vm;
@@ -386,7 +507,8 @@ class JsonWriter {
                 if (some) { self.out.push(44); }
                 some = true;
                 self.line(depth);
-                if (!self.write(v, vm.indexKey(i), vm.get(v, vm.indexKey(i)))) { self.put("null"); }
+                let written = self.within(v, vm.indexKey(i));
+                if (!written) { self.put("null"); }
             }
         } else {
             self.out.push(123);
@@ -407,7 +529,7 @@ class JsonWriter {
                 self.quote_(vm.keyValue(k));
                 self.out.push(58);
                 if (self.gap.length() > 0) { self.out.push(32); }
-                if (self.write(v, k, vm.get(v, k))) {
+                if (self.within(v, k)) {
                     some = true;
                 } else {
                     while (self.out.length() > mark) { self.out.pop(); }

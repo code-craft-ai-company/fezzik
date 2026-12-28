@@ -6,7 +6,8 @@
 # functions, and goes on when it is evaluated. The host answers a request for a source at once, or later with `provideModule`.
 
 from fezzik.js.machine import (throwProblemAtIn);
-from fezzik.js.objects import (KeyList, callIn, keyIn, newErrorIn, throwErrorIn, toTextIn);
+from fezzik.js.objects import (KeyList, callIn, keyIn, keyTextIn, newErrorIn, ownKeysIn, throwErrorIn, toTextIn);
+from fezzik.js.builtins_json import (parseJson);
 from fezzik.js.strings import (strIn, textIn, throwRangeIn, throwTypeIn);
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, isObj, isStr, isSym, isCell, ofBool, JsThrow);
 from fezzik.js.objects import (D0, D1, D4, O_NAMESPACE, F_EXOTIC, F_NOEXT, I_SYNTAX_ERROR, I_TYPE_ERROR, I_GLOBAL_THIS);
@@ -56,7 +57,38 @@ pub class ModuleRecord {
     }
 }
 
+# How many modules may pass a name on to each other.
+const MOST_PASSED: int = 1000;
+
 # Someone who waits for all that a module needs.
+# What one search through the modules has asked already: each is asked once, on however many ways it is reached.
+class SeenNames {
+    var names: dict[string, bool] = {};
+    ## How many modules pass the question on to each other now.
+    pub var depth: int = 0;
+    pub func constructor() {}
+
+    # Too many modules in a row are an error: each takes some of the stack.
+    pub func down(): bool {
+        let m = self;
+        safe { m.depth = m.depth + 1; }
+        return self.depth <= MOST_PASSED;
+    }
+
+    pub func up(): void {
+        let m = self;
+        safe { m.depth = m.depth - 1; }
+    }
+
+    ## Whether it was asked before; from now on it was.
+    pub func before(name: string): bool {
+        let m = self;
+        if (self.names.get(name) ?? false) { return true; }
+        m.names[name] = true;
+        return false;
+    }
+}
+
 class Waiter {
     pub let module: int;
     pub let promise: int;
@@ -73,6 +105,9 @@ pub abstract class Modules : Interp {
     pub var modules: list[ModuleRecord] = [];
     ## By realm and URL.
     var known: dict[string, int] = {};
+    # How many of the modules were looked at, whether the host must be asked for them, and whether that goes on now.
+    var taken: int = 0;
+    var taking: bool = false;
     var waiters: list[Waiter] = [];
 
     ## The full URL of a specifier, or None when it means nothing.
@@ -132,7 +167,7 @@ pub abstract class Modules : Interp {
         self.work(self.strLen(source) * 16);
         let ast = treeOf(textIn(self, source), false, allowed);
         if (ast.problem != "") { return self.throwAt(ast.problem, "eval", ast.problemLine, ast.problemColumn); }
-        let scopes = scopesOfEval(ast, allowed.strict, privateNames);
+        let scopes = scopesOfEval(ast, allowed.strict, env == UNDEF, privateNames);
         if (scopes.problem != "") { return self.throwAt(scopes.problem, "eval", scopes.problemLine, scopes.problemColumn); }
         let u = self.unitOf(ast, scopes, "eval", 2, allowed.strict);
         return self.runUnit(u, env, t);
@@ -198,8 +233,33 @@ pub abstract class Modules : Interp {
         let i = self.modules.length();
         self.known[id] = i;
         self.modules.push(ModuleRecord(url, self.realm));
-        self.take(i, self.requestModule(url));
+        self.takeAll();
         return i;
+    }
+
+    # Asks the host for the modules that were noted since the last time. What they need is noted while this goes on, however long the row.
+    func takeAll(): void {
+        if (self.taking) { return; }
+        let m = self;
+        let was = self.realm;
+        safe { m.taking = true; }
+        try {
+            while (self.taken < self.modules.length()) {
+                let i = self.taken;
+                let x = self.modules[i];
+                safe {
+                    m.taken = i + 1;
+                    m.realm = x.realm;
+                }
+                # One that came with its source is no longer waited for.
+                if (x.state == M_LOADING) { self.take(i, self.requestModule(x.url)); }
+            }
+        } finally {
+            safe {
+                m.taking = false;
+                m.realm = was;
+            }
+        }
     }
 
     func fail(i: int, error: int): void {
@@ -213,9 +273,38 @@ pub abstract class Modules : Interp {
     func take(i: int, source: ModuleSource): void {
         match source {
             ModuleSource.Script(text) => { self.parseInto(i, text); }
-            ModuleSource.Json(text) => { self.parseInto(i, "export default (\n" + text + "\n);"); }
+            ModuleSource.Json(text) => { self.parseJsonInto(i, text); }
             ModuleSource.Failed(message) => { self.fail(i, newErrorIn(self, I_TYPE_ERROR, message)); }
             ModuleSource.Later => { }
+        }
+    }
+
+    # JSON is an expression of a script as well.
+    func parseJsonInto(i: int, text: string): void {
+        let m = self;
+        try {
+            parseJson(self, strIn(self, text));
+        } catch (JsThrow as e) {
+            self.fail(i, self.thrown);
+            safe { m.thrown = UNDEF; }
+            return;
+        }
+        self.parseInto(i, "export default (\n" + text + "\n);");
+    }
+
+    # The options of `import(…, options)`: `with` may say that the type is json.
+    func checkImportOptions(options: int): void {
+        if (options == UNDEF) { return; }
+        if (!isObj(options)) { throwTypeIn(self, "The second argument of import() must be an object"); }
+        let with_ = self.get(options, keyIn(self, "with"));
+        if (with_ == UNDEF) { return; }
+        if (!isObj(with_)) { throwTypeIn(self, "The 'with' option of import() must be an object"); }
+        let seen = self.newObject();
+        self.copyData(seen, with_, []);
+        for (k in ownKeysIn(self, seen)) { if (!isSym(k) and !isStr(self.get(seen, k))) { throwTypeIn(self, "Import attribute value must be a string"); } }
+        for (k in ownKeysIn(self, seen)) {
+            if (isSym(k)) { continue; }
+            if (keyTextIn(self, k) != "type" or toTextIn(self, self.get(seen, k)) != "json") { throwTypeIn(self, "Import attribute '" + keyTextIn(self, k) + "' is not supported"); }
         }
     }
 
@@ -390,7 +479,7 @@ pub abstract class Modules : Interp {
         for (e in u.ast.importEntries) {
             let from_ = x.asked[e.request];
             var cell = UNDEF;
-            if (e.importName == "") { cell = self.link(self.namespaceOf(from_), -1); } else { cell = self.exportOf(from_, e.importName, []); }
+            if (e.importName == "") { cell = self.link(self.namespaceOf(from_), -1); } else { cell = self.exportOf(from_, e.importName, SeenNames()); }
             if (cell == UNDEF) {
                 throwErrorIn(self, I_SYNTAX_ERROR, "The requested module '" + self.modules[from_].url + "' does not provide an export named '" + e.importName + "'");
             }
@@ -398,7 +487,7 @@ pub abstract class Modules : Interp {
             if (slot >= 0) { self.mem[(x.env & ADDR) + 4 + slot] = cell; }
         }
         for (e in u.ast.exportEntries) {
-            if (e.kind == EXPORT_INDIRECT and self.exportOf(i, e.exportName, []) == UNDEF) {
+            if (e.kind == EXPORT_INDIRECT and self.exportOf(i, e.exportName, SeenNames()) == UNDEF) {
                 throwErrorIn(self, I_SYNTAX_ERROR, "The requested module '" + self.modules[x.asked[e.request]].url + "' does not provide an export named '" + e.name + "'");
             }
         }
@@ -420,21 +509,22 @@ pub abstract class Modules : Interp {
     }
 
     # ResolveExport: a cell as `importedValue` reads it, or UNDEF.
-    func exportOf(i: int, name: string, seen: list[int]): int {
-        if (seen.contains(i)) { return UNDEF; }
+    func exportOf(i: int, name: string, seen: SeenNames): int {
+        self.spend(1);
+        if (seen.before(i.to_string() + " " + name)) { return UNDEF; }
         let x = self.modules[i];
         let u = self.unitAt(x.unit);
         for (e in u.ast.exportEntries) {
             if (e.kind == EXPORT_STAR or e.exportName != name) { continue; }
             if (e.kind == EXPORT_LOCAL) { return self.link(x.env, self.slotNamed(u, e.name)); }
             if (e.kind == EXPORT_NAMESPACE) { return self.link(self.namespaceOf(x.asked[e.request]), -1); }
-            return self.exportOf(x.asked[e.request], e.name, with_(seen, i));
+            return self.exportFrom(x.asked[e.request], e.name, seen);
         }
         if (name == "default") { return UNDEF; }
         var found = UNDEF;
         for (e in u.ast.exportEntries) {
             if (e.kind != EXPORT_STAR) { continue; }
-            let c = self.exportOf(x.asked[e.request], name, with_(seen, i));
+            let c = self.exportFrom(x.asked[e.request], name, seen);
             if (c == UNDEF) { continue; }
             if (found != UNDEF and (self.mem[(c & ADDR) + 1] != self.mem[(found & ADDR) + 1] or self.mem[(c & ADDR) + 2] != self.mem[(found & ADDR) + 2])) { return UNDEF; }
             found = c;
@@ -442,16 +532,28 @@ pub abstract class Modules : Interp {
         return found;
     }
 
-    func exportNames(i: int, seen: list[int]): list[string] {
+    # The same for a module that another one asks.
+    func exportFrom(i: int, name: string, seen: SeenNames): int {
+        if (!seen.down()) { return throwRangeIn(self, "Too many modules pass '" + name + "' on to each other"); }
+        let c = self.exportOf(i, name, seen);
+        seen.up();
+        return c;
+    }
+
+    func exportNames(i: int, seen: SeenNames): list[string] {
         var out: list[string] = [];
-        if (seen.contains(i)) { return out; }
+        self.spend(1);
+        if (seen.before(i.to_string())) { return out; }
         let x = self.modules[i];
         for (e in self.units[x.unit].ast.exportEntries) {
             if (e.kind != EXPORT_STAR) {
                 if (!out.contains(e.exportName)) { out.push(e.exportName); }
                 continue;
             }
-            for (n in self.exportNames(x.asked[e.request], with_(seen, i))) {
+            if (!seen.down()) { throwRangeIn(self, "Too many modules pass their names on to each other"); }
+            let names = self.exportNames(x.asked[e.request], seen);
+            seen.up();
+            for (n in names) {
                 if (n != "default" and !out.contains(n)) { out.push(n); }
             }
         }
@@ -476,7 +578,7 @@ pub abstract class Modules : Interp {
         var cell = x.found.get(key) ?? UNDEF;
         if (cell == UNDEF) {
             let name = textIn(self, key);
-            cell = self.exportOf(self.word(o, D0), name, []);
+            cell = self.exportOf(self.word(o, D0), name, SeenNames());
             if (cell == UNDEF) { return HOLE; }
             safe { x.found[key] = cell; }
         }
@@ -487,8 +589,8 @@ pub abstract class Modules : Interp {
 
     pub override func moduleKeys(o: int): KeyList {
         var keys: list[int] = [];
-        for (n in self.exportNames(self.word(o, D0), [])) {
-            if (self.exportOf(self.word(o, D0), n, []) == UNDEF) { continue; }
+        for (n in self.exportNames(self.word(o, D0), SeenNames())) {
+            if (self.exportOf(self.word(o, D0), n, SeenNames()) == UNDEF) { continue; }
             let k = keyIn(self, n);
             var at = keys.length();
             keys.push(k);
@@ -547,6 +649,7 @@ pub abstract class Modules : Interp {
         let m = self;
         try {
             let s = toTextIn(self, specifier);
+            self.checkImportOptions(options);
             let from_ = if (module >= 0) { self.modules[module].url } else { self.units[unit].name };
             match self.resolveUrl(s, from_) {
                 Some(url) => { self.importInto(url, p); }
@@ -570,12 +673,6 @@ pub abstract class Modules : Interp {
         }
         return x.meta;
     }
-}
-
-func with_(xs: list[int], x: int): list[int] {
-    var out: list[int] = [x];
-    for (y in xs) { out.push(y); }
-    return out;
 }
 
 # ---- For calls from outside of the class ----

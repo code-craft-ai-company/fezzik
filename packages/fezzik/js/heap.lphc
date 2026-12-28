@@ -38,6 +38,9 @@ pub const K_MISC: int = 13;
 pub const K_UNIT: int = 14;
 
 pub const KIND_SHIFT: int = 32;
+## For tools/held.py, which sets it in a copy: collects at almost every safe point, writes over what is freed, and tells of each value
+## that is still used after that ("STALE").
+pub const CHECK_HELD: bool = false;
 pub const SIZE_MASK: int = 0xFFFFFFFF;
 pub const MARK: int = 0x1000000000000000;
 
@@ -59,6 +62,8 @@ const SPARE_TEMPS: int = 65536;
 
 ## The kind of the embedder's objects: O_HOST in objects.lphc.
 const HOST_OBJECT: int = 41;
+const FUNCTION_KIND: int = 18;
+const NATIVE_KIND: int = 19;
 
 pub abstract class Heap {
     ## Steps until `tick`.
@@ -71,12 +76,14 @@ pub abstract class Heap {
     var curEnd: int = 0;
     let temps: Words = Words(MOST_TEMPS);
     var tempTop: int = 0;
-    # `heapFull` has been called for the temps since the last collection.
-    var tempsSpent: bool = false;
+    # How many temps there may be before `moreTemps`.
+    var tempLimit: int = 0;
     ## The last collection had to keep many cells only because the host might hold them: another is due once nothing runs.
     pub var heldBack: bool = false;
     ## Words allocated since the last collection, and how many make one due.
     pub var fresh: int = 0;
+    ## Words of `fresh` that were not allocated: somebody asked for a collection.
+    pub var asked: int = 0;
     pub var due: int = 0;
     ## The most words the heap may have.
     pub var limitWords: int = 0;
@@ -120,16 +127,27 @@ pub abstract class Heap {
         safe {
             m.freeHead.reach(EXACT);
             m.temps.reach(8192);
+            m.tempLimit = 8192;
             m.limitWords = if (limitWords > MOST_WORDS - 4000000) { MOST_WORDS - 4000000 } else { limitWords };
             m.mem.reserve(m.limitWords + 4000000);
             m.mem.reach(65536);
             m.cur = 2;
             m.curEnd = m.mem.size;
-            m.due = 2000000;
+            m.due = if (CHECK_HELD) { 1500 } else { 2000000 };
         }
     }
 
+    ## For CHECK_HELD: the allocation of this number from now on finds no memory; 0: none does.
+    pub var failAfter: int = 0;
+
+    func countDown(): void {
+        let m = self;
+        safe { m.failAfter = m.failAfter - 1; }
+        if (self.failAfter == 0) { self.heapFull(); }
+    }
+
     pub func alloc(kind: int, n: int): int {
+        if (CHECK_HELD and self.failAfter > 0) { self.countDown(); }
         var a = 0;
         if (n < EXACT) { a = self.freeHead[n]; }
         let m = self;
@@ -143,7 +161,7 @@ pub abstract class Heap {
         m.mem.fill(a + 1, n - 1, 0);
         m.mem[a] = (kind << KIND_SHIFT) | n;
         let t = m.tempTop;
-        if (t == m.temps.size) { self.moreTemps(); }
+        if (t >= m.tempLimit) { self.moreTemps(); }
         m.temps[t] = a;
         safe { m.tempTop = t + 1; }
         safe { m.fresh = m.fresh + n; }
@@ -153,33 +171,36 @@ pub abstract class Heap {
     ## Keeps a value until the safe point, as if it were a new cell.
     pub func hold(v: int): void {
         if (!isPtr(v)) { return; }
+        if (CHECK_HELD and self.isStale(v)) { return; }
         let m = self;
         let t = m.tempTop;
-        if (t == m.temps.size) { self.moreTemps(); }
+        if (t >= m.tempLimit) { self.moreTemps(); }
         m.temps[t] = v & ADDR;
-        safe {
-            m.tempTop = t + 1;
-            # Else no collection would ever be due for what is only held.
-            m.fresh = m.fresh + 1;
-        }
+        safe { m.tempTop = t + 1; }
+    }
+
+    ## Lets go of the temps since `keep`, but for v: what began there has ended, and v is all that is left of it.
+    pub func dropTemps(keep: int, v: int): void {
+        let m = self;
+        if (m.tempTop > keep) { safe { m.tempTop = keep; } }
+        self.hold(v);
     }
 
     func moreTemps(): void {
         let t = self.tempTop;
         let m = self;
-        if (t < MOST_TEMPS / 2) {
-            m.temps.reach(t * 2);
-            return;
-        }
-        if (t < MOST_TEMPS - SPARE_TEMPS) {
-            m.temps.reach(MOST_TEMPS - SPARE_TEMPS);
+        let usual = MOST_TEMPS - SPARE_TEMPS;
+        if (t < usual) {
+            let to = if (t * 2 < usual) { t * 2 } else { usual };
+            m.temps.reach(to);
+            safe { m.tempLimit = to; }
             return;
         }
         # The last ones are for the error object; without a collection after it there are no more.
-        if (self.tempsSpent) { throw JsStop("out of memory"); }
+        if (t >= MOST_TEMPS) { throw JsStop("out of memory"); }
         m.temps.reach(MOST_TEMPS);
         safe {
-            m.tempsSpent = true;
+            m.tempLimit = MOST_TEMPS;
             m.due = 0;
         }
         self.heapFull();
@@ -188,6 +209,8 @@ pub abstract class Heap {
     func release(a: int, n: int): void {
         if (n <= 0) { return; }
         self.mem[a] = n;
+        # What is freed stays unused for long, so that who still points there is seen.
+        if (CHECK_HELD and self.mem.size < self.limitWords / 2) { return; }
         if (n >= EXACT) {
             self.runs.push(a);
         } else if (n > 1) {
@@ -240,7 +263,7 @@ pub abstract class Heap {
     func extend(start: int, n: int): int {
         let m = self;
         let size = self.mem.size;
-        var to = size + size / 4 + 65536;
+        var to = if (CHECK_HELD) { start + n + 2000 } else { size + size / 4 + 65536 };
         if (start + n > to) { to = start + n; }
         if (to > self.limitWords) {
             to = start + n;
@@ -274,10 +297,36 @@ pub abstract class Heap {
 
     # ---- Collection ----
 
+    ## For CHECK_HELD: whether v is neither a cell nor the address of one, or was freed; both are printed.
+    pub func isNoCell(v: int): bool {
+        if (isPtr(v)) { return self.isStale(v); }
+        if (v >= 0 and v < MOST_WORDS) { return false; }
+        println("STALE " + v.to_string() + " is no cell");
+        return true;
+    }
+
+    ## For CHECK_HELD: whether v is no cell of a kind first .. last with a word i; it prints what it is.
+    pub func isOther(v: int, first: int, last: int, i: int): bool {
+        if (self.isNoCell(v)) { return true; }
+        let k = self.kindOf(v & ADDR);
+        let n = self.sizeOf(v & ADDR);
+        if (k >= first and k <= last and i < n) { return false; }
+        println("STALE a cell of kind " + k.to_string() + " and " + n.to_string() + " words is taken for " + first.to_string() + " to " + last.to_string() + " with a word " + i.to_string());
+        return true;
+    }
+
+    ## For CHECK_HELD: whether v was freed, which it prints.
+    pub func isStale(v: int): bool {
+        if (!isPtr(v) or ((self.mem[v & ADDR] >> KIND_SHIFT) & 0xFF) != K_FREE) { return false; }
+        println("STALE " + (v & ADDR).to_string());
+        return true;
+    }
+
     pub func mark(v: int): void {
         if (v >= OBJ_BASE and v < PTR_END) {
             let a = v & ADDR;
             let h = self.mem[a];
+            if (CHECK_HELD and self.isStale(v)) { return; }
             if ((h & MARK) == 0) {
                 self.mem[a] = h | MARK;
                 self.markStack.push(a);
@@ -293,6 +342,10 @@ pub abstract class Heap {
     ## Whether a value will survive this collection.
     pub func lives(v: int): bool { return !isPtr(v) or (self.mem[v & ADDR] & MARK) != 0; }
 
+    ## A function was marked while there are closed realms: its realm lives, whatever became of its prototype.
+    pub func reachRealm(a: int): void { }
+    pub var anyClosing: bool = false;
+
     func drain(): void {
         while (self.markStack.length() > 0) {
             let a = self.markStack.pop();
@@ -306,6 +359,7 @@ pub abstract class Heap {
                 self.mark(self.mem[a + T_INDEX]);
                 continue;
             }
+            if (self.anyClosing and (kind == FUNCTION_KIND or kind == NATIVE_KIND)) { self.reachRealm(a); }
             if (kind == HOST_OBJECT) { self.traceHost(a); } else if (kind == K_UNIT) { self.traceUnit(a); }
             if (kind == K_WEAK_CELL) {
                 self.weakCells.push(a);
@@ -317,6 +371,7 @@ pub abstract class Heap {
                 if (v < 0 and v >= OBJ_BASE and v < PTR_END) {
                     let b = v & ADDR;
                     let g = self.mem[b];
+                    if (CHECK_HELD and self.isStale(v)) { continue; }
                     if ((g & MARK) == 0) {
                         self.mem[b] = g | MARK;
                         self.markStack.push(b);
@@ -332,7 +387,7 @@ pub abstract class Heap {
         if (self.tempTop > keep) { safe { m.tempTop = keep; } }
         safe {
             m.heldBack = keep > 2000;
-            m.tempsSpent = keep > MOST_TEMPS - SPARE_TEMPS;
+            if (m.tempLimit == MOST_TEMPS and m.tempTop < MOST_TEMPS - SPARE_TEMPS) { m.tempLimit = MOST_TEMPS - SPARE_TEMPS; }
         }
         if (self.curEnd > self.cur) { m.mem[self.cur] = self.curEnd - self.cur; }
         safe {
@@ -411,6 +466,7 @@ pub abstract class Heap {
                 }
             } else {
                 if ((h & FINAL) != 0) { self.finalizeCell(a); }
+                if (CHECK_HELD and ((h >> KIND_SHIFT) & 0xFF) != K_FREE) { self.mem.fill(a, n, 57005); }
                 if (run == 0) { run = a; }
             }
             a = a + n;
@@ -419,8 +475,9 @@ pub abstract class Heap {
         safe {
             m.liveWords = live;
             m.fresh = 0;
+            m.asked = 0;
             m.collections = m.collections + 1;
-            m.due = if (live > 2000000) { live } else { 2000000 };
+            m.due = if (CHECK_HELD) { 1500 } else if (live > 2000000) { live } else { 2000000 };
             if (m.due > m.limitWords / 4) { m.due = m.limitWords / 4; }
         }
     }
@@ -491,14 +548,17 @@ pub abstract class Heap {
         let x = index & ADDR;
         let mask = (self.mem[x] & SIZE_MASK) - 2;
         var h = self.hashOf(key) & mask;
-        while (true) {
+        # There are always places left, so this ends before it has seen all.
+        for (var left = mask; left >= 0; left = left - 1) {
             let i = self.mem[x + 1 + h];
             if (i == 0) { return -1; }
             if (self.mem[e + i * 3 - 2] == key) { return i - 1; }
             h = (h + 1) & mask;
         }
-        return -1;
+        return self.brokenTable();
     }
+
+    func brokenTable(): int { throw Exception("a table without end"); }
 
     ## Adds a key that is not there.
     pub func tableAdd(t: int, key: int, v: int, extra: int): int {

@@ -94,6 +94,8 @@ pub const REACT_ASYNC_RETURN: int = 2;
 ## `resolve` is the number of a callback of the host.
 pub const REACT_HOST: int = 3;
 
+# The word of a promise that has the place of its rejection.
+const PROMISE_PLACE: int = 9;
 const JOB_REACTION: int = 0;
 const JOB_THENABLE: int = 1;
 const JOB_CALL: int = 2;
@@ -178,6 +180,49 @@ pub abstract class JsMachine : Exotics {
     ## 0: rejected without a handler; 1: a handler came later.
     pub abstract func promiseRejection(promise: int, later: bool): void;
     ## Has more after the ordinary roots.
+    ## Where the last exception was thrown: a code and a place in it, or -1 when no script ran.
+    pub var thrownCode: int = -1;
+    pub var thrownPc: int = 0;
+    # The place of the reason that the job at work was given: [code, place in it, the unit's cell], or UNDEF.
+    var reasonPlace: int = -2251799813685248;
+
+    pub override func throwValue(v: int): int {
+        let m = self;
+        let t = self.top;
+        safe {
+            m.thrownCode = if (t >= 0) { m.fr[t + FR_CODE] } else { -1 };
+            m.thrownPc = if (t >= 0) { m.fr[t + FR_PC] } else { 0 };
+        }
+        return super.throwValue(v);
+    }
+
+    # The place of a promise's rejection: the script that runs, else the last throw of this job, else where its own reason comes from.
+    func placeNow(): int {
+        let t = self.top;
+        let code = if (t >= 0) { self.fr[t + FR_CODE] } else { self.thrownCode };
+        if (code < 0) { return self.reasonPlace; }
+        let m = self;
+        let x = self.thrown;
+        try {
+            let d = self.data(3, 0);
+            self.mem[d + 1] = code;
+            self.mem[d + 2] = if (t >= 0) { self.fr[t + FR_PC] } else { self.thrownPc };
+            self.mem[d + 3] = self.units[self.codes[code].unit].cell;
+            return d + CELL_BASE;
+        } catch (JsThrow as e) {
+            # Without memory the promise is rejected all the same.
+            safe { m.thrown = x; }
+            return UNDEF;
+        }
+    }
+
+    ## Which script rejected a promise; line 0 when that is not known.
+    pub func placeOfRejection(p: int): JsPlace {
+        let d = self.word(p, PROMISE_PLACE);
+        if (!isCell(d)) { return JsPlace("", 0, 0); }
+        return self.whereIs(self.mem[(d & ADDR) + 1], self.mem[(d & ADDR) + 2]);
+    }
+
     pub abstract func traceMore(): void;
     pub abstract func finalizeMore(a: int): void;
     pub abstract func moduleFinished(co: int, ok: bool, v: int): void;
@@ -194,6 +239,7 @@ pub abstract class JsMachine : Exotics {
         markAllIn(self, self.kept);
         self.mark(self.callee);
         self.mark(self.target);
+        self.mark(self.reasonPlace);
         self.traceMore();
     }
 
@@ -202,6 +248,7 @@ pub abstract class JsMachine : Exotics {
         self.dropShapes();
         let m = self;
         if (!self.lives(self.problem)) { safe { m.problem = HOLE; } }
+        if (self.thrownCode >= 0 and !self.marked(self.units[self.codes[self.thrownCode].unit].cell & ADDR)) { safe { m.thrownCode = -1; } }
         for (u in self.units) {
             if (!self.marked(u.cell & ADDR)) { continue; }
             for (var i = u.first; i < u.first + u.ast.fnNode.length(); i = i + 1) { self.dropCaches(i); }
@@ -512,12 +559,15 @@ pub abstract class JsMachine : Exotics {
     @overflowWrapping
     pub func enter(base: int, argc: int, dst: int, flags: int, target: int): void {
         let m = self;
-        let f = m.st[base] & ADDR;
-        let codeAt = m.mem[f + D0];
+        # Rows with names: a field is read, and its count changed, at every use.
+        let st = m.st;
+        let mem = m.mem;
+        let f = st[base] & ADDR;
+        let codeAt = mem[f + D0];
         if (m.info[codeAt * 4] < 0) { m.prepare(codeAt); }
         let start = m.info[codeAt * 4];
         # The word before the code: registers, + parameters * 2^20, + 2^40 when it needs its arguments.
-        let meta = m.mem[start - 1];
+        let meta = mem[start - 1];
         let regs = meta & 0xFFFFF;
         let params = (meta >> 20) & 0xFFFFF;
         let fp = base + 2;
@@ -526,10 +576,29 @@ pub abstract class JsMachine : Exotics {
         var all = UNDEF;
         if (meta >= 0x10000000000) { all = arrayOfIn(m, windowIn(m, fp, argc)); }
         let given = if (argc < params) { argc } else { params };
-        m.st.fill(fp + given, regs - given, UNDEF);
-        m.st[fp + params] = m.mem[f + D1];
-        if (all != UNDEF) { m.st[fp + params + 1] = all; }
-        m.pushFrame(start, fp, codeAt, dst, argc, flags, target, fp + regs, m.mem[f + D3]);
+        let end = fp + regs;
+        st.fill(fp + given, regs - given, UNDEF);
+        st[fp + params] = mem[f + D1];
+        if (all != UNDEF) { st[fp + params + 1] = all; }
+        let realm = mem[f + D3];
+        let fr = m.fr;
+        let t = m.top + FR_SIZE;
+        if (t + FR_SIZE > fr.size) { fr.reach(t + FR_SIZE); }
+        fr[t + FR_PC] = start;
+        fr[t + FR_FP] = fp;
+        fr[t + FR_CODE] = codeAt;
+        fr[t + FR_DST] = dst;
+        fr[t + FR_ARGC] = argc;
+        fr[t + FR_FLAGS] = flags;
+        fr[t + FR_TARGET] = target;
+        fr[t + FR_CO] = 0;
+        fr[t + FR_SP] = end;
+        fr[t + FR_REALM] = realm;
+        safe {
+            m.top = t;
+            m.sp = end;
+            m.realm = realm;
+        }
     }
 
     ## The n registers from a on.
@@ -635,7 +704,7 @@ pub abstract class JsMachine : Exotics {
         let kind = self.kind(f);
         if (kind == O_NATIVE) { return self.callNative(base, argc, UNDEF); }
         if (kind == O_FUNCTION) {
-            if (self.has_(f, F_CLASS)) { return throwTypeIn(self, "Class constructor " + self.functionName(f) + " cannot be invoked without 'new'"); }
+            if (self.has_(f, F_CLASS)) { return self.throwTypeOf(f, "Class constructor " + self.functionName(f) + " cannot be invoked without 'new'"); }
             return self.runFrame(base, argc, 0, UNDEF);
         }
         if (kind == O_BOUND) {
@@ -654,9 +723,13 @@ pub abstract class JsMachine : Exotics {
         }
         # A proxy.
         let target = proxyTargetIn(self, f, "apply");
-        let trap = self.getMethod(self.word(f, D1), keyIn(self, "apply"));
+        # First, for more arguments than the running frame has registers stand above it, where a getter's own frame would write.
         var args: list[int] = [];
-        for (var i = 0; i < argc; i = i + 1) { args.push(self.st[base + 2 + i]); }
+        for (var i = 0; i < argc; i = i + 1) {
+            args.push(self.st[base + 2 + i]);
+            self.hold(self.st[base + 2 + i]);
+        }
+        let trap = self.getMethod(self.word(f, D1), keyIn(self, "apply"));
         if (trap == UNDEF) {
             self.passLink();
             let r = self.callAbove(base + 2 + argc, target, self.st[base + 1], args);
@@ -686,10 +759,12 @@ pub abstract class JsMachine : Exotics {
     func runFrame(base: int, argc: int, flags: int, target: int): int {
         let m = self;
         let sp = self.sp;
+        let top = self.top;
         let realm = self.realm;
         let links = self.links;
         if (self.depth >= self.maxDepth) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
         self.enter(base, argc, 0, flags | FLAG_ENTRY, target);
+        let keep = self.tempTop;
         safe { m.depth = m.depth + 1; }
         try {
             let r = self.run();
@@ -699,23 +774,28 @@ pub abstract class JsMachine : Exotics {
                 m.sp = sp;
                 m.realm = realm;
             }
-            self.hold(r);
+            self.dropTemps(keep, r);
             return r;
         } catch (JsThrow as e) {
             safe {
                 m.depth = m.depth - 1;
                 m.links = links;
+                m.top = top;
                 m.sp = sp;
                 m.realm = realm;
             }
-            self.hold(self.thrown);
+            self.dropTemps(keep, self.thrown);
             throw JsThrow("a script's exception");
         }
     }
 
+    ## The function, `this` and the arguments are held: the caller, which has them in a list, may go on with them.
     pub override func call(f: int, t: int, args: list[int]): int {
         let base = self.sp;
         let n = args.length();
+        self.hold(f);
+        self.hold(t);
+        for (x in args) { self.hold(x); }
         self.room(base + n + 8);
         for (var i = 0; i < n; i = i + 1) { self.st[base + 2 + i] = args[i]; }
         return self.callAt(base, f, t, n);
@@ -757,13 +837,29 @@ pub abstract class JsMachine : Exotics {
         m.st[base] = f;
         m.st[base + 1] = t;
         if (isObj(f) and (m.mem[f & ADDR] & (0xFF00000000 | F_CLASS)) == (O_FUNCTION << KIND_SHIFT)) { return self.runFrame(base, n, 0, UNDEF); }
-        safe { m.sp = base + 2 + n; }
+        # Built-in functions may call each other as deep as a script's functions.
+        let depth = self.depth;
+        let links = self.links;
+        if (depth >= self.maxDepth) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
+        safe {
+            m.sp = base + 2 + n;
+            m.depth = depth + 1;
+        }
         try {
             let r = self.invoke(base, n);
-            safe { m.sp = base; }
+            safe {
+                m.sp = base;
+                m.depth = depth;
+            }
+            # A built-in function may answer what it found, which nothing else needs to hold.
+            self.hold(r);
             return r;
         } catch (JsThrow as e) {
-            safe { m.sp = base; }
+            safe {
+                m.sp = base;
+                m.depth = depth;
+                m.links = links;
+            }
             throw JsThrow("a script's exception");
         }
     }
@@ -771,6 +867,9 @@ pub abstract class JsMachine : Exotics {
     ## [[Construct]]
     pub func construct(f: int, args: list[int], target: int): int {
         if (!self.isCtor(f)) { return throwTypeIn(self, showIn(self, f) + " is not a constructor"); }
+        self.hold(f);
+        self.hold(target);
+        for (x in args) { self.hold(x); }
         let kind = self.kind(f);
         if (kind == O_BOUND) {
             var g = f;
@@ -807,13 +906,26 @@ pub abstract class JsMachine : Exotics {
         self.st[base + 1] = UNDEF;
         for (var i = 0; i < n; i = i + 1) { self.st[base + 2 + i] = args[i]; }
         let m = self;
-        safe { m.sp = base + 2 + n; }
+        let depth = self.depth;
+        let links = self.links;
+        if (kind == O_NATIVE and depth >= self.maxDepth) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
+        safe {
+            m.sp = base + 2 + n;
+            if (kind == O_NATIVE) { m.depth = depth + 1; }
+        }
         try {
             let r = self.constructAt(base, n, target);
-            safe { m.sp = base; }
+            safe {
+                m.sp = base;
+                m.depth = depth;
+            }
             return r;
         } catch (JsThrow as e) {
-            safe { m.sp = base; }
+            safe {
+                m.sp = base;
+                m.depth = depth;
+                m.links = links;
+            }
             throw JsThrow("a script's exception");
         }
     }
@@ -827,7 +939,9 @@ pub abstract class JsMachine : Exotics {
             if (!self.isCtor(parent)) { return throwTypeIn(self, "Super constructor is not a constructor"); }
             var args: list[int] = [];
             for (var i = 0; i < n; i = i + 1) { args.push(self.st[base + 2 + i]); }
+            self.passLink();
             let r = self.construct(parent, args, target);
+            self.leaveLink();
             self.runFields(f, r);
             return r;
         }
@@ -861,10 +975,21 @@ pub abstract class JsMachine : Exotics {
             let k = self.kind(f);
             if (k == O_FUNCTION) { return self.word(f, D3); }
             if (k == O_NATIVE) { return self.word(f, D1); }
-            if (k != O_BOUND and (self.word(f, D0) == NULL or !isObj(self.word(f, D0)))) { return self.realm; }
+            if (k == O_PROXY and self.word(f, D1) == NULL) { return throwTypeIn(self, "Cannot perform 'get' on a proxy that has been revoked"); }
+            if (k != O_BOUND and !isObj(self.word(f, D0))) { return self.realm; }
             f = self.word(f, D0);
         }
         return self.realm;
+    }
+
+    ## Throws a TypeError of the realm that the function f belongs to.
+    pub func throwTypeOf(f: int, message: string): int {
+        let m = self;
+        let here = self.realm;
+        safe { m.realm = m.realmOf(f); }
+        let e = self.newError(I_TYPE_ERROR, message);
+        safe { m.realm = here; }
+        return self.throwValue(e);
     }
 
     ## Runs the field initialisers of a class on a new object.
@@ -873,6 +998,11 @@ pub abstract class JsMachine : Exotics {
         let fields = self.word(self.word(f, D4), C_FIELDS);
         if (fields == UNDEF) { return; }
         let n = self.word(fields, LEN);
+        for (var i = 0; i < n; i = i + 3) {
+            if (self.get(fields, ofInt(i + 2)) != ofInt(0) and self.ownValue(o, self.get(fields, ofInt(i))) != HOLE) {
+                throwTypeIn(self, "Cannot initialize private methods twice on the same object");
+            }
+        }
         for (var i = 0; i < n; i = i + 3) {
             if (self.get(fields, ofInt(i + 2)) != ofInt(0)) { self.addPrivate(o, self.get(fields, ofInt(i)), self.get(fields, ofInt(i + 1)), intOf(self.get(fields, ofInt(i + 2)))); }
         }
@@ -1094,6 +1224,7 @@ pub abstract class JsMachine : Exotics {
         let saved = self.word(co, D1) & ADDR;
         let n = self.sizeOf(saved) - 3;
         let base = self.sp;
+        let top = self.top;
         let realm = self.realm;
         # Nothing changes before it is certain that it can go on.
         if (self.depth >= self.maxDepth or self.top > LAST_FRAME - 2 * FR_SIZE) { return throwRangeIn(self, "Maximum call stack size exceeded"); }
@@ -1107,10 +1238,13 @@ pub abstract class JsMachine : Exotics {
         let d = self.word(co, D5) - 1;
         if (d >= 0) { self.st[base + 2 + d] = v; }
         self.writeWord(co, D0, CO_RUNNING);
+        let keep = self.tempTop;
         safe {
             m.depth = m.depth + 1;
             if (mode == SEND_THROW) {
                 m.thrown = v;
+                m.thrownCode = m.mem[f + D0];
+                m.thrownPc = m.fr[m.top];
                 m.throwOnEntry = true;
             }
         }
@@ -1122,16 +1256,17 @@ pub abstract class JsMachine : Exotics {
                 m.sp = base;
                 m.realm = realm;
             }
-            self.hold(r);
+            self.dropTemps(keep, r);
             return r;
         } catch (JsThrow as e) {
             safe {
                 m.depth = m.depth - 1;
                 m.links = links;
+                m.top = top;
                 m.sp = base;
                 m.realm = realm;
             }
-            self.hold(self.thrown);
+            self.dropTemps(keep, self.thrown);
             throw JsThrow("a script's exception");
         }
     }
@@ -1285,7 +1420,7 @@ pub abstract class JsMachine : Exotics {
     pub func newPromise(): int { return self.newPromiseOf(self.intrinsic(I_PROMISE)); }
 
     pub func newPromiseOf(proto: int): int {
-        let o = self.newKind(O_PROMISE, 9, self.rootShape(proto));
+        let o = self.newKind(O_PROMISE, 10, self.rootShape(proto));
         self.writeWord(o, D1, UNDEF);
         self.writeWord(o, D2, UNDEF);
         return o;
@@ -1306,12 +1441,13 @@ pub abstract class JsMachine : Exotics {
             self.settle(p, FULFILLED, v);
             return;
         }
+        # Until they are settled or in the queue: the getter of `then` may run, and the caller may be the only one that has them.
+        self.hold(p);
+        self.hold(v);
         if (v == p) {
             self.rejectPromise(p, newErrorIn(self, I_TYPE_ERROR, "Chaining cycle detected for promise #<Promise>"));
             return;
         }
-        self.hold(p);
-        self.hold(v);
         var then = UNDEF;
         try {
             then = self.get(v, self.kThen);
@@ -1332,14 +1468,18 @@ pub abstract class JsMachine : Exotics {
 
     func settle(p: int, state: int, v: int): void {
         if (self.word(p, D0) != PENDING) { return; }
+        let place = if (state == REJECTED) { self.placeNow() } else { UNDEF };
         let reactions = self.word(p, D2);
         self.writeWord(p, D0, state);
         self.writeWord(p, D1, v);
         self.writeWord(p, D2, UNDEF);
-        if (state == REJECTED and self.word(p, D3) != 1) { self.promiseRejection(p, false); }
+        if (state == REJECTED) {
+            self.writeWord(p, PROMISE_PLACE, place);
+            if (self.word(p, D3) != 1) { self.promiseRejection(p, false); }
+        }
         if (reactions == UNDEF) { return; }
         for (var i = 0; i < self.word(reactions, LEN); i = i + 1) {
-            self.addJob(JOB_REACTION, self.mem[(self.word(reactions, 3) & ADDR) + 1 + i], v, state);
+            self.addJob(JOB_REACTION, self.mem[(self.word(reactions, 3) & ADDR) + 1 + i], v, if (state == REJECTED) { place } else { state });
         }
     }
 
@@ -1361,7 +1501,7 @@ pub abstract class JsMachine : Exotics {
             self.push(self.word(p, D2), reaction);
         } else {
             if (state == REJECTED and self.word(p, D3) != 1) { self.promiseRejection(p, true); }
-            self.addJob(JOB_REACTION, reaction, self.word(p, D1), state);
+            self.addJob(JOB_REACTION, reaction, self.word(p, D1), if (state == REJECTED) { self.word(p, PROMISE_PLACE) } else { state });
         }
         self.writeWord(p, D3, 1);
     }
@@ -1413,6 +1553,8 @@ pub abstract class JsMachine : Exotics {
         }
         safe {
             m.jobHead = i + 4;
+            m.thrownCode = -1;
+            m.reasonPlace = if (sort_ == JOB_REACTION and isCell(c)) { c } else { UNDEF };
             if (m.jobHead == m.jobs.length()) {
                 m.jobs = [];
                 m.jobHead = 0;

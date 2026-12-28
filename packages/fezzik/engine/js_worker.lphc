@@ -4,13 +4,14 @@
 # module-level dictionary, and count no module-level list, for the page's thread runs beside it: see `js_worker_line`.
 
 from fezzik.engine.js_copy import (CloneErrors, Copier);
+from fezzik.engine.js_data_types import (BlobData);
 from fezzik.engine.js_worker_line import (WorkerPipe, clockMs);
-from fezzik.engine.js_worker_mail import (MAIL_ASK_MODULE, MAIL_ASK_SCRIPT, MAIL_ASK_ZONE, MAIL_CONSOLE, MAIL_ERROR, MAIL_MESSAGE, MAIL_REPLY,
+from fezzik.engine.js_worker_mail import (MAIL_ASK_MODULE, MAIL_ASK_SCRIPT, MAIL_ASK_ZONE, MAIL_CONSOLE, MAIL_ERROR, MAIL_MESSAGE,
     MAIL_RUN, MAIL_RUN_MODULE, MAIL_SEED, MAIL_SETTINGS, WorkerMail);
 from fezzik.engine.js_worker_source import (workerSource);
 from fezzik.js.engine import (JsEngine, JsHost, JsLimits, JsResult, Root);
 from fezzik.js.modules import (ModuleSource);
-from fezzik.js.objects import (O_BUFFER);
+from fezzik.js.objects import (I_EVAL_ERROR, O_BUFFER);
 from fezzik.js.value import (TRUE, UNDEF, isNum, numOf, ofBool, ofFloat, ofInt);
 from fezzik.url.url import (parseUrl);
 
@@ -87,9 +88,32 @@ func hrefIn(text: string, base: string): string? {
     };
 }
 
+class WorkerEngine : JsEngine {
+    ## Whether texts may become code (the policy of the worker).
+    var evals: bool = true;
+    pub func constructor(host: JsHost, limits: JsLimits) { super(host, limits); }
+    pub safe modifier func forbidEval(): void { self.evals = false; }
+    safe func needEval(): void {
+        if (self.evals) { return; }
+        let v = self.throwValue(self.newError(I_EVAL_ERROR, "Refused to evaluate a string as JavaScript because of the worker's Content Security Policy"));
+    }
+    pub override safe func directEval(source: int, env: int, strict: bool, place: int, t: int): int {
+        self.needEval();
+        return super.directEval(source, env, strict, place, t);
+    }
+    pub override safe func indirectEval(source: int): int {
+        self.needEval();
+        return super.indirectEval(source);
+    }
+    pub override safe func functionFrom(flags: int, parameters: string, body: string): int {
+        self.needEval();
+        return super.functionFrom(flags, parameters, body);
+    }
+}
+
 final class WorkerScope implements CloneErrors {
     let pipe: WorkerPipe;
-    let vm: JsEngine;
+    let vm: WorkerEngine;
     let host: ScopeHost;
     let started: float;
     let origin: float;
@@ -98,15 +122,13 @@ final class WorkerScope implements CloneErrors {
     var global_: int = UNDEF;
     var url: string = "";
     var closing: bool = false;
-    # What came while an answer was awaited.
-    var waiting: list[WorkerMail] = [];
     # Offsets of quarters of an hour that were asked for.
     var zones: dict[int, int] = {};
 
     pub func constructor(pipe: WorkerPipe) {
         self.pipe = pipe;
         self.host = ScopeHost();
-        self.vm = JsEngine(self.host, JsLimits(heapWords = pipe.heapWords(), stack = pipe.stack(), nesting = pipe.nesting()));
+        self.vm = WorkerEngine(self.host, JsLimits(heapWords = pipe.heapWords(), stack = pipe.stack(), nesting = pipe.nesting()));
         self.started = clockMs(1);
         self.origin = clockMs(0);
     }
@@ -120,11 +142,8 @@ final class WorkerScope implements CloneErrors {
         let m = self;
         self.host.setScope(Some(self));
         while (!self.isEnding()) {
-            var mail: WorkerMail? = None;
-            if (self.waiting.length() > 0) { mail = Some(m.waiting.remove(0)); } else {
-                let due = self.nextTimer();
-                mail = self.pipe.await_(if (due < 0.0) { 0.0 } else { clockMs(0) + due });
-            }
+            let due = self.nextTimer();
+            let mail = self.pipe.await_(if (due < 0.0) { 0.0 } else { clockMs(0) + due }, false);
             if (self.isEnding()) { break; }
             match (mail) {
                 Some(x) => {
@@ -174,7 +193,10 @@ final class WorkerScope implements CloneErrors {
                 for (var i = 0; i < x.text.byteLength(); i = i + 1) { seed = ((seed & 0xFFFFFFFFFFFFFF) * 31) ^ (x.text.byteAt(i) as int); }
                 self.host.setSeed(seed);
             }
-            MAIL_SETTINGS => { self.begin(x.text); }
+            MAIL_SETTINGS => {
+                self.begin(x.text.substring(1, x.text.byteLength()));
+                if (!x.text.startsWith("+")) { self.vm.forbidEval(); }
+            }
             MAIL_RUN => { self.failedIfBad(self.vm.evalScript(0, x.text, self.url)); }
             MAIL_RUN_MODULE => {
                 let r = self.vm.evalModule(0, self.url, Some(x.text));
@@ -197,17 +219,11 @@ final class WorkerScope implements CloneErrors {
     ## Asks the page and sleeps until it answers.
     pub safe func ask(kind: int, text: string): string {
         if (!self.pipe.post(kind, text)) { return "-Too much waits for the page."; }
-        let m = self;
-        while (true) {
-            match (self.pipe.await_(0.0)) {
-                Some(x) => {
-                    if (x.kind == MAIL_REPLY) { return x.text; }
-                    m.waiting.push(x);
-                }
-                None => { return "-The worker has ended."; }
-            }
+        let reply = self.pipe.await_(0.0, true);
+        match (reply) {
+            Some(x) => { return x.text; }
+            None => { return "-The worker has ended."; }
         }
-        return "-";
     }
 
     # ---------------------------------------------------------------- the scope
@@ -286,8 +302,11 @@ final class WorkerScope implements CloneErrors {
         return self.vm.callFunction(f, UNDEF, args);
     }
 
-    safe func copier(): Copier { return Copier(self.vm, self.global_, self); }
+    safe func copier(): Copier { return Copier(self.vm, self); }
     pub safe func cloneError(text: string): int { return self.throwNamed("DataCloneError", text); }
+    # A worker has no Blobs.
+    pub func blobBehind(o: int): BlobData? { return None; }
+    pub func blobMade(d: BlobData, isFile: bool): int { return UNDEF; }
     safe func throwNamed(name: string, message: string): int {
         let r = self.callScope("failure", [self.vm.str(name), self.vm.str(message)]);
         return self.vm.throwValue(r.value);

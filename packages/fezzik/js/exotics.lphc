@@ -3,11 +3,11 @@
 # The objects whose internal methods are not the ordinary ones: proxies, string objects, typed arrays, module namespaces and host objects
 # with indexed or named properties. And the bytes of array buffers.
 
-from fezzik.js.objects import (bigOfIn, callIn, defineOwnIn, fromDescIn, keyIn, keyTextIn, mayChangeIn, ofBigIn, ownDescIn, ownKeysIn, showIn, toDescIn);
+from fezzik.js.objects import (O_DATAVIEW, bigOfIn, callIn, defineOwnIn, fromDescIn, keyIn, keyTextIn, mayChangeIn, ofBigIn, ownDescIn, ownKeysIn, showIn, toDescIn);
 from fezzik.js.strings import (textIn, throwRangeIn, throwTypeIn);
 from fezzik.js.value import (UNDEF, ZERO, NULL, TRUE, FALSE, HOLE, NAN, ADDR, CELL_BASE, isInt, isObj, isStr, isSym, isCell, isNum, ofInt, intOf,
     ofBool, ofNum, ofFloat, numOf, bitsOf, floatOf, toInt32f, wrap32);
-from fezzik.js.heap import (K_RAW);
+from fezzik.js.heap import (CHECK_HELD, K_RAW);
 from fezzik.js.objects import (Objects, Desc, KeyList, PASS, D0, D1, D2, D3, A_WRITE, A_ENUM, A_CONF, A_ALL, H_VALUE, H_WRITE, H_ENUM, H_CONF, H_GET, H_SET,
     O_PROXY, O_STRING, O_TYPED, O_NAMESPACE, O_HOST, O_ARRAY, O_ARGUMENTS, F_NOEXT, F_CALL, F_CTOR, F_EXOTIC);
 from fezzik.js.bigint import (Big, bigWrap);
@@ -81,6 +81,9 @@ pub func bits16(f: float): int {
     let half = 0x20000000000;
     return sign | (if (rest > half or (rest == half and (n & 1) == 1)) { n + 1 } else { n });
 }
+
+# How many indexes of a string or typed array are listed as keys.
+const MOST_KEYS: int = 33554432;
 
 ## Bytes that live outside of the heap: a WebAssembly memory, a mapped file. `size` is 1, 2, 4 or 8, the lowest byte comes first, and
 ## every place asked for lies within the buffer.
@@ -305,6 +308,7 @@ pub abstract class Exotics : Objects {
 
     ## The number of elements of a typed array or bytes of a DataView; 0 when it is out of bounds.
     pub func viewLength(o: int): int {
+        if (CHECK_HELD) { self.isOther(o, O_TYPED, O_DATAVIEW, D2); }
         let b = self.word(o, D0);
         let bytes_ = self.word(b, D1);
         let at = self.word(o, D1);
@@ -337,6 +341,7 @@ pub abstract class Exotics : Objects {
     }
 
     pub func typedAt(o: int, i: int): int {
+        if (CHECK_HELD) { self.isOther(o, O_TYPED, O_TYPED, D3); }
         let a = o & ADDR;
         let kind = self.mem[a + D3];
         if (self.mem[a + D2] != UNDEF) {
@@ -358,6 +363,7 @@ pub abstract class Exotics : Objects {
     }
 
     pub func typedPut(o: int, i: int, v: int): void {
+        if (CHECK_HELD) { self.isOther(o, O_TYPED, O_TYPED, D3); }
         let a = o & ADDR;
         let kind = self.mem[a + D3];
         if (self.mem[a + D2] != UNDEF) {
@@ -576,7 +582,7 @@ pub abstract class Exotics : Objects {
                     if (!self.isExtensible(target) or fixed) { self.badTrap("defineProperty", key); }
                 } else {
                     let cur = if ((t.has & H_VALUE) != 0) { t.value } else { self.newAccessor(t.getter, t.setter) };
-                    if (!mayChangeIn(self, cur, t.attrs, d) or (fixed and (t.attrs & A_CONF) != 0)) { self.badTrap("defineProperty", key); }
+                    if (!mayChangeIn(self, cur, t.attrs, d) or (fixed and (t.attrs & A_CONF) != 0) or locks(t, d)) { self.badTrap("defineProperty", key); }
                 }
                 return TRUE;
             }
@@ -642,7 +648,9 @@ pub abstract class Exotics : Objects {
             O_NAMESPACE => { return if (isSym(key)) { PASS } else { ofBool(self.moduleValue(o, key) == HOLE) }; }
             O_HOST => { return self.hostDelete(o, key); }
             O_ARGUMENTS => {
-                if (self.parameterAt(o, key) != 0) { self.dropParameter(o, key); }
+                if (self.parameterAt(o, key) != 0) {
+                    if (self.ownValue(o, key) != HOLE and (self.foundAttrs & A_CONF) != 0) { self.dropParameter(o, key); }
+                }
                 return PASS;
             }
             _ => { return PASS; }
@@ -657,6 +665,9 @@ pub abstract class Exotics : Objects {
     func specialKeys(o: int): list[int] {
         let m = self;
         var out: list[int] = [];
+        let many = if (self.kind(o) == O_STRING) { self.strLen(self.word(o, D0)) } else if (self.kind(o) == O_TYPED) { self.viewLength(o) } else { 0 };
+        if (many > MOST_KEYS) { throwRangeIn(self, "Too many properties to enumerate"); }
+        self.work(many);
         match (self.kind(o)) {
             O_STRING => {
                 for (var i = 0; i < self.strLen(self.word(o, D0)); i = i + 1) { out.push(ofInt(i)); }
@@ -706,6 +717,9 @@ pub abstract class Exotics : Objects {
 
     pub func proxyTarget(o: int, trap: string): int {
         if (self.word(o, D1) == NULL) { throwTypeIn(self, "Cannot perform '" + trap + "' on a proxy that has been revoked"); }
+        # The trap may revoke the proxy, or take it out of all that holds it while the caller goes on with it.
+        self.hold(o);
+        self.hold(self.word(o, D0));
         return self.word(o, D0);
     }
 
@@ -736,12 +750,13 @@ pub abstract class Exotics : Objects {
             return Desc();
         }
         if (!isObj(r)) { self.badTrap("getOwnPropertyDescriptor", key); }
+        for (v in [t.value, t.getter, t.setter]) { self.hold(v); }
         var d = toDescIn(self, r);
         if (t.has == 0) {
             if (!self.isExtensible(target) or (d.attrs & A_CONF) == 0) { self.badTrap("getOwnPropertyDescriptor", key); }
         } else {
             let cur = if ((t.has & H_VALUE) != 0) { t.value } else { self.newAccessor(t.getter, t.setter) };
-            if (!mayChangeIn(self, cur, t.attrs, d) or ((d.attrs & A_CONF) == 0 and (t.attrs & A_CONF) != 0)) { self.badTrap("getOwnPropertyDescriptor", key); }
+            if (!mayChangeIn(self, cur, t.attrs, d) or ((d.attrs & A_CONF) == 0 and ((t.attrs & A_CONF) != 0 or locks(t, d)))) { self.badTrap("getOwnPropertyDescriptor", key); }
         }
         d.has = H_ENUM | H_CONF | (if ((d.has & (H_GET | H_SET)) != 0) { H_GET | H_SET } else { H_VALUE | H_WRITE });
         return d;
@@ -862,3 +877,8 @@ func trimZeros(m: list[int]): list[int] {
 # subclasses. A function whose parameter has the class that declares the method frees it. So everything else calls these.
 
 pub func proxyTargetIn(vm: Exotics, o: int, trap: string): int { return vm.proxyTarget(o, trap); }
+
+# Whether d says of a property that stays as it is, but can be written now, that it cannot.
+func locks(t: Desc, d: Desc): bool {
+    return (t.has & H_VALUE) != 0 and (t.attrs & (A_CONF | A_WRITE)) == A_WRITE and (d.has & H_WRITE) != 0 and (d.attrs & A_WRITE) == 0;
+}

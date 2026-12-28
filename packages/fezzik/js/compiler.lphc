@@ -23,7 +23,7 @@ from fezzik.js.ast import (Ast, DECLARE_AWAIT_USING, DECLARE_USING, N_NUMBER, N_
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EXP, OP_SHL, OP_SHR, OP_USHR, OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_EQ, OP_NE, OP_STRICT_EQ,
     OP_STRICT_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_INSTANCEOF, OP_IN, OP_AND, OP_OR, OP_NULLISH, OP_NEG, OP_PLUS, OP_NOT, OP_BITNOT, OP_TYPEOF,
     OP_VOID, OP_DELETE,
-    FN_STRICT, FN_ARROW, FN_ASYNC, FN_GENERATOR, FN_DERIVED, FN_EXPRESSION_BODY, FN_FIELD);
+    FN_STRICT, FN_ARROW, FN_ASYNC, FN_GENERATOR, FN_DERIVED, FN_EXPRESSION_BODY, FN_PARAMETER_EXPRESSIONS, FN_FIELD);
 from fezzik.js.scope import (Scopes, simpleParameters, REF_GLOBAL, REF_DYNAMIC, REF_NONE, B_VAR, B_FUNCTION, B_LET, B_CONST, B_CLASS, B_CLASS_NAME, B_IMPORT, B_CATCH,
     B_PRIVATE, B_THIS, B_NEW_TARGET, B_HOME_OBJECT, B_CALLEE, B_ARGUMENTS, B_FUNCTION_NAME, B_PARAMETER, SCOPE_FUNCTION, SCOPE_BODY);
 from fezzik.js.exotics import (Exotics);
@@ -91,6 +91,8 @@ pub class JsCompiler {
     # The places of the instructions whose b is a constant.
     var fixed: list[int] = [];
     var next: int = 0;
+    # Register for what `super` stands for, from memberObject to memberKey.
+    var home: int = 0;
     var most: int = 0;
     var localReg: list[int] = [];
     var envs: list[int] = [];
@@ -501,6 +503,13 @@ pub class JsCompiler {
             self.hoist(scope);
         } else {
             if (goal == 2) { self.openScope(scope, false); }
+            # First whether all of them can be declared: else there is none.
+            for (b in self.s.bindingsOf(scope)) {
+                let k = self.s.bindKind[b];
+                if (k >= B_THIS or self.s.bindSoft[b] or (goal == 2 and k != B_VAR and k != B_FUNCTION)) { continue; }
+                let what = if (k == B_VAR) { 2 } else if (k == B_FUNCTION) { 3 } else { 4 };
+                self.op2(X_DECLLEX, self.nameOf(self.s.bindName[b]), if (goal == 2) { what + 3 } else { what });
+            }
             for (b in self.s.bindingsOf(scope)) {
                 let k = self.s.bindKind[b];
                 let name = self.nameOf(self.s.bindName[b]);
@@ -590,18 +599,21 @@ pub class JsCompiler {
     }
 
     # What looks names up at run time: whether a `var` of an eval goes into this environment, then of each slot the name and
-    # 1 when it is constant, 2 when it is a function's own name.
+    # 1 when it is constant, 2 when it is a function's own name, 3 for `let`, 4 for a catch parameter, 5 when only an eval in a default
+    # value can see it: that must not declare it.
     safe modifier func namesOf(s: int): int {
         if (!self.unit.byName) { return UNDEF; }
         let d = self.h.data(self.s.scopeEnvSize[s] * 2 + 1, UNDEF);
         let kind = self.s.scopeKind[s];
+        let flags = if (kind == SCOPE_FUNCTION) { self.a.fnFlags[self.s.scopeFn[s]] } else { 0 };
+        let ofParameters = (flags & FN_PARAMETER_EXPRESSIONS) != 0 and (flags & FN_EXPRESSION_BODY) == 0;
         if (kind == SCOPE_BODY or kind == SCOPE_FUNCTION or (s == 0 and (self.unit.goal == 1 or self.unit.strict))) { self.h.mem[d + 1] = TRUE; }
         for (b in self.s.bindingsOf(s)) {
             if (!self.s.bindCaptured[b] or self.s.bindSlot[b] < 0) { continue; }
             let at = d + 2 + self.s.bindSlot[b] * 2;
             let k = self.s.bindKind[b];
             self.h.mem[at] = self.nameOf(self.s.bindName[b]);
-            self.h.mem[at + 1] = if (k == B_CATCH) { 4 } else if (k == B_CONST or k == B_CLASS_NAME or k == B_IMPORT) { 1 } else if (k == B_FUNCTION_NAME) { 2 } else if (k == B_LET or k == B_CLASS) { 3 } else { 0 };
+            self.h.mem[at + 1] = if (k == B_CATCH) { 4 } else if (k == B_CONST or k == B_CLASS_NAME or k == B_IMPORT) { 1 } else if (k == B_FUNCTION_NAME) { 2 } else if (k == B_LET or k == B_CLASS) { 3 } else if (ofParameters and (k == B_PARAMETER or k == B_ARGUMENTS)) { 5 } else { 0 };
         }
         return self.keep(d + CELL_BASE);
     }
@@ -966,8 +978,9 @@ pub class JsCompiler {
             }
             N_SUPER_MEMBER => {
                 let t = self.readRef(a.b[n], -1, 0);
-                let home = self.superOf(a.a[n]);
+                let home = self.temp();
                 let key = self.superKey(n);
+                self.superInto(home, a.a[n]);
                 self.place(n);
                 self.op4(X_GETSUPER, d, home, key, t);
             }
@@ -1363,8 +1376,9 @@ pub class JsCompiler {
             }
             N_SUPER_MEMBER => {
                 self.readRef(a.b[n], base + 1, 0);
-                let home = self.superOf(a.a[n]);
+                let home = self.temp();
                 let k = self.superKey(n);
+                self.superInto(home, a.a[n]);
                 self.place(n);
                 self.op4(X_GETSUPER, base, home, k, base + 1);
             }
@@ -1413,20 +1427,25 @@ pub class JsCompiler {
         if (self.hasSpread(first, count)) {
             self.arrayLiteral(first, count, self.temp());
             self.place(n);
-            self.op2(X_CALLSPREAD, d, base);
+            if (self.a.d[n] == 1) { self.evalCall(d, base, -1); } else { self.op2(X_CALLSPREAD, d, base); }
             return;
         }
         self.arguments_(first, count);
         self.place(n);
         if (self.a.d[n] == 1) {
-            let strict = if ((self.flags & FN_STRICT) != 0) { 1 } else { 0 };
-            self.op3(X_EVALCALL, d, base, count);
-            self.out.push(self.envs[self.envs.length() - 1]);
-            self.out.push(strict);
-            self.out.push(self.evalPlace());
+            self.evalCall(d, base, count);
         } else {
             self.op3(X_CALL, d, base, count);
         }
+    }
+
+    # count: -1 when the arguments are in an array.
+    safe modifier func evalCall(d: int, base: int, count: int): void {
+        let strict = if ((self.flags & FN_STRICT) != 0) { 1 } else { 0 };
+        self.op3(X_EVALCALL, d, base, count);
+        self.out.push(self.envs[self.envs.length() - 1]);
+        self.out.push(strict);
+        self.out.push(self.evalPlace());
     }
 
     # In a sloppy eval a function in a block goes to the `var` where the caller's are, past a catch parameter of its name; nowhere, if that was no `var`.
@@ -1435,7 +1454,8 @@ pub class JsCompiler {
         for (i in 0..self.softNames.length()) {
             if (self.softNames[i] == name) { self.jump(X_JF, [self.softRegs[i]], past); }
         }
-        self.op3(X_DYNINIT, 0, self.nameOf(name), r);
+        # The 1 says that the name has been declared, so that only its value changes.
+        self.op3(X_DYNINIT, 1, self.nameOf(name), r);
         self.put(past);
     }
 
@@ -1491,7 +1511,10 @@ pub class JsCompiler {
             N_MEMBER => { self.op5(X_SET, o, self.keep(keyIn(self.h, self.a.texts[self.a.b[n]])), r, strict, self.ic(5)); }
             N_INDEX => { self.op4(X_SETI, o, k, r, strict); }
             N_PRIVATE_MEMBER => { self.op3(X_SETPRIV, o, k, r); }
-            _ => { self.op4(X_SETSUPER, o, k, r, self.readRef(self.a.b[n], -1, 0)); }
+            _ => {
+                let t = self.readRef(self.a.b[n], -1, 0);
+                self.op4(X_SETSUPER, o, k, r, if (strict == 1) { t } else { -1 - t });
+            }
         }
     }
 
@@ -1505,19 +1528,23 @@ pub class JsCompiler {
         }
     }
 
-    # What `super` stands for, in a register: found before the key or the arguments run.
-    safe modifier func superOf(ref: int): int {
-        let r = self.temp();
+    # What `super` stands for: found after the key's expression has run and before the key becomes a property's.
+    safe modifier func superInto(r: int, ref: int): void {
         let mark = self.next;
         let f = self.readRef(ref, -1, 0);
         self.op2(X_SUPEROF, r, f);
         self.next = mark;
-        return r;
     }
 
     # The object of a member, in a register that nothing changes when `other` may.
     safe modifier func memberObject(n: int, other: int): int {
-        if (self.a.kind[n] == N_SUPER_MEMBER) { return self.superOf(self.a.a[n]); }
+        if (self.a.kind[n] == N_SUPER_MEMBER) {
+            # memberKey, which comes next, fills it.
+            self.home = self.temp();
+            # `this` has to be there before the key's expression runs.
+            if (self.a.d[n] != 0) { self.readRef(self.a.b[n], -1, 0); }
+            return self.home;
+        }
         return self.operand(self.a.a[n], other);
     }
 
@@ -1526,8 +1553,10 @@ pub class JsCompiler {
             N_INDEX => { return self.operand(self.a.b[n], other); }
             N_PRIVATE_MEMBER => { return self.readRef(self.a.b[n], -1, 0); }
             N_SUPER_MEMBER => {
-                if (self.a.d[n] == 0) { return self.superKey(n); }
-                return self.operand(self.a.c[n], other);
+                let home = self.home;
+                let k = if (self.a.d[n] == 0) { self.superKey(n) } else { self.operand(self.a.c[n], other) };
+                self.superInto(home, self.a.a[n]);
+                return k;
             }
             _ => { return -1; }
         }
@@ -1631,7 +1660,7 @@ pub class JsCompiler {
         if (isMember) {
             o = self.memberObject(target, n);
             k = self.memberKey(target, n);
-            if (self.a.kind[target] == N_INDEX) {
+            if (self.a.kind[target] == N_INDEX or (self.a.kind[target] == N_SUPER_MEMBER and self.a.d[target] != 0)) {
                 k = self.keyOnce(o, k);
             }
         }
@@ -1683,7 +1712,7 @@ pub class JsCompiler {
         if (isMember) {
             o = self.memberObject(target, target);
             k = self.memberKey(target, target);
-            if (self.a.kind[target] == N_INDEX) {
+            if (self.a.kind[target] == N_INDEX or (self.a.kind[target] == N_SUPER_MEMBER and self.a.d[target] != 0)) {
                 k = self.keyOnce(o, k);
             }
         }
@@ -1708,8 +1737,11 @@ pub class JsCompiler {
         }
         # Copies, for the pattern may assign the locals that are read here.
         let r = self.temps(2);
-        self.op2(X_MOVE, r, self.memberObject(target, target));
+        let above = self.a.kind[target] == N_SUPER_MEMBER;
+        let o = self.memberObject(target, target);
+        if (!above) { self.op2(X_MOVE, r, o); }
         if (self.a.kind[target] != N_MEMBER) { self.op2(X_MOVE, r + 1, self.memberKey(target, target)); }
+        if (above) { self.op2(X_MOVE, r, o); }
         self.next = r + 2;
         return r;
     }
@@ -2047,7 +2079,21 @@ pub class JsCompiler {
             i = i - 1;
         }
         if (!finished) {
-            if (how == HOW_RETURN) { self.op1(X_RET, value); } else { self.goto_(l); }
+            if (how == HOW_RETURN) {
+                var r = value;
+                if ((self.flags & FN_DERIVED) != 0) {
+                    # `this` instead of undefined: only now, for a `finally` may have called super().
+                    r = self.temp();
+                    let has = self.label();
+                    self.op2(X_MOVE, r, value);
+                    self.jump(X_JNOTUNDEF, [r], has);
+                    self.loadThisOfFunction(r);
+                    self.put(has);
+                }
+                self.op1(X_RET, r);
+            } else {
+                self.goto_(l);
+            }
         }
         for (var p = 0; p < passed.length(); p = p + 2) {
             let c = self.ctl[passed[p]];
@@ -2353,17 +2399,6 @@ pub class JsCompiler {
                 self.op2(X_AWAIT, t, r);
                 r = t;
             }
-            if ((self.flags & FN_DERIVED) != 0) {
-                let t = self.temp();
-                let has = self.label();
-                self.op2(X_MOVE, t, r);
-                self.jump(X_JNOTUNDEF, [t], has);
-                self.loadThisOfFunction(t);
-                self.put(has);
-                r = t;
-            }
-        } else if ((self.flags & FN_DERIVED) != 0) {
-            self.loadThisOfFunction(r);
         } else {
             self.op2(X_LOADK, r, UNDEF);
         }
