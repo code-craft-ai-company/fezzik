@@ -5,14 +5,20 @@
 from fezzik.base.style import (ComputedStyle);
 from fezzik.base.table import (GoneNumbers, dropGone);
 from fezzik.css.selector import (MatchContext);
+from fezzik.css.sheet import (CssRule, RULE_KEYFRAMES, parseStyleSheet);
 from fezzik.dom.document import (Document);
+from fezzik.engine.scripting import (MotionTiming);
 from fezzik.layout.input import (LayoutStyles);
 from fezzik.style.engine import (StyleEngine, StyleMap);
-from fezzik.style.keyframes import (KeyFrame, animationProgress, differs, ease, mixProperty, propsOf, resolveKeyframes, sampleKeyframes);
+from fezzik.style.keyframes import (KeyFrame, animationProgress, differs, ease, framesOf, mixProperty, propsOf, resolveKeyframes, sampleKeyframes, wholePart);
 from fezzik.style.props import (P_BACKGROUND_COLOR, P_BORDER_BOTTOM_COLOR, P_BORDER_LEFT_COLOR, P_BORDER_RIGHT_COLOR, P_BORDER_TOP_COLOR, P_BOX_SHADOW, P_OPACITY,
     P_OUTLINE_COLOR, P_ROTATE, P_SCALE, P_TRANSFORM, P_TRANSFORM_ORIGIN, P_TRANSLATE);
 
 const MOST_RUNNING: int = 2000;
+# Keyframes of all scripts' motions together: each holds a style.
+const MOST_MADE_FRAMES: int = 20000;
+# `framesOf` takes no more.
+const MOST_FRAMES: int = 1000;
 
 # What moves no box: `LayoutResult.restyle` can put it into a layout that is there.
 const LOOKS: list[int] = [P_TRANSFORM, P_TRANSLATE, P_ROTATE, P_SCALE, P_TRANSFORM_ORIGIN, P_OPACITY, P_BACKGROUND_COLOR, P_BOX_SHADOW, P_OUTLINE_COLOR,
@@ -69,6 +75,79 @@ class Changing {
     }
 }
 
+# A motion that a script made (`Element.animate`). The script keeps its time and state.
+class Made {
+    pub let number: int;
+    pub let node: int;
+    pub let rule: CssRule;
+    pub let baseUrl: string;
+    pub var frames: list[KeyFrame] = [];
+    # Whether `frames` fit the style that the element has.
+    pub var known: bool = false;
+    pub var timing: MotionTiming = MotionTiming();
+    pub var isSet: bool = false;
+
+    pub func constructor(number: int, node: int, rule: CssRule, baseUrl: string) {
+        self.number = number;
+        self.node = node;
+        self.rule = rule;
+        self.baseUrl = baseUrl;
+    }
+
+    # The motion's own time at a time of the document, both in ms.
+    func timeAt(now: float): float { return self.timing.at + (now - self.timing.since) * self.timing.rate; }
+
+    func active(): float { return if (self.timing.duration == 0.0 or self.timing.count == 0.0) { 0.0 } else { self.timing.duration * self.timing.count }; }
+
+    ## Whether it looks different a little later.
+    pub func isMoving(now: float): bool {
+        if (!self.isSet or self.timing.rate == 0.0) { return false; }
+        let t = self.timeAt(now);
+        if (self.timing.rate < 0.0) { return t > self.timing.delay or (self.timing.count >= 0.0 and t > 0.0); }
+        return (self.timing.count < 0.0 and self.timing.duration > 0.0) or t < self.timing.delay + self.active();
+    }
+
+    ## How far it is in its keyframes, from 0.0 to 1.0 before the easing; -1.0 when it shows nothing.
+    pub func placeAt(now: float): float {
+        let m = self.timing;
+        let t = self.timeAt(now);
+        if (!self.isSet) { return -1.0; }
+        let endless = m.count < 0.0 and m.duration > 0.0;
+        let active = if (endless) { 0.0 } else { self.active() };
+        let whole = atLeast0(m.delay + active + m.endDelay);
+        let before = if (endless) { atLeast0(m.delay) } else { atMost(atLeast0(m.delay), whole) };
+        let after = atMost(atLeast0(m.delay + active), whole);
+        var rounds = m.countStart;
+        var isOver = false;
+        if (t < before or (m.rate < 0.0 and t == before)) {
+            if (m.fill != 2 and m.fill != 3) { return -1.0; }
+            if (m.duration > 0.0) { rounds = rounds + atLeast0(t - m.delay) / m.duration; }
+        } else if (!endless and (t > after or (m.rate >= 0.0 and t == after))) {
+            if (m.fill != 1 and m.fill != 3) { return -1.0; }
+            isOver = true;
+            rounds = rounds + (if (m.duration > 0.0) { atLeast0(atMost(t - m.delay, active)) / m.duration } else if (m.count < 0.0) { 0.0 } else { m.count });
+        } else if (m.duration > 0.0) { rounds = rounds + (t - m.delay) / m.duration; }
+        # Times may be so far apart that no number holds their distance.
+        if (!(rounds >= 0.0 and rounds < 1.0e300)) { rounds = 0.0; }
+        var round = wholePart(rounds);
+        var part = rounds - round;
+        if (part == 0.0 and isOver and rounds > 0.0 and m.count != 0.0) {
+            part = 1.0;
+            round = round - 1.0;
+        }
+        let odd = round - wholePart(round / 2.0) * 2.0 >= 1.0;
+        return if (m.direction == 1 or (m.direction == 2 and odd) or (m.direction == 3 and !odd)) { 1.0 - part } else { part };
+    }
+}
+
+func framesIn(rule: CssRule): int {
+    var n = 0;
+    for (r in rule.rules) { n = n + r.offsets.len(); }
+    return n;
+}
+func atLeast0(v: float): float { return if (v > 0.0) { v } else { 0.0 }; }
+func atMost(v: float, most: float): float { return if (v < most) { v } else { most }; }
+
 ## An event of an animation or transition that is to be fired.
 pub struct MotionEvent {
     pub let node: int;
@@ -89,6 +168,13 @@ pub class Motion implements LayoutStyles {
     var settled: dict[int, ComputedStyle];
     var known: dict[int, bool];
     pub var events: list[MotionEvent];
+    # In the order in which they were made; the later one is above.
+    var made: list[Made] = [];
+    var madeFrames: int = 0;
+    var lastNumber: int = 0;
+    # A motion of a script came, went or changed since the last `sample`, and maybe more than `LOOKS`.
+    var touched: bool = false;
+    var movesBoxes: bool = false;
 
     pub func constructor(doc: Document) {
         self.doc = doc;
@@ -113,10 +199,58 @@ pub class Motion implements LayoutStyles {
     pub override func firstLine(node: int): ComputedStyle? { return self.map.firstLine(node); }
     pub override func firstLetter(node: int): ComputedStyle? { return self.map.firstLetter(node); }
 
-    pub func isActive(): bool { return self.running.length() > 0 or self.changing.length() > 0; }
+    pub func isActive(): bool { return self.running.length() > 0 or self.changing.length() > 0 or self.made.length() > 0; }
+
+    # ----- motions of scripts
+    ## Its number; 0 when the text is no keyframes, or when there are too many motions or keyframes.
+    pub safe modifier func add(node: int, keyframes: string, baseUrl: string): int {
+        if (self.made.length() >= MOST_RUNNING) { return 0; }
+        let sheet = parseStyleSheet("@keyframes x {" + keyframes + "}", baseUrl, 0);
+        if (sheet.rules.length() != 1) { return 0; }
+        if (sheet.rules[0].kind != RULE_KEYFRAMES) { return 0; }
+        let frames = framesIn(sheet.rules[0]);
+        if (frames > MOST_FRAMES or self.madeFrames + frames > MOST_MADE_FRAMES) { return 0; }
+        self.madeFrames = self.madeFrames + frames;
+        self.lastNumber = self.lastNumber + 1;
+        self.made.push(Made(self.lastNumber, node, sheet.rules[0], baseUrl));
+        return self.lastNumber;
+    }
+    pub safe modifier func set(number: int, timing: MotionTiming): void {
+        for (x in self.made) {
+            if (x.number != number) { continue; }
+            x.timing = timing;
+            x.isSet = true;
+            self.touched = true;
+        }
+    }
+    pub safe modifier func drop(number: int): void { self.dropWhere(func(x: Made): bool { return x.number == number; }); }
+    safe modifier func dropWhere(isGone: fn(Made): bool): void {
+        var left: list[Made] = [];
+        for (x in self.made) {
+            if (!isGone(x)) {
+                left.push(x);
+                continue;
+            }
+            self.madeFrames = self.madeFrames - framesIn(x.rule);
+            self.touched = self.touched or x.isSet;
+            self.movesBoxes = self.movesBoxes or !onlyShows(x.frames);
+        }
+        self.made = left;
+    }
+    ## Whether `resolve` and `sample` have something to do.
+    pub func isTouched(): bool { return self.touched; }
+    ## The keyframes that are not known yet, for the styles of now.
+    pub safe modifier func resolve(edits engine: StyleEngine, m: MatchContext): void {
+        for (x in self.made) {
+            if (x.known) { continue; }
+            x.known = true;
+            x.frames = if (self.doc.isConnected(x.node)) { framesOf(edits: engine, self.map, self.doc.tree, m, x.node, x.rule, x.baseUrl) } else { [] };
+        }
+    }
     ## Whether the next frame looks different.
-    pub func isMoving(): bool {
+    pub func isMoving(now: float): bool {
         if (self.changing.length() > 0) { return true; }
+        for (x in self.made) { if (x.isMoving(now * 1000.0)) { return true; } }
         for (r in self.running) { if (!r.over) { return true; } }
         return false;
     }
@@ -162,6 +296,12 @@ pub class Motion implements LayoutStyles {
             self.settled[n] = style;
         }
         if (still.length() > 0) { dropGone(edits: self.settled, GoneNumbers(still)); }
+        if (self.made.length() > 0) {
+            var fresh: dict[int, bool] = {};
+            for (n in nodes) { fresh[n] = true; }
+            for (x in self.made) { if (fresh.containsKey(x.node)) { x.known = false; } }
+            self.resolve(edits: engine, m);
+        }
         self.sample(now);
     }
 
@@ -192,7 +332,9 @@ pub class Motion implements LayoutStyles {
     ## The styles at a time.
     pub safe modifier func sample(now: float): void {
         let before = self.shown;
-        self.onlyLooks = self.areLooks();
+        self.onlyLooks = self.areLooks() and !self.movesBoxes;
+        self.touched = false;
+        self.movesBoxes = false;
         self.shown = {};
         var left: list[Changing] = [];
         for (c in self.changing) {
@@ -221,6 +363,11 @@ pub class Motion implements LayoutStyles {
             if (p < 0.0) { continue; }
             self.shown[r.node] = sampleKeyframes(r.frames, self.shown.get(r.node) ?? self.map.of(r.node), p, r.timing);
         }
+        for (x in self.made) {
+            let p = if (x.frames.length() == 0) { -1.0 } else { x.placeAt(now * 1000.0) };
+            if (p < 0.0) { continue; }
+            self.shown[x.node] = sampleKeyframes(x.frames, self.shown.get(x.node) ?? self.map.of(x.node), ease(x.timing.easing, p), "linear");
+        }
         self.moved = [];
         if (!self.onlyLooks) { return; }
         for (n in before.keys()) { if (self.looksNew(before[n], self.of(n))) { self.moved.push(n); } }
@@ -229,7 +376,8 @@ pub class Motion implements LayoutStyles {
 
     func areLooks(): bool {
         for (c in self.changing) { if (!LOOKS.contains(c.prop)) { return false; } }
-        for (r in self.running) { if (r.over) { continue; } for (f in r.frames) { for (p in f.props) { if (!LOOKS.contains(p)) { return false; } } } }
+        for (r in self.running) { if (!r.over and !onlyShows(r.frames)) { return false; } }
+        for (x in self.made) { if (!onlyShows(x.frames)) { return false; } }
         return true;
     }
 
@@ -245,6 +393,11 @@ pub class Motion implements LayoutStyles {
     }
 
     pub safe modifier func forget(nodes: list[int]): void {
+        if (self.made.length() > 0) {
+            var these: dict[int, bool] = {};
+            for (n in nodes) { these[n] = true; }
+            self.dropWhere(func(x: Made): bool { return these.containsKey(x.node); });
+        }
         if (self.settled.len() == 0 and self.known.len() == 0) { return; }
         let gone = GoneNumbers(nodes);
         dropGone(edits: self.settled, gone);
@@ -256,4 +409,9 @@ pub class Motion implements LayoutStyles {
         for (c in self.changing) { if (!gone.hasNumber(c.node)) { b.push(c); } }
         self.changing = b;
     }
+}
+
+func onlyShows(frames: list[KeyFrame]): bool {
+    for (f in frames) { for (p in f.props) { if (!LOOKS.contains(p)) { return false; } } }
+    return true;
 }
