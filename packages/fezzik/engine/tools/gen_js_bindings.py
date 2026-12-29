@@ -196,6 +196,13 @@ class Generator:
         null = "true" if type_.endswith("?") else "false"
         return f"self.{'nodeArgument' if self.is_node(name) else 'objectArgument'}({x}, IF_{name}, {null})"
 
+    def read(self, name, type_, x):
+        """The lines that make `name` of the value x. A native build never frees a text that an Option which a function answers has."""
+        if type_ != "str?":
+            return [f"let {name} = {self.take(type_, x)};"]
+        return [f"let {name}Text = textOrNothingIn(self, {x});", f"var {name}: string? = None;",
+                f"if (!isNullish({x})) {{ {name} = Some({name}Text); }}"]
+
     def give(self, type_, x):
         known = {"bool": f"ofBool({x})", "int": f"ofNum({x})", "uint": f"ofNum({x})", "big": f"ofNum({x})", "num": f"ofFloat({x})",
                  "anynum": f"ofFloat({x})", "str": f"m.str({x})", "str?": f"self.textOrNull({x})", "nstr": f"m.str({x})", "any": x}
@@ -234,7 +241,7 @@ class Generator:
         g = self.arm(i, [f"return {self.give(type_, self.expression(i, getter))};"])
         s = -1
         if how in ("rw", "ownrw"):
-            code = [f"let v = {self.take(type_, 'm.st[a]')};"]
+            code = self.read("v", type_, "m.st[a]")
             if setter is None:
                 self.need(f"{i.name}_set_{name}({declared}, v: {self.loup_type(type_)}): void")
                 setter = f"self.{i.name}_set_{name}({passed}, v)"
@@ -256,7 +263,7 @@ class Generator:
             x = f"m.st[a + {k}]" if k else "m.st[a]"
             if rest:
                 loup = "list[string]" if type_ == "str" else "list[int]"
-                code.append(f"let {name} = self.{'textsFrom' if type_ == 'str' else 'valuesFrom'}(a, n, {k});")
+                code.append(f"let {name} = {'textsIn' if type_ == 'str' else 'valuesIn'}(self, a, n, {k});")
                 declared.append(f"{name}: {loup}")
                 names.append(name)
                 continue
@@ -272,7 +279,7 @@ class Generator:
                     fail(f"an optional {type_} needs a default: {p}")
                 if not opt:
                     needed = k + 1
-                code.append(f"let {name} = {taken};")
+                code += self.read(name, type_, x)
             declared.append(f"{name}: {loup}")
             names.append(name)
         return declared, names, code, needed
