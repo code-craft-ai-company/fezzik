@@ -6,7 +6,7 @@
 from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, ASK_PROMPT, ASK_SLOW, ASK_VALUE, DownloadOffer, Embedder, MenuPlace, PERMISSION_CLIPBOARD_READ, PageMessage, PageOptions, Question);
 from fezzik.font.fontset import (FontProvider);
 from fezzik.compress.packed import (bytesOfPacked);
-from fezzik.ipc.messages import (AskDownload, AskNewWindow, CanvasFree, ClipboardText, Create, Dark, Decision, DownloadDecision, Evaluate, Find, Focus, FrameReady, FromPage, FromPageArrival, Go, HistoryLength, Invoked, IpcAnswer, IpcCanvas, IpcMenuPlace, IpcMessage, IpcQuestion, KeyEvent, LoadHtml, MouseEvent, Navigate, NewWindowDecision, Paste, Permitted, PickOption, PlaceFree, Preedit, Reload, Resize, SelectAll, Stop, StopDialogs, TextEvent, ToPage, WheelEvent);
+from fezzik.ipc.messages import (AskDownload, AskNewWindow, CanvasFree, ClipboardText, Create, Dark, Decision, DownloadDecision, Evaluate, Find, Focus, FrameReady, FromPage, FromPageArrival, Go, HistoryLength, Invoked, IpcAnswer, IpcCanvas, IpcMenuPlace, IpcMessage, IpcQuestion, IpcStep, KeyEvent, LoadHtml, MouseEvent, Navigate, NewWindowDecision, Paste, Permitted, PickOption, PlaceFree, Preedit, Reload, Resize, SelectAll, Stop, StopDialogs, TextEvent, ToPage, WheelEvent);
 from fezzik.ipc.shared import (SharedPicture);
 from fezzik.ipc.transport import (MemorySource);
 from fezzik.net.types import (Response);
@@ -19,7 +19,7 @@ from fezzik.url.url import (parseUrl);
 from system.time import (monotonicNs);
 from .frame_rules import (areWindowsFree, cleanRules, rulesOfWindow);
 from .allowed import (HostRules);
-from .convert import (LABEL, LONG_TEXT, WHOLE_TEXT, choicesIn, cutText, optionsOut);
+from .convert import (LABEL, LONG_TEXT, WHOLE_TEXT, choicesIn, cutText, isRising, isSameSteps, optionsOut, stepIn);
 from .documents import (SENT_AGAIN, SENT_BY_USER);
 from .fetching import (Fetcher);
 from .home import (FontHome, PartitionHome);
@@ -33,7 +33,6 @@ from .watch import (HelperWatch);
 
 const CANVASES: int = 3;
 const MOST_PENDING: int = 256;
-const MOST_ENTRIES: int = 10000;
 const MOST_ENDINGS: int = 50;
 # Bytes of the addresses in the history of one tab. Beyond it the long ones stand there by their origin alone.
 const MOST_ADDRESSES: int = 4194304;
@@ -106,6 +105,8 @@ class TabGuest {
     pub var low: int;
     pub var count: int;
     pub var at: int;
+    ## Those entries as the page's process tells them apart.
+    pub var steps: list[IpcStep];
     ## A new entry, not one that is there already.
     pub let isNew: bool;
     ## What it was started for.
@@ -140,6 +141,7 @@ class TabGuest {
         self.fault = fault;
         self.count = 0;
         self.at = 0;
+        self.steps = [];
         self.held = None;
         self.loading = true;
         self.title = "";
@@ -149,6 +151,7 @@ class TabGuest {
     }
 
     pub safe modifier func setHeld(r: WholeAnswer?): void { self.held = r; }
+    pub safe modifier func setLow(low: int): void { self.low = low; }
     pub safe modifier func setForeign(on: bool): void { self.isForeign = on; }
     pub safe modifier func setRules(rules: string): void {
         self.rules = rules;
@@ -159,10 +162,11 @@ class TabGuest {
     }
     pub safe modifier func setTitle(title: string): void { self.title = title; }
     pub safe modifier func setCursor(cursor: string): void { self.cursor = cursor; }
-    pub safe modifier func place(low: int, at: int, count: int): void {
+    pub safe modifier func place(low: int, at: int, steps: list[IpcStep]): void {
         self.low = low;
         self.at = at;
-        self.count = count;
+        self.steps = steps;
+        self.count = steps.length();
     }
 
     ## New pictures of this size to paint in.
@@ -256,17 +260,20 @@ class TabEntry {
     pub let isForeign: bool;
     ## `frame_rules`: what the frame that opened the tab left it. The user's own address has none.
     pub let rules: string;
-    pub func constructor(url: string, isForeign: bool, rules: string) {
+    ## A frame made this entry by itself: the user goes over it.
+    pub let isUnasked: bool;
+    pub func constructor(url: string, isForeign: bool, rules: string, isUnasked: bool) {
         self.url = url;
         self.rules = rules;
         self.isForeign = isForeign;
+        self.isUnasked = isUnasked;
     }
 }
 
 # Where a page wants the tab to go, while it is on its way to where the page wanted it before.
 class TabWish {
     pub let url: string;
-    pub let low: int;
+    pub var low: int;
     pub let isNew: bool;
     pub let held: WholeAnswer?;
     pub let isForeign: bool;
@@ -279,6 +286,16 @@ class TabWish {
         self.held = held;
         self.isForeign = isForeign;
     }
+    pub safe modifier func setLow(low: int): void { self.low = low; }
+}
+
+# Where the entry that was at `place` is, now that the part of the history from `low` on, which was `g`'s, has these steps. One that is gone
+# is the end: what comes there then is new.
+func entryNow(place: int, g: TabGuest, low: int, steps: list[IpcStep], isPushed: bool, length: int): int {
+    if (place < low) { return place; }
+    if (place >= low + g.count) { return if (isPushed) { length } else { place + steps.length() - g.count }; }
+    let k = stepIn(steps, g.steps[place - low].number);
+    return if (k >= 0) { low + k } else { length };
 }
 
 pub class RemotePage implements EmbeddedPage, PageView {
@@ -615,7 +632,9 @@ pub class RemotePage implements EmbeddedPage, PageView {
                 self.guest = None;
                 let url = self.address();
                 self.engine.embedder().onLoadFailed(self.number_, shownUrl(url), why);
-                if (self.next == None) { self.showFault(why, url, if (self.at < 0) { 0 } else { self.at }, self.at < 0, g.fault != "", g.isForeign, g.rules); }
+                # How the entry shown came about, and not the page's first one.
+                let isForeign = if (self.at >= 0 and self.at < self.entries.length()) { self.entries[self.at].isForeign } else { g.isForeign };
+                if (self.next == None) { self.showFault(why, url, if (self.at < 0) { 0 } else { self.at }, self.at < 0, g.fault != "", isForeign, g.rules); }
             }
             None => {}
         }
@@ -668,7 +687,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
     }
 
     ## Where the guest says that it is in its own part of the history.
-    pub safe modifier func placed(by: SiteProcess, claimed: string, at: int, count: int): void {
+    pub safe modifier func placed(by: SiteProcess, claimed: string, at: int, steps: list[IpcStep]): void {
         let process = by;
         match (self.guestOf(process)) {
             Some(found) => {
@@ -677,44 +696,83 @@ pub class RemotePage implements EmbeddedPage, PageView {
                     Some(d) => { d.shows(claimed, nowMs()); }
                     None => {}
                 }
-                if (count < 1 or at >= count or count > MOST_ENTRIES) { return; }
-                let isNews = g.count == 0 or at != g.at or count != g.count;
+                if (at >= steps.length() or !isRising(steps)) { return; }
+                let isNews = at != g.at or !isSameSteps(steps, g.steps);
                 let shown = if (g.fault != "") { g.url } else { self.believed(g, claimed, isNews) };
                 if (shown == "") { return; }
                 let url = self.kept(shown);
                 if (!self.isShown(process)) { self.commit(g); }
                 self.wake();
-                let place = g.low + at;
-                # The page went on from its place: what came after is gone.
-                let known = if (place < self.entries.length()) { self.entries[place].url } else { "" };
-                let isPushed = count > g.count or (count < g.count or (at > g.at and at == count - 1 and known != url));
-                if (isPushed or g.count == 0 or self.entries.length() < g.low + count) {
-                    # A list that changes is copied, and so is one in a name of its own.
-                    var all = self.entries;
-                    if (g.count == 0) {
-                        if (g.isNew) { all = all.slice(0, if (g.low < all.length()) { g.low } else { all.length() }); }
-                    } else if (isPushed) { all = all.slice(0, if (place < all.length()) { place } else { all.length() }); }
-                    # Only the first of its entries can be another site's choice: the others are its own.
-                    while (all.length() < g.low + (if (isPushed) { at + 1 } else { count })) { all.push(TabEntry(url, g.count == 0 and all.length() == g.low and g.isForeign, g.rules)); }
-                    self.entries = all;
-                    var bytes_ = 0;
-                    for (e in all) { bytes_ = bytes_ + e.url.byteLength(); }
-                    self.addressBytes = bytes_;
-                }
+                let isBack = g.count > 0 and steps[at].number != g.steps[g.at].number and stepIn(g.steps, steps[at].number) >= 0;
+                let low = if (g.low < self.entries.length()) { g.low } else { self.entries.length() };
+                if (isNews) { self.takeSteps(g, low, url, steps); }
+                let place = low + at;
                 let old = self.entries[place];
                 # An entry that the page comes back to brings its own rules with it.
-                if (g.count > 0 and at != g.at and !isPushed) { g.setRules(old.rules); }
+                if (isBack) { g.setRules(old.rules); }
                 if (old.url != url or old.rules != g.rules) {
-                    self.entries[place] = TabEntry(url, old.isForeign, g.rules);
+                    self.entries[place] = TabEntry(url, old.isForeign, g.rules, old.isUnasked);
                     self.addressBytes = self.addressBytes + url.byteLength() - old.url.byteLength();
                 }
                 let length = self.entries.length();
-                g.place(g.low, at, count);
+                g.place(low, at, steps);
                 self.at = place;
                 process.tell(ToPage.HistoryLength(HistoryLength(page = self.number_, length = if (length > 100000) { 100000 } else { length })));
                 self.engine.embedder().onUrl(self.number_, shownUrl(url));
             }
             None => {}
+        }
+    }
+
+    # The guest's part of the history, from `low` on, becomes what its process says. A step that is known keeps its entry. One that is new gets the
+    # address shown, and then what came after the guest's part is gone: the page went on from its place.
+    safe modifier func takeSteps(guest: TabGuest, low: int, url: string, steps: list[IpcStep]): void {
+        let g = guest;
+        let had = self.entries;
+        var all = had.slice(0, low);
+        var isPushed = false;
+        for ((i, s) in steps.enumerate()) {
+            # The first of a guest that was brought to an entry is that one.
+            let k = if (g.count > 0) { stepIn(g.steps, s.number) } else if (i == 0 and !g.isNew) { 0 } else { -1 };
+            if (k >= 0 and low + k < had.length()) {
+                let e = had[low + k];
+                if (g.count == 0) {
+                    # It is there under the rules it was brought under, and by whom it was brought.
+                    all.push(TabEntry(e.url, g.isForeign, g.rules, e.isUnasked));
+                } else if (i == 0 and k > 0 and e.isUnasked) {
+                    # The entries before it are gone: it stands for them.
+                    all.push(TabEntry(e.url, e.isForeign, e.rules, false));
+                } else { all.push(e); }
+            } else {
+                isPushed = true;
+                # Only the first of its entries can be another site's choice: the others are its own.
+                all.push(TabEntry(url, g.count == 0 and i == 0 and g.isForeign, g.rules, i > 0 and s.isUnasked));
+            }
+        }
+        if (!isPushed) {
+            let after = low + (if (g.count > 0) { g.count } else { 1 });
+            for (i in after..had.length()) { all.push(had[i]); }
+        }
+        self.entries = all;
+        var bytes_ = 0;
+        for (e in all) { bytes_ = bytes_ + e.url.byteLength(); }
+        self.addressBytes = bytes_;
+        # What is on its way to an entry goes on to the same one.
+        if (g.count > 0) {
+            match (self.next) {
+                Some(n) => {
+                    let one = n;
+                    one.setLow(entryNow(one.low, g, low, steps, isPushed, all.length()));
+                }
+                None => {}
+            }
+            match (self.wish) {
+                Some(w) => {
+                    let one = w;
+                    one.setLow(entryNow(one.low, g, low, steps, isPushed, all.length()));
+                }
+                None => {}
+            }
         }
     }
 
@@ -1048,8 +1106,17 @@ pub class RemotePage implements EmbeddedPage, PageView {
     }
 
     pub safe modifier func go(delta: int): void { self.move(delta, true); }
-    pub safe modifier func back(): void { self.move(-1, true); }
-    pub safe modifier func forward(): void { self.move(1, true); }
+    ## Back and forward for the user: over the entries that a frame made by itself, whichever process has them.
+    pub safe modifier func back(): void {
+        var to = self.at;
+        while (to > 1 and self.entries[to].isUnasked) { to = to - 1; }
+        self.move(if (to > 0) { to - 1 - self.at } else { -1 }, true);
+    }
+    pub safe modifier func forward(): void {
+        var to = self.at + 1;
+        while (to + 1 < self.entries.length() and self.entries[to + 1].isUnasked) { to = to + 1; }
+        self.move(to - self.at, true);
+    }
     ## For a script of the page.
     pub safe modifier func goForPage(process: SiteProcess, delta: int): void { if (!self.isLeaving(process)) { self.move(delta, false); } }
     safe modifier func move(delta: int, isUsers: bool): void {
@@ -1098,6 +1165,9 @@ pub class RemotePage implements EmbeddedPage, PageView {
     pub func canGoForward(): bool { return self.at + 1 < self.entries.length(); }
     pub func historyLength(): int { return self.entries.length(); }
     pub func historyAt(): int { return self.at; }
+    ## Here the number of an entry is its place.
+    pub func stepNumber(i: int): int { return i; }
+    pub func isStepUnasked(i: int): bool { return self.entries[i].isUnasked; }
     pub func pixelRatio(): float { return self.scale as float / 64.0; }
     pub safe modifier func setDark(on: bool): void {
         self.dark = on;
@@ -1821,7 +1891,11 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
         let e = self.embedder_;
         match (m) {
             FromPage.FrameReady(q) => { p.framed(process, q); }
-            FromPage.Address(q) => { let url = q.url; p.placed(process, url, q.at, q.length); }
+            FromPage.Address(q) => {
+                let url = q.url;
+                let steps = q.steps;
+                p.placed(process, url, q.at, steps);
+            }
             FromPage.Title(q) => { let title = q.title; p.titled(process, title); }
             FromPage.Loading(q) => { p.loading(process, q.loading); }
             FromPage.IpcCursor(q) => { let cursor = q.cursor; p.pointed(process, cursor); }
