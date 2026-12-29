@@ -10,6 +10,8 @@ Image decoders and a PNG encoder. Pure functions on `bytes`; no host access.
 | `fezzik.codec.png_write` | `encodePng(b: Bitmap): bytes` | 8-bit RGB or RGBA, for screenshots |
 
 `maxPixels` bounds width × height, and also the sum over all frames of an animation (frames past it are left out).
+Of GIF and WebP the images count too, also those that are larger than the canvas. The scans of a JPEG are read up to 1024 coefficients for each
+block together, about 14 times all of them, and never more than 1,000,000,000; later ones are left out.
 
 Formats, a module each: `png` (all colour types and depths, interlaced, `tRNS`, APNG), `jpeg` (baseline and progressive, all samplings,
 restarts, EXIF orientation, CMYK and YCCK), `gif` and `webp` (`vp8`, `vp8l`, alpha; both animated), `bmp`, `ico` (also cursors; the

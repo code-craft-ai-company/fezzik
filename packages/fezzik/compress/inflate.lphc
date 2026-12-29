@@ -9,7 +9,7 @@
 from fezzik.base.bytes import (copiedBytes);
 from fezzik.compress.held import (Held);
 from fezzik.compress.checksum import (Crc32);
-from fezzik.compress.huffman import (HuffmanTable);
+from fezzik.compress.huffman import (CodeLengths, HuffmanTable);
 
 pub const INFLATE_RAW: int = 0;
 pub const INFLATE_ZLIB: int = 1;
@@ -51,10 +51,20 @@ pub final class InflateStream {
     var hlit: int = 0;
     var hdist: int = 0;
     var gotLengths: int = 0;
-    var lens: list[int];
+    # The length before, and whether the block's end has a code.
+    var previous: int = 0;
+    var hasEnd: bool = false;
     let lit: HuffmanTable;
     let dist: HuffmanTable;
     let cl: HuffmanTable;
+    # The lengths of the two codes as they are read; those of the lengths' own code go through the first.
+    let litLens: CodeLengths;
+    let distLens: CodeLengths;
+    # The two codes of the format itself: made once, at the first block that has them.
+    let fixedLit: HuffmanTable;
+    let fixedDist: HuffmanTable;
+    var fixedReady: bool = false;
+    var isFixed: bool = false;
     let lenBase: list[int];
     let lenBits: list[int];
     let distBase: list[int];
@@ -73,10 +83,13 @@ pub final class InflateStream {
         self.limit = limit;
         self.state = if (kind == INFLATE_RAW) { S_BLOCK } else { S_HEAD };
         self.src = bytesFromInts([]);
-        self.lens = [0 for i in 0..320];
         self.lit = HuffmanTable();
         self.dist = HuffmanTable();
         self.cl = HuffmanTable();
+        self.litLens = CodeLengths();
+        self.distLens = CodeLengths();
+        self.fixedLit = HuffmanTable();
+        self.fixedDist = HuffmanTable();
         self.lenBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
         self.lenBits = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
         self.distBase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
@@ -134,9 +147,9 @@ pub final class InflateStream {
         self.at = 0;
     }
 
-    ## Drops output that was taken, when that is worth it.
-    pub safe modifier func compact(): void {
-        if (self.taken < KEEP) { return; }
+    ## Drops output that was taken, when that is worth it: from `most` bytes on.
+    pub safe modifier func compact(most: int = KEEP): void {
+        if (self.taken < most or self.taken <= WINDOW) { return; }
         self.sum();
         let gone = self.taken - WINDOW;
         self.out = self.out[gone:];
@@ -294,8 +307,14 @@ pub final class InflateStream {
                     return false;
                 }
             }
-            if (self.cl.build(l, 0, 19, 7) != 0) { throw InflateError("deflate: damaged code lengths"); }
+            self.litLens.all(l);
+            if (self.cl.take(edits: self.litLens, 7) != 0) { throw InflateError("deflate: damaged code lengths"); }
             self.gotLengths = 0;
+            self.previous = 0;
+            self.hasEnd = false;
+            self.isFixed = false;
+            self.litLens.start();
+            self.distLens.start();
             self.state = S_LENGTHS;
         } else {
             if (self.n < 0) { return false; }
@@ -306,14 +325,15 @@ pub final class InflateStream {
     }
 
     safe modifier func fixed(): void {
-        for (i in 0..288) {
-            self.lens[i] = if (i < 144) { 8 } else if (i < 256) { 9 } else if (i < 280) { 7 } else { 8 };
-        }
-        self.lit.build(self.lens, 0, 288, 9);
-        for (i in 0..30) {
-            self.lens[i] = 5;
-        }
-        self.dist.build(self.lens, 0, 30, 5);
+        self.isFixed = true;
+        if (self.fixedReady) { return; }
+        self.litLens.start();
+        for (i in 0..288) { self.litLens.add(i, if (i < 144) { 8 } else if (i < 256) { 9 } else if (i < 280) { 7 } else { 8 }); }
+        self.fixedLit.take(edits: self.litLens, 9);
+        self.distLens.start();
+        for (i in 0..30) { self.distLens.add(i, 5); }
+        self.fixedDist.take(edits: self.distLens, 5);
+        self.fixedReady = true;
     }
 
     # One code length, or one run of them.
@@ -339,7 +359,7 @@ pub final class InflateStream {
                 if (self.n < 0) { return false; }
                 throw InflateError("deflate: damaged code lengths");
             }
-            value = self.lens[self.gotLengths - 1];
+            value = self.previous;
         } else if (s == 17) {
             count = 3 + self.take(3);
         } else {
@@ -347,16 +367,27 @@ pub final class InflateStream {
         }
         if (self.n < 0) { return false; }
         if (self.gotLengths + count > total) { throw InflateError("deflate: damaged code lengths"); }
+        self.previous = value;
+        if (value == 0) {
+            self.gotLengths = self.gotLengths + count;
+            count = 0;
+        }
         while (count > 0) {
-            self.lens[self.gotLengths] = value;
-            self.gotLengths = self.gotLengths + 1;
+            let i = self.gotLengths;
+            if (i < self.hlit) {
+                self.litLens.add(i, value);
+                if (i == 256) { self.hasEnd = true; }
+            } else {
+                self.distLens.add(i - self.hlit, value);
+            }
+            self.gotLengths = i + 1;
             count = count - 1;
         }
         if (self.gotLengths == total) {
-            if (self.lens[256] == 0) { throw InflateError("deflate: no end code"); }
-            let left = self.lit.build(self.lens, 0, self.hlit, 10);
+            if (!self.hasEnd) { throw InflateError("deflate: no end code"); }
+            let left = self.lit.take(edits: self.litLens, 10);
             if (left < 0 or (left > 0 and left != 16384)) { throw InflateError("deflate: damaged literal code"); }
-            let leftDist = self.dist.build(self.lens, self.hlit, self.hdist, 8);
+            let leftDist = self.dist.take(edits: self.distLens, 8);
             if (leftDist < 0 or (leftDist > 0 and leftDist < 16384)) { throw InflateError("deflate: damaged distance code"); }
             self.state = S_CODES;
         }
@@ -395,6 +426,8 @@ pub final class InflateStream {
     safe modifier func codes(enough: int): bool {
         let most = self.limit - self.dropped;
         let size = self.src.len();
+        let lit = if (self.isFixed) { self.fixedLit } else { self.lit };
+        let dist = if (self.isFixed) { self.fixedDist } else { self.dist };
         var made = self.out.len();
         while (true) {
             if (enough >= 0 and made >= enough) { return false; }
@@ -405,7 +438,7 @@ pub final class InflateStream {
             }
             var acc = self.acc;
             var n = self.n;
-            let e = self.lit.find(acc);
+            let e = lit.find(acc);
             let l = e & 31;
             if (l > n or l > 15) {
                 if (n < 15 and self.at >= size) { return false; }
@@ -433,7 +466,7 @@ pub final class InflateStream {
             let length = self.lenBase[s - 257] + (acc & ((1 << lb) - 1));
             acc = acc >> lb;
             n = n - lb;
-            let d = self.dist.find(acc);
+            let d = dist.find(acc);
             let dl = d & 31;
             if (dl > n or dl > 15) {
                 if (n < 15 and self.at >= size) { return false; }

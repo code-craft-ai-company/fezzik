@@ -4,18 +4,23 @@ Decompression and compression, from the published formats: DEFLATE, zlib and gzi
 Zstandard (RFC 8878). Pure functions on `bytes`; no host access. `limit` is the most bytes that the output may have: more is an error, so a
 small hostile input cannot fill the memory. Damaged input answers `Err` with a short text.
 
+The decoders count their work. The tables of a code cost by the symbols that it uses, the format's own tables are made once for a stream, and a
+Zstandard block makes at most 128 KB. Two sums over the whole input are bounded, far above what real data needs, and end it with an error: the
+sizes of Zstandard's tables (262,144 entries and 8 for each byte) and how far Brotli's context maps move numbers (2 million places and 16 for
+each byte).
+
 | Module | Function | |
 |---|---|---|
 | `fezzik.compress.inflate` | `inflateRaw(data: bytes, limit: int): Result[bytes, string]` | raw DEFLATE |
 | | `unzlib(data: bytes, limit: int): Result[bytes, string]` | zlib; checks Adler-32 |
 | | `gunzip(data: bytes, limit: int): Result[bytes, string]` | gzip, several members; checks CRC-32 |
 | | `inflateDetect(data: bytes, limit: int): Result[bytes, string]` | HTTP's `deflate`: zlib, or raw where servers get it wrong |
-| | `class Inflater(kind: int, limit: int)` | a stream: `feed(data): Result[Held, string]` answers what came out, `finished(): bool`; `kind` is `INFLATE_RAW`, `INFLATE_ZLIB` or `INFLATE_GZIP`. `modifier` methods: call them in `safe` |
+| | `class InflateStream(kind: int, limit: int)` | a stream: `feed(data): Result[Held, string]` answers what came out, `finished(): bool`; `kind` is `INFLATE_RAW`, `INFLATE_ZLIB` or `INFLATE_GZIP`. `modifier` methods: call them in `safe`. `compact(most)` drops output that was taken, from `most` bytes on |
 | `fezzik.compress.brotli` | `unbrotli(data: bytes, limit: int): Result[bytes, string]` | Brotli |
 | `fezzik.compress.zstd` | `unzstd(data: bytes, limit: int): Result[bytes, string]` | Zstandard, several frames |
 | `fezzik.compress.deflate` | `deflateRaw(data: bytes): bytes`, `zlibCompress(data: bytes): bytes`, `gzip(data: bytes): bytes` | compression |
 | `fezzik.compress.checksum` | `class Crc32` (`update`, `value`), `crc32(data: bytes): int`, `adler32(data: bytes): int` | |
-| `fezzik.compress.huffman` | `class HuffmanTable` | canonical prefix codes read from the low bit; also for WebP |
+| `fezzik.compress.huffman` | `class CodeLengths`, `class HuffmanTable` | canonical prefix codes read from the low bit: `add` the lengths, then `take` them; also for WebP |
 | `fezzik.compress.held` | `class Held(data: bytes)` | bytes that are handed on without a copy; `inflateRawHeld`, `unzlibHeld`, `gunzipHeld`, `inflateDetectHeld`, `unbrotliHeld` and `unzstdHeld` answer `Result[Held, string]` |
 
 **Not yet:** Zstandard dictionaries (a frame that needs one is an error), checking Zstandard's content checksum, large-window Brotli,

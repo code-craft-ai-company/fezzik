@@ -12,6 +12,10 @@ from fezzik.codec.common import (ImageError, be16, isAt, clampByte, checkSize, s
 const LOOK: int = 9;
 # The most scans that are read: a small file could otherwise ask for endless work.
 const MAX_SCANS: int = 200;
+# And the work of all scans together, in coefficients for each block: a coefficient of a real file is read at most 14 times.
+const MOST_WORK: int = 1024;
+# Never more than this, however large the image is; the usual scans of 8192 x 8192 pixels take half of it.
+const MOST_WORK_EVER: int = 1000000000;
 
 final class JpegCode {
     # For each LOOK bits: length * 256 + symbol, or 0 when the code is longer.
@@ -22,23 +26,29 @@ final class JpegCode {
     pub var symbols: list[int] = [];
 
     pub safe modifier func build(d: bytes, at: int): void {
-        self.look = [0 for i in 0..512];
-        self.most = [-1 for i in 0..18];
-        self.delta = [0 for i in 0..18];
+        while (self.look.len() < 512) { self.look.push(0); }
+        while (self.most.len() < 18) {
+            self.most.push(-1);
+            self.delta.push(0);
+        }
         self.symbols.clear();
+        # How much of `look` is written; what codes leave open means none.
+        var filled = 0;
         var code = 0;
         var k = 0;
         for (l in 1..17) {
             let count = d[at + l - 1] as int;
             self.delta[l] = k - code;
+            self.most[l] = -1;
             for (i in 0..count) {
                 let symbol = d[at + 16 + k] as int;
                 self.symbols.push(symbol);
                 if (code >= (1 << l)) { throw ImageError("jpeg: damaged Huffman table"); }
                 if (l <= LOOK) {
-                    let first = code << (LOOK - l);
-                    for (j in first..first + (1 << (LOOK - l))) {
-                        self.look[j] = l * 256 + symbol;
+                    let stop = (code + 1) << (LOOK - l);
+                    while (filled < stop) {
+                        self.look[filled] = l * 256 + symbol;
+                        filled = filled + 1;
                     }
                 }
                 code = code + 1;
@@ -46,6 +56,10 @@ final class JpegCode {
             }
             if (count > 0) { self.most[l] = code - 1; }
             code = code << 1;
+        }
+        while (filled < 512) {
+            self.look[filled] = 0;
+            filled = filled + 1;
         }
     }
 }
@@ -100,6 +114,8 @@ final class JpegReader {
     var n: int = 0;
     var pad: int = 0;
     var eobRun: int = 0;
+    # The work that the scans may still make.
+    var workLeft: int = 0;
     var block: list[int];
     var work: list[int];
 
@@ -142,46 +158,45 @@ final class JpegReader {
     # Reads one marker's segment. Answers whether it was the frame header.
     safe modifier func segment(m: int): bool {
         if (m == 0x01 or (m >= 0xD0 and m <= 0xD8)) { return false; }
-        let d = self.d;
-        if (self.at + 2 > d.len()) { throw ImageError("the data ends too early"); }
+        if (self.at + 2 > self.d.len()) { throw ImageError("the data ends too early"); }
         let start = self.at + 2;
-        var end = self.at + be16(d, self.at);
-        if (end > d.len()) { end = d.len(); }
+        var end = self.at + be16(self.d, self.at);
+        if (end > self.d.len()) { end = self.d.len(); }
         self.at = if (end > start) { end } else { start };
         if (m == 0xDB) {
             var p = start;
             while (p < end) {
-                let wide = d[p] >= 16;
-                let t = (d[p] & 15) as int;
+                let wide = self.d[p] >= 16;
+                let t = (self.d[p] & 15) as int;
                 p = p + 1;
                 if (t > 3 or p + (if (wide) { 128 } else { 64 }) > end) { throw ImageError("jpeg: damaged quantization table"); }
                 for (i in 0..64) {
-                    self.quants[t * 64 + self.natural[i]] = if (wide) { be16(d, p + 2 * i) } else { d[p + i] as int };
+                    self.quants[t * 64 + self.natural[i]] = if (wide) { be16(self.d, p + 2 * i) } else { self.d[p + i] as int };
                 }
                 p = p + (if (wide) { 128 } else { 64 });
             }
         } else if (m == 0xC4) {
             var p = start;
             while (p + 17 <= end) {
-                let c = d[p] as int;
+                let c = self.d[p] as int;
                 var count = 0;
                 for (i in 0..16) {
-                    count = count + (d[p + 1 + i] as int);
+                    count = count + (self.d[p + 1 + i] as int);
                 }
                 if ((c & 15) > 3 or c > 0x13 or count > 256 or p + 17 + count > end) { throw ImageError("jpeg: damaged Huffman table"); }
                 let which = (c >> 4) * 4 + (c & 15);
-                self.codes[which].build(d, p + 1);
+                self.codes[which].build(self.d, p + 1);
                 self.known[which] = true;
                 p = p + 17 + count;
             }
         } else if (m == 0xDD) {
-            if (end - start >= 2) { self.restart = be16(d, start); }
+            if (end - start >= 2) { self.restart = be16(self.d, start); }
         } else if (m == 0xE0) {
-            if (isAt(d, start, b"JFIF\0")) { self.jfif = true; }
+            if (isAt(self.d, start, b"JFIF\0")) { self.jfif = true; }
         } else if (m == 0xE1) {
-            if (isAt(d, start, b"Exif\0\0") and self.orientation == 1) { self.orientation = exifOrientation(d, start + 6, end); }
+            if (isAt(self.d, start, b"Exif\0\0") and self.orientation == 1) { self.orientation = exifOrientation(self.d, start + 6, end); }
         } else if (m == 0xEE) {
-            if (isAt(d, start, b"Adobe") and end - start >= 12) { self.adobe = d[start + 11] as int; }
+            if (isAt(self.d, start, b"Adobe") and end - start >= 12) { self.adobe = self.d[start + 11] as int; }
         } else if (m >= 0xC0 and m <= 0xCF and m != 0xC8 and m != 0xCC) {
             if (m > 0xC2) { throw ImageError("jpeg: a kind of coding that is not supported"); }
             if (self.comps.len() > 0) { throw ImageError("jpeg: a second frame"); }
@@ -223,12 +238,14 @@ final class JpegReader {
             c.across = mcusX * c.h;
             c.down = mcusY * c.v;
             let samples = c.across * c.down * 64;
+            self.workLeft = self.workLeft + c.across * c.down * MOST_WORK;
             if (self.progressive) {
                 c.coef = [0 for i in 0..samples];
             } else {
                 c.plane = [128 for i in 0..samples];
             }
         }
+        if (self.workLeft > MOST_WORK_EVER) { self.workLeft = MOST_WORK_EVER; }
         var scans = 0;
         while (scans < MAX_SCANS) {
             let m = self.marker();
@@ -322,16 +339,15 @@ final class JpegReader {
     # ---- Scans ----
 
     safe modifier func scan(mcusX: int, mcusY: int): void {
-        let d = self.d;
         let start = self.at + 2;
-        let end = self.at + be16(d, self.at);
-        if (end > d.len() or end - start < 1) { throw ImageError("the data ends too early"); }
-        let count = d[start] as int;
+        let end = self.at + be16(self.d, self.at);
+        if (end > self.d.len() or end - start < 1) { throw ImageError("the data ends too early"); }
+        let count = self.d[start] as int;
         if (count < 1 or count > 4 or end - start < 4 + 2 * count) { throw ImageError("jpeg: damaged scan"); }
         var parts: list[Component] = [];
         for (i in 0..count) {
-            let id = d[start + 1 + 2 * i] as int;
-            let tables = d[start + 2 + 2 * i] as int;
+            let id = self.d[start + 1 + 2 * i] as int;
+            let tables = self.d[start + 2 + 2 * i] as int;
             for (c in self.comps) {
                 if (c.id == id and parts.len() == i) {
                     c.dcCode = tables >> 4;
@@ -343,10 +359,10 @@ final class JpegReader {
             if (parts.len() <= i) { throw ImageError("jpeg: damaged scan"); }
         }
         let p = start + 1 + 2 * count;
-        let ss = d[p] as int;
-        let se = d[p + 1] as int;
-        let ah = (d[p + 2] >> 4) as int;
-        let al = (d[p + 2] & 15) as int;
+        let ss = self.d[p] as int;
+        let se = self.d[p + 1] as int;
+        let ah = (self.d[p + 2] >> 4) as int;
+        let al = (self.d[p + 2] & 15) as int;
         if (self.progressive and (ss > se or se > 63 or al > 13 or (ss == 0 and se != 0) or (ss > 0 and count > 1))) {
             throw ImageError("jpeg: damaged scan");
         }
@@ -364,6 +380,14 @@ final class JpegReader {
         let columns = if (single) { (only.width + 7) / 8 } else { mcusX };
         let rows = if (single) { (only.height + 7) / 8 } else { mcusY };
         let total = columns * rows;
+        var blocks = 1;
+        if (!single) {
+            blocks = 0;
+            for (c in parts) { blocks = blocks + c.h * c.v; }
+        }
+        # A block is some work even where it has few coefficients.
+        self.workLeft = self.workLeft - total * blocks * (8 + (if (self.progressive) { se - ss + 1 } else { 64 }));
+        if (self.workLeft < 0) { throw ImageError("jpeg: too many scans"); }
         var i = 0;
         while (i < total) {
             if (self.restart > 0 and i > 0 and i % self.restart == 0) {
