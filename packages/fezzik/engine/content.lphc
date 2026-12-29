@@ -30,7 +30,7 @@ from fezzik.engine.modules import (namedModules);
 from fezzik.engine.pictures import (Picture, PICTURE_FAILED, PICTURE_READY, PICTURE_WAITING);
 from fezzik.engine.policy import (DocumentPolicy);
 from fezzik.engine.rendering import (Rendering, SheetSource);
-from fezzik.engine.scripting import (ErrorReport, HostFunction, ScriptHost, ScriptLanguage, ScriptSource, ScriptWorld);
+from fezzik.engine.scripting import (ErrorReport, HostFunction, NoMemory, ScriptHost, ScriptLanguage, ScriptSource, ScriptWorld);
 from fezzik.engine.streams import (OpenStream);
 from fezzik.engine.tasks import (Tasks);
 from fezzik.media.canplay import (canPlayType);
@@ -73,6 +73,9 @@ pub interface ContentOwner {
     func framesBusy(): bool;
     ## Whether the scripts of this turn were stopped.
     func isStopped(): bool;
+    ## There is no memory for a world: no script of the page runs any more, and its documents go soon.
+    func noMemory(): void;
+    func isOutOfMemory(): bool;
     ## Shared by all documents.
     func browserSheets(): BrowserSheets;
     func frameBitmap(node: int, width: float, height: float): Bitmap?;
@@ -402,9 +405,13 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         for (s in options.preload) {
             for (l in self.languages) {
                 if (l.language() != s.language) { continue; }
-                let w = l.newWorld(self.owner.hostFor(self), true, self.owner.grantsFor(self));
-                self.isolated.push(w);
-                w.runScript(ScriptSource(text = s.source, url = s.name));
+                match (self.newWorld(l, true)) {
+                    Some(w) => {
+                        self.isolated.push(w);
+                        w.runScript(ScriptSource(text = s.source, url = s.name));
+                    }
+                    None => {}
+                }
             }
         }
         p.feed(text);
@@ -817,7 +824,10 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             }
             None => { if (self.worlds[i] == None) { return; } }
         }
-        self.world(i).attributeHandler(target, name.slice(2), source);
+        match (self.world(i)) {
+            Some(w) => { w.attributeHandler(target, name.slice(2), source); }
+            None => {}
+        }
     }
 
     func refused(what: string): void {
@@ -866,15 +876,37 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         return -1;
     }
 
-    safe modifier func world(i: int): ScriptWorld {
-        match (self.worlds[i]) {
-            Some(w) => { return w; }
+    # None when there is no memory for it.
+    safe modifier func newWorld(l: ScriptLanguage, isolated: bool): ScriptWorld? {
+        if (self.owner.isOutOfMemory()) { return None; }
+        try {
+            let w = l.newWorld(self.owner.hostFor(self), isolated, self.owner.grantsFor(self));
+            return Some(w);
+        } catch (NoMemory as e) {
+            self.owner.noMemory();
+        }
+        return None;
+    }
+
+    # None as in `newWorld`.
+    safe modifier func world(i: int): ScriptWorld? {
+        if (self.worlds[i] == None) {
+            match (self.newWorld(self.languages[i], false)) {
+                Some(w) => {
+                    self.worlds[i] = Some(w);
+                    for ((name, f) in self.offers) { w.addFunction(name, f); }
+                }
+                None => {}
+            }
+        }
+        return self.worlds[i];
+    }
+
+    safe modifier func runIn(language: int, isModule: bool, source: ScriptSource): void {
+        match (self.world(language)) {
+            Some(w) => { if (isModule) { w.runModule(source); } else { w.runScript(source); } }
             None => {}
         }
-        let w = self.languages[i].newWorld(self.owner.hostFor(self), false, self.owner.grantsFor(self));
-        self.worlds[i] = Some(w);
-        for ((name, f) in self.offers) { w.addFunction(name, f); }
-        return w;
     }
 
     ## Offers a function of one world to the page's own worlds.
@@ -904,7 +936,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
 
     ## The page's own world of a language, made when it is not there; None when the page may not run it.
     pub safe modifier func worldOf(language: int): ScriptWorld? {
-        for ((i, l) in self.languages.enumerate()) { if (l.language() == language) { return Some(self.world(i)); } }
+        for ((i, l) in self.languages.enumerate()) { if (l.language() == language) { return self.world(i); } }
         return None;
     }
 
@@ -919,9 +951,12 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         for (w in self.shown) { if (w.language() == language) { return Some(w); } }
         for (l in self.owner.languages()) {
             if (l.language() == language) {
-                let w = l.newWorld(self.owner.hostFor(self), false, self.owner.grantsFor(self));
-                self.shown.push(w);
-                return Some(w);
+                let made = self.newWorld(l, false);
+                match (made) {
+                    Some(w) => { self.shown.push(w); }
+                    None => {}
+                }
+                return made;
             }
         }
         return None;
@@ -950,7 +985,10 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             return false;
         }
         if (isMap) {
-            self.world(language).setImportMap(source, self.baseUrl().href());
+            match (self.world(language)) {
+                Some(w) => { w.setImportMap(source, self.baseUrl().href()); }
+                None => {}
+            }
             return false;
         }
         if (!hasUrl) {
@@ -1057,7 +1095,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         let n = job.node;
         if (job.url == "") {
             let source = ScriptSource(text = self.doc.childText(n), url = self.policy.url.href(), node = if (job.isModule) { -1 } else { n }, baseUrl = self.baseUrl().href());
-            if (job.isModule) { self.world(job.language).runModule(source); } else { self.world(job.language).runScript(source); }
+            self.runIn(job.language, job.isModule, source);
             return;
         }
         let answer = self.taken(parseUrl(job.url, None)!, job.load!);
@@ -1069,13 +1107,13 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         let label = labelOf(kind, self.doc.attributeOr(n, "charset", ""));
         let text = decodeTextOf(answer.body, if (label == "") { if (job.isModule) { "utf-8" } else { self.policy.encoding } } else { label });
         let source = ScriptSource(text = text, url = answer.url, node = if (job.isModule) { -1 } else { n }, baseUrl = answer.url);
-        if (job.isModule) { self.world(job.language).runModule(source); } else {
+        if (job.isModule) { self.runIn(job.language, true, source); } else {
             let far = self.isFar(parseUrl(job.url, None)!, answer);
             if (far and self.farScripts.len() < MOST_FAR_SCRIPTS) { self.farScripts[answer.url] = true; }
             let was = self.runsFar;
             try {
                 self.runsFar = far;
-                self.world(job.language).runScript(source);
+                self.runIn(job.language, false, source);
             } finally {
                 self.runsFar = was;
             }
