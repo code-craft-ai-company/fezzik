@@ -1,7 +1,7 @@
 @mode(host.native)
 
 # A hostile page with JavaScript on the real engine, in a sandboxed process of its own, beside a tab of another site.
-# Run: PROGRAM page.html. It starts itself again for each page process, at most four at a time.
+# Run: PROGRAM page.html, or PROGRAM memory for the pages that need much of it alone. It starts itself again for each page process, at most four at a time.
 
 from fezzik.engine.embed import (ASK_SLOW, Answer, Embedder, OutgoingRequest, PageOptions, Question, RequestDecision);
 from fezzik.engine.engine import (Engine);
@@ -98,6 +98,9 @@ class HostileEmbedder : HostEmbedder {
     ## They get the store of the page that wants them.
     pub var isBeside: bool;
     pub var opened: int;
+    ## What the application heard of pages that could not be shown.
+    pub var faults: list[string];
+    pub override safe modifier func onLoadFailed(page: int, url: string, message: string): void { self.faults.push(message); }
     pub safe modifier func put(url: string, page: bytes): void { self.pages[url] = page; }
     pub safe modifier func allow(isBeside: bool = false): void {
         self.isOpen = true;
@@ -121,6 +124,7 @@ class HostileEmbedder : HostEmbedder {
         self.isOpen = false;
         self.isBeside = false;
         self.opened = -1;
+        self.faults = [];
     }
     pub override safe func session(partition: string): NetworkSession? { return Some(self.session_); }
     pub override func storage(partition: string): StorageBackend? { return Some(self.store); }
@@ -218,6 +222,27 @@ safe func run(engine: RemoteEngine, page: RemotePage, text: string): string {
         }
     });
     let done = until(engine, 20000, func(): bool { return got.length() > 0; });
+    return if (done) { got[0] } else { "no answer" };
+}
+
+# The same for a script that works long: the user lets it go on whenever the page asks.
+safe func runLong(engine: RemoteEngine, web: HostileEmbedder, page: RemotePage, text: string): string {
+    let p = page;
+    let begun = nowMs();
+    let got: list[string] = [];
+    p.evaluate(JAVASCRIPT, text, func(r: Result[string, string]): void {
+        safe {
+            match (r) {
+                Ok(v) => { got.push(plainOf(v)); }
+                Err(e) => { got.push("error " + e); }
+            }
+        }
+    });
+    let done = until(engine, 240000, func(): bool {
+        letGoOn(engine, web);
+        return got.length() > 0;
+    });
+    println(i"        after {$ nowMs() - begun $} ms");
     return if (done) { got[0] } else { "no answer" };
 }
 
@@ -378,6 +403,7 @@ safe func attack(path: string): int {
     filesOnly(t);
     databases(t, true);
     databases(t, false);
+    memory(t);
     println(t.failed.to_string() + " failed");
     return t.failed;
 }
@@ -522,9 +548,62 @@ safe func databases(t: Tally, share: bool): void {
     for (x in e.endings) { println("        " + x); }
 }
 
+# A page with many frames, each with scripts of its own.
+func framesOf(n: int): bytes {
+    let one = "<iframe srcdoc=\"<script>parent.count = (parent.count || 0) + 1</script>\"></iframe>";
+    return bytesOfText("<!DOCTYPE html><title>frames</title><script>count = 0</script>" + one.repeat(n) + "<script>onload = () => { document.title = 'done ' + count; }</script>");
+}
+# Each world of scripts sets much address room aside and uses little of it. A page may have many, and may hold large texts beside them; where the system
+# gives no more, the page's process ends, the browser says why, and the others go on.
+safe func memory(tally: Tally): void {
+    let t = tally;
+    for ((most, n) in [(4294967296, 60), (200000000, 150)]) {
+        let web = HostileEmbedder(b"");
+        web.put("https://frames.example/", framesOf(n));
+        let settings = RemoteSettings();
+        settings.spare = false;
+        settings.most = 4;
+        settings.memory = most;
+        let e = RemoteEngine(LinuxProcesses(true), web, HostFonts(PosixFontDisk(LinuxFileCalls()), fontDirectories()), DirectFetcher(), settings);
+        let victim = opened(e, VICTIM);
+        t.check(titled(e, victim, "PRIVATE"), i"memory of {$ most $}: another tab");
+        let page = opened(e, "https://frames.example/");
+        let itself = page.processes()[0];
+        if (n == 60) {
+            t.check(until(e, 120000, func(): bool { return page.title() == "done 60"; }), "60 frames run their scripts: " + page.title());
+            println(i"        its process holds {$ itself.helper.memory() / 1048576 $} MB");
+            # The engine's lists and texts grow by moving, piece by piece, to some hundred MB. All of it fits into the heap that a page's scripts may have.
+            let grown = runLong(e, web, page, "(() => { const text = JSON.stringify(Array.from({length: 1000000}, (x, i) => 'number ' + i)); const back = JSON.parse(text); return [text.length, back.length, back[999999]].join(); })()");
+            t.check(grown == "15888891,1000000,number 999999", "a large text, there and back: " + grown);
+            let bytes_ = runLong(e, web, page, "(() => { const b = new Uint8Array(100000000).fill(7); return b[99999999] + b.length; })()");
+            t.check(bytes_ == "100000007", "100 MB in one piece: " + bytes_);
+            let doubled = runLong(e, web, page, "(() => { let s = 'abcdefgh'; while (s.length < 30000000) s += s; const n = document.createTextNode(s.slice(0, 20000000)); return s.length + ' ' + n.length; })()");
+            t.check(doubled == "33554432 20000000", "a text that doubles, and a part of it in a node: " + doubled);
+            let long = runLong(e, web, page, "(() => { let s = 'abcdefgh'; while (s.length < 8000000) s += s; const text = JSON.stringify([s, s, s, s]); return text.length + text.slice(-4); })()");
+            t.check(long == "33554445gh\"]", "a text of 33 million characters: " + long);
+            println(i"        its process holds {$ itself.helper.memory() / 1048576 $} MB");
+            t.check(run(e, page, "count + 1") == "61" and !itself.isOver(), "and it goes on");
+        } else {
+            t.check(until(e, 120000, func(): bool { return itself.isOver(); }), "a page whose frames need more than there is ends");
+            println("        " + itself.endedBy());
+            # Where not a script but a list of the engine is what gets no more, the process has no time to say so.
+            t.check(until(e, 5000, func(): bool { return web.faults.contains("The page used too much memory.") or web.faults.contains("The page's process has ended."); }), "the browser says so: " + web.faults.join("|"));
+        }
+        t.check(run(e, victim, "document.title") == "PRIVATE", "the other tab goes on");
+        e.close();
+        for (x in e.endings) { println("        " + x); }
+    }
+}
+
 func main(): int {
     let arguments = runtime.args();
     if (arguments.contains(ROLE_PAGE)) { return runPageProcess(LinuxProcesses(true), HostileMaker(), arguments); }
+    if (arguments.length() == 1 and arguments[0] == "memory") {
+        let t = Tally();
+        safe { memory(t); }
+        println(t.failed.to_string() + " failed");
+        return t.failed;
+    }
     if (arguments.length() != 1 or arguments[0].startsWith("--")) {
         println("Name the page.");
         return 2;

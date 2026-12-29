@@ -75,8 +75,8 @@ documents each page has, from the answers that it delivered itself. By that it c
 - what it takes: answers go through the socket in pieces, and a process that does not read gets no more of them. 256 MB may lie in the browser for one process
   and 512 MB for all, a request's body has at most 32 MB (64 MB under way for a process, 128 MB for all), an answer 128 MB, and 16 streams are open for all
   pages of a site (`RemoteSettings.limits`). One that asks on without reading is ended, and so is one that holds more memory than
-  `RemoteSettings.memory` (4 GB, with what is swapped out); the browser looks four times a second, and twenty times when a process is at half of that or
-  grows fast; a network process may hold `NetSettings.memory` (1 GB). 256 requests of a process may be
+  `RemoteSettings.memory` (4 GB, with what is swapped out); the browser looks once a second, and twenty times when a process is at half of that or
+  grows fast, and on Linux the system gives it no more than half as much again; a network process may hold `NetSettings.memory` (1 GB). 256 requests of a process may be
   under way. When all hold too much together, the largest process of the site that holds most goes. Of shared memory a page gets its pictures, which are used again at other sizes, and at most 256 MB of fonts, the same for all.
 
 A process that breaks a rule of the messages, dies, or says nothing for 30 s ends alone. Its tabs show an error page with a link to reload, at most three times a
