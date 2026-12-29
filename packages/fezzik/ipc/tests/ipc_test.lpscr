@@ -3,12 +3,13 @@
 from debug.assert import (expect);
 from fezzik.base.bitmap import (Bitmap);
 from fezzik.base.bytes import (copiedBytes);
+from fezzik.ipc.endpoint import (Direction, Endpoint, Server);
 from fezzik.ipc.local import (LocalMemorySource, Pump, localPair);
 from fezzik.ipc.messages import (AskPermission, Close, Permitted, Evaluate, Evaluated, FromPage, Navigate, SiteGuest, SiteHost, PERMISSION_CAMERA,
     SCRIPT_LOUP, Title, ToPage, encodeFromPage, messagesOfFromPage, messagesOfFromWorker);
 from fezzik.compress.packed import (Packed, bytesOfPacked, packed, partOfPacked);
 from fezzik.ipc.shared import (newPicture, shareBytes);
-from fezzik.ipc.transport import (Packet);
+from fezzik.ipc.transport import (Handle, Packet, Transport);
 from fezzik.ipc.wire import (IpcFramer, frame, isUtf8);
 from fezzik.tls.wire import (utf8Bytes);
 from .round_trip import (DIRECTIONS, again, packets);
@@ -117,6 +118,150 @@ func test_conversation(): void {
         browser.pump();
         same(browser.seen.join("; "), i"permission for https://a.example; {$ id $} one");
         same(host.ended() + guest.ended(), "");
+    }
+}
+
+# Two ends that call each other. Call wants Done; Note wants nothing.
+const CALL: int = 1;
+const DONE: int = 2;
+const NOTE: int = 3;
+func calls(): Direction {
+    return Direction(names = ["", "Call", "Done", "Note"], limits = [0, 100, 100, 100], handles = [0, 0, 0, 0], asks = [0, DONE, 0, 0], answers = [false, false, true, false]);
+}
+func called(kind: int, id: int, text: string): Packet { return Packet(kind, id, kind == DONE, copiedBytes(utf8Bytes(text)), []); }
+
+# The other end, as `kind` says.
+class OtherEnd implements Transport {
+    let kind: string;
+    var coming: list[Packet];
+    # The calls that it has not answered yet.
+    var asked: list[int];
+    var made: int;
+    pub var got: list[string];
+    pub var isClosed: bool;
+    pub func constructor(kind: string) {
+        self.kind = kind;
+        self.coming = [];
+        self.asked = [];
+        self.made = 100;
+        self.got = [];
+        self.isClosed = false;
+    }
+    safe modifier func later(kind: int, id: int, text: string): void { self.coming.push(called(kind, id, text)); }
+    pub func expect(limits: list[int], handles: list[int]): void {}
+    pub safe modifier func send(p: Packet): Result[void, string] {
+        self.got.push(i"{$ if (p.kind == CALL) { "call" } else { "done" } $} {$ p.id $}");
+        if (p.kind == CALL) { self.asked.push(p.id); }
+        if (self.kind == "order" and p.kind == CALL) {
+            self.later(NOTE, 0, "a");
+            self.later(CALL, 9, "b");
+            self.later(NOTE, 0, "c");
+            self.later(DONE, p.id, "");
+        }
+        if (self.kind == "deep") {
+            self.made = self.made + 1;
+            if (p.kind == CALL) { self.later(CALL, self.made, "again"); } else { self.later(DONE, self.asked.pop(), ""); }
+        }
+        if ((self.kind == "throws" or self.kind == "forgets") and p.kind == CALL) {
+            self.later(CALL, 9, self.kind);
+            self.later(DONE, p.id, "");
+        }
+        if (self.kind == "crossed") { if (p.id == 1) { self.later(CALL, 9, "again"); } else { self.later(DONE, 1, ""); } }
+        if (self.kind == "not asked") { self.later(DONE, 77, ""); }
+        return Ok();
+    }
+    pub safe modifier func receive(): Packet? {
+        if (self.kind == "talks") { return Some(called(NOTE, 0, "x")); }
+        if (self.coming.length() == 0) { return None; }
+        let p = self.coming[0];
+        self.coming = self.coming[1:self.coming.length()];
+        return Some(p);
+    }
+    pub func fault(): string { return if (self.kind == "gone" and self.asked.length() > 0) { "the other end is gone" } else { "" }; }
+    pub func wait(ms: int): bool { return false; }
+    pub func unsent(): int { return 0; }
+    pub func handle(): Result[Handle, string] { return Err("none"); }
+    pub safe modifier func close(): void { self.isClosed = true; }
+}
+
+class Does implements Server {
+    let end_: Endpoint;
+    pub var done: list[string];
+    pub var deepest: int;
+    var depth: int;
+    pub var looks: int;
+    pub func constructor(e: Endpoint) {
+        self.end_ = e;
+        self.done = [];
+        self.deepest = 0;
+        self.depth = 0;
+        self.looks = 1000;
+    }
+    pub safe modifier func servePacket(p: Packet): void {
+        let text = p.body.decode();
+        if (text == "throws") { throw ValueError("stopped"); }
+        if (text == "forgets") { return; }
+        self.depth = self.depth + 1;
+        if (self.depth > self.deepest) { self.deepest = self.depth; }
+        if (text == "again") {
+            match (self.end_.askAndServe(called(CALL, 0, ""), self)) {
+                Ok(a) => {}
+                Err(e) => { self.done.push(e); }
+            }
+        } else { self.done.push(text); }
+        self.depth = self.depth - 1;
+        if (p.kind == CALL and self.end_.ended == "") { self.end_.answer(p.id, called(DONE, 0, "")).unwrap(); }
+    }
+    pub safe modifier func goesOn(): bool {
+        self.looks = self.looks - 1;
+        return self.looks > 0;
+    }
+}
+
+func test_ends_that_call_each_other(): void {
+    for ((kind, wanted) in [("order", "true | a b c | call 1, done 9"), ("gone", "the other end is gone |  | call 1"),
+            ("forgets", "Call got no answer |  | call 1"), ("silent", "no answer came to Call |  | call 1"), ("not asked", "Done answers what was not asked |  | call 1"),
+            ("crossed", "Done answers an ask before the later ones | Done answers an ask before the later ones | call 1, call 2")]) {
+        let other = OtherEnd(kind);
+        let e = Endpoint(other, calls(), calls(), true);
+        let does = Does(e);
+        safe {
+            let r = e.askAndServe(called(CALL, 0, ""), does);
+            let said = match (r) { Ok(p) => "true", Err(why) => why };
+            same(said + " | " + does.done.join(" ") + " | " + other.got.join(", "), wanted);
+            expect(other.isClosed == (kind != "order"), kind);
+        }
+    }
+    # What stops the work goes on up, and the connection is over. The next ask must not get an answer of the one before.
+    let left = OtherEnd("throws");
+    let g = Endpoint(left, calls(), calls(), true);
+    let stopped = Does(g);
+    safe {
+        var why = "";
+        try { let r = g.askAndServe(called(CALL, 0, ""), stopped); } catch (ValueError as x) { why = x.message; }
+        same(why + " | " + g.ended, "stopped | Call was stopped while it did what the other end wanted");
+        expect(left.isClosed and g.askAndServe(called(CALL, 0, ""), stopped).is_err() and left.got.length() == 1, "stopped");
+        let h = Endpoint(OtherEnd("order"), calls(), calls(), false);
+        same(match (h.askAndServe(called(CALL, 0, ""), stopped)) { Ok(p) => "sent", Err(e) => e } + h.ended, "This end does not wait.");
+    }
+    # One that talks all the time holds up nobody.
+    let other = OtherEnd("talks");
+    let e = Endpoint(other, calls(), calls(), true);
+    let does = Does(e);
+    safe {
+        expect(e.askAndServe(called(CALL, 0, ""), does).is_err() and other.isClosed, "talks");
+        expect(does.done.length() > 900, i"{$ does.done.length() $}");
+    }
+    # Too deep a call is refused and the others end well.
+    let far = OtherEnd("deep");
+    let f = Endpoint(far, calls(), calls(), true);
+    let goes = Does(f);
+    safe {
+        for (round in 0..2) {
+            expect(f.askAndServe(called(CALL, 0, ""), goes).is_ok(), "deep");
+            same(i"{$ goes.deepest $} {$ goes.done.join("") $} {$ f.ended $}", "50 Call: too many asks stand in one another. ");
+            goes.done = [];
+        }
     }
 }
 

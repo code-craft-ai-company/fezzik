@@ -23,6 +23,13 @@ The browser sends the bytes of its answers the same way (`Portion`, with the id 
 - `receive(): Arrival?` with `id` and `message`; never waits. `wait(ms): bool`. `ended(): string`, "" while it lasts. `close()`.
 - `XGuest.askNow(message, ms)` waits for the answer; what else comes lies by. The host has no such call: a hostile guest could hold it up.
 
+`fezzik.ipc.endpoint` — `Endpoint(transport, outgoing, incoming, mayWait)`, what those classes stand on. `askAndServe(packet, server)` is for two ends that call
+each other like functions, as a page and a script do: while one waits for its answer its `Server` does what the other wants, in the order in which it comes, and
+may ask in turn. Answers come in the opposite order of the asks. The 51st ask inside of others is refused and the connection lasts; `Server.goesOn`
+says how long to wait, whatever else comes; it counts from the outermost ask. The 50 are for each connection: a program with several of them that lead to each other
+needs a limit of its own for its stack. While an ask waits, any call of the other end runs in the middle of the caller: it holds what it needs, and looks
+again afterwards whether what it worked on is still there.
+
 **A wrong message ends its connection, never the browser.** Each length, number, enum, flag, text (UTF-8), handle and the end of the message is checked; so is that
 an answer was asked for, once, by that id. Too long a message, and one with handles that
 its kind does not bring, is refused at its head. The browser takes none at all from a helper. The owner sees `ended()` and ends the helper.

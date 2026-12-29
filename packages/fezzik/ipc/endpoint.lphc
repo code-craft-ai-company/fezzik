@@ -7,6 +7,9 @@ from .transport import (Packet, Transport, closeAll);
 ## How many asks may wait for an answer in either direction, and how many messages may lie by while an ask waits.
 const MOST_OPEN: int = 1024;
 const MOST_LAID_BY: int = 16384;
+## How many asks may stand in one another, where each side asks again before it answers; and how long to wait at a time, in ms.
+const MOST_NESTED: int = 50;
+const LOOK_EVERY: int = 50;
 
 ## The messages of a direction, by their number; 0 is none.
 pub struct Direction {
@@ -21,6 +24,17 @@ pub struct Direction {
     pub let answers: list[bool];
 }
 
+## Of a connection whose two ends call each other: does what the other end wants while this one waits for an answer.
+pub interface Server {
+    ## An ask, which it answers before it returns, or a message that wants no answer. It may ask in turn. An ask without its answer ends the connection, and so
+    ## does what it throws: if the connection shall outlive that, it catches it and answers with an error.
+    func servePacket(p: Packet): void;
+    ## Asked before each wait and after each message, so that an end that sends much and answers nothing holds up nobody. False: the connection ends.
+    ## Asks within others ask here too: count the time from the outermost one, or the other end makes it as long as it likes by asking again. While
+    ## `servePacket` works nobody asks: what runs there has a limit of its own.
+    func goesOn(): bool;
+}
+
 pub class Endpoint {
     let transport: Transport;
     let outgoing: Direction;
@@ -32,6 +46,8 @@ pub class Endpoint {
     var owed: dict[int, int];
     var laidBy: list[Packet];
     var laidAt: int;
+    # The asks that stand in one another in `askAndServe`.
+    var nested: int;
     ## Why the connection has ended; "" while it lasts.
     pub var ended: string;
 
@@ -45,6 +61,7 @@ pub class Endpoint {
         self.owed = {};
         self.laidBy = [];
         self.laidAt = 0;
+        self.nested = 0;
         self.ended = "";
         transport.expect(incoming.limits, incoming.handles);
     }
@@ -199,6 +216,65 @@ pub class Endpoint {
             Err(e) => { return Err(e); }
         }
         return Err("unreachable");
+    }
+
+    ## Sends an ask and waits for its answer. What comes before it is done at once and in its order. As the ends call each other like functions, the
+    ## answers come in the opposite order of the asks: another one ends the connection, also one to an `ask` that was still open. So a connection uses `ask` or
+    ## this, never both. Err with a connection that lasts: this ask was not sent.
+    pub safe modifier func askAndServe(p: Packet, server: Server): Result[Packet, string] {
+        if (!self.mayWait) {
+            closeAll(p.handles);
+            return Err("This end does not wait.");
+        }
+        if (self.nested >= MOST_NESTED) {
+            closeAll(p.handles);
+            return Err(self.outgoing.names[p.kind] + ": too many asks stand in one another.");
+        }
+        match (self.ask(p)) {
+            Ok(id) => {
+                self.nested = self.nested + 1;
+                var isWhole = false;
+                # Returned below: a native build never frees a local Result that is returned inside, as the `finally` has an `if`.
+                var answer: Result[Packet, string] = Err("");
+                try {
+                    answer = self.awaitServed(id, p.kind, server);
+                    isWhole = true;
+                } finally {
+                    self.nested = self.nested - 1;
+                    # Asks of both ends are open that nobody will answer any more.
+                    if (!isWhole) { self.end(self.outgoing.names[p.kind] + " was stopped while it did what the other end wanted"); }
+                }
+                return answer;
+            }
+            Err(e) => { return Err(e); }
+        }
+    }
+
+    safe modifier func awaitServed(id: int, kind: int, server: Server): Result[Packet, string] {
+        while (self.ended == "") {
+            if (!server.goesOn()) {
+                self.end("no answer came to " + self.outgoing.names[kind]);
+                break;
+            }
+            match (self.receive()) {
+                Some(one) => {
+                    if (!one.isAnswer) {
+                        let number = one.id;
+                        let name = self.incoming.names[one.kind];
+                        server.servePacket(one);
+                        if (self.ended == "" and self.owed.containsKey(number)) { self.end(name + " got no answer"); }
+                    } else if (one.id == id) {
+                        return Ok(one);
+                    } else {
+                        let handles = one.handles;
+                        closeAll(handles);
+                        self.end(self.incoming.names[one.kind] + " answers an ask before the later ones");
+                    }
+                }
+                None => { if (self.ended == "") { let came = self.transport.wait(LOOK_EVERY); } }
+            }
+        }
+        return Err(self.ended);
     }
 
     ## Waits until something comes, at most `ms`, -1 for ever; it also sends what the other end did not take at once.
