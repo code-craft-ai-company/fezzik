@@ -11,20 +11,23 @@ from fezzik.engine.access import (FramesAccess);
 from fezzik.engine.bridge import (Bridge);
 from fezzik.engine.content import (Content, sooner);
 from fezzik.engine.decodings import (Decodings);
-from fezzik.engine.embed import (ASK_ALERT, ASK_SLOW, ASK_PERMISSION, ASK_PROMPT, Embedder, PageOptions, Question);
+from fezzik.engine.embed import (LOG_ERROR, ASK_ALERT, ASK_SLOW, ASK_PERMISSION, ASK_PROMPT, Embedder, PageOptions, Question);
 from fezzik.engine.find import (findInPage);
 from fezzik.engine.frame import (ACT_LASTS, Frame, FrameOwner, HISTORY_KEEP, HISTORY_NONE, HISTORY_PUSH, HISTORY_REPLACE, MENU_FRAMES, Navigation);
 from fezzik.engine.host import (FrameHost, PageServices, mayBeShownAs, mayLookInto);
 from fezzik.engine.loading import (LANGUAGES, Partition, USER_AGENT);
 from fezzik.engine.policy import (Asker, byNobody, byTheUser);
 from fezzik.engine.rendering import (within);
-from fezzik.engine.scripting import (Callback, MOST_POSTED, MOST_RECEIVED, POST_HEAD, ReplyCallback, ScriptHost, ScriptLanguage, ScriptWorld);
+from fezzik.engine.scripting import (Callback, MOST_POSTED, MOST_RECEIVED, NoMemory, POST_HEAD, ReplyCallback, ScriptHost, ScriptLanguage, ScriptWorld);
+from fezzik.engine.watched import (CallsOut);
 from fezzik.js.value import (JsStop, JsThrow);
 from fezzik.paint.surface import (Surface);
 from fezzik.shell.view import (PaintWork, KeyInput, MOUSE_DOWN, MouseInput, PageView, PxRect, SCALE_ONE, WheelInput, pxRect);
 from fezzik.style.engine import (BrowserSheets);
 from fezzik.url.url import (Url, parseUrl);
 
+# Then the console has the name of the exception.
+const FAULT: string = "Something went wrong in the browser while it worked on this page. Loading it again begins anew.";
 const NO_MEMORY: string = "The system has no memory for the scripts of this page.";
 const MOST_FRAMES: int = 200;
 const MOST_STEPS: int = 100;
@@ -53,6 +56,10 @@ const MOST_LEFT_OUT: float = 60000.0;
 
 pub interface EngineServices {
     func embedder(): Embedder;
+    ## How many calls of the embedder the engine stands in, and whether the exception came out of one.
+    func callsOut(): int;
+    func isRaised(x: BaseException): bool;
+    func watch(): CallsOut;
     func languages(): list[ScriptLanguage];
     func systemFonts(): FontSource;
     func browserSheets(): BrowserSheets;
@@ -239,7 +246,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
     let partition_: Partition;
     let bridge: Bridge;
     var frames: dict[int, Frame];
-    pub let top: Frame;
+    pub var top: Frame;
     var hosts: dict[int, FrameHost];
     pub var closed: bool;
     # The history: the steps of the tab, and which of them it shows.
@@ -279,6 +286,12 @@ pub class Page implements FrameOwner, PageServices, PageView {
     var stoppedTurn: int;
     # There was no memory for the scripts of the document that is there now.
     var spent: bool;
+    # What went wrong in the page's work, "" for nothing: from then on nothing of its documents is used, and the next `tick` puts a new frame there.
+    var fault: string;
+    # How many calls of the embedder stood around the page's work when that began; -1 when none is under way.
+    var level: int;
+    # Frames whose documents are closed, while a script of another page may still hold them.
+    var left_: list[Frame];
     # The document that says so.
     var spentShown: int;
     var tellsSpent: bool;
@@ -330,6 +343,9 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.slowTurn = -1;
         self.stoppedTurn = -1;
         self.spent = false;
+        self.fault = "";
+        self.level = -1;
+        self.left_ = [];
         self.spentShown = -1;
         self.tellsSpent = false;
         self.slowSince = 0.0;
@@ -460,7 +476,9 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub safe modifier func stop(): void {
         let me = self;
         if (self.later(func(): void { safe { me.stop(); } })) { return; }
-        self.top.stop();
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try { self.top.stop(); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
     pub func canGoBack(): bool { return self.at > 0; }
     ## The step shown, from 0; -1 before the first.
@@ -487,12 +505,18 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     # A way inside the document tells its scripts at once.
     safe modifier func send_(n: Navigation): void {
-        try { self.top.navigate(n); } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+        self.dropBroken();
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try { self.top.navigate(n); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
     # `from_`: the frame whose script asks. One in a sandbox may only go where it could send every frame that changes.
     safe modifier func goFrom(from_: Frame?, delta: int): void {
-        try { self.goSteps(from_, delta); } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+        self.dropBroken();
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try { self.goSteps(from_, delta); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
     safe modifier func goSteps(from_: Frame?, delta: int): void {
@@ -626,27 +650,38 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.scale = scale;
         self.width = ((width as float) * scale + 0.5) as int;
         self.height = ((height as float) * scale + 0.5) as int;
-        self.top.resize(width, height, scale);
         self.shownDocument = -1;
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try { self.top.resize(width, height, scale); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
     pub safe modifier func setScale(scale: float): void {
         self.setView(((self.width as float) / scale + 0.5) as int, ((self.height as float) / scale + 0.5) as int, scale);
     }
     pub safe modifier func setDark(on: bool): void {
-        for (f in self.allFrames()) { f.setDark(on); }
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try {
+            for (f in self.allFrames()) { f.setDark(on); }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
     ## The height of the whole document, CSS px.
     pub safe modifier func contentHeight(): int {
-        match (self.top.content) {
-            Some(c) => {
-                match (c.rendering.freshLayout()) {
-                    Some(l) => { return (luToFloat(l.height) + 0.99) as int; }
-                    None => { return 0; }
+        if (self.fault != "") { return 0; }
+        let before = self.enter();
+        try {
+            match (self.top.content) {
+                Some(c) => {
+                    match (c.rendering.freshLayout()) {
+                        Some(l) => { return (luToFloat(l.height) + 0.99) as int; }
+                        None => {}
+                    }
                 }
+                None => {}
             }
-            None => { return 0; }
-        }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+        return 0;
     }
 
     ## Works until nothing is left to load, or for `most` ms. True when all is loaded.
@@ -666,6 +701,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.questions = left;
         match (one) {
             Some(q) => {
+                if (self.fault != "") { return; }
+                let before = self.enter();
                 try {
                     match (q.reply) {
                         Some(r) => { r.reply(if (values.length() > 0) { Ok(values[0]) } else { Err("declined") }); }
@@ -675,7 +712,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
                         Some(f) => { f.answered(q.node, q.question.kind, values); }
                         None => {}
                     }
-                } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+                } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
             }
             None => {}
         }
@@ -683,14 +720,19 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     ## The user chose from the list that `Embedder.onSelectMenu` showed; `index` -1 for nothing.
     pub safe modifier func pickOption(node: int, index: int): void {
+        if (self.fault != "") { return; }
         match (self.frames.get(node // MENU_FRAMES)) {
-            Some(f) => { try { f.pickOption(node % MENU_FRAMES, index); } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); } }
+            Some(f) => {
+                let before = self.enter();
+                try { f.pickOption(node % MENU_FRAMES, index); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+            }
             None => {}
         }
     }
 
     ## A message of the application to the page's top document, when that is a trusted one.
     pub safe modifier func send(channel: string, data: string): bool {
+        if (self.fault != "") { return false; }
         match (self.top.content) {
             Some(c) => {
                 if (!self.bridge.isTrusted(c.policy.origin)) { return false; }
@@ -699,9 +741,10 @@ pub class Page implements FrameOwner, PageServices, PageView {
                     self.after.push(func(): void { safe { let sent = me.send(channel, data); } });
                     return true;
                 }
+                let before = self.enter();
                 try {
                     for (w in c.allWorlds()) { w.bridgeMessage(channel, data); }
-                } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+                } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
                 return !self.spent;
             }
             None => { return false; }
@@ -711,12 +754,14 @@ pub class Page implements FrameOwner, PageServices, PageView {
     ## Runs an expression in the top document: the clone of its value.
     pub safe modifier func evaluate(language: int, text: string): Result[string, string] {
         if (self.isAsking()) { return Err("The page waits for the user."); }
+        if (self.fault != "") { return Err(FAULT); }
         match (self.top.content) {
             Some(c) => {
                 match (c.worldOf(language)) {
                     Some(w) => {
-                        try { return w.evaluate(text); } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
-                        return Err("There is no memory for the scripts of the page.");
+                        let before = self.enter();
+                        try { return w.evaluate(text); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+                        return Err(if (self.fault != "") { FAULT } else { "There is no memory for the scripts of the page." });
                     }
                     None => { return Err(if (self.spent) { "There is no memory for the scripts of the page." } else { "The page does not run this language." }); }
                 }
@@ -727,6 +772,12 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     ## Marks all places of a text and goes to the next one, or the one before. Answers how many there are; "" ends the search.
     pub safe modifier func find(text: string, forward: bool): int {
+        if (self.fault != "") { return 0; }
+        let before = self.enter();
+        try { return self.findAll(text, forward); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+        return 0;
+    }
+    safe modifier func findAll(text: string, forward: bool): int {
         match (self.top.content) {
             Some(c) => {
                 let all = if (text == "" or c.rendering.freshLayout() == None) { [] } else { findInPage(c.doc, c.view, text) };
@@ -753,32 +804,40 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     ## The selected text of the frame that has the focus.
     pub safe modifier func selectedText(): string {
-        match (self.top.focusedFrame().content) {
-            Some(c) => { return c.editor.selectedText(); }
-            None => { return ""; }
-        }
+        if (self.fault != "") { return ""; }
+        let before = self.enter();
+        try {
+            match (self.top.focusedFrame().content) {
+                Some(c) => { return c.editor.selectedText(); }
+                None => {}
+            }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+        return "";
     }
     pub safe modifier func selectAll(): void {
+        if (self.fault != "") { return; }
         let f = self.top.focusedFrame();
         match (f.content) {
             Some(c) => {
+                let before = self.enter();
                 try {
                     c.editor.selectAll();
                     f.afterInput();
-                } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+                } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
             }
             None => {}
         }
     }
     pub safe modifier func paste(text: string): void {
-        if (self.isAsking()) { return; }
+        if (self.isAsking() or self.fault != "") { return; }
         let f = self.top.focusedFrame();
         match (f.content) {
             Some(c) => {
+                let before = self.enter();
                 try {
                     let done = c.editor.paste(text, "");
                     f.afterInput();
-                } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+                } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
             }
             None => {}
         }
@@ -789,20 +848,28 @@ pub class Page implements FrameOwner, PageServices, PageView {
         let me = self;
         if (self.later(func(): void { safe { me.close(); } })) { return; }
         self.closed = true;
-        self.setAccess(None);
-        self.top.close();
+        let before = self.enter();
+        # The page goes whatever happens.
+        try {
+            self.setAccess(None);
+            self.top.close();
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
         self.frames = {};
         self.hosts = {};
         self.questions = [];
-        self.partition_.save();
-        self.partition_.storage.forgetPage(self.number_);
-        self.engine.forgetPage(self.number_);
-        self.embedder().onClosed(self.number_);
+        try { self.savePlaces(); } finally {
+            safe {
+                self.partition_.storage.forgetPage(self.number_);
+                self.engine.forgetPage(self.number_);
+                self.embedder().onClosed(self.number_);
+            }
+        }
     }
 
     ## What the page keeps on purpose, in bytes, by name: caches of its documents, and those that it shares with others.
     pub func held(): list[(string, int)] {
         var out: list[(string, int)] = [];
+        if (self.fault != "") { return out; }
         for (f in self.allFrames()) {
             match (f.content) {
                 Some(c) => { for ((name, n) in c.rendering.held()) { out.push((name, n)); } }
@@ -827,13 +894,22 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.width = width;
         self.height = height;
         self.scale = (scale as float) / (SCALE_ONE as float);
-        self.top.resize(((width as float) / self.scale + 0.5) as int, ((height as float) / self.scale + 0.5) as int, self.scale);
         self.shownDocument = -1;
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try { self.top.resize(self.widthPx(), self.heightPx(), self.scale); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
+
+    func widthPx(): int { return ((self.width as float) / self.scale + 0.5) as int; }
+    func heightPx(): int { return ((self.height as float) / self.scale + 0.5) as int; }
 
     pub safe modifier func paint(edits target: Surface, edits work: PaintWork): void {
         # An idle page comes here again and again: that must cost no memory.
-        let drawn = self.draw(edits: target, work.dirty);
+        var drawn = DRAWN_NONE;
+        if (self.fault == "") {
+            let before = self.enter();
+            try { drawn = self.draw(edits: target, work.dirty); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+        }
         if (drawn == DRAWN_ALL) {
             work.draw(pxRect(0, 0, self.width, self.height));
         } else if (drawn == DRAWN_DIRTY) {
@@ -921,46 +997,51 @@ pub class Page implements FrameOwner, PageServices, PageView {
     }
 
     pub safe modifier func mouse(e: MouseInput): void {
-        if (self.isAsking() or self.closed) { return; }
+        if (self.isAsking() or self.closed or self.fault != "") { return; }
         if (e.kind == MOUSE_DOWN) { self.acts(); }
+        let before = self.enter();
         try {
             self.top.mouse(e.kind, (e.x as float) / self.scale, (e.y as float) / self.scale, e);
             self.news();
-        } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
     pub safe modifier func wheel(e: WheelInput): void {
-        if (self.isAsking() or self.closed) { return; }
+        if (self.isAsking() or self.closed or self.fault != "") { return; }
+        let before = self.enter();
         try {
             let used = self.top.wheel((e.x as float) / self.scale, (e.y as float) / self.scale, (e.dx as float) / self.scale, (e.dy as float) / self.scale, e.mods);
-        } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
     pub safe modifier func key(e: KeyInput): bool {
-        if (self.isAsking() or self.closed) { return true; }
+        if (self.isAsking() or self.closed or self.fault != "") { return true; }
         if (e.down) { self.acts(); }
         self.showCaret();
+        let before = self.enter();
         try {
             return self.top.focusedFrame().key(e.down, KeyData(key = e.key, code = e.code, modifiers = e.mods, repeated = e.repeat));
-        } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
         return true;
     }
 
     pub safe modifier func text(s: string): void {
-        if (self.isAsking() or self.closed) { return; }
+        if (self.isAsking() or self.closed or self.fault != "") { return; }
         self.showCaret();
-        try { self.top.focusedFrame().text(s); } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+        let before = self.enter();
+        try { self.top.focusedFrame().text(s); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
     pub safe modifier func preedit(s: string, caret: int): void {
-        if (self.isAsking() or self.closed) { return; }
+        if (self.isAsking() or self.closed or self.fault != "") { return; }
         let f = self.top.focusedFrame();
         match (f.content) {
             Some(c) => {
+                let before = self.enter();
                 try {
                     c.input.compose(s);
                     f.afterInput();
-                } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+                } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
             }
             None => {}
         }
@@ -969,20 +1050,30 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub safe modifier func focus(on: bool): void {
         self.focused = on;
         self.showCaret();
-        for (f in self.allFrames()) {
-            match (f.content) {
-                Some(c) => {
-                    c.rendering.setActive(on);
-                    if (!self.isAsking()) { try { c.input.windowFocus(on); } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); } }
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try {
+            for (f in self.allFrames()) {
+                match (f.content) {
+                    Some(c) => {
+                        c.rendering.setActive(on);
+                        if (!self.isAsking()) { c.input.windowFocus(on); }
+                    }
+                    None => {}
                 }
-                None => {}
             }
-        }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
     pub func cursor(): string { return self.top.cursor; }
 
     pub safe modifier func caret(): Option[PxRect] {
+        if (self.fault != "") { return None; }
+        let before = self.enter();
+        try { return self.caretPlace(); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+        return None;
+    }
+    safe modifier func caretPlace(): Option[PxRect] {
         match (self.top.content) {
             Some(c) => {
                 match (c.rendering.caretBox()) {
@@ -1001,7 +1092,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
     ## A reader of the accessibility tree is there: the page puts its nodes into `tree`; None when it is gone.
     pub safe modifier func setAccess(tree: AccessTree?): void {
         match (self.access) {
-            Some(a) => { a.close(); }
+            Some(a) => { self.orderly(func(): void { safe { a.close(); } }); }
             None => {}
         }
         self.access = match (tree) {
@@ -1015,9 +1106,11 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub safe modifier func updateAccess(x: int, y: int): int {
         match (self.access) {
             Some(a) => {
+                if (self.fault != "") { return -1; }
                 a.allow(!self.isAsking());
-                try { a.update(self.top, x, y, self.focused); } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
-                return a.rootOf(self.top);
+                let before = self.enter();
+                try { a.update(self.top, x, y, self.focused); } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+                return if (self.fault == "") { a.rootOf(self.top) } else { -1 };
             }
             None => { return -1; }
         }
@@ -1029,11 +1122,14 @@ pub class Page implements FrameOwner, PageServices, PageView {
     }
 
     ## Works for some ms: loads, scripts, timers, frames.
-    # What `fezzik.js` throws here and below comes from what the page itself does for a script, such as an event's object: its engine is full.
     pub safe modifier func tick(now: int): int {
+        if (self.fault != "" and !self.closed) { self.dropSpent(); }
+        let before = self.enter();
         try {
+            # When it went wrong in the middle of its own work, that has to end first.
+            if (self.fault != "" and !self.closed) { return now + 100; }
             return self.oneTurn(now);
-        } catch (JsStop as x) { self.noMemory(); } catch (JsThrow as x) { self.noMemory(); }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
         # While a question is open the page is as it was.
         return if (self.isAsking()) { now + 100 } else { now };
     }
@@ -1043,6 +1139,11 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.engine.finish();
         self.finish();
         if (self.closed) { return -1; }
+        if (self.engine.callsOut() == 0) {
+            let gone = self.left_;
+            self.left_ = [];
+            for (f in gone) { self.orderly(func(): void { safe { f.letGo(); } }); }
+        }
         if (!self.isAsking()) { self.dropSpent(); }
         let e = self.embedder();
         let start = e.monotonic();
@@ -1059,7 +1160,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
         # After the rest, and also when that was busy: a page that always has something to do gets its pictures too.
         if (!self.isAsking() and self.isDecoding()) {
             let queue = self.engine.decodings();
-            queue.work(self.number_, e);
+            let me = self;
+            queue.work(self.number_, e, func(page: int, x: BaseException): void { safe { me.aside(page, "A picture was given up. ", x); } });
             time = e.monotonic();
             busy = true;
         }
@@ -1117,7 +1219,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
     safe modifier func frame(now: float): void {
         if (now >= self.saveAt) {
             self.saveAt = now + SAVE;
-            self.partition_.save();
+            self.savePlaces();
         }
         if (now >= self.blinkAt) {
             self.caretOn = !self.caretOn;
@@ -1308,7 +1410,11 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.hosts.remove(number);
     }
     ## After `close`, when nothing of the page runs any more.
-    pub safe func letGo(): void { self.top.letGo(); }
+    pub safe func letGo(): void {
+        for (f in self.left_) { self.orderly(func(): void { safe { f.letGo(); } }); }
+        let top = self.top;
+        self.orderly(func(): void { safe { top.letGo(); } });
+    }
 
     pub safe modifier func dropFrame(number: int): void {
         self.frames.remove(number);
@@ -1754,6 +1860,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
         # One at a time; and none once the page is to go.
         if (self.closed or self.isAsking() or self.after.length() > 0 or !self.mayAsk()) { return None; }
         let answer = Awaited();
+        let me = self;
         try {
             self.waiting = true;
             let early = self.put(Question(id = 0, page = self.number_, origin = origin, kind = kind, text = text, initial = initial, repeated = self.askedTimes > 1), None, -1, Some(answer));
@@ -1767,7 +1874,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
                 # What runs meanwhile has a clock of its own.
                 try {
                     self.askers = [];
-                    if (e.canWait()) { e.waitFor(func(): bool { return answer.done; }); }
+                    if (e.canWait()) { e.waitFor(func(): bool { return answer.done or me.fault != ""; }); }
                 } finally {
                     self.askers = all;
                     self.slowSince = since + e.monotonic() - from_;
@@ -1825,12 +1932,15 @@ pub class Page implements FrameOwner, PageServices, PageView {
         return true;
     }
     pub safe modifier func finish(): void {
-        if (self.isAsking()) { return; }
+        if (self.isAsking() or self.fault != "") { return; }
+        let before = self.enter();
         # Each goes before it is done: when one throws, the others are for the next turn. What they add is too.
-        for (var n = self.after.length(); n > 0 and self.after.length() > 0; n = n - 1) {
-            let f = self.after.remove(0);
-            f();
-        }
+        try {
+            for (var n = self.after.length(); n > 0 and self.after.length() > 0; n = n - 1) {
+                let f = self.after.remove(0);
+                f();
+            }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
     pub safe modifier func askPermission(permission: int, origin: string, reply: ReplyCallback): bool {
         return self.put(Question(id = 0, page = self.number_, origin = origin, kind = ASK_PERMISSION, permission = permission), None, -1, Some(reply));
@@ -1935,24 +2045,150 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.spent = true;
         self.embedder().onOutOfMemory(self.number_);
     }
+
+    safe modifier func enter(): int {
+        let before = self.level;
+        self.level = self.engine.callsOut();
+        return before;
+    }
+    # Something in the page's work threw. `before` is what `enter` answered.
+    safe modifier func fell(x: BaseException, before: int): void {
+        # `fezzik.js` throws these in what the page itself does for a script, such as an event's object: its engine is full.
+        if (x is JsStop or x is JsThrow or x is NoMemory) {
+            self.noMemory();
+            return;
+        }
+        # The embedder's own, and what the page's work called by itself: that ends as a whole.
+        if (self.engine.isRaised(x) or before == self.engine.callsOut()) { throw x; }
+        let calls = self.engine.watch();
+        calls.arrived();
+        self.breakBy(x);
+    }
+    # The page is broken by `x`, unless the embedder wants to have the exception, or threw it. (A script of this page that works in the document of
+    # another page breaks this one; the other breaks at its own next work, if it has to.)
+    safe modifier func breakBy(x: BaseException): void {
+        if (self.engine.isRaised(x)) { throw x; }
+        if (self.fault != "") { return; }
+        # Before anybody is told: what the embedder throws meanwhile leaves the page broken.
+        let was = self.spent;
+        self.fault = nameOf(x);
+        self.spent = true;
+        let e = self.embedder();
+        if (!e.onFault(self.number_, self.fault)) {
+            self.fault = "";
+            self.spent = was;
+            throw x;
+        }
+        e.onConsole(self.number_, LOG_ERROR, "The page was closed. " + self.fault, "", 0, 0);
+        if (!self.closed) { e.onNeedsPaint(self.number_); }
+    }
+    ## As in ScriptHost. The page's work that ran the script ends here, unless another page's script did, which goes on.
+    pub safe func scriptFaulted(x: BaseException): void {
+        let me = self;
+        if (x is NoMemory) {
+            me.noMemory();
+            return;
+        }
+        let calls = self.engine.watch();
+        # It stopped the scripts of this page only on its way back to the page that it broke.
+        if (calls.isOfOther(x, self.number_)) { throw x; }
+        me.breakBy(x);
+        if (self.level == self.engine.callsOut()) {
+            calls.breaks(x, self.number_);
+            throw x;
+        }
+    }
+    # Something threw that is no work of this page alone: whoever shares it goes on.
+    safe modifier func aside(page: int, text: string, x: BaseException): void {
+        if (self.engine.isRaised(x)) { throw x; }
+        let what = nameOf(x);
+        let e = self.embedder();
+        if (!e.onFault(page, what)) { throw x; }
+        e.onConsole(page, LOG_ERROR, text + what, "", 0, 0);
+    }
+    safe modifier func savePlaces(): void {
+        try { self.partition_.save(); } catch (BaseException as x) { self.aside(self.number_, "Not everything could be saved. ", x); }
+    }
+
+    # ----- FrameOwner: work that comes from elsewhere
+    pub func mayWork(): bool { return self.fault == "" and !self.closed; }
+    pub safe modifier func beginWork(): int { return self.enter(); }
+    pub safe modifier func brokeWork(x: BaseException, before: int): void { self.fell(x, before); }
+    pub safe modifier func endWork(before: int): void { self.level = before; }
+
+    safe modifier func dropBroken(): void { if (self.fault != "") { self.dropSpent(); } }
     # When no script runs any more.
     safe modifier func dropSpent(): void {
-        if (!self.spent or self.top.content == None or self.spentShown == self.document_) { return; }
-        self.takeBack();
+        if (!self.spent) { return; }
+        var why = NO_MEMORY;
+        if (self.fault != "") {
+            if (self.level >= 0) { return; }
+            # When it was the page that says so, none stands there.
+            let again = self.spentShown == self.document_ and self.document_ >= 0;
+            why = FAULT;
+            self.renew();
+            self.fault = "";
+            if (again) { return; }
+        } else {
+            if (self.top.content == None or self.spentShown == self.document_) { return; }
+            self.takeBack();
+        }
         self.askers = [];
         self.tellsSpent = true;
         # The old document hears of its end meanwhile.
+        let before = self.enter();
         try {
             if (self.at >= 0) {
                 let s = self.steps[self.at];
                 let e = s.top;
-                self.top.failNow(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = s.number, html = e.html, sandbox = e.sandbox), NO_MEMORY);
+                self.top.failNow(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = s.number, html = e.html, sandbox = e.sandbox), why);
             } else { self.top.dropContent(); }
-        } finally {
+        } catch (BaseException as x) { self.fell(x, before); } finally {
+            self.level = before;
             self.tellsSpent = false;
             self.spentShown = self.document_;
         }
+        # Not even that can be shown.
+        if (self.fault != "") {
+            self.renew();
+            self.fault = "";
+        }
         self.embedder().onNeedsPaint(self.number_);
+    }
+    # Another frame at the top. The documents that were there hear nothing of it, and nobody answers what they asked.
+    safe modifier func renew(): void {
+        let old = self.top;
+        let hosts = self.hosts;
+        let asked = self.questions;
+        let f = Frame(self.engine.newNumber(), None, -1, self, self.widthPx(), self.heightPx(), self.scale);
+        f.dark = old.dark;
+        self.top = f;
+        self.frames = {};
+        self.frames[f.number] = f;
+        self.hosts = {};
+        self.shown = {};
+        self.restores = {};
+        self.questions = [];
+        self.askers = [];
+        self.found = [];
+        self.foundAt = -1;
+        self.redrawn = [];
+        self.document_ = -1;
+        self.shownDocument = -1;
+        self.menuOf = None;
+        self.wanted = None;
+        self.left_.push(old);
+        for (q in asked) { self.embedder().onAskOver(self.number_, q.question.id); }
+        self.orderly(func(): void { safe { old.close(); } });
+        for (h in hosts.values()) { self.orderly(func(): void { safe { h.close(); } }); }
+        match (self.access) {
+            Some(a) => { self.orderly(func(): void { safe { a.close(); } }); }
+            None => {}
+        }
+    }
+    # Closing what is broken may break too.
+    safe modifier func orderly(close: fn(): void): void {
+        try { close(); } catch (BaseException as x) { if (self.engine.isRaised(x)) { throw x; } }
     }
     pub func isGone(): bool { return self.closed; }
     pub func isLeaving(): bool { return self.leaving_ > 0; }
@@ -1970,6 +2206,23 @@ pub class Page implements FrameOwner, PageServices, PageView {
         let n = self.askers.length();
         return if (n > 0) { Some(self.askers[n - 1]) } else { None };
     }
+}
+
+# The usual ones: a compiled program cannot be asked for the name of a class.
+func nameOf(x: BaseException): string {
+    let name = if (x is IndexError) { "IndexError" }
+        else if (x is KeyError) { "KeyError" }
+        else if (x is NumericOverflowError) { "NumericOverflowError" }
+        else if (x is IntegerDivisionError) { "IntegerDivisionError" }
+        else if (x is UnwrapError) { "UnwrapError" }
+        else if (x is CollectionModifiedError) { "CollectionModifiedError" }
+        else if (x is ValueError) { "ValueError" }
+        else if (x is TypeError) { "TypeError" }
+        else if (x is IoError) { "IoError" }
+        else if (x is CapabilityError) { "CapabilityError" }
+        else if (x is RuntimeError) { "RuntimeError" }
+        else { "Exception" };
+    return name + ": " + x.message;
 }
 
 class MessageTask implements Callback {
