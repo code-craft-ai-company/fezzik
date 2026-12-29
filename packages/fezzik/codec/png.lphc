@@ -1,11 +1,12 @@
 @mode(host.native)
 
-# PNG (third edition) with its animations. The gamma and colour profile chunks are ignored; so are wrong checksums. What a cut
+# PNG (third edition) with its animations, decoded in steps. The gamma and colour profile chunks are ignored; so are wrong checksums. What a cut
 # or damaged file still has is shown, the rest stays transparent.
 
 from fezzik.base.bitmap import (Bitmap, DecodedImage);
-from fezzik.codec.common import (ImageError, Canvas, be16, be32, isAt, checkSize, still, oriented, exifOrientation);
+from fezzik.codec.common import (ImageError, Canvas, Turning, isAt, checkSize, still, oriented, exifOrientation, packedBe16, packedBe32);
 from fezzik.compress.inflate import (InflateStream, INFLATE_ZLIB);
+from fezzik.compress.packed import (Packed, packed, partOfPacked);
 
 const IHDR: int = 0x49484452;
 const PLTE: int = 0x504C5445;
@@ -17,8 +18,31 @@ const FCTL: int = 0x6663544C;
 const FDAT: int = 0x66644154;
 const EXIF: int = 0x65584966;
 
-final class PngReader {
-    let d: bytes;
+# What the next step does.
+const LOOK: int = 0;
+const CHUNKS: int = 1;
+const FILL: int = 2;
+const ROWS: int = 3;
+const TURN: int = 4;
+const LINES: int = 5;
+const DONE: int = 6;
+
+# About what one step does: bytes of rows and pixels together, chunks, blocks of the compressed data, transparent pixels.
+const STEP_WORK: int = 4096;
+const STEP_CHUNKS: int = 256;
+const STEP_BLOCKS: int = 16;
+const STEP_FILL: int = 65536;
+# The compressed bytes that the stream gets at once, and the most bytes of EXIF data that are looked at.
+const PIECE: int = 16384;
+const MOST_EXIF: int = 65536;
+# Used output is dropped this often: seldom enough to be cheap, and little enough for one step.
+const COMPACT: int = 131072;
+# As libpng has it. A row is held whole, so a small file must not ask for a long one.
+const MOST_SIDE: int = 1000000;
+
+pub final class PngReader {
+    let d: Packed;
+    let maxPixels: int;
     pub var width: int = 0;
     pub var height: int = 0;
     var depth: int = 0;
@@ -30,27 +54,92 @@ final class PngReader {
     var key1: int = -1;
     var key2: int = -1;
     pub var orientation: int = 1;
-    # The compressed data of the current frame: start and end of each piece.
+    var stage: int = LOOK;
+    # Where the next chunk starts.
+    var at: int = 33;
+    # How often an animation plays, -1 for a still picture; whether to take the default image alone, as if there were no animation.
+    var plays: int = -1;
+    var isPlain: bool = false;
+    var seenData: bool = false;
+    # The frame whose data is being collected: x, y, width, height, delay, dispose, blend; whether it was shown, and whether no other follows.
+    var frame: list[int] = [];
+    var isShown: bool = false;
+    var isLast: bool = false;
+    var canvas: Canvas? = None;
+    # The compressed data of the current frame: start and end of each piece; the piece and the place in it that the stream gets next.
     var pieces: list[int] = [];
-    var pix: list[uint32] = [];
+    var piece: int = 0;
+    var pieceAt: int = 0;
+    var z: InflateStream = InflateStream(INFLATE_ZLIB, 0);
+    # The size of what is being decoded, and its current pass and row.
+    var w: int = 0;
+    var h: int = 0;
+    var pass: int = -1;
+    var passWidth: int = 0;
+    var passHeight: int = 0;
+    var x0: int = 0;
+    var y0: int = 0;
+    var dx: int = 1;
+    var dy: int = 1;
+    var y: int = 0;
+    # Bytes in a row; how many of them are there (-1: not even its filter); how many of its pixels are written.
+    var size: int = 0;
+    var got: int = -1;
+    var wrote: int = 0;
+    var filter: int = 0;
+    var anyRow: bool = false;
     # Two rows of samples, the current one at `cur` and the one above it at `up`.
     var rows: list[int] = [];
+    var rowRoom: int = 0;
     var cur: int = 0;
     var up: int = 0;
-    var canvas: Canvas? = None;
+    # For an animation all pixels of the frame, otherwise those of one row, which then go to `picture`. That one is packed
+    # and there from the start, since a list that is handed on is copied.
+    var pix: list[uint32] = [];
+    var picture: Bitmap = Bitmap(0, 0, false, []);
+    var half: int = -1;
+    var turning: Turning? = None;
+    pub var result: DecodedImage? = None;
 
-    pub func constructor(d: bytes) {
+    pub func constructor(d: Packed, maxPixels: int) {
         self.d = d;
+        self.maxPixels = maxPixels;
+    }
+
+    ## Whether width and height, turned as the picture will be, are known.
+    pub func isSized(): bool { return self.stage != LOOK; }
+
+    ## Does some of the work, about a fifth of a millisecond. True when `result` is there.
+    pub safe modifier func step(): bool {
+        if (self.stage == LOOK) {
+            self.look();
+        } else if (self.stage == CHUNKS) {
+            self.chunks();
+        } else if (self.stage == FILL) {
+            self.fill();
+        } else if (self.stage == LINES) {
+            self.lines();
+        } else if (self.stage == ROWS) {
+            self.someRows();
+        } else if (self.stage == TURN) {
+            let t = self.turning!;
+            if (t.step()) {
+                let b = t.result;
+                self.result = Some(still(b));
+                self.stage = DONE;
+            }
+        }
+        return self.stage == DONE;
     }
 
     # The image's header, whose chunk's data is at 16.
     pub safe modifier func header(): void {
-        if (self.d.len() < 33 or be32(self.d, 12) != IHDR) { throw ImageError("png: no header"); }
-        self.width = be32(self.d, 16);
-        self.height = be32(self.d, 20);
-        self.depth = self.d[24] as int;
-        self.kind = self.d[25] as int;
-        self.interlaced = self.d[28] == 1;
+        if (self.d.length() < 33 or packedBe32(self.d, 12) != IHDR) { throw ImageError("png: no header"); }
+        self.width = packedBe32(self.d, 16);
+        self.height = packedBe32(self.d, 20);
+        self.depth = self.d.at(24);
+        self.kind = self.d.at(25);
+        self.interlaced = self.d.at(28) == 1;
         let ok = match (self.kind) {
             0 => [1, 2, 4, 8, 16].contains(self.depth),
             3 => [1, 2, 4, 8].contains(self.depth),
@@ -59,7 +148,8 @@ final class PngReader {
             6 => self.depth == 8 or self.depth == 16,
             _ => false,
         };
-        if (!ok or self.d[26] != 0 or self.d[27] != 0 or self.d[28] > 1) { throw ImageError("png: unknown kind of image"); }
+        if (!ok or self.d.at(26) != 0 or self.d.at(27) != 0 or self.d.at(28) > 1) { throw ImageError("png: unknown kind of image"); }
+        if (self.width > MOST_SIDE or self.height > MOST_SIDE) { throw ImageError("the image is too large"); }
     }
 
     func channels(): int {
@@ -69,95 +159,103 @@ final class PngReader {
         return 1;
     }
 
-    pub safe modifier func read(maxPixels: int): DecodedImage {
-        self.header();
-        checkSize(self.width, self.height, maxPixels);
-        let size = self.d.len();
-        var plays = -1;
-        # The frame whose data is being collected: x, y, width, height, delay, dispose, blend.
-        var frame: list[int] = [];
-        var seenData = false;
-        var at = 33;
-        while (at + 8 <= size) {
-            let length = be32(self.d, at);
-            let tag = be32(self.d, at + 4);
-            let start = at + 8;
-            let end = if (start + length < size) { start + length } else { size };
-            at = start + length + 4;
+    # The header, and how the picture is turned: the EXIF chunk may stand anywhere.
+    safe modifier func look(): void {
+        if (self.width == 0) {
+            self.header();
+            checkSize(self.width, self.height, self.maxPixels);
+        }
+        var some = 0;
+        while (self.at + 8 <= self.d.length() and some < STEP_CHUNKS) {
+            some = some + 1;
+            let length = packedBe32(self.d, self.at);
+            let tag = packedBe32(self.d, self.at + 4);
+            if (tag == IEND) { self.at = self.d.length(); } else {
+                if (tag == EXIF) { self.exif(self.at + 8, length); }
+                self.at = self.at + length + 12;
+            }
+        }
+        if (self.at + 8 > self.d.length()) {
+            self.at = 33;
+            self.stage = CHUNKS;
+        }
+    }
+
+    safe modifier func exif(start: int, length: int): void {
+        let part = partOfPacked(self.d, start, if (length < MOST_EXIF) { length } else { MOST_EXIF });
+        self.orientation = exifOrientation(part, 0, part.len());
+    }
+
+    # Looks through the chunks. It stops at a frame that is to be decoded, and goes on at the same place afterwards.
+    safe modifier func chunks(): void {
+        let end_ = self.d.length();
+        var some = 0;
+        while (!self.isLast and self.at + 8 <= end_) {
+            if (some == STEP_CHUNKS) { return; }
+            some = some + 1;
+            let length = packedBe32(self.d, self.at);
+            let tag = packedBe32(self.d, self.at + 4);
+            let start = self.at + 8;
+            let end = if (start + length < end_) { start + length } else { end_ };
             if (tag == PLTE) {
                 self.palette.clear();
                 var p = start;
                 while (p + 3 <= end and self.palette.len() < 256) {
-                    self.palette.push(0xFF000000 | (be16(self.d, p) << 8) | (self.d[p + 2] as int));
+                    self.palette.push(0xFF000000 | (packedBe16(self.d, p) << 8) | self.d.at(p + 2));
                     p = p + 3;
                 }
             } else if (tag == TRNS) {
                 self.transparency(start, end);
-            } else if (tag == ACTL and end - start >= 8 and !seenData) {
-                plays = be32(self.d, start + 4);
-                self.canvas = Some(Canvas(self.width, self.height, maxPixels));
+            } else if (tag == ACTL and end - start >= 8 and !self.seenData and !self.isPlain) {
+                self.plays = packedBe32(self.d, start + 4);
+                self.canvas = Some(Canvas(self.width, self.height, self.maxPixels));
             } else if (tag == IDAT) {
-                seenData = true;
+                self.seenData = true;
                 self.pieces.push(start);
                 self.pieces.push(end);
-            } else if (tag == EXIF) {
-                self.orientation = exifOrientation(self.d, start, end);
-            } else if (tag == FCTL and end - start >= 26 and plays >= 0) {
-                if (seenData) {
-                    if (!self.finish(frame)) { break; }
+            } else if (tag == FCTL and end - start >= 26 and self.plays >= 0) {
+                if (self.seenData) {
+                    if (!self.isShown and self.beginFrame()) { return; }
+                    self.isShown = false;
                     self.pieces.clear();
                 }
-                frame = [be32(self.d, start + 12), be32(self.d, start + 16), be32(self.d, start + 4), be32(self.d, start + 8),
-                    delayOf(be16(self.d, start + 20), be16(self.d, start + 22)), self.d[start + 24] as int, self.d[start + 25] as int];
-                if (frame[2] == 0 or frame[3] == 0 or frame[0] + frame[2] > self.width or frame[1] + frame[3] > self.height) {
-                    frame = [];
-                    break;
+                self.frame = [packedBe32(self.d, start + 12), packedBe32(self.d, start + 16), packedBe32(self.d, start + 4), packedBe32(self.d, start + 8),
+                    delayOf(packedBe16(self.d, start + 20), packedBe16(self.d, start + 22)), self.d.at(start + 24), self.d.at(start + 25)];
+                if (self.frame[2] == 0 or self.frame[3] == 0 or self.frame[0] + self.frame[2] > self.width or self.frame[1] + self.frame[3] > self.height) {
+                    self.frame = [];
+                    self.isLast = true;
                 }
-            } else if (tag == FDAT and end - start >= 4 and frame.len() > 0) {
+            } else if (tag == FDAT and end - start >= 4 and self.frame.len() > 0) {
                 self.pieces.push(start + 4);
                 self.pieces.push(end);
             } else if (tag == IEND) {
-                break;
+                self.isLast = true;
             }
+            self.at = start + length + 4;
         }
-        if (plays >= 0) {
+        self.isLast = true;
+        if (self.plays >= 0) {
             let c = self.canvas!;
-            if (c.hasRoom()) { self.finish(frame); }
-            if (c.count() > 0) { return self.turned(c.result(plays)); }
-        }
-        if (!seenData) { throw ImageError("png: no image data"); }
-        if (plays >= 0) {
-            # An animation without frames: the default image is all there is.
-            return PngReader(self.d).plain(maxPixels);
-        }
-        self.decode(self.width, self.height);
-        return self.turned(still(Bitmap(self.width, self.height, false, self.pix)));
-    }
-
-    # The default image alone.
-    pub safe modifier func plain(maxPixels: int): DecodedImage {
-        self.header();
-        var at = 33;
-        while (at + 8 <= self.d.len()) {
-            let length = be32(self.d, at);
-            let tag = be32(self.d, at + 4);
-            let end = if (at + 8 + length < self.d.len()) { at + 8 + length } else { self.d.len() };
-            if (tag == IDAT) {
-                self.pieces.push(at + 8);
-                self.pieces.push(end);
-            } else if (tag == TRNS) {
-                self.transparency(at + 8, end);
-            } else if (tag == PLTE) {
-                var p = at + 8;
-                while (p + 3 <= end and self.palette.len() < 256) {
-                    self.palette.push(0xFF000000 | (be16(self.d, p) << 8) | (self.d[p + 2] as int));
-                    p = p + 3;
-                }
+            if (!self.isShown and c.hasRoom() and self.beginFrame()) { return; }
+            if (c.count() > 0) {
+                let all = c.result(self.plays);
+                self.result = Some(self.turned(all));
+                self.stage = DONE;
+                return;
             }
-            at = at + length + 12;
         }
-        self.decode(self.width, self.height);
-        return still(Bitmap(self.width, self.height, false, self.pix));
+        if (!self.seenData) { throw ImageError("png: no image data"); }
+        if (self.plays >= 0) {
+            # An animation without frames: the default image is all there is.
+            self.plays = -1;
+            self.isPlain = true;
+            self.isLast = false;
+            self.palette.clear();
+            self.pieces.clear();
+            self.at = 33;
+            return;
+        }
+        self.begin(self.width, self.height);
     }
 
     func turned(i: DecodedImage): DecodedImage {
@@ -173,98 +271,260 @@ final class PngReader {
         if (self.kind == 3) {
             var i = 0;
             while (start + i < end and i < self.palette.len()) {
-                self.palette[i] = (self.palette[i] & 0xFFFFFF) | ((self.d[start + i] as int) << 24);
+                self.palette[i] = (self.palette[i] & 0xFFFFFF) | (self.d.at(start + i) << 24);
                 i = i + 1;
             }
         } else if (self.kind == 0 and end - start >= 2) {
-            self.key0 = be16(self.d, start);
+            self.key0 = packedBe16(self.d, start);
         } else if (self.kind == 2 and end - start >= 6) {
-            self.key0 = be16(self.d, start);
-            self.key1 = be16(self.d, start + 2);
-            self.key2 = be16(self.d, start + 4);
+            self.key0 = packedBe16(self.d, start);
+            self.key1 = packedBe16(self.d, start + 2);
+            self.key2 = packedBe16(self.d, start + 4);
         }
     }
 
-    # Decodes the collected frame and shows it. Answers whether another may follow.
-    safe modifier func finish(frame: list[int]): bool {
+    # Starts with the collected frame. False when nothing is collected.
+    safe modifier func beginFrame(): bool {
+        if (self.frame.len() == 0 or self.pieces.len() == 0) { return false; }
+        self.isShown = true;
+        self.begin(self.frame[2], self.frame[3]);
+        return true;
+    }
+
+    # Shows the frame that is in `pix`.
+    safe modifier func show(): void {
         let c = self.canvas!;
-        if (frame.len() == 0 or self.pieces.len() == 0) { return true; }
-        let dispose = if (frame[5] == 2 and c.count() == 0) { 1 } else { frame[5] };
-        try {
-            self.decode(frame[2], frame[3]);
-        } catch (ImageError as e) {
-            if (c.count() == 0) { throw ImageError(e.message); }
-            return false;
-        }
+        let f = self.frame;
+        let dispose = if (f[5] == 2 and c.count() == 0) { 1 } else { f[5] };
         if (dispose == 2) { c.save(); }
-        c.place(frame[0], frame[1], frame[2], frame[3], self.pix, frame[6] == 1);
-        c.show(frame[4]);
+        c.place(f[0], f[1], f[2], f[3], self.pix, f[6] == 1);
+        c.show(f[4]);
         if (dispose == 1) {
-            c.clear(frame[0], frame[1], frame[2], frame[3]);
+            c.clear(f[0], f[1], f[2], f[3]);
         } else if (dispose == 2) {
             c.restore();
         }
-        return c.hasRoom();
+        if (!c.hasRoom()) { self.isLast = true; }
+        self.stage = CHUNKS;
     }
 
-    # Decodes `pieces` as an image of w * h pixels into `pix`.
-    safe modifier func decode(w: int, h: int): void {
-        self.pix = [0 as uint32 for i in 0..w * h];
-        let bits = self.channels() * self.depth;
-        let z = InflateStream(INFLATE_ZLIB, (((w * bits + 7) / 8) + 8) * h * 2 + 65536);
+    # Starts with `pieces` as an image of w * h pixels.
+    safe modifier func begin(w: int, h: int): void {
+        self.w = w;
+        self.h = h;
+        let row = (w * self.channels() * self.depth + 7) / 8;
+        let z = InflateStream(INFLATE_ZLIB, (row + 8) * h * 2 + 65536);
         z.verify = false;
-        var piece = 0;
-        var wrote = false;
-        for (pass in 0..(if (self.interlaced) { 7 } else { 1 })) {
-            var x0 = 0;
-            var y0 = 0;
-            var dx = 1;
-            var dy = 1;
+        z.mostBlocks = STEP_BLOCKS;
+        self.z = z;
+        self.picture = Bitmap(w, h, false, []);
+        self.piece = 0;
+        self.pieceAt = 0;
+        self.anyRow = false;
+        self.rows = [];
+        self.rowRoom = 2 * row;
+        # Named: the bound of a comprehension cannot use `self` (loup#4263).
+        let count = if (self.plays >= 0) { w * h } else { w };
+        self.pix = [0 as uint32 for i in 0..count];
+        self.pass = -1;
+        self.stage = LINES;
+    }
+
+    # Room for two rows.
+    safe modifier func lines(): void {
+        var end = self.rows.len() + STEP_FILL;
+        if (end > self.rowRoom) { end = self.rowRoom; }
+        while (self.rows.len() < end) { self.rows.push(0); }
+        if (end < self.rowRoom) { return; }
+        self.nextPass();
+        # The passes write here and there, so all has to be there.
+        self.stage = if (self.interlaced and self.plays < 0) { FILL } else { ROWS };
+    }
+
+    # Goes to the next pass that has pixels. False when there is none.
+    safe modifier func nextPass(): bool {
+        let last = if (self.interlaced) { 6 } else { 0 };
+        while (self.pass < last) {
+            self.pass = self.pass + 1;
             if (self.interlaced) {
-                x0 = [0, 4, 0, 2, 0, 1, 0][pass];
-                y0 = [0, 0, 4, 0, 2, 0, 1][pass];
-                dx = [8, 8, 4, 4, 2, 2, 1][pass];
-                dy = [8, 8, 8, 4, 4, 2, 2][pass];
+                self.x0 = [0, 4, 0, 2, 0, 1, 0][self.pass];
+                self.y0 = [0, 0, 4, 0, 2, 0, 1][self.pass];
+                self.dx = [8, 8, 4, 4, 2, 2, 1][self.pass];
+                self.dy = [8, 8, 8, 4, 4, 2, 2][self.pass];
             }
-            let pw = (w - x0 + dx - 1) / dx;
-            let ph = (h - y0 + dy - 1) / dy;
-            if (pw <= 0 or ph <= 0) { continue; }
-            let size = (pw * bits + 7) / 8;
-            self.rows = [0 for i in 0..2 * size];
+            self.passWidth = (self.w - self.x0 + self.dx - 1) / self.dx;
+            self.passHeight = (self.h - self.y0 + self.dy - 1) / self.dy;
+            if (self.passWidth <= 0 or self.passHeight <= 0) { continue; }
+            self.size = (self.passWidth * self.channels() * self.depth + 7) / 8;
             self.cur = 0;
-            self.up = size;
-            for (y in 0..ph) {
-                while (z.out.len() - z.taken <= size) {
-                    let ok = z.pump(z.taken + size + 1).is_ok();
-                    if (z.out.len() - z.taken > size) { break; }
-                    if (!ok or z.finished() or piece >= self.pieces.len()) {
-                        if (!wrote) { throw ImageError("png: damaged image data"); }
-                        return;
+            self.up = self.size;
+            if (self.pass > 0) {
+                for (i in 0..self.size) { self.rows[self.up + i] = 0; }
+            }
+            self.y = 0;
+            self.got = -1;
+            self.wrote = 0;
+            return true;
+        }
+        return false;
+    }
+
+    # Transparent pixels: before the passes for all of the picture, after damaged data for the rest of it.
+    safe modifier func fill(): void {
+        let all = (self.w * self.h + 1) / 2;
+        var end = self.picture.pairs.len() + STEP_FILL / 2;
+        if (end > all) { end = all; }
+        while (self.picture.pairs.len() < end) { self.picture.pairs.push(0); }
+        if (end == all) {
+            if (self.interlaced and !self.anyRow) { self.stage = ROWS; } else { self.finish(); }
+        }
+    }
+
+    # No more rows, or the data is damaged: what there is, is shown.
+    safe modifier func endRows(): void {
+        self.rows = [];
+        if (self.plays >= 0) {
+            self.show();
+            return;
+        }
+        if (self.half >= 0) {
+            self.picture.pairs.push(self.half);
+            self.half = -1;
+        }
+        if (self.picture.pairs.len() < (self.w * self.h + 1) / 2) { self.stage = FILL; } else { self.finish(); }
+    }
+
+    safe modifier func finish(): void {
+        self.pix = [];
+        let b = self.picture;
+        self.picture = Bitmap(0, 0, false, []);
+        if (self.orientation == 1) {
+            self.result = Some(still(b));
+            self.stage = DONE;
+        } else {
+            self.turning = Some(Turning(b, self.orientation));
+            self.stage = TURN;
+        }
+    }
+
+    # Gives the stream more to do. False when nothing more comes out of it.
+    safe modifier func more(): bool {
+        if (self.z.paused) { return self.z.pump(self.z.taken + PIECE).is_ok(); }
+        if (self.z.finished()) { return false; }
+        while (self.piece < self.pieces.len() and self.pieces[self.piece] + self.pieceAt >= self.pieces[self.piece + 1]) {
+            self.piece = self.piece + 2;
+            self.pieceAt = 0;
+        }
+        if (self.piece >= self.pieces.len()) { return false; }
+        let from_ = self.pieces[self.piece] + self.pieceAt;
+        let left = self.pieces[self.piece + 1] - from_;
+        # Named: what is made for a call is never freed in a native build (docs/loup-findings.md).
+        let part = partOfPacked(self.d, from_, if (left < PIECE) { left } else { PIECE });
+        self.pieceAt = self.pieceAt + part.len();
+        self.z.give(part);
+        return self.z.pump(self.z.taken + PIECE).is_ok();
+    }
+
+    # The frames before a bad one are shown; there is no picture when it is the first.
+    safe modifier func fault(why: string): void {
+        if (self.plays < 0 or self.canvas!.count() == 0) { throw ImageError(why); }
+        self.isLast = true;
+        self.stage = CHUNKS;
+    }
+
+    safe modifier func someRows(): void {
+        var work = 0;
+        while (work < STEP_WORK) {
+            let there = self.z.out.len() - self.z.taken;
+            if (self.got < self.size) {
+                if (there == 0) {
+                    # An error may come after some output, which counts.
+                    let ok = self.more();
+                    if (!ok and self.z.out.len() == self.z.taken) {
+                        if (self.anyRow) { self.endRows(); } else { self.fault("png: damaged image data"); }
                     }
-                    # Named: a slice made for a call is never freed in a native build (docs/loup-findings.md).
-                    let part = self.d[self.pieces[piece]:self.pieces[piece + 1]];
-                    z.give(part);
-                    piece = piece + 2;
+                    return;
                 }
-                self.unfilter(edits: z, size, if (bits >= 8) { bits / 8 } else { 1 });
-                self.emit((y0 + y * dy) * w + x0, dx, pw);
-                wrote = true;
-                z.compact();
-                let t = self.up;
-                self.up = self.cur;
-                self.cur = t;
+                if (self.got < 0) {
+                    self.filter = self.z.out[self.z.taken];
+                    self.z.taken = self.z.taken + 1;
+                    self.got = 0;
+                    work = work + 1;
+                    continue;
+                }
+                var n = self.size - self.got;
+                if (n > there) { n = there; }
+                if (n > STEP_WORK) { n = STEP_WORK; }
+                self.unfilter(self.got, self.got + n);
+                self.got = self.got + n;
+                self.z.compact(COMPACT);
+                work = work + n;
+                if (self.got == self.size and self.filter > 4) {
+                    self.fault("png: unknown filter");
+                    return;
+                }
+                continue;
+            }
+            var to = self.wrote + STEP_WORK;
+            if (to > self.passWidth) { to = self.passWidth; }
+            let place = (self.y0 + self.y * self.dy) * self.w + self.x0;
+            if (self.plays >= 0) { self.emit(place, self.dx, self.wrote, to); } else {
+                self.emit(0, 1, self.wrote, to);
+                if (self.interlaced) { self.scatter(place, self.wrote, to); } else { self.append(self.wrote, to); }
+            }
+            work = work + to - self.wrote;
+            self.wrote = to;
+            if (to < self.passWidth) { continue; }
+            self.anyRow = true;
+            self.wrote = 0;
+            self.got = -1;
+            self.y = self.y + 1;
+            let t = self.up;
+            self.up = self.cur;
+            self.cur = t;
+            if (self.y == self.passHeight and !self.nextPass()) {
+                self.endRows();
+                return;
             }
         }
     }
 
-    # Takes one filtered row out of `z` into the current row.
-    safe modifier func unfilter(edits z: InflateStream, size: int, bpp: int): void {
-        let base = z.taken + 1;
-        let filter = z.out[z.taken];
+    # Pixels of a row behind the ones before.
+    safe modifier func append(from_: int, to: int): void {
+        var i = from_;
+        if (self.half >= 0 and i < to) {
+            self.picture.pairs.push(self.half | ((self.pix[i] as int) << 32));
+            self.half = -1;
+            i = i + 1;
+        }
+        while (i + 1 < to) {
+            self.picture.pairs.push((self.pix[i] as int) | ((self.pix[i + 1] as int) << 32));
+            i = i + 2;
+        }
+        if (i < to) { self.half = self.pix[i] as int; }
+    }
+
+    # Pixels of a pass to their places, where zeros are.
+    safe modifier func scatter(place: int, from_: int, to: int): void {
+        var p = place + from_ * self.dx;
+        for (i in from_..to) {
+            self.picture.pairs[p >> 1] = self.picture.pairs[p >> 1] | ((self.pix[i] as int) << ((p & 1) << 5));
+            p = p + self.dx;
+        }
+    }
+
+    # Takes the bytes from `from_` to `size` of a filtered row out of `z` into the current row.
+    safe modifier func unfilter(from_: int, size: int): void {
+        let z = self.z;
+        let base = z.taken - from_;
+        let filter = self.filter;
+        let bits = self.channels() * self.depth;
+        let bpp = if (bits >= 8) { bits / 8 } else { 1 };
         let cur = self.cur;
         let up = self.up;
-        var i = 0;
-        if (filter == 0) {
+        var i = from_;
+        # An unknown filter is a fault only when the row is whole; a cut file still has the rows before.
+        if (filter == 0 or filter > 4) {
             while (i < size) {
                 self.rows[cur + i] = z.out[base + i];
                 i = i + 1;
@@ -286,7 +546,7 @@ final class PngReader {
                 self.rows[cur + i] = (z.out[base + i] + ((a + self.rows[up + i]) >> 1)) & 255;
                 i = i + 1;
             }
-        } else if (filter == 4) {
+        } else {
             while (i < size) {
                 var a = 0;
                 var c = 0;
@@ -310,18 +570,16 @@ final class PngReader {
                 self.rows[cur + i] = (z.out[base + i] + best) & 255;
                 i = i + 1;
             }
-        } else {
-            throw ImageError("png: unknown filter");
         }
         z.taken = base + size;
     }
 
-    # Writes n pixels of the current row to `pix`, from `at` on in steps of `step`.
-    safe modifier func emit(at: int, step: int, n: int): void {
+    # Writes the pixels from `from_` to `n` of the current row to `pix`, where the first one's place is `at` and the next ones follow in steps of `step`.
+    safe modifier func emit(at: int, step: int, from_: int, n: int): void {
         let cur = self.cur;
-        var p = at;
-        var s = 0;
-        var i = 0;
+        var p = at + from_ * step;
+        var s = from_ * self.channels() * self.depth / 8;
+        var i = from_;
         if (self.kind == 6 and self.depth == 8) {
             while (i < n) {
                 self.pix[p] = ((self.rows[cur + s + 3] << 24) | (self.rows[cur + s] << 16) | (self.rows[cur + s + 1] << 8) | self.rows[cur + s + 2]) as uint32;
@@ -410,21 +668,20 @@ func delayOf(num: int, den: int): int { return num * 1000 / (if (den == 0) { 100
 pub func isPng(d: bytes): bool { return isAt(d, 0, b"\x89PNG\r\n\x1A\n"); }
 
 pub func pngSize(d: bytes): (int, int)? {
-    let r = PngReader(d);
-    safe { r.header(); }
-    # A turned picture swaps its sides. The EXIF chunk may stand anywhere, so all chunks are looked at.
-    var at = 33;
-    while (at + 8 <= d.len()) {
-        let length = be32(d, at);
-        if (be32(d, at + 4) == EXIF and at + 8 + length <= d.len() and exifOrientation(d, at + 8, at + 8 + length) >= 5) {
-            return Some((r.height, r.width));
-        }
-        at = at + 12 + length;
+    let r = PngReader(packed(d), 0x7FFFFFFF * 0x7FFFFFFF);
+    safe {
+        r.header();
+        while (!r.isSized()) { let done = r.step(); }
     }
-    return Some((r.width, r.height));
+    let w = if (r.orientation >= 5) { r.height } else { r.width };
+    let h = if (r.orientation >= 5) { r.width } else { r.height };
+    return Some((w, h));
 }
 
 pub func decodePng(d: bytes, maxPixels: int): DecodedImage {
-    let r = PngReader(d);
-    safe { return r.read(maxPixels); }
+    let r = PngReader(packed(d), maxPixels);
+    safe {
+        while (!r.step()) {}
+    }
+    return r.result!;
 }

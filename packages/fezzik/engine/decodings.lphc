@@ -1,0 +1,208 @@
+@mode(host.native)
+
+# The pictures that are being decoded, those of all pages together: a slice at a time, so that no page stands still meanwhile, and one after the
+# other, because a decoder takes more memory than its picture.
+
+from fezzik.base.bitmap import (DecodedImage);
+from fezzik.codec.image import (ImageDecoder);
+from fezzik.compress.packed import (Packed);
+from fezzik.engine.embed import (Embedder);
+from fezzik.engine.pictures import (Picture, pixelsIn);
+
+# How long the decoding may take of one round of the pages, ms.
+const SLICE: float = 4.0;
+# When the page whose turns count has not come for so long, another one's count, ms.
+const LOST: float = 50.0;
+
+## Which picture comes first.
+pub const RANK_SEEN: int = 0;
+pub const RANK_UNKNOWN: int = 1;
+pub const RANK_HIDDEN: int = 2;
+
+## The document that a picture is for.
+pub interface PictureOwner {
+    ## How many bytes the pixels of one more picture may take.
+    func pictureRoom(): int;
+    ## Calls `setRank` of all its decodings that are not over: whether the user sees where the picture is to stand.
+    func rankPictures(): void;
+}
+
+pub class Decoding {
+    ## The number of its page.
+    pub let page: int;
+    pub let picture: Picture;
+    let file: Packed;
+    ## Its MIME type, or "" when nobody knows it.
+    let mime: string;
+    # None when it is over: the document holds this object as well.
+    var owner: PictureOwner?;
+    var decoder: ImageDecoder?;
+    ## Nothing more is to do here. The document then has to `settle` it.
+    pub var over: bool;
+    var isDropped: bool;
+    var isSettled: bool;
+    var made: DecodedImage?;
+    ## RANK_*, or -1 while its document was not asked.
+    pub var rank: int;
+
+    pub func constructor(page: int, picture: Picture, file: Packed, mime: string, owner: PictureOwner) {
+        self.page = page;
+        self.picture = picture;
+        self.file = file;
+        self.mime = mime;
+        self.owner = Some(owner);
+        self.decoder = None;
+        self.over = false;
+        self.isDropped = false;
+        self.isSettled = false;
+        self.made = None;
+        self.rank = -1;
+    }
+
+    pub safe modifier func setRank(rank: int): void { self.rank = rank; }
+
+    ## Has the document rank all its pictures, unless that was done for another one of them.
+    pub safe modifier func ask(): void {
+        if (self.rank >= 0) { return; }
+        self.rank = RANK_UNKNOWN;
+        match (self.owner) {
+            Some(o) => { o.rankPictures(); }
+            None => {}
+        }
+    }
+
+    ## Does some of the work. True when it is over.
+    pub safe modifier func step(): bool {
+        if (self.over) { return true; }
+        if (self.decoder == None) {
+            # What there is room for is asked only now: until its turn came, others may have taken it.
+            match (self.owner) {
+                Some(o) => { self.decoder = Some(ImageDecoder(self.file, pixelsIn(o.pictureRoom()))); }
+                None => {}
+            }
+        }
+        let d = self.decoder!;
+        if (!d.step()) {
+            if (d.width > 0 and !self.picture.isSized) { self.picture.setSize(d.width, d.height); }
+            return false;
+        }
+        self.made = d.result;
+        self.end();
+        return true;
+    }
+
+    safe modifier func end(): void {
+        self.over = true;
+        self.decoder = None;
+        self.owner = None;
+    }
+
+    ## The bytes of the pixels that wait here for `settle`.
+    pub func bytesHeld(): int {
+        var n = 0;
+        match (self.made) {
+            Some(d) => { for (f in d.frames) { n = n + f.bytesHeld(); } }
+            None => {}
+        }
+        return n;
+    }
+
+    ## Nobody wants the picture any more.
+    pub safe modifier func drop(): void {
+        self.isDropped = true;
+        self.made = None;
+        self.end();
+    }
+
+    ## Now, to the end: somebody cannot wait.
+    pub safe modifier func finish(): void {
+        while (!self.step()) {}
+        self.settle();
+    }
+
+    ## Gives the picture its pixels, when it is over.
+    pub safe modifier func settle(): void {
+        if (!self.over or self.isDropped or self.isSettled) { return; }
+        self.isSettled = true;
+        match (self.made) {
+            Some(d) => { self.picture.take(self.file, d); }
+            None => { self.picture.takeOther(self.file, self.mime); }
+        }
+        self.made = None;
+    }
+}
+
+pub class Decodings {
+    var all: list[Decoding];
+    var current: Decoding?;
+    # The page whose turns count: one slice for each of them is one for each round of all pages.
+    var leader: int;
+    var last: float;
+    # The last turn that could have worked was given up, as another page may have had the slice of that round.
+    var waited: bool;
+
+    pub func constructor() {
+        self.all = [];
+        self.current = None;
+        self.leader = 0;
+        self.last = 0.0;
+        self.waited = false;
+    }
+
+    pub safe modifier func add(d: Decoding): void { self.all.push(d); }
+
+    ## In a turn of this page. Whose pictures are decoded has nothing to do with whose turn it is.
+    pub safe modifier func work(page: int, clock: Embedder): void {
+        let start = clock.monotonic();
+        self.tidy();
+        if (page != self.leader and start - self.last < LOST) {
+            for (d in self.all) { if (d.page == self.leader) { return; } }
+            if (!self.waited) {
+                self.waited = true;
+                self.leader = page;
+                return;
+            }
+        }
+        self.waited = false;
+        self.leader = page;
+        while (true) {
+            if (self.current == None) { self.current = self.next(); }
+            match (self.current) {
+                Some(d) => {
+                    if (d.step()) {
+                        self.current = None;
+                        self.tidy();
+                    }
+                }
+                None => { return; }
+            }
+            self.last = clock.monotonic();
+            if (self.last - start >= SLICE) { return; }
+        }
+    }
+
+    ## Lets go of those that are over or dropped.
+    pub safe modifier func tidy(): void {
+        match (self.current) {
+            Some(d) => { if (d.over) { self.current = None; } }
+            None => {}
+        }
+        var left: list[Decoding] = [];
+        for (d in self.all) { if (!d.over) { left.push(d); } }
+        if (left.length() < self.all.length()) { self.all = left; }
+    }
+
+    safe modifier func next(): Decoding? {
+        for (d in self.all) { d.setRank(-1); }
+        for (d in self.all) { d.ask(); }
+        var best: Decoding? = None;
+        var rank = RANK_HIDDEN + 1;
+        for (d in self.all) {
+            if (d.rank < rank) {
+                rank = d.rank;
+                best = Some(d);
+            }
+        }
+        return best;
+    }
+}

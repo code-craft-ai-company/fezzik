@@ -3,23 +3,26 @@
 # The engine through its own door: an embedder with a scheme of its own, a script language that writes down what it is given.
 
 from debug.assert import (expect, expectEq);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.codec.png_write import (encodePng);
 from fezzik.dom.custom import (Reaction);
 from fezzik.engine.zone import (UtcZone, isZoneName, zoneOf);
 from fezzik.engine.clone import (bytesOf);
 from fezzik.engine.embed import (ASK_CONFIRM, ASK_PERMISSION, ASK_PROMPT, PERMISSION_CAMERA, Answer, Embedder, OutgoingRequest, PageMessage, PageOptions, Question, RequestDecision);
+from fezzik.engine.decodings import (Decoding, Decodings, PictureOwner);
 from fezzik.engine.engine import (Engine);
 from fezzik.engine.frame import (Frame);
 from fezzik.engine.host_embedder import (HostEmbedder, MOST_OF_FILE);
 from fezzik.engine.loading import (Partition);
 from fezzik.engine.modules import (namedModules);
 from fezzik.engine.page import (Page);
-from fezzik.engine.pictures import (Picture);
+from fezzik.engine.pictures import (PICTURE_FAILED, PICTURE_READY, PICTURE_WAITING, Picture);
 from fezzik.engine.policy import (DocumentPolicy);
 from fezzik.files.linux import (linuxFiles);
 from fezzik.files.tests.scratch import (inScratch, stretch);
 from fezzik.font.disk import (FontDisk);
 from fezzik.compress.held import (Held);
-from fezzik.compress.packed import (bytesOfPacked, packed);
+from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
 from fezzik.net.connect import (Connection, Connector, Dialing);
 from fezzik.net.fetch import (NetworkSession);
 from fezzik.net.near import (AddressRule);
@@ -193,6 +196,7 @@ class Answered implements ResponseCallback {
 # A site "app:" from a table, and a clock that moves by itself.
 class Site : Embedder {
     pub let pages: dict[string, string];
+    pub let pictures: dict[string, bytes];
     pub let notes: Notes;
     pub let clock: list[float];
     pub let closings: Closings;
@@ -202,6 +206,7 @@ class Site : Embedder {
     pub var meanwhile: Option[fn(): void];
     pub func constructor(notes: Notes) {
         self.pages = {};
+        self.pictures = {};
         self.notes = notes;
         self.clock = [0.0];
         self.closings = Closings();
@@ -219,6 +224,10 @@ class Site : Embedder {
     pub override func isStandardScheme(scheme: string): bool { return scheme == "app"; }
     pub override safe func serve(request: OutgoingRequest): Answer? {
         let path = request.url.split("?")[0];
+        match (self.pictures.get(path)) {
+            Some(file) => { return Some(Answer(200, [("content-type", "image/png")], file)); }
+            None => {}
+        }
         match (self.pages.get(path)) {
             Some(text) => {
                 self.notes.add("load " + request.url);
@@ -305,6 +314,43 @@ class PageRig {
     pub safe func wait(ms: float): void {
         let end = self.site.clock[0] + ms;
         while (!self.page.closed and self.site.clock[0] < end) { let next = self.page.tick(0); }
+    }
+    pub safe func picture(name: string): Picture? {
+        match (self.page.top.content) {
+            Some(c) => { return c.rendering.controls.pictures.find("app://x/" + name); }
+            None => { return None; }
+        }
+    }
+    pub safe func isSized(name: string): bool {
+        match (self.picture(name)) {
+            Some(p) => { return p.isSized; }
+            None => { return false; }
+        }
+    }
+    pub safe func state(name: string): int {
+        match (self.picture(name)) {
+            Some(p) => { return p.state; }
+            None => { return -1; }
+        }
+    }
+    pub safe func waitForSize(name: string): void {
+        var turns = 0;
+        while (turns < 1000 and !self.isSized(name)) {
+            turns = turns + 1;
+            let next = self.page.tick(0);
+        }
+        expect(self.state(name) == PICTURE_WAITING, "it is being decoded: " + name);
+    }
+    pub safe func decodeUntilSized(page: string, name: string): void {
+        self.page.navigate("app://x/" + page);
+        # The document before has the same picture.
+        let old = self.page.top.content;
+        var turns = 0;
+        while (turns < 1000 and old != None and !old!.closed) {
+            turns = turns + 1;
+            let next = self.page.tick(0);
+        }
+        self.waitForSize(name);
     }
     pub safe func node(id: string): int { return self.page.top.content!.doc.elementById(0, id); }
     pub safe func value(id: string): string { return self.page.top.content!.forms.value(self.node(id)); }
@@ -776,6 +822,147 @@ func case_pictures_let_pixels_go(): void {
     }
 }
 
+# Large enough for several slices by the clock of `Site`.
+func largePng(): bytes {
+    var pixels: list[uint32] = [];
+    for (i in 0..400 * 600) { pixels.push((0xFF000000 | (i * 7 & 0xFFFFFF)) as uint32); }
+    return encodePng(Bitmap(400, 600, false, pixels));
+}
+
+func case_pictures_are_decoded_in_slices(): void {
+    safe {
+        let file = largePng();
+        let r = PageRig({"a": "<!DOCTYPE html><title>a</title><img id=far src=far.png style='position:absolute;top:5000px'><img id=near src=near.png>", "b": "<title>b</title><p>text"});
+        r.site.pictures["app://x/far.png"] = file;
+        r.site.pictures["app://x/near.png"] = file;
+        r.page.navigate("app://x/a");
+        var turns = 0;
+        while (turns < 1000 and r.page.top.content == None) {
+            turns = turns + 1;
+            let next = r.page.tick(0);
+        }
+        while (turns < 1000 and !r.isSized("near.png")) {
+            turns = turns + 1;
+            let next = r.page.tick(0);
+        }
+        expect(r.state("near.png") == PICTURE_WAITING and !r.isSized("far.png"), "the one that is seen comes first, and its size before its pixels");
+        expect(!r.page.top.content!.complete, "the document waits");
+        let next = r.page.tick(0);
+        expect(r.page.top.content!.view.boxOf(r.node("near"))!.height == 600.0, "layout knows it");
+        var slices = 0;
+        while (slices < 1000 and r.state("near.png") == PICTURE_WAITING) {
+            slices = slices + 1;
+            let then = r.page.tick(0);
+        }
+        expect(slices > 1 and slices < 1000 and r.state("near.png") == PICTURE_READY, "in several slices");
+        expect(r.page.settle(5000.0) and r.state("far.png") == PICTURE_READY, "then the other one, and the page is loaded");
+        let b = r.page.top.content!.rendering.controls.pictures.find("app://x/far.png")!.bitmap(1, 0.0, 0.0, 1.0, FontSet(None))!;
+        expect(b.width == 400 and b.at(1001) == 0xFF000000 | 7007, "its pixels");
+    }
+}
+
+func case_pictures_that_cannot_wait_or_go(): void {
+    safe {
+        let file = largePng();
+        let r = PageRig({"a": "<!DOCTYPE html><title>a</title><img id=i src=p.png>", "b": "<title>b</title><p>text"});
+        for (name in ["p.png", "q.png", "s.png"]) { r.site.pictures["app://x/" + name] = file; }
+        r.decodeUntilSized("a", "p.png");
+        let c = r.page.top.content!;
+        c.finishPicture("app://x/p.png");
+        expect(r.state("p.png") == PICTURE_READY and !c.isDecoding(), "at once, for a canvas");
+        expect(r.page.settle(5000.0), "and the page goes on");
+
+        c.doc.putAttribute(r.node("i"), "src", "q.png");
+        r.waitForSize("q.png");
+        c.doc.putAttribute(r.node("i"), "src", "s.png");
+        r.waitForSize("s.png");
+        expect(c.rendering.controls.pictures.find("app://x/q.png") == None, "one that nobody wants now is dropped");
+        c.hurryPicture(r.node("i"));
+        expect(r.state("s.png") == PICTURE_READY, "for img.decode()");
+
+        r.decodeUntilSized("a?2", "p.png");
+        let old = r.page.top.content!;
+        r.page.navigate("app://x/b");
+        expect(r.page.settle(5000.0) and old.closed and !old.isDecoding(), "a document that leaves takes its decoder with it");
+    }
+}
+
+# While a style sheet does not come, the document takes no pictures; the decoder goes on.
+func case_pictures_that_nobody_takes_yet_count(): void {
+    safe {
+        let r = PageRig({"a": "<!DOCTYPE html><title>a</title><link id=l><img src=p.png><img src=q.png>"});
+        for (name in ["p.png", "q.png"]) { r.site.pictures["app://x/" + name] = largePng(); }
+        r.decodeUntilSized("a", "p.png");
+        let c = r.page.top.content!;
+        let before = c.pictureRoom();
+        c.doc.putAttribute(r.node("l"), "rel", "stylesheet");
+        c.doc.putAttribute(r.node("l"), "href", "http://s.test/never");
+        var turns = 0;
+        while (turns < 1000 and c.isDecoding()) {
+            turns = turns + 1;
+            let next = r.page.tick(0);
+        }
+        expect(!c.isDecoding() and r.state("p.png") == PICTURE_WAITING, "decoded, and not taken");
+        expect(before - c.pictureRoom() >= 400 * 600 * 4, "its pixels count");
+    }
+}
+
+# An address that is left again and again, and wanted by another `img` as well.
+func case_pictures_that_are_left_very_often(): void {
+    safe {
+        let r = PageRig({"a": "<!DOCTYPE html><title>a</title><img id=i src=p.png><img id=k src=p.png>"});
+        for (name in ["p.png", "q.png"]) { r.site.pictures["app://x/" + name] = largePng(); }
+        r.decodeUntilSized("a", "p.png");
+        let c = r.page.top.content!;
+        for (j in 0..20000) {
+            c.doc.putAttribute(r.node("i"), "src", if (j % 2 == 0) { "none" + (j % 5000).to_string() } else { "p.png" });
+            let now = c.pictureOf(r.node("i"));
+        }
+        c.doc.putAttribute(r.node("i"), "src", "q.png");
+        let next = r.page.tick(0);
+        expect(r.state("p.png") == PICTURE_WAITING and c.isDecoding(), "the other one still wants it");
+        c.doc.putAttribute(r.node("k"), "src", "q.png");
+        let then = r.page.tick(0);
+        expect(r.state("p.png") == -1, "now nobody does");
+        expect(r.page.settle(5000.0) and r.state("q.png") == PICTURE_READY, "and the page goes on");
+    }
+}
+
+class RoomForAll implements PictureOwner {
+    pub func pictureRoom(): int { return 100000000; }
+    pub safe modifier func rankPictures(): void { }
+}
+
+# Two pages in turn: together they take one slice for each round.
+func case_pages_share_their_slices(): void {
+    safe {
+        let file = packed(largePng());
+        let site = Site(Notes());
+        let owner = RoomForAll();
+        let queue = Decodings();
+        let one = Decoding(1, Picture("one"), file, "image/png", owner);
+        let two = Decoding(2, Picture("two"), file, "image/png", owner);
+        queue.add(one);
+        queue.add(two);
+        var rounds = 0;
+        var most = 0.0;
+        while (rounds < 1000 and !(one.over and two.over)) {
+            rounds = rounds + 1;
+            let start = site.clock[0];
+            queue.work(1, site);
+            queue.work(2, site);
+            let took = site.clock[0] - start;
+            if (took > most) { most = took; }
+        }
+        one.settle();
+        two.settle();
+        expect(one.picture.state == PICTURE_READY and two.picture.state == PICTURE_READY and rounds > 3 and most < 5.0, i"{$ rounds $} rounds, {$ most $} ms");
+        let bad = Decoding(1, Picture("bad"), packed(b"not a picture"), "image/png", owner);
+        bad.finish();
+        expect(bad.picture.state == PICTURE_FAILED, "no picture");
+    }
+}
+
 func case_files_show_their_own_folder(): void {
     let page = DocumentPolicy(parseUrl("file:///home/ann/site/a.html", None)!, "null", "file:///home/ann/site/a.html");
     let web = DocumentPolicy(parseUrl("https://a.test/site/a.html", None)!, "https://a.test", "https://a.test/site/a.html");
@@ -845,6 +1032,11 @@ func test_engine(): void {
     case_no_memory_for_a_world();
     case_files_show_their_own_folder();
     case_pictures_let_pixels_go();
+    case_pictures_are_decoded_in_slices();
+    case_pictures_that_cannot_wait_or_go();
+    case_pictures_that_nobody_takes_yet_count();
+    case_pictures_that_are_left_very_often();
+    case_pages_share_their_slices();
     case_scripts_run_in_order_and_sheets_apply();
     case_the_modules_that_a_script_names();
     case_the_time_of_a_script();

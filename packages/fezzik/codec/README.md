@@ -5,6 +5,7 @@ Image decoders and a PNG encoder. Pure functions on `bytes`; no host access.
 | Module | Function | |
 |---|---|---|
 | `fezzik.codec.image` | `decodeImage(data: bytes, maxPixels: int): Result[DecodedImage, string]` | any format, found by its signature; frames are not premultiplied and all of the canvas' size |
+| | `ImageDecoder(file: Packed, maxPixels: int)` | the same in steps: `step(): bool` until it is true, then `result` or `failure`; `width` and `height` are there early. So far for PNG, some tenths of a millisecond each; the others take one step |
 | | `imageSize(data: bytes): (int, int)?` | width and height as shown, without decoding |
 | | `imageType(data: bytes): string` | the MIME type by signature, or `""` |
 | `fezzik.codec.png_write` | `encodePng(b: Bitmap): bytes` | 8-bit RGB or RGBA, for screenshots |

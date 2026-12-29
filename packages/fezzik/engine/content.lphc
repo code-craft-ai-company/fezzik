@@ -27,6 +27,7 @@ from fezzik.engine.layout_view import (LayoutView);
 from fezzik.engine.loading import (Partition, originOfUrl);
 from fezzik.engine.media import (MEDIA_MUTE, MEDIA_NOTHING, MEDIA_PLAY, MEDIA_SEEK, MediaItem, mediaHit);
 from fezzik.engine.modules import (namedModules);
+from fezzik.engine.decodings import (Decoding, Decodings, PictureOwner, RANK_HIDDEN, RANK_SEEN, RANK_UNKNOWN);
 from fezzik.engine.pictures import (Picture, PICTURE_FAILED, PICTURE_READY, PICTURE_WAITING);
 from fezzik.engine.policy import (DocumentPolicy);
 from fezzik.engine.rendering import (Rendering, SheetSource);
@@ -78,6 +79,8 @@ pub interface ContentOwner {
     func isOutOfMemory(): bool;
     ## Shared by all documents.
     func browserSheets(): BrowserSheets;
+    ## Shared by all pages.
+    func decodings(): Decodings;
     func frameBitmap(node: int, width: float, height: float): Bitmap?;
     func refresh(seconds: float, url: string): void;
     func loaded(): void;
@@ -183,12 +186,21 @@ class PictureJob {
     pub let picture: Picture;
     pub let url: Url;
     pub let load: LoadJob;
+    ## When it is loaded.
+    pub var decoding: Decoding?;
+    ## Whether layout has heard of the size.
+    pub var isTold: bool;
 
     pub func constructor(picture: Picture, url: Url, load: LoadJob) {
         self.picture = picture;
         self.url = url;
         self.load = load;
+        self.decoding = None;
+        self.isTold = false;
     }
+
+    pub safe modifier func setDecoding(d: Decoding): void { self.decoding = Some(d); }
+    pub safe modifier func tell(): void { self.isTold = true; }
 }
 
 class MediaJob {
@@ -210,7 +222,7 @@ class EmbedderMediaClock implements MediaClock {
     pub func now(): int { return (self.embedder.monotonic() * 1000.0) as int; }
 }
 
-pub class Content implements DomHook, SheetSource, PictureAddress {
+pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner {
     pub let owner: ContentOwner;
     pub let number: int;
     pub let policy: DocumentPolicy;
@@ -299,8 +311,11 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
     var mediaJobs: list[MediaJob];
     var knownFonts: dict[string, bool];
     var pictureUrls: dict[int, string];
-    # Elements that wait for a load or error event of their picture.
-    var waitingImages: list[int];
+    # Elements that wait for a load or error event of their picture. Like the next two a set: a script may name the same one very often.
+    var waitingImages: dict[int, bool];
+    # Addresses that an `img` had until now, and those of pictures that a script waits for.
+    var leftPictures: dict[string, bool];
+    var hurried: dict[string, bool];
     # When `sweep` may look again, in the time of the frames, ms.
     var nextSweep: float;
     # Elements of sound and film that came or changed.
@@ -377,13 +392,15 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.picking = {};
         self.fontJobs = [];
         self.pictureJobs = [];
+        self.leftPictures = {};
+        self.hurried = {};
         self.mediaJobs = [];
         self.loads = [];
         self.newsAt = 0.0;
         self.eager = false;
         self.knownFonts = {};
         self.pictureUrls = {};
-        self.waitingImages = [];
+        self.waitingImages = {};
         self.nextSweep = 0.0;
         self.newMedia = [];
         self.baseText = "";
@@ -441,6 +458,15 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         self.definitions = {};
         self.parser = None;
         self.sheetJobs = [];
+        for (j in self.pictureJobs) {
+            match (j.decoding) {
+                Some(d) => { d.drop(); }
+                None => {}
+            }
+        }
+        self.pictureJobs = [];
+        let queue = self.owner.decodings();
+        queue.tidy();
         self.rendering.close();
         self.events.close();
         self.forms.close();
@@ -545,7 +571,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             if (name.startsWith("on") and name.byteLength() > 2) { self.newHandlers.push((n, name)); }
             a = t.attrNext[a];
         }
-        if (t.name[n] == "img") { self.waitingImages.push(n); }
+        if (t.name[n] == "img") { self.waitingImages[n] = true; }
         if (isMediaName(t.name[n]) and doc.hasAttribute(n, "src")) { self.newMedia.push(n); }
     }
 
@@ -616,8 +642,12 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             }
             "style" => { self.styleText(n); }
             "img" => {
+                if (name == "src" or name == "srcset") {
+                    let was = self.pictureUrls.get(n) ?? "";
+                    if (was != "") { self.leftPictures[was] = true; }
+                    self.waitingImages[n] = true;
+                }
                 self.pictureUrls.remove(n);
-                if (name == "src" or name == "srcset") { self.waitingImages.push(n); }
             }
             "input" => { self.pictureUrls.remove(n); }
             "source" => { self.pictureUrls = {}; }
@@ -1367,7 +1397,11 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             }
         }
         if (self.waitingImages.length() > 0) { self.askImages(); }
-        while (self.pictureJobs.length() < MOST_PICTURES) {
+        if (self.leftPictures.length() > 0) { self.dropPictures(); }
+        var loading = 0;
+        for (j in self.pictureJobs) { if (j.decoding == None) { loading = loading + 1; } }
+        while (loading < MOST_PICTURES) {
+            loading = loading + 1;
             match (self.rendering.controls.pictures.takeNext()) {
                 Some(p) => { self.beginPicture(p); }
                 None => { break; }
@@ -1375,9 +1409,27 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         }
         for (i in 0..self.pictureJobs.length()) {
             let job = self.pictureJobs[i];
-            if (!job.load.over) { continue; }
-            self.pictureJobs = self.pictureJobs.slice(0, i) + self.pictureJobs.slice(i + 1);
-            self.takePicture(job);
+            var over = false;
+            match (job.decoding) {
+                Some(d) => {
+                    if (d.over) {
+                        d.settle();
+                        over = true;
+                    } else if (job.picture.isSized and !job.isTold) {
+                        job.tell();
+                        self.rendering.layoutChanged();
+                        return true;
+                    } else { continue; }
+                }
+                None => {
+                    if (!job.load.over) { continue; }
+                    over = self.takePicture(job);
+                }
+            }
+            if (over) {
+                self.pictureJobs = self.pictureJobs.slice(0, i) + self.pictureJobs.slice(i + 1);
+                self.pictureCame();
+            }
             return true;
         }
         if (!self.complete and self.loose.length() + self.fontJobs.length() + self.pictureJobs.length() == 0 and !self.owner.framesBusy()) {
@@ -1696,10 +1748,10 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
 
     # Pictures of `img` are loaded though they are not shown.
     safe modifier func askImages(): void {
-        let all = self.waitingImages;
-        self.waitingImages = [];
+        let all = self.waitingImages.keys();
+        self.waitingImages = {};
         for (n in all) {
-            if (!self.doc.isHtml(n, "img") or self.waitingImages.contains(n)) { continue; }
+            if (!self.doc.isHtml(n, "img") or self.waitingImages.containsKey(n)) { continue; }
             let url = self.pictureOf(n);
             if (url == "") {
                 if (self.doc.hasAttribute(n, "src")) { let done = self.events.fire(n, "error", false, false); }
@@ -1708,7 +1760,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
             match (self.rendering.controls.pictures.want(url).state) {
                 PICTURE_READY => { let done = self.events.fire(n, "load", false, false); }
                 PICTURE_FAILED => { let done = self.events.fire(n, "error", false, false); }
-                _ => { self.waitingImages.push(n); }
+                _ => { self.waitingImages[n] = true; }
             }
         }
     }
@@ -1724,21 +1776,151 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         }
     }
 
-    safe modifier func takePicture(job: PictureJob): void {
+    # The answer is there. False when it is a picture that is decoded next.
+    safe modifier func takePicture(job: PictureJob): bool {
         let p = job.picture;
         let u = job.url;
         let answer = self.taken(u, job.load);
         if (isError(answer)) {
+            self.hurried.remove(p.url);
             p.fail();
-        } else {
-            let mime = sniffMimeTypeOf(answer.body, headerOf(answer.headers, "content-type"), false);
-            let time = self.now() as int;
-            let all = self.rendering.controls.pictures;
-            if (all.isMany()) { self.rendering.markShown(time); }
-            let room = all.room(time);
-            let good = p.read(answer.body, mime.essence(), self.isFar(u, answer), room);
+            return true;
         }
-        self.pictureCame();
+        let mime = sniffMimeTypeOf(answer.body, headerOf(answer.headers, "content-type"), false);
+        let kind = mime.essence();
+        p.setForeign(self.isFar(u, answer));
+        if (kind.startsWith("image/svg")) {
+            p.takeOther(answer.body, kind);
+            return true;
+        }
+        let d = Decoding(self.owner.page(), p, answer.body, kind, self);
+        let own = job;
+        own.setDecoding(d);
+        if (self.hurried.containsKey(p.url)) {
+            self.hurried.remove(p.url);
+            d.finish();
+            return true;
+        }
+        let queue = self.owner.decodings();
+        queue.add(d);
+        return false;
+    }
+
+    pub func isDecoding(): bool {
+        for (j in self.pictureJobs) {
+            match (j.decoding) {
+                Some(d) => { if (!d.over) { return true; } }
+                None => {}
+            }
+        }
+        return false;
+    }
+
+    ## Decodes this picture to its end, if that has begun or waits.
+    pub safe modifier func finishPicture(url: string): void {
+        for (j in self.pictureJobs) {
+            if (j.picture.url != url) { continue; }
+            match (j.decoding) {
+                Some(d) => {
+                    d.finish();
+                    let queue = self.owner.decodings();
+                    queue.tidy();
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## The same for the picture of an `img`, also when it is still loaded.
+    pub safe modifier func hurryPicture(node: int): void {
+        let url = self.pictureOf(node);
+        if (url == "") { return; }
+        for (j in self.pictureJobs) {
+            if (j.picture.url == url and j.decoding != None) {
+                self.finishPicture(url);
+                return;
+            }
+        }
+        self.hurried[url] = true;
+    }
+
+    # Pictures whose `img` has another one now need no decoder, unless another `img` waits for them.
+    safe modifier func dropPictures(): void {
+        let left = self.leftPictures;
+        self.leftPictures = {};
+        for (url in left.keys()) { self.hurried.remove(url); }
+        if (self.pictureJobs.length() == 0) { return; }
+        # Each list once: no script has a limit for how many there are, and nothing interrupts this.
+        var wanted: dict[string, bool] = {};
+        for (n in self.waitingImages.keys()) { wanted[self.pictureOf(n)] = true; }
+        var stay: list[PictureJob] = [];
+        for (job in self.pictureJobs) {
+            let url = job.picture.url;
+            var isDropped = false;
+            if (left.containsKey(url) and !wanted.containsKey(url)) {
+                match (job.decoding) {
+                    Some(d) => {
+                        if (!d.over) {
+                            d.drop();
+                            isDropped = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            # Whoever has it as a background asks for it again.
+            if (isDropped) { self.rendering.controls.pictures.forget(url); } else { stay.push(job); }
+        }
+        if (stay.length() == self.pictureJobs.length()) { return; }
+        self.pictureJobs = stay;
+        let queue = self.owner.decodings();
+        queue.tidy();
+        self.rendering.layoutChanged();
+    }
+
+    pub safe modifier func pictureRoom(): int {
+        let time = self.now() as int;
+        let all = self.rendering.controls.pictures;
+        # Decodings go on while the document waits for a style sheet, a script or the user, and then nothing settles them.
+        var coming = 0;
+        for (j in self.pictureJobs) {
+            match (j.decoding) {
+                Some(d) => { coming = coming + d.bytesHeld(); }
+                None => {}
+            }
+        }
+        if (all.isMany(coming)) { self.rendering.markShown(time); }
+        return all.room(time, coming);
+    }
+
+    ## By the last layout: this is no reason for a new one.
+    pub safe modifier func rankPictures(): void {
+        var ranks: dict[string, int] = {};
+        let port = self.rendering.viewport();
+        match (self.rendering.oldLayout()) {
+            Some(l) => {
+                for (n in self.waitingImages.keys()) {
+                    match (l.boundsOf(n)) {
+                        Some(r) => {
+                            let url = self.pictureOf(n);
+                            if (r.x <= port.x + port.w and r.x + r.w >= port.x and r.y <= port.y + port.h and r.y + r.h >= port.y) {
+                                ranks[url] = RANK_SEEN;
+                            } else if (!ranks.containsKey(url)) {
+                                ranks[url] = RANK_HIDDEN;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        for (j in self.pictureJobs) {
+            match (j.decoding) {
+                Some(d) => { if (!d.over) { d.setRank(if (ranks.containsKey(j.picture.url)) { ranks[j.picture.url] } else { RANK_UNKNOWN }); } }
+                None => {}
+            }
+        }
     }
 
     safe modifier func pictureCame(): void {
@@ -1761,7 +1943,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress {
         for (n in self.input.held()) { held.push(n); }
         for (n in self.custom.held()) { held.push(n); }
         for (n in self.mutations.held()) { held.push(n); }
-        for (n in self.waitingImages) { held.push(n); }
+        for (n in self.waitingImages.keys()) { held.push(n); }
         for (j in self.loose) { held.push(j.node); }
         for (j in self.deferred) { held.push(j.node); }
         for (n in self.picking.keys()) { held.push(n); }

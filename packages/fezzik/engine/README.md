@@ -33,7 +33,8 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
 - `zone`: `TimeZone` from the system's zone files (`zone_posix`) or Windows (`zone_windows`), for scripts and the embedder.
 - For an embedder with several engines for one user: `storageArea`, `historyLength`, `onHistoryGo`; `page.historyAt()`.
 - `content` (a document and its loading), `frame` (going from one to another, input), `rendering` (styles, layout, list, picture; each only when what
-  it is made from changed), `controls`, `animations`, `pictures`, `storage`, `tasks`, `find`.
+  it is made from changed), `controls`, `animations`, `pictures`, `decodings` (the pictures of all pages
+  that are being decoded, 4 ms for each round of the pages), `storage`, `tasks`, `find`.
 
 `tools/shot.lpscr PAGE OUT.png [--width N] [--height N] [--scale PERCENT] [--times]` makes a picture, without scripts; `tools/shot.lphc` is the same as a
 native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `tests/pages`.
