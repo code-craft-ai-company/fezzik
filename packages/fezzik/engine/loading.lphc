@@ -5,7 +5,7 @@
 
 from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
 from fezzik.engine.embed import (RandomSource, Answer, Embedder, OutgoingRequest, RequestDecision);
-from fezzik.engine.policy import (DocumentPolicy, filePathOf);
+from fezzik.engine.policy import (DocumentPolicy, filePathOf, isSameOrigin);
 from fezzik.engine.storage import (PageStorage);
 from fezzik.net.connect import (Connection, Connector);
 from fezzik.net.fetch import (NetworkSession, SocketJob);
@@ -180,9 +180,122 @@ class OwnScheme implements SchemeHandler {
     }
 }
 
+# What the addresses of one page's documents may hold in all.
+const MOST_BLOBS: int = 10000;
+const MOST_BLOB_BYTES: int = 268435456;
+
+final class BlobEntry {
+    pub let page: int;
+    pub let document: int;
+    pub let origin: string;
+    # The origin of the page in the tab.
+    pub let top: string;
+    pub let data: Packed;
+    pub let mime: string;
+}
+
+final class BlobShare {
+    pub var count: int = 0;
+    pub var size: int = 0;
+}
+
+## The `blob:` addresses that scripts made (`URL.createObjectURL`). Each is for the documents of the origin that made it, under a page of the same
+## origin; of an opaque origin, for the document alone. It ends with the document.
+pub class BlobUrls {
+    let embedder: Embedder;
+    var entries: dict[string, BlobEntry] = {};
+    # What each page has of it.
+    var byPage: dict[int, BlobShare] = {};
+    pub func constructor(embedder: Embedder) { self.embedder = embedder; }
+
+    ## "" when the page has too many, or when there are no random numbers to make one that nobody can guess.
+    pub safe modifier func add(page: int, policy: DocumentPolicy, data: bytes, mime: string): string {
+        let share = self.byPage.get(page) ?? BlobShare();
+        if (policy.document < 0 or share.count >= MOST_BLOBS or share.size + data.length() > MOST_BLOB_BYTES) { return ""; }
+        match (randomOf(self.embedder, 16)) {
+            Some(l) => {
+                var id = "";
+                for ((i, v) in l.enumerate()) {
+                    let b = if (i == 6) { v % 16 + 64 } else if (i == 8) { v % 64 + 128 } else { v };
+                    id = id + (if (i == 4 or i == 6 or i == 8 or i == 10) { "-" } else { "" }) + "0123456789abcdef".substring(b / 16, b / 16 + 1) +
+                        "0123456789abcdef".substring(b % 16, b % 16 + 1);
+                }
+                let url = "blob:" + policy.origin + "/" + id;
+                if (self.entries.containsKey(url)) { return ""; }
+                self.entries[url] = BlobEntry(page = page, document = policy.document, origin = policy.origin, top = policy.topKey, data = packed(data), mime = mime);
+                share.count = share.count + 1;
+                share.size = share.size + data.length();
+                self.byPage[page] = share;
+                return url;
+            }
+            None => { return ""; }
+        }
+    }
+
+    func mayUse(e: BlobEntry, policy: DocumentPolicy): bool {
+        if (policy.document >= 0 and policy.document == e.document) { return true; }
+        return isSameOrigin(policy.origin, e.origin) and policy.topKey == e.top;
+    }
+
+    safe modifier func remove(url: string, e: BlobEntry): void {
+        self.entries.remove(url);
+        match (self.byPage.get(e.page)) {
+            Some(s) => {
+                s.count = s.count - 1;
+                s.size = s.size - e.data.length();
+                if (s.count == 0) { self.byPage.remove(e.page); }
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func drop(url: string, policy: DocumentPolicy): void {
+        match (self.entries.get(url)) {
+            Some(e) => { if (self.mayUse(e, policy)) { self.remove(url, e); } }
+            None => {}
+        }
+    }
+
+    pub safe modifier func dropOf(document: int): void {
+        if (self.entries.len() == 0) { return; }
+        for ((url, e) in self.entries.entries()) { if (e.document == document) { self.remove(url, e); } }
+    }
+
+    ## What a document gets there; the user and the engine itself get nothing.
+    pub func answer(request: Request, policy: DocumentPolicy?): Response {
+        if (request.method != "GET") { return networkError("A blob: address can only be read."); }
+        if (request.mode == "navigate") { return networkError("A blob: address cannot be shown as a page here."); }
+        let whole = request.url;
+        let hash = whole.indexOf("#");
+        match (self.entries.get(if (hash < 0) { whole } else { whole.slice(0, hash) })) {
+            Some(e) => {
+                match (policy) {
+                    Some(p) => {
+                        if (self.mayUse(e, p)) {
+                            let mime = e.mime;
+                            let data = e.data;
+                            let answer = makeResponse(200, mime, b"");
+                            safe {
+                                answer.body = data;
+                                answer.kind = "basic";
+                                answer.url = whole;
+                            }
+                            return answer;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return networkError("There is nothing at this blob: address.");
+    }
+}
+
 # Between a request and its way out.
 class Gate implements RequestInterceptor {
     let embedder: Embedder;
+    let blobs: BlobUrls;
     pub var page: int;
     ## Whose request it is; None for the engine's own and the user's.
     pub var policy: DocumentPolicy?;
@@ -193,8 +306,9 @@ class Gate implements RequestInterceptor {
     var session: NetworkSession?;
     var lent: Packed?;
 
-    pub func constructor(embedder: Embedder) {
+    pub func constructor(embedder: Embedder, blobs: BlobUrls) {
         self.embedder = embedder;
+        self.blobs = blobs;
         self.page = -1;
         self.policy = None;
         self.nonce = "";
@@ -260,6 +374,11 @@ class Gate implements RequestInterceptor {
         }
         match (decision) {
             RequestDecision.Proceed => {
+                if (out.url.startsWith("blob:")) {
+                    # Only a document names one, never a server.
+                    if (redirected or out.url != url) { return InterceptAction.Refuse(reason = "No request is sent on to a blob: address."); }
+                    return InterceptAction.Answer(response = self.blobs.answer(request, self.policy));
+                }
                 if (out.url == url and out.method == method and out.headers == headers and out.body == body) { return InterceptAction.Proceed; }
                 var other = request;
                 other.url = out.url;
@@ -289,6 +408,7 @@ pub class Partition {
     pub let loader: Loader;
     pub let session: NetworkSession;
     pub let storage: PageStorage;
+    pub let blobs: BlobUrls;
     let gate: Gate;
     let embedder: Embedder;
 
@@ -299,7 +419,8 @@ pub class Partition {
             NetworkSession(NoSockets(), TrustStore(), EmbedderClock(embedder), EmbedderEntropy(embedder));
         self.loader = Loader(self.session);
         self.storage = PageStorage(name, embedder);
-        self.gate = Gate(embedder);
+        self.blobs = BlobUrls(embedder);
+        self.gate = Gate(embedder, self.blobs);
         safe {
             self.session.setUserAgent(USER_AGENT);
             self.session.setLanguages(LANGUAGES);
@@ -365,7 +486,7 @@ pub class Partition {
     pub safe func beginLent(request: Request, body: Packed?, page: int, policy: DocumentPolicy?, nonce: string, parserInserted: bool): LoadJob {
         # The scheme's handler, which answers at once, looks there for the page.
         self.gate.begin(page, policy, nonce, parserInserted);
-        let own = Gate(self.embedder);
+        let own = Gate(self.embedder, self.blobs);
         own.begin(page, policy, nonce, parserInserted);
         let colon = request.url.indexOf(":");
         if (colon > 0) {
