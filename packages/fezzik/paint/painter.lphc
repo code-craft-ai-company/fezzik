@@ -17,7 +17,7 @@ from fezzik.paint.filter import (FilterScale, applyFilters, filterMargin, lumina
 from fezzik.paint.raster import (StrokeStyle, strokePath, CAP_ROUND, JOIN_ROUND);
 from fezzik.paint.scale import (scaled);
 from fezzik.paint.shader import (inverse);
-from fezzik.paint.surface import (Surface, premultiply);
+from fezzik.paint.surface import (MAX_SIDE, Surface, premultiply);
 from fezzik.paint.text import (GlyphCache);
 
 ## Scaled pictures are kept up to this many px in all; one larger than a quarter of it is scaled each time, only where it shows.
@@ -25,6 +25,11 @@ const PICTURE_PX: int = 16000000;
 const SHADOWS: int = 24;
 ## Deeper layers are drawn without their opacity or blending.
 const MOST_LAYERS: int = 40;
+# The px of a filter's layer with what it reaches around the clip, and of all that are open at once.
+pub const FILTER_PX: int = 16000000;
+const FILTERS_PX: int = 64000000;
+# The px of all layers that are open at once.
+const LAYERS_PX: int = 128000000;
 
 ## A rectangle in device px.
 final class ClipArea implements Equatable[ClipArea] {
@@ -38,7 +43,7 @@ final class ClipArea implements Equatable[ClipArea] {
 }
 
 ## What the walk ahead found out about a layer.
-final class LayerInfo implements Equatable[LayerInfo] {
+pub final class LayerInfo implements Equatable[LayerInfo] {
     pub let x0: int;
     pub let y0: int;
     pub let x1: int;
@@ -96,6 +101,9 @@ pub class Painter {
     # The filters of the open layers, and the scales they were met with.
     var filters: list[list[FilterFunction]] = [];
     var filterScales: list[FilterScale] = [];
+    # The px of each, and of all.
+    var filterPx: list[int] = [];
+    var openPx: int = 0;
     # Does the matrix only scale (not turn over) and move?
     var straight: bool = true;
     # The space shapes are built in: device px when straight, else page px times `unit`; and from there to device px.
@@ -143,6 +151,8 @@ pub class Painter {
         self.matrices = [];
         self.filters = [];
         self.filterScales = [];
+        self.filterPx = [];
+        self.openPx = 0;
         self.setMatrix(Matrix(a = scale, b = 0.0, c = 0.0, d = scale, e = -(roundPx((scrollX as float) / 64.0 * scale) as float),
             f = -(roundPx((scrollY as float) / 64.0 * scale) as float)));
         let infos = self.lookAhead(drawn);
@@ -198,13 +208,16 @@ pub class Painter {
                     layer = layer + 1;
                     let alpha = roundPx(opacity * 255.0);
                     # A layer that changes nothing needs no surface.
-                    let needed = (alpha < 255 or blendMode != 0 or info.blends) and d.layerDepth() < MOST_LAYERS;
+                    var needed = (alpha < 255 or blendMode != 0 or info.blends) and d.layerDepth() < MOST_LAYERS;
                     d.saveClip();
                     if (needed) {
                         d.clipRect(info.x0, info.y0, info.x1, info.y1);
                         if (alpha <= 0) {
                             d.clipRect(0, 0, 0, 0);
                         }
+                        needed = d.openPx() + d.clipPx() <= LAYERS_PX;
+                    }
+                    if (needed) {
                         d.pushLayer(if (alpha > 255) { 255 } else { alpha }, if (blendMode > 0 and blendMode <= OP_PLUS_LIGHTER) { blendMode } else {
                             OP_OVER
                         });
@@ -240,7 +253,7 @@ pub class Painter {
                 DisplayItem.PushMask(composite, luminance) => {
                     layer = layer + 1;
                     d.saveClip();
-                    if (d.layerDepth() < MOST_LAYERS and d.layerDepth() > 0) {
+                    if (d.layerDepth() < MOST_LAYERS and d.layerDepth() > 0 and d.openPx() + d.clipPx() <= LAYERS_PX) {
                         d.pushLayer(255, maskOp(composite));
                         open.push(if (luminance) { OPEN_BRIGHTNESS } else { OPEN_MASK });
                     } else {
@@ -279,6 +292,7 @@ pub class Painter {
         while (open.len() > 0) {
             self.endLayer(open.pop());
         }
+        d.tidy();
     }
 
     ## Puts down what is open, a layer or a clip.
@@ -287,6 +301,7 @@ pub class Painter {
         if (kind == OPEN_FILTER) {
             let size = d.layerSize();
             applyFilters(edits: d.target, size.0, size.1, self.filters.pop(), self.filterScales.pop());
+            self.openPx = self.openPx - self.filterPx.pop();
         }
         if (kind == OPEN_BRIGHTNESS) {
             let size = d.layerSize();
@@ -313,18 +328,19 @@ pub class Painter {
             return OPEN_LAYER;
         }
         let scale = self.filterScale();
-        let more = filterMargin(steps, scale);
         # The content reaches this far with its margin already in `info`; what is drawn just outside the clip shows in it.
         d.clipRect(info.x0, info.y0, info.x1, info.y1);
-        let none = d.isEmpty();
-        let x0 = if (d.x0 - more > info.x0) { d.x0 - more } else { info.x0 };
-        let y0 = if (d.y0 - more > info.y0) { d.y0 - more } else { info.y0 };
-        let x1 = if (d.x1 + more < info.x1) { d.x1 + more } else { info.x1 };
-        let y1 = if (d.y1 + more < info.y1) { d.y1 + more } else { info.y1 };
-        if (none) {
+        let all = around(d.x0, d.y0, d.x1, d.y1, filterMargin(steps, scale), info);
+        let px = if (d.isEmpty()) { 0 } else { (all.x1 - all.x0) * (all.y1 - all.y0) };
+        if (self.openPx + px > FILTERS_PX or d.openPx() + px > LAYERS_PX) {
+            return OPEN_LAYER;
+        }
+        self.filterPx.push(px);
+        self.openPx = self.openPx + px;
+        if (px == 0) {
             d.pushRegion(255, OP_OVER, 0, 0, 0, 0);
         } else {
-            d.pushRegion(255, OP_OVER, x0, y0, x1, y1);
+            d.pushRegion(255, OP_OVER, all.x0, all.y0, all.x1, all.y1);
         }
         self.filters.push(steps);
         self.filterScales.push(scale);
@@ -340,13 +356,18 @@ pub class Painter {
         let h = d.y1 - d.y0;
         if (w > 0 and h > 0) {
             let scale = self.filterScale();
-            let more = filterMargin(steps, scale);
+            let all = around(d.x0, d.y0, d.x1, d.y1, filterMargin(steps, scale),
+                LayerInfo(x0 = -EVERYWHERE, y0 = -EVERYWHERE, x1 = EVERYWHERE, y1 = EVERYWHERE, blends = false));
+            if ((all.x1 - all.x0) * (all.y1 - all.y0) > FILTERS_PX) {
+                d.restoreClip();
+                return;
+            }
             let size = d.layerSize();
             # What the surface has around the rectangle is read too; past its edge the last px goes on.
             let from_ = d.target;
-            let left = d.x0 - d.originX - more;
-            let top = d.y0 - d.originY - more;
-            let copy = Surface(w + 2 * more, h + 2 * more);
+            let left = all.x0 - d.originX;
+            let top = all.y0 - d.originY;
+            let copy = Surface(all.x1 - all.x0, all.y1 - all.y0);
             for (y in 0..copy.height) {
                 let sy = top + y;
                 let row = (if (sy < 0) { 0 } else if (sy >= size.1) { size.1 - 1 } else { sy }) * from_.width;
@@ -357,7 +378,7 @@ pub class Painter {
                 }
             }
             applyFilters(edits: copy, copy.width, copy.height, steps, scale);
-            d.shader.pixels(copy.bitmap, d.x0 - more, d.y0 - more, 255);
+            d.shader.pixels(copy.bitmap, all.x0, all.y0, 255);
             d.useShader();
             d.fillRect(d.x0, d.y0, d.x1, d.y1);
         }
@@ -371,7 +392,7 @@ pub class Painter {
         let scale = self.filterScale();
         let more = filterMargin(steps, scale);
         let b = self.runBounds(run, x, y);
-        let info = LayerInfo(x0 = b.x0 - more, y0 = b.y0 - more, x1 = b.x1 + more, y1 = b.y1 + more, blends = false);
+        let info = LayerInfo(x0 = b.x0 - more.0, y0 = b.y0 - more.1, x1 = b.x1 + more.0, y1 = b.y1 + more.1, blends = false);
         if (((color >> 24) & 255) == 0 or not self.device.touches(info.x0, info.y0, info.x1, info.y1)) {
             return;
         }
@@ -1005,7 +1026,7 @@ pub class Painter {
         let start = self.matrix;
         var open: list[int] = [];
         # How far the layer reaches past its content, -1 for a mask, which adds nothing to what is around it.
-        var margins: list[int] = [];
+        var margins: list[(int, int)] = [];
         let nothing = LayerInfo(x0 = EVERYWHERE, y0 = EVERYWHERE, x1 = -EVERYWHERE, y1 = -EVERYWHERE, blends = false);
         for (i in 0..drawn.items.len()) {
             match drawn.items[i] {
@@ -1015,7 +1036,7 @@ pub class Painter {
                         infos[o] = LayerInfo(x0 = infos[o].x0, y0 = infos[o].y0, x1 = infos[o].x1, y1 = infos[o].y1, blends = true);
                     }
                     open.push(infos.len());
-                    margins.push(0);
+                    margins.push((0, 0));
                     infos.push(nothing);
                 },
                 DisplayItem.PushFilter(steps) => {
@@ -1029,7 +1050,7 @@ pub class Painter {
                         infos[o] = LayerInfo(x0 = infos[o].x0, y0 = infos[o].y0, x1 = infos[o].x1, y1 = infos[o].y1, blends = true);
                     }
                     open.push(infos.len());
-                    margins.push(-1);
+                    margins.push((-1, 0));
                     infos.push(nothing);
                 },
                 DisplayItem.PopLayer => {
@@ -1037,11 +1058,11 @@ pub class Painter {
                         let place = open.pop();
                         var done = infos[place];
                         let more = margins.pop();
-                        if (more > 0 and done.x1 > done.x0) {
-                            done = LayerInfo(x0 = done.x0 - more, y0 = done.y0 - more, x1 = done.x1 + more, y1 = done.y1 + more, blends = done.blends);
+                        if (more.0 + more.1 > 0 and done.x1 > done.x0) {
+                            done = LayerInfo(x0 = done.x0 - more.0, y0 = done.y0 - more.1, x1 = done.x1 + more.0, y1 = done.y1 + more.1, blends = done.blends);
                             infos[place] = done;
                         }
-                        if (open.len() > 0 and more >= 0) {
+                        if (open.len() > 0 and more.0 >= 0) {
                             let o = open[open.len() - 1];
                             infos[o] = joined(infos[o], ClipArea(x0 = done.x0, y0 = done.y0, x1 = done.x1, y1 = done.y1));
                         }
@@ -1212,6 +1233,29 @@ func pathBounds(path: Path, m: Matrix, more: float): ClipArea {
         i = i + 2;
     }
     return boundsThrough(m, x0 - more, y0 - more, x1 + more, y1 + more);
+}
+
+## A place with the margin around it, as far as it lies in `info` and takes no more than FILTER_PX and MAX_SIDE.
+pub func around(x0: int, y0: int, x1: int, y1: int, margin: (int, int), info: LayerInfo): LayerInfo {
+    var out = placeWith(x0, y0, x1, y1, margin, 0, info);
+    var low = 0;
+    var high = if (margin.0 > margin.1) { margin.0 } else { margin.1 };
+    while (low <= high) {
+        # All of it at first: that is nearly always the answer.
+        let m = if (low == 0 and high >= margin.0 and high >= margin.1) { high } else { (low + high) // 2 };
+        let p = placeWith(x0, y0, x1, y1, margin, m, info);
+        if ((p.x1 - p.x0) * (p.y1 - p.y0) <= FILTER_PX and p.x1 - p.x0 <= MAX_SIDE and p.y1 - p.y0 <= MAX_SIDE) {
+            out = p;
+            low = m + 1;
+        } else { high = m - 1; }
+    }
+    return out;
+}
+func placeWith(x0: int, y0: int, x1: int, y1: int, margin: (int, int), most: int, info: LayerInfo): LayerInfo {
+    let mx = if (margin.0 > most) { most } else { margin.0 };
+    let my = if (margin.1 > most) { most } else { margin.1 };
+    return LayerInfo(x0 = if (x0 - mx > info.x0) { x0 - mx } else { info.x0 }, y0 = if (y0 - my > info.y0) { y0 - my } else { info.y0 },
+        x1 = if (x1 + mx < info.x1) { x1 + mx } else { info.x1 }, y1 = if (y1 + my < info.y1) { y1 + my } else { info.y1 }, blends = false);
 }
 
 safe func scaledPart(image: Bitmap, src: LuRect, w: int, h: int, x0: int, y0: int, x1: int, y1: int, pixelated: bool): Bitmap {
