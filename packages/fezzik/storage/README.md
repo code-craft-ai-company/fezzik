@@ -5,9 +5,9 @@ Where a page's data lives. No host access: the embedder gives a `StorageBackend`
 
 `fezzik.storage.backend`
 
-- `interface StorageBackend`: `loadValue(key): Held?`, `keepValue(key, value: Held): bool`, `dropValue(key)`, `valueKeys(prefix): list[string]`. A key is a relative
+- `interface StorageBackend`: `loadValue(key): Held?`, `keepValue(key, value: Held): bool`, `dropValue(key)`, `valueKeys(prefix): list[string]`, `valueLength(key): int`. A key is a relative
   path of safe characters; `keepValue` must replace a value at once. Where processes share a
-  place, `claimPlace(prefix): bool` and `releasePlace(prefix)` let one at a time change what is under a prefix (by default: always). `MemoryBackend()` keeps all in memory: for private windows and tests.
+  place, `claimPlace(prefix): bool` and `releasePlace(prefix)` let one at a time change what is under a prefix (by default: always). `MemoryBackend(most)` keeps all in memory, half a gigabyte unless told otherwise, for private windows and tests: when it is full, no site can store more.
 - `StorageKey {origin, topSite, partition}`: who data belongs to. An Electron-like shell gives every session or guest view its own `partition`.
 - `keyPart(text)`, `partitionPrefix(partition)`, `originPrefix(key)`.
 
