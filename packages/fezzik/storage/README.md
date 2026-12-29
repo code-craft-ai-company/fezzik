@@ -13,7 +13,7 @@ Where a page's data lives. No host access: the embedder gives a `StorageBackend`
 
 `fezzik.storage.storage`
 
-- `StorageRoot(backend, StorageLimits {origin, web})`: `shelf(key): Shelf?` (None for an opaque origin), `session(page, key): WebStorageArea?`,
+- `StorageRoot(backend, StorageLimits {origin, web}, shared: SharedUsage? = None)`: `shelf(key): Shelf?` (None for an opaque origin), `session(page, key): WebStorageArea?`,
   `copySession(from, to)`, `forgetPage(page)`, `save()` (writes changed localStorage: call it after a turn of the event loop), `keys(partition)`,
   `clearOrigin(partition, origin)`, `clearPartition(partition)`.
 - `Shelf`: `local()`, `setLocal(name, value)`, `databases(): IndexedDb`, `caches(): CacheStore`, `used()`, `usage.quota`, `save()`, `clear()`.

@@ -4,10 +4,12 @@
 
 from fezzik.engine.embed import (Embedder);
 from fezzik.engine.area import (StorageArea);
+from fezzik.engine.policy import (OPAQUE_KEY);
 from fezzik.net.cookies import (CookieJar);
 from fezzik.storage.backend import (MemoryBackend, StorageBackend, StorageKey);
 from fezzik.storage.cookies import (loadCookies, saveCookies);
 from fezzik.storage.indexed import (IndexedDb);
+from fezzik.storage.quota import (OriginUsage, SharedUsage);
 from fezzik.storage.storage import (Shelf, StorageLimits, StorageRoot);
 from fezzik.storage.web import (StorageOutcome, WebStorageArea);
 
@@ -15,8 +17,11 @@ pub class Area implements StorageArea {
     let area: WebStorageArea;
     # Of a local one: the quota of the origin holds too.
     let shelf: Shelf?;
+    # Where a session's bytes count, if anywhere.
+    let usage: OriginUsage?;
 
-    pub func constructor(area: WebStorageArea, shelf: Shelf?) {
+    pub func constructor(area: WebStorageArea, shelf: Shelf?, usage: OriginUsage? = None) {
+        self.usage = usage;
         self.area = area;
         self.shelf = shelf;
     }
@@ -27,18 +32,74 @@ pub class Area implements StorageArea {
     pub safe func set(name: string, value: string): bool {
         let done = match self.shelf {
             Some(s) => s.setLocal(name, value),
-            None => self.area.setItem(name, value, self.area.quota),
+            None => self.area.setItem(name, value, self.room()),
         };
+        self.count_();
         match (done) {
             StorageOutcome.Full => { return false; }
             _ => { return true; }
         }
     }
-    pub safe func remove(name: string): void { let done = self.area.removeItem(name); }
-    pub safe func clear(): void { let done = self.area.clear(); }
+    pub safe func remove(name: string): void {
+        let done = self.area.removeItem(name);
+        self.count_();
+    }
+    pub safe func clear(): void {
+        let done = self.area.clear();
+        self.count_();
+    }
+    func room(): int {
+        match (self.usage) {
+            Some(u) => { return u.room(); }
+            None => { return self.area.quota; }
+        }
+    }
+    safe func count_(): void {
+        match (self.usage) {
+            Some(u) => { u.setWeb(self.area.size); }
+            None => {}
+        }
+        match (self.shelf) {
+            Some(s) => { s.usage.setWeb(self.area.size); }
+            None => {}
+        }
+    }
+}
+
+# The page without an origin that a tab shows, and the one before for its last scripts.
+const MOST_PASSING: int = 2;
+# It is all in memory: so many sites in one such page may store something, each this many bytes, and all together
+# so many, sessionStorage too.
+const MOST_SITES: int = 16;
+const MOST_OF_SITE: int = 16777216;
+const MOST_OF_PASSING: int = 67108864;
+
+# What the sites in one page without an origin store. No other page of the kind may see it, so it ends with the tab, and the backend never has it.
+class Passing {
+    pub let page: int;
+    pub let key: string;
+    pub let root: StorageRoot;
+    # The sites, with what their sessionStorage uses.
+    let origins: dict[string, OriginUsage];
+    let together: SharedUsage;
+    pub func constructor(page: int, key: string) {
+        self.origins = {};
+        self.page = page;
+        self.key = key;
+        self.together = SharedUsage(MOST_OF_PASSING);
+        self.root = StorageRoot(MemoryBackend(), StorageLimits(origin = MOST_OF_SITE), Some(self.together));
+    }
+    pub safe func hasRoom(origin: string): bool {
+        if (self.origins.containsKey(origin)) { return true; }
+        if (self.origins.len() >= MOST_SITES) { return false; }
+        self.origins[origin] = OriginUsage(MOST_OF_SITE, Some(self.together));
+        return true;
+    }
+    pub func sessionOf(origin: string): OriginUsage? { return self.origins.get(origin); }
 }
 
 pub class PageStorage {
+    pub var passing: list[Passing];
     pub let root: StorageRoot;
     let backend: StorageBackend;
     let embedder: Embedder;
@@ -48,6 +109,7 @@ pub class PageStorage {
 
     pub func constructor(name: string, embedder: Embedder) {
         self.kept = [0];
+        self.passing = [];
         self.name = name;
         self.embedder = embedder;
         let kept = if (name.startsWith("memory:")) { None } else { embedder.storage(name) };
@@ -55,21 +117,48 @@ pub class PageStorage {
         self.root = StorageRoot(self.backend, StorageLimits());
     }
 
-    ## `topSite`: the origin of the page around a frame of another site, else "".
+    # Where the storage for `topSite` is; None when there is no room for one more site, or for the script of a document that is gone, which
+    # makes no new one.
+    safe func rootOf(page: int, origin: string, topSite: string, isThere: bool): StorageRoot? {
+        if (!topSite.startsWith(OPAQUE_KEY)) { return Some(self.root); }
+        for (p in self.passing) {
+            if (p.key == topSite and p.page == page) { return if (p.hasRoom(origin)) { Some(p.root) } else { None }; }
+        }
+        if (!isThere) { return None; }
+        let made = Passing(page, topSite);
+        var left: list[Passing] = [];
+        var skip = -MOST_PASSING;
+        for (p in self.passing) { if (p.page == page) { skip = skip + 1; } }
+        for (p in self.passing) {
+            if (p.page == page and skip >= 0) { skip = -1; } else { left.push(p); }
+        }
+        left.push(made);
+        let s = self;
+        safe { s.passing = left; }
+        return if (made.hasRoom(origin)) { Some(made.root) } else { None };
+    }
+
+    ## `topSite`: `DocumentPolicy.topKey` of the page around a frame of another site, else "".
     func key(origin: string, topSite: string): StorageKey { return StorageKey(origin = origin, topSite = topSite, partition = self.name); }
 
-    ## None for an origin without a name.
-    pub safe func localArea(page: int, origin: string, topSite: string): StorageArea? {
-        let given = self.embedder.storageArea(page, self.name, origin, topSite, false);
-        if (given.is_some()) { return given; }
-        match (self.root.shelf(self.key(origin, topSite))) {
+    ## None for an origin without a name. `isThere`: the document that asks is not closed.
+    pub safe func localArea(page: int, origin: string, topSite: string, isThere: bool = true): StorageArea? {
+        let root = self.rootOf(page, origin, topSite, isThere);
+        if (root == None) { return None; }
+        if (!topSite.startsWith(OPAQUE_KEY)) {
+            let given = self.embedder.storageArea(page, self.name, origin, topSite, false);
+            if (given.is_some()) { return given; }
+        }
+        match (root!.shelf(self.key(origin, topSite))) {
             Some(s) => { return Some(Area(s.local(), Some(s))); }
             None => { return None; }
         }
     }
     ## The IndexedDB of an origin; None for one without a name.
-    pub safe func databases(origin: string, topSite: string): IndexedDb? {
-        let there = self.root.shelf(self.key(origin, topSite));
+    pub safe func databases(page: int, origin: string, topSite: string, isThere: bool = true): IndexedDb? {
+        let root = self.rootOf(page, origin, topSite, isThere);
+        if (root == None) { return None; }
+        let there = root!.shelf(self.key(origin, topSite));
         match (there) {
             Some(s) => {
                 let d = s.databases();
@@ -78,15 +167,29 @@ pub class PageStorage {
             None => { return None; }
         }
     }
-    pub safe func sessionArea(page: int, origin: string, topSite: string): StorageArea? {
-        let given = self.embedder.storageArea(page, self.name, origin, topSite, true);
-        if (given.is_some()) { return given; }
-        match (self.root.session(page, self.key(origin, topSite))) {
-            Some(a) => { return Some(Area(a, None)); }
+    func sessionUsage(page: int, origin: string, topSite: string): OriginUsage? {
+        for (p in self.passing) { if (p.key == topSite and p.page == page) { return p.sessionOf(origin); } }
+        return None;
+    }
+    pub safe func sessionArea(page: int, origin: string, topSite: string, isThere: bool = true): StorageArea? {
+        let root = self.rootOf(page, origin, topSite, isThere);
+        if (root == None) { return None; }
+        if (!topSite.startsWith(OPAQUE_KEY)) {
+            let given = self.embedder.storageArea(page, self.name, origin, topSite, true);
+            if (given.is_some()) { return given; }
+        }
+        match (root!.session(page, self.key(origin, topSite))) {
+            Some(a) => { return Some(Area(a, None, self.sessionUsage(page, origin, topSite))); }
             None => { return None; }
         }
     }
-    pub safe func forgetPage(page: int): void { self.root.forgetPage(page); }
+    pub safe func forgetPage(page: int): void {
+        self.root.forgetPage(page);
+        let s = self;
+        var left: list[Passing] = [];
+        for (p in self.passing) { if (p.page != page) { left.push(p); } }
+        safe { s.passing = left; }
+    }
     pub safe func loadCookies(jar: CookieJar, now: float): void {
         let j = jar;
         loadCookies(edits: j, self.backend, self.name, now as int);
@@ -98,9 +201,21 @@ pub class PageStorage {
         if (jar.changes != self.kept[0] and saveCookies(jar, self.backend, self.name)) { self.kept[0] = jar.changes; }
     }
     ## The browser process removed what is under a prefix that this one had claimed.
-    pub safe func clearedPlace(prefix: string): void { self.root.clearedPlace(prefix); }
+    pub safe func clearedPlace(prefix: string): void {
+        self.root.clearedPlace(prefix);
+        self.dropPassing();
+    }
+    # Who clears a site means it everywhere, and what is only in memory for a while may all go with it.
+    safe func dropPassing(): void {
+        for (p in self.passing) { p.root.clearPartition(self.name); }
+        let s = self;
+        safe { s.passing = []; }
+    }
     ## Another process has let go of a place that `claimPlace` did not give here.
     pub safe func freedPlace(prefix: string): void { self.root.freedPlace(prefix); }
     ## Removes everything of the partition; the caller clears the jar and the cache.
-    pub safe func clear(): void { self.root.clearPartition(self.name); }
+    pub safe func clear(): void {
+        self.root.clearPartition(self.name);
+        self.dropPassing();
+    }
 }

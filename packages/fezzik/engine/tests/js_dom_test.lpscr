@@ -7,6 +7,10 @@ from fezzik.base.glyphs import (FontSource);
 from fezzik.engine.clone import (bytesOf, parseClone);
 from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, PageMessage, PageOptions, Question);
 from fezzik.engine.engine import (Engine);
+from fezzik.engine.area import (StorageArea);
+from fezzik.engine.frame import (Navigation);
+from fezzik.engine.policy import (byDocument, byNobody, byTheUser);
+from fezzik.engine.storage import (PageStorage);
 from fezzik.engine.js_copy import (CloneErrors, Copier);
 from fezzik.engine.js_data_types import (BlobData);
 from fezzik.engine.js_sockets import (EventLines);
@@ -85,6 +89,8 @@ class Site : Embedder {
     let holds: list[int];
     # What the embedder says that pages have waited in its calls.
     let away: list[float];
+    # The sites around those whose storage the embedder was asked for.
+    pub let asks: list[string];
     # What happens when a page asks to be closed.
     pub var closing: Option[fn(): void];
     # What goes on while the user is asked; without it nobody answers.
@@ -96,6 +102,7 @@ class Site : Embedder {
         self.lines = [];
         self.clock = [0.0];
         self.away = [0.0];
+        self.asks = [];
         self.holds = [0];
         self.closing = None;
         self.meanwhile = None;
@@ -128,11 +135,21 @@ class Site : Embedder {
         return Some(b);
     }
     pub override func session(partition: string): NetworkSession? { return self.network; }
+    pub override func storageArea(page: int, partition: string, origin: string, topSite: string, session: bool): StorageArea? {
+        self.asks.push(topSite);
+        return None;
+    }
+    pub override func readFile(path: string): Result[bytes, string] {
+        match (self.pages.get("file://" + path)) {
+            Some(text) => { return Ok(bytesOf(text)); }
+            None => { return Err("no file"); }
+        }
+    }
     pub override func storage(partition: string): StorageBackend? { return self.kept; }
     pub override func ownsScheme(scheme: string): bool { return scheme == "app"; }
     pub override func isStandardScheme(scheme: string): bool { return scheme == "app"; }
     pub override safe func serve(request: OutgoingRequest): Answer? {
-        let path = request.url.split("?")[0];
+        let path = request.url.split("#")[0].split("?")[0];
         if (path.endsWith("/arm")) { self.holds[0] = 1; }
         if (path.endsWith("/hold") and self.holds[0] > 0) {
             self.holds[0] = self.holds[0] - 1;
@@ -179,6 +196,11 @@ class Rig {
     pub safe func wait(ms: float): void {
         let end = self.site.clock[0] + ms;
         while (self.site.clock[0] < end) { let next = self.page.tick(0); }
+    }
+    pub safe func waitFor(page: Page, ms: float): void {
+        let end = self.site.clock[0] + ms;
+        let p = page;
+        while (self.site.clock[0] < end) { let next = p.tick(0); }
     }
     pub safe func said(): string { return self.site.lines.join("|"); }
 }
@@ -268,6 +290,131 @@ safe func test_js_loading(): void {
         })();
     """);
     expectEq(said, "200 true app://x/data.json application/json 2 true|201 POST {\"q\":1}|AbortError|v a.txt abc|module 2|xhr 200 2 application/json", "loading");
+}
+
+# Shows an address in a new page, or in one that is there.
+safe func shownIn(r: Rig, page: Page?, url: string): Page {
+    var p = page;
+    if (p == None) {
+        p = Some(r.engine.newPage(PageOptions()));
+        p!.setView(400, 300, 1.0);
+    }
+    r.site.lines.clear();
+    p!.navigate(url);
+    r.waitFor(p!, 600.0);
+    return p!;
+}
+
+safe func test_js_storage_in_pages_without_origin(): void {
+    let kept = MemoryBackend();
+    let r = Rig({
+        "app://y/in": "<script>indexedDB.databases().then(l => { console.log(localStorage.a || 'new', sessionStorage.a || 'new', l.length); localStorage.a = sessionStorage.a = 'known'; indexedDB.open('d').onsuccess = () => { if (!location.hash) parent.postMessage('', '*'); }; });</script>",
+        "app://y/top": "<script>localStorage.a = 'first'; console.log('first')</script>",
+        "app://x/page": "<script>localStorage.own = 'x'</script><iframe src='app://y/in#1'></iframe>",
+        "file:///t/one.html": "<script>console.log(localStorage.f || 'none'); localStorage.f = 'file'</script><iframe src='app://y/in#1'></iframe>",
+        "file:///t/two.html": "<script>console.log(localStorage.f || 'none')</script><iframe src='app://y/in#1'></iframe>"
+    }, kept = Some(kept));
+    # The second frame comes when the first has stored its things.
+    let twice = "data:text/html,<iframe src='app://y/in'></iframe><script>onmessage = () => { document.body.append(Object.assign(document.createElement('iframe'), { src: 'app://y/in%231' })); onmessage = null; }</script>";
+    let one = shownIn(r, None, twice);
+    expectEq(r.said(), "new new 0|known known 1", "frames of one page share");
+    let two = shownIn(r, None, "data:text/html,<iframe src='app://y/in%231'></iframe>");
+    expectEq(r.said(), "new new 0", "another page has its own");
+    r.site.lines.clear();
+    one.reload();
+    r.waitFor(one, 600.0);
+    expectEq(r.said(), "new new 0|known known 1", "so has the page when it is loaded again");
+    # A page of an origin that a sandbox took away.
+    for (i in 0..2) {
+        r.site.lines.clear();
+        let boxed = r.engine.newPage(PageOptions());
+        boxed.setView(400, 300, 1.0);
+        boxed.openFor(Navigation(url = "app://x/page", asker = byTheUser(), sandbox = Some(["allow-scripts"])));
+        r.waitFor(boxed, 600.0);
+        expect(!r.said().contains("known"), "sandbox: " + r.said());
+        boxed.close();
+    }
+    # Pages that are files: their own store is one, what is framed in them is apart.
+    let file = shownIn(r, None, "file:///t/one.html");
+    expectEq(r.said(), "none|new new 0", "");
+    let other = shownIn(r, None, "file:///t/two.html");
+    expectEq(r.said(), "file|new new 0", "");
+    # Nothing of it was asked of the embedder.
+    r.site.asks.clear();
+    let again = shownIn(r, Some(two), "data:text/html,<iframe src='app://y/in%231'></iframe>");
+    expectEq(r.site.asks.join("|"), "", "");
+    let p = two.partition();
+    p.save();
+    for (k in kept.items.keys()) { expect(!k.contains("%23"), k); }
+    expectEq(p.storage.passing.length().to_string(), "6", "two pages with the ones before, and the files");
+    for (x in [one, two, file, other]) { x.close(); }
+    expectEq(p.storage.passing.length().to_string(), "0", "they end with the tab");
+    # Pages with an origin.
+    let first = shownIn(r, None, "app://y/top");
+    let page = shownIn(r, None, "app://x/page");
+    expectEq(r.said(), "new new 0", "");
+    expect(r.site.asks.length() > 0, "the embedder is asked about these");
+    let known = shownIn(r, None, "app://x/page");
+    expectEq(r.said(), "known new 1", "kept");
+    # An empty page has the storage that its opener had.
+    let inner = page.topFrame().children[0].content!;
+    for ((asker, answer) in [(byDocument(inner.number, inner.policy), "known undefined"), (byDocument(page.topFrame().content!.number, page.topFrame().content!.policy), "undefined x")]) {
+        let empty = r.engine.newPage(PageOptions());
+        empty.setView(400, 300, 1.0);
+        empty.openFor(Navigation(url = "about:blank", asker = asker));
+        r.waitFor(empty, 100.0);
+        expectEq(empty.evaluate(0, "localStorage.a + ' ' + localStorage.own").unwrap(), "\"" + answer + "\"", "");
+    }
+}
+
+safe func test_js_empty_pages_of_nobody(): void {
+    let r = Rig({});
+    var keys: list[string] = [];
+    for (i in 0..2) {
+        let p = r.engine.newPage(PageOptions());
+        p.setView(400, 300, 1.0);
+        p.openFor(Navigation(url = "about:blank", asker = byNobody()));
+        r.waitFor(p, 100.0);
+        keys.push(p.topFrame().content!.policy.topKey);
+    }
+    expect(keys[0] != keys[1] and keys[0].startsWith("#") and keys[0] != "#" and keys[1] != "#", keys.join(" "));
+}
+
+func test_js_storage_for_a_while_is_small(): void {
+    let site = Site(None, None);
+    let s = PageStorage("", site);
+    for (i in 0..16) { expect(s.localArea(1, "https://s" + i.to_string() + ".test", "#1") != None, "a site"); }
+    expect(s.localArea(1, "https://s99.test", "#1") == None, "one too many");
+    expect(s.localArea(1, "https://s3.test", "#1") != None, "known already");
+    expect(s.localArea(1, "https://s3.test", "#2", false) == None, "nothing new for a page that is gone");
+    # Each name with its value is less than what localStorage may hold, all together are more.
+    let a = s.localArea(1, "https://s3.test", "#1")!;
+    expect(a.set("k", "x".repeat(1000)), "");
+    expect(!a.set("l", "x".repeat(6000000)), "full");
+    # 4 MB for each: the 64 MB of all are used up in the end, by either kind.
+    a.remove("k");
+    let some = "x".repeat(4000000);
+    var held = 0;
+    for (i in 0..16) {
+        for (session in [false, true]) {
+            let origin = "https://s" + i.to_string() + ".test";
+            let area = if (session) { s.sessionArea(1, origin, "#1")! } else { s.localArea(1, origin, "#1")! };
+            if (area.set("k", some)) { held = held + 1; }
+        }
+    }
+    expectEq(held.to_string(), "16", "all together");
+    a.remove("k");
+    let late = s.sessionArea(1, "https://s15.test", "#1")!;
+    expect(late.set("k", some), "room again");
+    let next = s.sessionArea(1, "https://s14.test", "#1")!;
+    expect(!next.set("k", some), "and used again");
+    for (k in ["#2", "#3"]) { expect(s.localArea(1, "https://s3.test", k) != None, k); }
+    expectEq(s.passing.length().to_string(), "2", "the page and the one before");
+    let last = s.localArea(1, "https://s3.test", "#3")!;
+    expect(last.set("k", "x"), "");
+    s.clearedPlace("p");
+    expectEq(s.passing.length().to_string(), "0", "cleared with everything");
+    expect(last.get("k") == None, "for those who still hold it too");
 }
 
 safe func test_js_values(): void {

@@ -20,7 +20,7 @@ A load waits until its answer is there; the observer sees the progress and can c
 
     struct Header { name: string; value: string; }
     struct Request { method, url: string; headers: list[Header]; body: bytes; mode, credentials, cache, redirect, destination: string;
-                     origin, topLevelUrl, referrer, referrerPolicy: string; topNavigation: bool }
+                     origin, topLevelUrl, topKey, referrer, referrerPolicy: string; topNavigation: bool }
     final class Response { status: int; statusText, url: string; headers: list[Header]; body: bytes; kind, error: string;
                       redirected, fromCache: bool; protocol: string;
                       copied(): Response }       an object: change a `copied` one when others may hold it
