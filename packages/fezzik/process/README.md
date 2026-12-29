@@ -36,7 +36,9 @@ The browser process fixes the site of a process before it hears of a page, for g
 documents each page has, from the answers that it delivered itself. By that it checks:
 
 - cookies: only of the process's own site, and never the `HttpOnly` ones for a script; `Set-Cookie` never reaches a page;
-- storage: partition, origin and top site are the browser's own; a key of another origin ends the process; each origin has a limit on disk;
+- storage: partition, origin and top site are the browser's own; a key of another origin ends the process; each origin has a limit on disk. Frames in
+  a file or in a page without an origin keep their things in the page's process, and have no place here. The empty page of a tab that a script opened has
+  the storage of the document that opened it;
 - files: a process for files belongs to the one that the browser opened. It reads that and what lies beside it or below, nothing whose name begins with a
   dot, and only itself when it lies in the home folder, above it or in the root (`files.pages`). `Embedder.readFileFor` looks at the file behind the name,
   so no link leads out. A link to another file goes to a process of its own. Once such a page shows a frame of the web it reads no more files. Pages of
@@ -47,6 +49,8 @@ documents each page has, from the answers that it delivered itself. By that it c
   for the tab from another site goes to another process. Only a GET for the address that the user named counts as the user's own, and one that a page of
   another site brought the user to does not, also when the user loads it again; what goes to a server without its consent has the methods and headers that
   Fetch allows for it;
+- shared connections and cached answers: a request goes by the origin of the page in the tab (`Request.topKey`), which has to be one that the browser
+  delivered. A page without an origin names itself; the browser puts its own number for that process and tab before the name, so it is nobody else's;
 - redirects: of the way that servers send a request on, the page's process hears origins only, for its policy; of a redirect that nobody follows it
   hears neither address nor headers. An address has at most 64 KB, the headers of a request 256 KB;
 - the application's own scheme: a process gets what `Embedder.serve` answers for addresses of its own origin, and otherwise only an answer that
