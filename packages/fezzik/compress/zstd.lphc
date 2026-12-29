@@ -1,7 +1,8 @@
 @mode(host.native)
 
 from fezzik.compress.held import (Held);
-from fezzik.compress.packed import (Packed, bytesOfPacked);
+from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
+from fezzik.compress.xxhash import (FrameSum);
 
 # Zstandard (RFC 8878), without dictionaries. The names of the parts are the RFC's.
 
@@ -77,7 +78,7 @@ final class FseTable {
 
 # Reads a bit stream backwards from its end, as FSE and Huffman streams are.
 final class BackBits {
-    let src: Held;
+    let src: Packed;
     var start: int = 0;
     # Bits left; below 0 after reading too far, where zeros come.
     pub var left: int = 0;
@@ -86,13 +87,13 @@ final class BackBits {
     var n: int = 0;
     var at: int = 0;
 
-    pub func constructor(src: Held) {
+    pub func constructor(src: Packed) {
         self.src = src;
     }
 
     pub safe modifier func open(start: int, end: int): void {
-        if (end <= start or end > self.src.data.len()) { throw ZstdError("zstd: empty bit stream"); }
-        let last = self.src.data[end - 1] as int;
+        if (end <= start or end > self.src.length()) { throw ZstdError("zstd: empty bit stream"); }
+        let last = self.src.at(end - 1);
         if (last == 0) { throw ZstdError("zstd: damaged bit stream"); }
         var high = 7;
         while ((last >> high) == 0) {
@@ -108,10 +109,20 @@ final class BackBits {
     # The next k (at most 32) bits without using them up.
     pub safe modifier func peek(k: int): int {
         while (self.n < k) {
-            self.at = self.at - 1;
-            let b = if (self.at >= self.start) { self.src.data[self.at] as int } else { 0 };
-            self.acc = (self.acc << 8) | b;
-            self.n = self.n + 8;
+            let last = self.at - 1;
+            if (last < self.start) {
+                self.acc = self.acc << 8;
+                self.n = self.n + 8;
+                continue;
+            }
+            # As many as fit of those in the same word.
+            var m = (56 - self.n) >> 3;
+            if (m > (last & 7) + 1) { m = (last & 7) + 1; }
+            if (m > self.at - self.start) { m = self.at - self.start; }
+            let word = self.src.eightAt(last >> 3) >> (((last & 7) + 1 - m) * 8);
+            self.acc = (self.acc << (m * 8)) | (word & ((1 << (m * 8)) - 1));
+            self.n = self.n + m * 8;
+            self.at = self.at - m;
         }
         return self.acc >> (self.n - k);
     }
@@ -130,9 +141,13 @@ final class BackBits {
     }
 }
 
+# Frames shorter than this are summed at once.
+const SHORT_FRAME: int = 4096;
+const WRONG_SUM: string = "zstd: the checksum is wrong";
+
 ## A file of Zstandard frames, decoded in steps.
 pub final class Unzstd {
-    let src: Held;
+    let src: Packed;
     let limit: int;
     var at: int = 0;
     # The last part of the output; `gone` bytes are before it, in `made`.
@@ -144,6 +159,11 @@ pub final class Unzstd {
     var frameAt: int = 0;
     var inFrame: bool = false;
     var summed: bool = false;
+    # How long the frame says that it is, -1 when it does not.
+    var stated: int = -1;
+    # The frames whose checksums are still to be compared, from `sumsDone` on: that is done with the packed words, which costs a tenth.
+    var sums: list[FrameSum] = [];
+    var sumsDone: int = 0;
     var frames: int = 0;
     # The Huffman table: symbol * 16 + bits, by the next `hufLog` bits.
     var huf: list[int] = [];
@@ -168,7 +188,7 @@ pub final class Unzstd {
     let mlBase: list[int];
     let mlBits: list[int];
 
-    pub func constructor(src: Held, limit: int) {
+    pub func constructor(src: Packed, limit: int) {
         self.src = src;
         self.limit = limit;
         self.made = Packed();
@@ -179,7 +199,7 @@ pub final class Unzstd {
         self.ready = [false, false, false];
         self.weights = FseTable();
         self.back = BackBits(src);
-        self.mostMade = 262144 + 8 * src.data.len();
+        self.mostMade = 262144 + 8 * src.length();
         self.reps = [1, 4, 8];
         self.llBase = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048,
             4096, 8192, 16384, 32768, 65536];
@@ -191,10 +211,10 @@ pub final class Unzstd {
     }
 
     safe modifier func number(size: int): int {
-        if (self.at + size > self.src.data.len()) { throw ZstdError("the data ends too early"); }
+        if (self.at + size > self.src.length()) { throw ZstdError("the data ends too early"); }
         var v = 0;
         for (i in 0..size) {
-            v = v | ((self.src.data[self.at + i] as int) << (8 * i));
+            v = v | (self.src.at(self.at + i) << (8 * i));
         }
         self.at = self.at + size;
         return v;
@@ -207,7 +227,7 @@ pub final class Unzstd {
             for (k in 0..STEP_BLOCKS) {
                 if (self.inFrame) {
                     self.oneBlock();
-                } else if (self.at < self.src.data.len()) {
+                } else if (self.at < self.src.length()) {
                     self.frame();
                 } else {
                     if (self.frames == 0) { throw ZstdError("the data ends too early"); }
@@ -225,7 +245,8 @@ pub final class Unzstd {
         }
     }
 
-    func size(): int { return self.gone + self.out.len(); }
+    ## How much came out so far, also what is not in `made` yet.
+    pub func size(): int { return self.gone + self.out.len(); }
 
     # Packs the output but for the last `keep` bytes.
     safe modifier func settle(keep: int): void {
@@ -243,6 +264,20 @@ pub final class Unzstd {
         }
         self.out = self.out[n:];
         self.gone = self.gone + n;
+        self.sumUp();
+    }
+
+    # Goes on with the checksums, as far as the output is packed.
+    safe modifier func sumUp(): void {
+        while (self.sumsDone < self.sums.length()) {
+            let s = self.sums[self.sumsDone];
+            s.takePacked(self.made);
+            if (s.end > self.made.length()) { return; }
+            if (!s.isRight()) { throw ZstdError(WRONG_SUM); }
+            self.sumsDone = self.sumsDone + 1;
+        }
+        self.sums = [];
+        self.sumsDone = 0;
     }
 
     # The head of a frame, or one that is passed over.
@@ -250,7 +285,7 @@ pub final class Unzstd {
         let magic = self.number(4);
         if ((magic & 0xFFFFFFF0) == 0x184D2A50) {
             let size = self.number(4);
-            if (size > self.src.data.len() - self.at) { throw ZstdError("the data ends too early"); }
+            if (size > self.src.length() - self.at) { throw ZstdError("the data ends too early"); }
             self.at = self.at + size;
             return;
         }
@@ -263,12 +298,12 @@ pub final class Unzstd {
         if (self.number(dictBytes) != 0) { throw ZstdError("zstd: needs a dictionary"); }
         let sizeFlag = desc >> 6;
         let sizeBytes = if (sizeFlag == 0) { if (single) { 1 } else { 0 } } else { 1 << sizeFlag };
-        if (sizeBytes == 8) {
-            self.number(4);
-            self.number(4);
-        } else {
-            let size = self.number(sizeBytes) + (if (sizeBytes == 2) { 256 } else { 0 });
-            if (size > self.limit - self.size()) { throw ZstdError("too much output"); }
+        self.stated = -1;
+        if (sizeBytes > 0) {
+            let low = self.number(if (sizeBytes == 8) { 4 } else { sizeBytes }) + (if (sizeBytes == 2) { 256 } else { 0 });
+            let high = if (sizeBytes == 8) { self.number(4) } else { 0 };
+            if (high > 0 or low > self.limit - self.size()) { throw ZstdError("too much output"); }
+            self.stated = low;
         }
         self.frameAt = self.size();
         self.reps = [1, 4, 8];
@@ -284,10 +319,10 @@ pub final class Unzstd {
         let kind = (h >> 1) & 3;
         if (size > BLOCK_MAX) { throw ZstdError("zstd: block too large"); }
         if (kind < 2 and size > self.limit - self.size()) { throw ZstdError("too much output"); }
-        if (kind != 1 and size > self.src.data.len() - self.at) { throw ZstdError("the data ends too early"); }
+        if (kind != 1 and size > self.src.length() - self.at) { throw ZstdError("the data ends too early"); }
         if (kind == 0) {
             for (i in 0..size) {
-                self.out.push(self.src.data[self.at + i] as int);
+                self.out.push(self.src.at(self.at + i));
             }
             self.at = self.at + size;
         } else if (kind == 1) {
@@ -303,7 +338,14 @@ pub final class Unzstd {
             throw ZstdError("zstd: unknown block");
         }
         if ((h & 1) != 0) {
-            if (self.summed) { self.number(4); }
+            if (self.stated >= 0 and self.size() - self.frameAt != self.stated) { throw ZstdError("zstd: the size is not the stated one"); }
+            if (self.summed) {
+                let sum = FrameSum(self.frameAt, self.size(), self.number(4));
+                if (sum.end - sum.at < SHORT_FRAME) {
+                    sum.take(self.out, sum.at - self.gone);
+                    if (!sum.isRight()) { throw ZstdError(WRONG_SUM); }
+                } else { self.sums.push(sum); }
+            }
             self.inFrame = false;
             self.frames = self.frames + 1;
         }
@@ -451,7 +493,7 @@ pub final class Unzstd {
         var acc = 0;
         var n = 0;
         var at = self.at;
-        acc = self.src.data[at] as int;
+        acc = self.src.at(at);
         n = 8;
         at = at + 1;
         let log = (acc & 15) + 5;
@@ -462,7 +504,7 @@ pub final class Unzstd {
         var remaining = (1 << log) + 1;
         while (remaining > 1) {
             while (n < 24 and at < end) {
-                acc = acc | ((self.src.data[at] as int) << n);
+                acc = acc | (self.src.at(at) << n);
                 n = n + 8;
                 at = at + 1;
             }
@@ -487,7 +529,7 @@ pub final class Unzstd {
             if (c == 0) {
                 while (true) {
                     if (n < 2 and at < end) {
-                        acc = acc | ((self.src.data[at] as int) << n);
+                        acc = acc | (self.src.at(at) << n);
                         n = n + 8;
                         at = at + 1;
                     }
@@ -536,7 +578,7 @@ pub final class Unzstd {
             }
             if (size > end - self.at) { throw ZstdError("zstd: damaged block"); }
             for (i in 0..size) {
-                self.literals.push(self.src.data[self.at + i] as int);
+                self.literals.push(self.src.at(self.at + i));
             }
             self.at = self.at + size;
             return;
@@ -576,7 +618,7 @@ pub final class Unzstd {
     }
 
     safe modifier func stream(start: int, end: int, size: int): void {
-        if (size < 0 or end > self.src.data.len()) { throw ZstdError("zstd: damaged literals"); }
+        if (size < 0 or end > self.src.length()) { throw ZstdError("zstd: damaged literals"); }
         let b = self.back;
         b.open(start, end);
         let log = self.hufLog;
@@ -597,7 +639,7 @@ pub final class Unzstd {
         if (head >= 128) {
             let count = head - 127;
             for (i in 0..count) {
-                let b = self.src.data[self.at + i / 2] as int;
+                let b = self.src.at(self.at + i / 2);
                 weights.push(if (i % 2 == 0) { b >> 4 } else { b & 15 });
             }
             self.at = self.at + (count + 1) / 2;
@@ -680,7 +722,7 @@ pub final class Unzstd {
 
 ## A file of Zstandard frames; their contents follow each other.
 pub func unzstdHeld(data: bytes, limit: int): Result[Held, string] {
-    let z = Unzstd(Held(data), limit);
+    let z = Unzstd(packed(data), limit);
     safe {
         while (true) {
             match z.step() {

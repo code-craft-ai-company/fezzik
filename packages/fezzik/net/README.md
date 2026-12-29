@@ -90,6 +90,8 @@ the authority. Certificates and host names are always checked.
 - Asking for a user name and password (401, 407): only those in the URL are sent. A public list of HSTS hosts.
 - CSP reports, `sandbox`, integrity metadata, partial content in the cache, the cache on a disk (an embedder can bring a `CacheStorage`).
 - A redirect from a registered scheme is not followed.
+- Bodies that somebody holds have no common limit; 256 MB for all loads together counts only what is still being unpacked.
+- A download is unpacked in memory like any other answer, up to 128 MB; later it should go to the file as it is unpacked, without that limit.
 
 ## Sources
 

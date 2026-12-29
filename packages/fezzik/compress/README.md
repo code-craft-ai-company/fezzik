@@ -17,15 +17,15 @@ each byte).
 | | `inflateDetect(data: bytes, limit: int): Result[bytes, string]` | HTTP's `deflate`: zlib, or raw where servers get it wrong |
 | | `class InflateStream(kind: int, limit: int)` | a stream: `feed(data): Result[Held, string]` answers what came out, `finished(): bool`; `kind` is `INFLATE_RAW`, `INFLATE_ZLIB` or `INFLATE_GZIP`. `modifier` methods: call them in `safe`. `compact(most)` drops output that was taken, from `most` bytes on |
 | `fezzik.compress.brotli` | `unbrotli(data: bytes, limit: int): Result[bytes, string]` | Brotli |
-| `fezzik.compress.zstd` | `unzstd(data: bytes, limit: int): Result[bytes, string]` | Zstandard, several frames |
-| `fezzik.compress.unpack` | `class Unpacker(coding: string, data: Held, limit: int)` | what `Content-Encoding` names (`gzip`, `deflate`, `br`, `zstd`), undone in steps: `step(): Result[bool, string]` makes about 64 KB and answers true at the end, then `made(): Packed` has it all. A `modifier` method |
-| `fezzik.compress.packed` | `class Packed` | bytes that lie for a while: one byte of memory for each, where `bytes` take eight in a native build |
+| `fezzik.compress.zstd` | `unzstd(data: bytes, limit: int): Result[bytes, string]` | Zstandard, several frames; checks the size and the checksum that a frame states |
+| `fezzik.compress.unpack` | `class Unpacker(coding: string, data: Packed, limit: int)` | what `Content-Encoding` names (`gzip`, `deflate`, `br`, `zstd`), undone in steps: `step(): Result[bool, string]` makes about 64 KB and answers true at the end, then `made(): Packed` has it all. A `modifier` method |
+| `fezzik.compress.packed` | `class Packed` | bytes that lie for a while: one byte of memory for each, where `bytes` take eight in a native build. `partOfPacked(p, from, count)`, `bytesOfPacked(p)`, `packed(data)`. Who is given one that others may hold only reads it |
 | `fezzik.compress.deflate` | `deflateRaw(data: bytes): bytes`, `zlibCompress(data: bytes): bytes`, `gzip(data: bytes): bytes` | compression |
 | `fezzik.compress.checksum` | `class Crc32` (`update`, `value`), `crc32(data: bytes): int`, `adler32(data: bytes): int` | |
 | `fezzik.compress.huffman` | `class CodeLengths`, `class HuffmanTable` | canonical prefix codes read from the low bit: `add` the lengths, then `take` them; also for WebP |
 | `fezzik.compress.held` | `class Held(data: bytes)` | bytes that are handed on without a copy; `inflateRawHeld`, `unzlibHeld`, `gunzipHeld`, `inflateDetectHeld`, `unbrotliHeld` and `unzstdHeld` answer `Result[Held, string]` |
 
-**Not yet:** Zstandard dictionaries (a frame that needs one is an error), checking Zstandard's content checksum, large-window Brotli,
+**Not yet:** Zstandard dictionaries (a frame that needs one is an error), large-window Brotli,
 Brotli and Zstandard compression, input in pieces for Brotli and Zstandard (`Unpacker` wants it whole).
 
 **Sources:** written from the RFCs. `brotli_data.lphc` (RFC 7932's dictionary and transforms) is made by `tooling/gen_brotli_data.py` from

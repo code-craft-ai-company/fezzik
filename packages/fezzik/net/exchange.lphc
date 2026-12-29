@@ -2,9 +2,8 @@
 
 # One request and its answer over the network, without waiting if the caller wants that, and the connections that a session keeps for them.
 
-from fezzik.base.bytes import (copiedBytes);
 from fezzik.compress.held import (Held);
-from fezzik.compress.packed import (bytesOfPacked);
+from fezzik.compress.packed import (Packed, bytesOfPacked);
 from fezzik.compress.unpack import (Unpacker);
 from fezzik.net.connect import (Channel, Connector, Opening, ProxySettings, proxyFor, proxyHeaders);
 from fezzik.net.http1 import (Http1Parser, writeHead);
@@ -21,8 +20,18 @@ from fezzik.url.url import (Url, hostOf);
 const MAX_BODY: int = 536870912;
 # What a compressed body may give: no more than the browser takes from a network process.
 const MAX_UNPACKED: int = 134217728;
-# How long one step unpacks, ms.
+# How long the loads of a session unpack in one round, ms: all of them together.
 const UNPACK_MILLIS: int = 5;
+# Answers from this size on are unpacked one after the other.
+const LARGE_UNPACKED: int = 1048576;
+# As many loads at most take part in a round; the others are first in the next one.
+const MOST_IN_ROUND: int = 8;
+## What the loads that unpack may hold together in a session. Beyond it they go on one after the other.
+pub const MOST_UNPACKED: int = 268435456;
+# After so many ms without a step nobody waits for a load any more.
+const FORGOTTEN_MILLIS: int = 1000;
+# Of `timeFor`: not now.
+const NOT_YET: int = -1;
 const MAX_IDLE_CONNECTIONS: int = 32;
 const IDLE_MILLIS: int = 60000;
 const MAX_REMEMBERED: int = 500;
@@ -137,7 +146,7 @@ pub class LiveBody {
             self.error = self.parser.error;
         }
         let part = self.parser.takeBody();
-        return Held(copiedBytes(part));
+        return Held(bytesOfPacked(part));
     }
 
     pub func done(): bool {
@@ -146,6 +155,33 @@ pub class LiveBody {
 
     pub safe func close(): void {
         self.channel.close();
+    }
+}
+
+# A load that unpacks its answer.
+class Turn {
+    pub let number: int;
+    ## Whose load it is, see `partitionFor`.
+    pub let site: string;
+    # When it was last asked. One that nobody asks any more is in no one's way.
+    pub var at: int = 0;
+    # What it holds of unpacked bytes.
+    pub var have: int = 0;
+    # It has the one place for large answers, or waits for it.
+    pub var isLarge: bool = false;
+    pub var waits: bool = false;
+    # The last round in which it was asked, and for which it was chosen; and the number of its last step among all.
+    pub var asked: int = -1;
+    pub var chosen: int = -1;
+    pub var served: int = 0;
+    pub func constructor(number: int, site: string) {
+        self.number = number;
+        self.site = site;
+    }
+    pub func isAlive(now: int): bool {
+        let gone = now - self.at;
+        # The clock may be set back.
+        return gone >= 0 and gone < FORGOTTEN_MILLIS;
     }
 }
 
@@ -164,6 +200,19 @@ pub class Lines {
     var busy: dict[string, int];
     var speaksH2: dict[string, bool];
     var alone: int;
+    # Loads that unpack, and how many there were.
+    var turns: list[Turn];
+    var turnsMade: int;
+    var mostUnpacked: int;
+    var largeUnpacked: int;
+    # When a site last got the place for large answers, by the number of the load.
+    var placed: dict[string, int];
+    var places: int;
+    # In a round some of the loads are chosen, and share its time. One more may come between, the one that has waited longest.
+    var round: int;
+    var part: int;
+    var guestIn: int;
+    var steps: int;
 
     pub func constructor(connector: Connector, trust: TrustStore, clock: Clock, entropy: Entropy) {
         self.connector = connector;
@@ -178,9 +227,119 @@ pub class Lines {
         self.busy = {};
         self.speaksH2 = {};
         self.alone = 0;
+        self.turns = [];
+        self.turnsMade = 0;
+        self.mostUnpacked = MOST_UNPACKED;
+        self.largeUnpacked = LARGE_UNPACKED;
+        self.placed = {};
+        self.places = 0;
+        self.round = 0;
+        self.part = 0;
+        self.guestIn = -1;
+        self.steps = 0;
+    }
+
+    safe modifier func enterUnpacking(site: string): Turn {
+        self.turnsMade = self.turnsMade + 1;
+        let t = Turn(self.turnsMade, site);
+        t.at = self.clock.unixMillis();
+        # Behind all that are there: otherwise new ones, one after the other, would keep those from their steps.
+        t.served = self.steps;
+        self.turns.push(t);
+        return t;
+    }
+
+    safe modifier func leaveUnpacking(turn: Turn): void {
+        var left: list[Turn] = [];
+        for (t in self.turns) { if (t.number != turn.number) { left.push(t); } }
+        self.turns = left;
+    }
+
+    ## How many unpacked bytes the loads hold that are under way.
+    pub func bytesUnpacked(): int { return self.bytesAt(self.clock.unixMillis()); }
+
+    func bytesAt(now: int): int {
+        var n = 0;
+        for (t in self.turns) { if (t.isAlive(now)) { n = n + t.have; } }
+        return n;
+    }
+
+    # Whether a load that has unpacked `have` bytes may go on. Large ones do one after the other, and all of them when they hold too much together.
+    # Who has the place never waits, so there is always one that goes on. One that `mayWait` waits for nobody, as nobody else could go on meanwhile.
+    safe modifier func mayUnpack(turn: Turn, have: int, mayWait: bool): bool {
+        let one = turn;
+        let now = self.clock.unixMillis();
+        one.at = now;
+        one.have = have;
+        one.waits = false;
+        if (mayWait or one.isLarge or (have < self.largeUnpacked and self.bytesAt(now) <= self.mostUnpacked)) { return true; }
+        one.waits = true;
+        for (t in self.turns) { if (t.isLarge and t.isAlive(now)) { return false; } }
+        # The place is free. The sites get it in turn, however many answers one of them has.
+        var next = one;
+        for (t in self.turns) {
+            if (!t.waits or !t.isAlive(now)) { continue; }
+            let a = self.placed.get(t.site) ?? 0;
+            let b = self.placed.get(next.site) ?? 0;
+            if (a < b or (a == b and t.number < next.number)) { next = t; }
+        }
+        if (next.number != one.number) { return false; }
+        for (t in self.turns) { t.isLarge = false; }
+        one.isLarge = true;
+        one.waits = false;
+        if (self.placed.len() >= MAX_REMEMBERED) { self.placed = {}; }
+        self.places = self.places + 1;
+        self.placed[one.site] = self.places;
+        return true;
+    }
+
+    # The next round: of the loads that were asked in the last one, those whose last step is longest ago.
+    safe modifier func beginRound(now: int): void {
+        let before = self.round;
+        self.round = before + 1;
+        var n = 0;
+        while (n < MOST_IN_ROUND) {
+            var next: Turn? = None;
+            for (t in self.turns) {
+                if (t.asked != before or t.chosen == self.round or t.waits or !t.isAlive(now)) { continue; }
+                match (next) {
+                    Some(x) => { if (t.served < x.served) { next = Some(t); } }
+                    None => { next = Some(t); }
+                }
+            }
+            match (next) {
+                Some(x) => { x.chosen = self.round; }
+                None => { break; }
+            }
+            n = n + 1;
+        }
+        self.part = if (n > 1) { UNPACK_MILLIS / n } else { UNPACK_MILLIS };
+    }
+
+    # For how many ms this load may unpack now, or `NOT_YET`; 0 is time for one step. The one that comes a second time begins the next round.
+    safe modifier func timeFor(turn: Turn): int {
+        let one = turn;
+        let now = self.clock.unixMillis();
+        if (one.asked == self.round) { self.beginRound(now); }
+        one.asked = self.round;
+        var time = self.part;
+        if (one.chosen != self.round) {
+            if (self.guestIn == self.round) { return NOT_YET; }
+            for (t in self.turns) { if (t.served < one.served and !t.waits and t.isAlive(now)) { return NOT_YET; } }
+            self.guestIn = self.round;
+            time = 0;
+        }
+        self.steps = self.steps + 1;
+        one.served = self.steps;
+        return time;
     }
 
     pub safe modifier func setProxy(settings: ProxySettings): void { self.proxy = settings; }
+    ## Instead of `MOST_UNPACKED` and `LARGE_UNPACKED`.
+    pub safe modifier func setMostUnpacked(most: int, large: int): void {
+        self.mostUnpacked = most;
+        self.largeUnpacked = large;
+    }
     pub safe modifier func setRule(rule: AddressRule): void { self.rule = Some(rule); }
 
     ## Closes the connections that no request uses; those in use serve no further one.
@@ -376,11 +535,14 @@ pub class Exchange {
     var stream: Option[Http2Stream];
     var heardBefore: int;
     var lastNews: int;
-    # An answer whose body is being unpacked: the answer without it, the codings that are still on it, and how much came of it.
+    # An answer whose body is being unpacked: the answer without it, the codings that are still on it, how much came of it, and what the coding
+    # before this one gave.
     var half: Response;
     var codings: list[string];
     var unpacker: Option[Unpacker];
+    var turn: Option[Turn];
     var came: int;
+    var below: int;
     ## After a `step` that answered false: there is more to do at once.
     pub var eager: bool;
     pub var answer: Response;
@@ -420,7 +582,9 @@ pub class Exchange {
         self.half = Response();
         self.codings = [];
         self.unpacker = None;
+        self.turn = None;
         self.came = 0;
+        self.below = 0;
         self.eager = false;
         self.answer = Response();
         self.live = None;
@@ -487,7 +651,7 @@ pub class Exchange {
     # It is over with `answer`.
     safe modifier func give(answer: Response, good: bool): void {
         self.letGo(good);
-        self.unpacker = None;
+        self.stopUnpacking();
         self.half = Response();
         self.phase = X_DONE;
         if (answer.kind == "error" or self.wire.method == "HEAD" or answer.body.length() == 0) {
@@ -503,51 +667,67 @@ pub class Exchange {
             self.came = answer.body.length();
             self.half = withoutBody(answer);
             self.codings = codings;
-            self.undo(Held(answer.body));
+            self.turn = Some(self.lines.enterUnpacking(self.key.split(" ")[0]));
+            self.undo(answer.body);
             self.phase = X_UNPACK;
         }
     }
 
     # Begins to undo the last coding.
-    safe modifier func undo(data: Held): void {
+    safe modifier func undo(data: Packed): void {
         let last = self.codings.length() - 1;
-        self.unpacker = Some(Unpacker(self.codings[last], data, MAX_UNPACKED));
+        let next = Unpacker(self.codings[last], data, MAX_UNPACKED);
+        self.unpacker = Some(next);
         self.codings = self.codings[0:last];
     }
 
     # Content-Encoding, a few milliseconds at a time.
     safe modifier func unpack(mayWait: bool): bool {
-        let clock = self.lines.clock;
+        let lines = self.lines;
+        let clock = lines.clock;
+        let turn = self.turn!;
+        var time = if (mayWait) { UNPACK_MILLIS } else { NOT_YET };
         var until = clock.unixMillis() + UNPACK_MILLIS;
         while (true) {
             let u = self.unpacker!;
-            var isAll = false;
-            var why = "";
-            match u.step() {
-                Ok(all) => { isAll = all; },
-                Err(e) => { why = e; },
+            var goes = lines.mayUnpack(turn, self.below + u.size(), mayWait);
+            if (goes and time == NOT_YET) {
+                time = lines.timeFor(turn);
+                goes = time != NOT_YET;
+                until = clock.unixMillis() + time;
             }
-            if (why != "") {
-                self.give(networkError("The answer cannot be unpacked (" + u.coding + ": " + why + ")."), true);
-                return true;
-            }
-            if (isAll) {
-                if (self.codings.length() == 0) {
-                    self.answer = withBody(self.half, u);
-                    self.half = Response();
-                    self.unpacker = None;
-                    self.phase = X_DONE;
+            if (goes) {
+                var isAll = false;
+                var why = "";
+                match u.step() {
+                    Ok(all) => { isAll = all; },
+                    Err(e) => { why = e; },
+                }
+                if (why != "") {
+                    self.give(networkError("The answer cannot be unpacked (" + u.coding + ": " + why + ")."), true);
                     return true;
                 }
-                let made = u.made();
-                let next = Held(bytesOfPacked(made));
-                self.undo(next);
+                if (isAll) {
+                    if (self.codings.length() == 0) {
+                        self.answer = withBody(self.half, u);
+                        self.half = Response();
+                        self.stopUnpacking();
+                        self.phase = X_DONE;
+                        return true;
+                    }
+                    # With a name: a native build never frees an object that goes straight from one call to the next.
+                    let all = u.made();
+                    self.below = all.length();
+                    self.undo(all);
+                }
             }
-            if (clock.unixMillis() >= until) {
+            if (not goes or clock.unixMillis() >= until) {
+                # `progress` may drop this load.
                 if (not self.observer.progress(self.came, self.came)) {
                     self.give(networkError("The loading was cancelled."), true);
                     return true;
                 }
+                if (self.phase != X_UNPACK) { return true; }
                 if (not mayWait) {
                     self.eager = true;
                     return false;
@@ -556,6 +736,15 @@ pub class Exchange {
             }
         }
         return true;
+    }
+
+    safe modifier func stopUnpacking(): void {
+        self.unpacker = None;
+        match self.turn {
+            Some(t) => { self.lines.leaveUnpacking(t); },
+            None => {},
+        }
+        self.turn = None;
     }
 
     # The old connection was closed: once more, on another.
@@ -710,7 +899,7 @@ pub class Exchange {
             self.give(networkError(parser.error), false);
             return true;
         }
-        let body = copiedBytes(parser.body);
+        let body = parser.takeBody();
         self.give(Response(status = parser.status, statusText = parser.statusText, headers = parser.headers, body = body, protocol = "http/1.1"),
             parser.keepAlive());
         return true;
@@ -773,7 +962,7 @@ pub class Exchange {
             return true;
         }
         let good = self.observer.progress(stream.body.length(), stream.length);
-        let body = copiedBytes(stream.body);
+        let body = stream.takeBody();
         self.give(Response(status = stream.status, headers = stream.headers, body = body, protocol = "h2"), true);
         return true;
     }
@@ -818,8 +1007,7 @@ func withoutBody(r: Response): Response {
 }
 
 func withBody(r: Response, u: Unpacker): Response {
-    # With a name: a native build never frees an object that goes straight from one call to the next.
     let made = u.made();
-    return Response(status = r.status, statusText = r.statusText, url = r.url, headers = r.headers, body = bytesOfPacked(made), kind = r.kind,
+    return Response(status = r.status, statusText = r.statusText, url = r.url, headers = r.headers, body = made, kind = r.kind,
         error = r.error, redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol);
 }
