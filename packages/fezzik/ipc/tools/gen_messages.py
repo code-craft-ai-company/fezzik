@@ -245,10 +245,14 @@ def declare(name, fields, note):
     return out + ["}", ""]
 
 
-def writer(name, fields):
+def writer(name, fields, in_option=False):
     out = [f"safe func write{name}(edits w: IpcWriter, m: {name}): void {{"]
     for n, t, _ in fields:
-        out += write_value(t, "m." + n, 1)
+        # Those of a struct that stands in an option need a name: see the port guide on loup#4651.
+        if t.kind == "text" and in_option:
+            out += [f"    let {n}_ = m.{n};"] + write_value(t, n + "_", 1)
+        else:
+            out += write_value(t, "m." + n, 1)
     return out + ["}", ""]
 
 
@@ -271,8 +275,10 @@ def generate(s):
            "from .transport import (Packet, Transport);", "from .wire import (IpcReader, IpcWriter);", ""]
     for name, values in s.enums:
         out += [f"pub const {upper(name)}_{upper(v)}: int = {n};" for v, n in values] + [""]
+    every = [t for _, fields, _, _ in s.structs for _, t, _ in fields] + [t for ms in s.directions.values() for _, fields, _ in ms for _, t, _ in fields]
+    in_options = {t.of.name for t in every if t.kind == "maybe" and t.of.kind == "struct"}
     for name, fields, note, _ in s.structs:
-        out += declare(name, fields, note) + writer(name, fields)
+        out += declare(name, fields, note) + writer(name, fields, name in in_options)
         out += [f"safe func read{name}(edits r: IpcReader): {name} {{"]
         for n, t, _ in fields:
             out += read_value(t, n + "_", 1)
@@ -331,7 +337,8 @@ def end(name, role, sends, gets):
                         match (decode{gets}(a)) {{
                             Ok(message) => {{ return Ok(message); }}
                             Err(e) => {{
-                                self.end_.end(e);
+                                let fault = e;
+                                self.end_.end(fault);
                                 return Err(e);
                             }}
                         }}
@@ -401,7 +408,8 @@ pub class {name}{role} {{
                     match (decode{gets}(p)) {{
                         Ok(message) => {{ return Some({arrival}(p.id, p.isAnswer, message)); }}
                         Err(e) => {{
-                            self.end_.end(e);
+                            let fault = e;
+                            self.end_.end(fault);
                             return None;
                         }}
                     }}

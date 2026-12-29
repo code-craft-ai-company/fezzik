@@ -159,7 +159,7 @@ def main():
     exe = work / "tests"
     exe.unlink(missing_ok=True)
     if bootstrap:
-        command = [compiler, "build", "--target", "native", "--backend", "llvm", "-o", str(exe)]
+        command = [compiler, "build", "--target", "native", "--backend", "llvm", "--separate", "-o", str(exe)]
     else:
         command = [compiler, "build", ".", "-o", str(exe)] + (["--runtime", "libos"] if libos else [])
         env["PATH"] = str(pathlib.Path(compiler).parent) + os.pathsep + env["PATH"]

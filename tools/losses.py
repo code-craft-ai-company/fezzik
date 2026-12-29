@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finds eight forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
+"""Finds eleven forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
 
 1. `remove` or `pop` on a list or dict of structs or tuples with a text, list or object in them, and `remove` on a dict
    whose values are of an interface or a function type.
@@ -10,10 +10,17 @@
 6. `f(p.items)`, a list, dict or bytes, as the last use of a `p` that came out of a `Result` or an enum.
 7. In a class with a struct in a field `s` that holds a text, list or object: `self.s.x = …`, `self.s.x.push(…)`, `f(self.s.x)`
    and `o.m(self.s)` (loup#3360).
-8. An extern with the name of a function of another file (then loup#2124 strikes). The bootstrap compiler calls the extern in place of that function in every
-   program that has both files (loup#4684).
+8. An extern with the name of a function of another file (then loup#2124 strikes), or of an extern of another file with another C symbol or other
+   parameters. The bootstrap compiler calls the wrong one in every program that has both files (loup#4684). Loup's own files count too, those that Fezzik uses.
+9. `let (a, b) = f();` where a part is a text, list, dict or bytes, and `return (g(), n);` where the function `g` makes a text (loup#2513).
+10. A function that answers an option of a text: `Some(if …)`, or `Some(t)` beside `return g(…);`, which hands on another's option, or beside
+   `Some("…")`; and the slice of a list in `f(l.slice(…)).m()`.
+11. `f(p.text)` with a text in a `p` that a `match` took out of an enum or a `Result`, when `f`, or what it calls, writes any field named `text`,
+   or calls a function value (loup#4651, new in Loup's versions from 27 December on): then the whole enum stays. Also `f(text)` with a text that is
+   itself what the `match` took out, when `f` or what gets it from `f` is a method of an interface or a function value; and `f(p)` when `f` does `g(p.text)`.
+   A message that is itself a parameter (not a field of one) is freed, and not looked at for these two.
 
-usage: tools/losses.py [ROOT]; ends with 1 if there is any. It reads the text alone: a dict that is a field is
+usage: tools/losses.py [ROOT]; ends with 1 if there is any. LOUP_DIR is the Loup checkout. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
 """
 import glob
@@ -181,6 +188,33 @@ for t in files.values():
             answers.setdefault(m[1], []).append(parts(g[1]))
 
 
+options = {}
+for t in files.values():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        g = re.match(r"\s*: ?(?:(\w+)\?|Option\[(\w+)\])\s*[{;]", t[end(t, m.start(), "(", ")"):])
+        if g:
+            options.setdefault(m[1], []).append(g[1] or g[2])
+
+
+def optional(t, x, value):
+    value = value.strip()
+    if re.fullmatch(r"\w+", value):
+        said = re.findall(r"\blet %s = ([^;]*);" % value, t[:x])
+        return optional(t, 0, said[-1]) if said else []
+    g = re.search(r"(\w+)$", value)
+    if g:
+        return [re.sub(r"\?$|^Option\[|\]$", "", own[g[1]]) for own in fields.values() if re.search(r"\?$|^Option", own.get(g[1]) or "")]
+    g = re.search(r"(\w+)\.get\([^()]*\)$", value)
+    if g:
+        return [re.search(r", ?(.*)\]$", own[g[1]])[1] for own in fields.values() if (own.get(g[1]) or "").startswith("dict[") and re.search(r", ?(.*)\]$", own[g[1]])]
+    depth = 0
+    for j in range(len(value) - 1, -1, -1):
+        depth += (value[j] == ")") - (value[j] == "(")
+        if depth == 0:
+            return options.get(re.search(r"\w*$", value[:j])[0], []) if value[-1] == ")" else []
+    return []
+
+
 def answered(t, x, value, which):
     """The types that `value`, which stands at x, may have as a Result: which = 0 for Ok, 1 for Err."""
     value = re.sub(r"\.unwrap\(\)$", "", value.strip())
@@ -193,6 +227,80 @@ def answered(t, x, value, which):
         if depth == 0:
             return [a[which] for a in answers.get(re.search(r"\w*$", value[:j])[0], []) if len(a) > which] if value[-1] == ")" else []
     return []
+
+
+# What each function writes, by the names of the fields, and what it calls; "*" when it calls a function value.
+writes, calls = {}, {}
+FUNCTION = r"\b(\w+): ?fn\(|\b(?:let|var) (\w+)(?: ?:[^=;\n]*)? = func ?\("
+held = {n for own in fields.values() for n, kind in own.items() if (kind or "").startswith("fn(")}
+for t in files.values():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = end(t, m.start(), "(", ")")
+        g = re.compile(r"[^{};]*\{").match(t, rest)
+        if g and m[1] != "constructor":
+            text = t[g.end() - 1:end(t, g.end() - 1, "{", "}")]
+            values = {a or b for a, b in re.findall(FUNCTION, t[m.start():rest] + text)}
+            mine = set(re.findall(r"\b(\w+)\(", text))
+            writes.setdefault(m[1], set()).update(re.findall(r"[\w\])]\.(\w+)(?:\[[^\]\n]*\])? *[+-]?=(?![=>])", text), ["*"] if mine & values else [])
+            calls.setdefault(m[1], set()).update(mine)
+
+
+def may_write(name, field):
+    """Whether the function, or one that it calls, writes a field of that name or calls a function value."""
+    todo, seen = [name], {name}
+    while todo:
+        n = todo.pop()
+        if n not in calls:
+            if n in held:
+                return True
+            continue
+        if {field, "*"} & writes[n]:
+            return True
+        todo += calls[n] - seen
+        seen |= calls[n]
+    return False
+
+
+# The functions with their parameters, and the methods that an interface declares.
+functions, open_ = {}, set()
+for f, t in files.items():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = end(t, m.start(), "(", ")")
+        g = re.compile(r"[^{};]*\{").match(t, rest)
+        if g:
+            functions.setdefault(m[1], []).append(([re.split(r" ?: ?", v)[:2] for v in parts(t[m.end():rest - 1])], t, g.end(), end(t, g.end() - 1, "{", "}")))
+    for m in re.finditer(r"^(?:pub )?interface \w+", t, re.M):
+        open_ |= set(re.findall(r"\bfunc (\w+)\(", t[m.end():end(t, m.end(), "{", "}")]))
+
+
+def outside(t, x, to):
+    """Whether the method `to`, called at x, may be one of an interface: the type of its object is one, or is not found."""
+    of = to.split(".")
+    if len(of) < 2 or of[-1] not in open_:
+        return False
+    said = re.findall(r"\b%s(?:: ?(\w+)|(?: ?=|: ?\w+ ?=) (?:\w+\.)?([A-Z]\w*)\()" % re.escape(of[-2]), t[:x] if of[0] != "self" else t)
+    kind = next((a or b for a, b in reversed(said)), "")
+    return of[-2] != "self" and (not kind or kind in names)
+
+
+def runs_on(name, kind, t, a, b, seen=frozenset()):
+    """The first call between a and b that gets the text `name`, or a text of the struct `name`, and hands it to what form 11 names."""
+    for r in re.finditer(r"(?<![\w.])%s(?:\.((?:\w+\.)*\w+))?(?=\s*[,)])" % re.escape(name), t[a:b]):
+        x, of = a + r.start(), kind
+        for p in (r[1] or "").split(".") if r[1] else ():
+            of = fields.get(of, {}).get(p) if of in structs else None
+        to = called(t, x)
+        by = to.split(".")[-1]
+        if not by or by[:1].isupper() or of != "string" and of not in structs:
+            continue
+        value = by in held or by not in functions and re.search(r"\b%s(: ?fn\(| = func ?\()" % by, t)
+        if of == "string" and (seen and may_write(by, r[1].split(".")[-1]) or value if r[1] else value or outside(t, x, to)):
+            return x, to, r[0]
+        at = len(parts(t[t.rfind(to + "(", 0, x) + len(to) + 1:x] + "_")) - 1
+        for own, u, c, d in functions.get(by, []):
+            if (by, at) not in seen and at < len(own) and own[at][-1] == of and runs_on(own[at][0], of, u, c, d, seen | {(by, at)}):
+                return x, to, r[0]
+    return None
 
 
 for f, t in files.items():
@@ -210,15 +318,30 @@ for f, t in files.items():
                 a = o + g.end()
                 b = end(t, a, "{", "}") if t[a] == "{" else a + len(re.match(r"[^\n]*", t[a:])[0])
                 if g[2] in ("Ok", "Err"):
-                    given.append((g[3], answered(t, m.start(), value, int(g[2] == "Err")), a, b))
+                    given.append((g[3], answered(t, m.start(), value, int(g[2] == "Err")), a, b, value))
+                if g[2] == "Some":
+                    given.append((g[3], sorted({k for k in optional(t, m.start(), value) if k in structs}), a, b, value))
                 for of, all_ in payloads.get(g[2], []):
                     if g[1] in (None, of):
-                        given += [(v.strip(), [p], a, b) for v, p in zip(g[3].split(","), all_)]
+                        given += [(v.strip(), [p], a, b, value) for v, p in zip(g[3].split(","), all_)]
+    matched = len(given)
     for m in re.finditer(r"\blet (\w+) = ([^;]*\.unwrap\(\));", t):
-        given.append((m[1], answered(t, m.start(), m[2], 0), m.end(), end("{" + t[m.end():], 0, "{", "}") + m.end() - 1))
+        given.append((m[1], answered(t, m.start(), m[2], 0), m.end(), end("{" + t[m.end():], 0, "{", "}") + m.end() - 1, ""))
     for m in re.finditer(r"([\w.]+\([^;{}()]*\)\.unwrap\(\))\.\w+(?=\s*[,)])", t):
-        given.append((m[1], answered(t, m.start(), m[1], 0), m.start(), m.end() + 1))
-    for name, kinds, a, b in given:
+        given.append((m[1], answered(t, m.start(), m[1], 0), m.start(), m.end() + 1, ""))
+    for name, kinds, a, b, value in given[:matched]:
+        head = t.rfind("func ", 0, a)
+        while head > 0 and end(t, t.find("{", end(t, head, "(", ")")), "{", "}") < a:
+            head = t.rfind("func ", 0, head)
+        if re.search(r"[(,] ?%s: " % re.escape(value), t[head:end(t, head, "(", ")")]):
+            continue
+        for kind in kinds:
+            # A second name for a struct is no cure.
+            for own in [name] + (re.findall(r"\blet (\w+) = %s;" % re.escape(name), t[a:b]) if kind in structs else []):
+                x = runs_on(own, kind, t, a, b)
+                if x:
+                    found.append((f, t[:x[0]].count("\n") + 1, f"`{x[2]}` given to `{x[1]}`, " + ("where a text of it has no name of its own" if kind in structs else "a text without a name of its own")))
+    for n, (name, kinds, a, b, _) in enumerate(given):
         for r in re.finditer(r"(?<![\w.])%s((?:\.\w+)+)(?=\s*[,)])" % re.escape(name), t[a:b]):
             x, to = a + r.start(), called(t, a + r.start())
             for kind in kinds:
@@ -226,6 +349,10 @@ for f, t in files.items():
                     while kind and p not in fields.get(kind, {}):
                         kind = fields.get(kind, {}).get("")
                     kind = fields[kind][p] if kind else None
+                last, by = r[1].split(".")[-1], to.split(".")[-1]
+                if kind in ("string", "string?") and by and not by[:1].isupper() and (n < matched or "." in name):
+                    if may_write(by, last) or by not in calls and re.search(r"\b%s(: ?fn\(| = func ?\()" % by, t):
+                        found.append((f, t[:x].count("\n") + 1, f"the text `{name}{r[1]}` given to `{to}` without a name of its own"))
                 rest = t[a + r.end():min(b, end("{" + t[a + r.end():], 0, "{", "}") + a + r.end() - 1)]
                 if kind and re.match(r"list\[|dict\[|bytes$", kind) and to not in ("", "if", "while", "match", "for", "Ok") and not re.search(r"(?<![\w.])%s\b" % re.escape(name), rest):
                     found.append((f, t[:x].count("\n") + 1, f"`{name}{r[1]}` given to `{to}` as the last use of `{name}`"))
@@ -240,15 +367,95 @@ for (f, c), entry in classes.items():
                 to = called(files[f], a + r.start())
                 if to not in ("if", "while", "match") and (what[:5] != "given" or "." in to):
                     found.append((f, files[f][:a + r.start()].count("\n") + 1, f"the struct {m[2]} in the field `{m[1]}` {what}"))
+
+
+def loup_files():
+    """The files of the Loup packages and of Loup's library that Fezzik's files import, and those that these import."""
+    top = next((d for d in (os.environ.get("LOUP_DIR"), f"{ROOT}/deps/loup", f"{ROOT}/../loup", "/home/user/loup") if d and os.path.isdir(f"{d}/source/stdloup")), None)
+    if not top:
+        print("no Loup checkout (LOUP_DIR): names in its packages are not looked at", file=sys.stderr)
+        return {}
+    out, todo = {}, [(f, t) for f, t in files.items()]
+    while todo:
+        f, t = todo.pop()
+        for dots, name in re.findall(r"^(?:pub )?from (\.*)([\w.]+) import", t, re.M):
+            if dots:
+                if f in files:
+                    continue
+                at = [os.path.join(os.path.dirname(f), *[".."] * (len(dots) - 1), *name.split("."))]
+            else:
+                at = [f"{top}/source/packages/" + name.replace(".", "/"), f"{top}/source/stdloup/" + name.replace(".", "_")]
+            for g in (os.path.normpath(p + e) for p in at for e in (".lphc", ".loup", ".lpfree")):
+                if g not in out and os.path.isfile(g):
+                    out[g] = masked(open(g, encoding="utf-8").read())
+                    todo.append((g, out[g]))
+    return out
+
+
+def system(f):
+    return next((s for s, word in (("linux", "linux"), ("linux", "wayland"), ("linux", "x11"), ("macos", "macos"), ("macos", "cocoa"), ("windows", "win"))
+                 if word in f[len(ROOT):] or word in "/".join(f.split("/")[-2:])), "")
+
+
 externs, functions = {}, {}
-for f, t in files.items():
+theirs = loup_files()
+for f, t in list(files.items()) + list(theirs.items()):
+    plain = open(f, encoding="utf-8").read()
     for m in re.finditer(r"^(.*?)\bfunc (\w+)\(", t, re.M):
-        if not m[1][:1].isspace():
-            (externs if "extern" in m[1] else functions).setdefault(m[2], []).append((f, t[:m.start()].count("\n") + 1))
-for name in externs.keys() & functions.keys():
-    for f, line in externs[name]:
-        for other in sorted({os.path.relpath(g, ROOT) for g, _ in functions[name] if g != f}):
-            found.append((f, line, f"the extern `{name}` would be called in place of the function of {other}"))
+        if m[1][:1].isspace():
+            continue
+        line = t[:m.start()].count("\n") + 1
+        if "extern" not in m[1]:
+            functions.setdefault(m[2], []).append((f, line))
+            continue
+        close = end(t, m.start(2), "(", ")")
+        kinds = re.sub(r"\w+: ?", "", t[m.end():close - 1]) + re.match(r"[^;]*", t[close:])[0]
+        symbol = re.search(r'@symbol\("(\w+)"\)[^;]*$', plain[:m.start(2)])
+        externs.setdefault(m[2], []).append((f, line, symbol[1] if symbol else m[2], kinds))
+for name, all_ in externs.items():
+    for f, line, symbol, kinds in all_:
+        for other in sorted({g for g, _ in functions.get(name, []) if g != f and (f in files or g in files)}):
+            found.append((f, line, f"the extern `{name}` would be called in place of the function of {os.path.relpath(other, ROOT)}"))
+        for g, _, symbol2, kinds2 in all_:
+            one, two = system(f), system(g)
+            if g != f and f in files and (symbol, kinds) != (symbol2, kinds2) and not (one and two and one != two):
+                found.append((f, line, f"the extern `{name}` is another one in {os.path.relpath(g, ROOT)}"))
+tuples, texts = {}, set()
+for t in files.values():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = t[end(t, m.start(), "(", ")"):]
+        g = re.match(r"\s*: ?(?:Option\[|Result\[)?(?=\()", rest)
+        if g:
+            tuples.setdefault(m[1], []).append(rest[g.end():end(rest, g.end(), "(", ")")])
+        elif re.match(r"\s*: ?string\s*\{", rest):
+            texts.add(m[1])
+for f, t in files.items():
+    for m in re.finditer(r"\b(?:let|var) \((\w+(?:, \w+)+)\) = ([^;]*);", t):
+        for name in re.findall(r"(\w+)\(", m[2]):
+            if any(len(parts(k[1:-1])) == len(parts(m[1])) and re.search(r"\bstring\b|\bbytes\b|list\[|dict\[|set\[", k) for k in tuples.get(name, [])):
+                found.append((f, t[:m.start()].count("\n") + 1, f"the answer of `{name}` taken apart at once"))
+    for m in re.finditer(r"\breturn \(", t):
+        close = end(t, m.start(), "(", ")")
+        for p in parts(t[m.end():close - 1]) if t[close:close + 1] == ";" else ():
+            g = re.match(r"(?:\w+\.)*(\w+)\(", p)
+            if "," in t[m.end():close] and g and g[1] in texts and end(p, 0, "(", ")") == len(p):
+                found.append((f, t[:m.start()].count("\n") + 1, f"a text of `{g[1]}` made in a tuple that is returned"))
+for f, t in files.items():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = end(t, m.start(), "(", ")")
+        g = re.match(r"\s*: ?(?:string\?|Option\[string\]) ?(?=\{)", t[rest:])
+        if not g:
+            continue
+        said = [x.strip() for x in re.findall(r"\breturn ([^;]*);", t[rest + g.end():end(t, rest + g.end(), "{", "}")])]
+        own = [x for x in said if re.match(r"Some\((?!\s*\"\s*\"\))", x)]
+        if any(x.startswith("Some(if ") for x in own):
+            found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers `Some(if …)`"))
+        if own and any(re.match(r"(?!Some\(|None$|if |match )[\w.]+(\(|$)|Some\(\s*\"", x) for x in said if x not in own):
+            found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers a text of its own, and elsewhere another's option or a constant"))
+    for m in re.finditer(r"\b\w+\((\w+)\.slice\(", t):
+        close = end(t, m.start(), "(", ")")
+        if end(t, m.end() - 1, "(", ")") == close - 1 and re.match(r"\.\w+\(", t[close:]) and re.search(r"\b%s(: list\[| = (utf8Bytes|bytesOf)\()" % re.escape(m[1]), t):
+            found.append((f, t[:m.start()].count("\n") + 1, f"the slice of `{m[1]}` in a chain of calls"))
 for f, line, what in sorted(set(found)):
     print(f"{os.path.relpath(f, ROOT)}:{line}: {what}")
 sys.exit(1 if found else 0)

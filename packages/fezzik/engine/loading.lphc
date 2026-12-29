@@ -3,6 +3,7 @@
 # How the engine's requests leave it: `file:`, the embedder's schemes, the network session of a partition, and the embedder's look at every
 # request and every hop, with the document's CSP.
 
+from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
 from fezzik.engine.embed import (RandomSource, Answer, Embedder, OutgoingRequest, RequestDecision);
 from fezzik.engine.policy import (DocumentPolicy, filePathOf);
 from fezzik.engine.storage import (PageStorage);
@@ -188,6 +189,9 @@ class Gate implements RequestInterceptor {
     pub var nonce: string;
     pub var parserInserted: bool;
     pub var hops: int;
+    # The body of the request, and the session that it is lent to.
+    var session: NetworkSession?;
+    var lent: Packed?;
 
     pub func constructor(embedder: Embedder) {
         self.embedder = embedder;
@@ -196,6 +200,15 @@ class Gate implements RequestInterceptor {
         self.nonce = "";
         self.parserInserted = true;
         self.hops = 0;
+        self.session = None;
+        self.lent = None;
+    }
+
+    pub safe modifier func lend(session: NetworkSession, body: Packed): void {
+        let to = session;
+        self.session = Some(to);
+        self.lent = Some(body);
+        to.lendBody(self.lent);
     }
 
     pub safe modifier func begin(page: int, policy: DocumentPolicy?, nonce: string, parserInserted: bool): void {
@@ -207,13 +220,15 @@ class Gate implements RequestInterceptor {
     }
 
     pub safe modifier func intercept(request: Request): InterceptAction {
+        let destination = request.destination;
+        let itsUrl = request.url;
         let redirected = self.hops > 0;
         self.hops = self.hops + 1;
         match (self.policy) {
             Some(p) => {
-                match (parseUrl(request.url, None)) {
+                match (parseUrl(itsUrl, None)) {
                     Some(url) => {
-                        let why = p.blocks(url, request.destination, self.nonce, self.parserInserted, redirected);
+                        let why = p.blocks(url, destination, self.nonce, self.parserInserted, redirected);
                         if (why != "") { return InterceptAction.Refuse(reason = "Blocked: " + why + "."); }
                     }
                     None => { return InterceptAction.Refuse(reason = "The address is not valid."); }
@@ -225,14 +240,35 @@ class Gate implements RequestInterceptor {
         let url = out.url;
         let method = out.method;
         let headers = out.headers;
-        match (self.embedder.onRequest(out)) {
+        if (request.isLent) {
+            match (self.lent) {
+                Some(p) => { out.body = bytesOfPacked(p); }
+                None => {}
+            }
+        }
+        let body = out.body;
+        let decision = self.embedder.onRequest(out);
+        # The embedder may have loaded something else meanwhile.
+        if (request.isLent) {
+            match (self.session) {
+                Some(s) => {
+                    let to = s;
+                    to.lendBody(self.lent);
+                }
+                None => {}
+            }
+        }
+        match (decision) {
             RequestDecision.Proceed => {
-                if (out.url == url and out.method == method and out.headers == headers and out.body == request.body) { return InterceptAction.Proceed; }
+                if (out.url == url and out.method == method and out.headers == headers and out.body == body) { return InterceptAction.Proceed; }
                 var other = request;
                 other.url = out.url;
                 other.method = out.method;
                 other.headers = headersOf(out.headers);
-                other.body = out.body;
+                if (out.body != body) {
+                    other.body = out.body;
+                    other.isLent = false;
+                }
                 return InterceptAction.Change(request = other);
             }
             RequestDecision.AnswerWith(a) => { return InterceptAction.Answer(response = responseOf(a)); }
@@ -326,7 +362,16 @@ pub class Partition {
             let scheme = request.url.slice(0, colon).toLowerCase();
             if (!self.loader.handles(scheme) and self.embedder.ownsScheme(scheme)) { self.loader.registerScheme(scheme, OwnScheme(self.embedder, self.gate)); }
         }
-        return self.loader.beginBy(request, QuietObserver(), Some(own));
+        if (request.body.length() == 0) { return self.loader.beginBy(request, QuietObserver(), Some(own)); }
+        # A native build never frees a request that is handed to an interceptor, so its body goes beside it.
+        let session = self.session;
+        own.lend(session, packed(request.body));
+        var bare = request;
+        bare.body = b"";
+        bare.isLent = true;
+        let job = self.loader.beginBy(bare, QuietObserver(), Some(own));
+        session.lendBody(None);
+        return job;
     }
 }
 

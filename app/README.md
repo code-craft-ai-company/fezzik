@@ -26,7 +26,7 @@ tab, Alt+Left and Alt+Right go through its history, F5 reloads, F6 is the addres
 
 In this directory, with the bootstrap compiler (`main_macos` and `main_windows` need their name as `entry` in `fezzik.lppkg`):
 
-    LOUP_NATIVE_LTO=off LOUP_NATIVE_CODEGEN_UNITS=2 LOUP_BUILD_ENTRY_ONLY=1 ../tools/big_build loup-bootstrap build --target native --backend llvm -o fezzik
+    LOUP_NATIVE_LTO=off LOUP_NATIVE_CODEGEN_UNITS=2 LOUP_BUILD_ENTRY_ONLY=1 ../tools/big_build loup-bootstrap build --target native --backend llvm --separate -o fezzik
 
 Loup's own compiler works too (`../tools/big_build --alone loup build . -o fezzik`), in 20 to 30 minutes and with up to 9 GB of memory. `tests` run on the interpreter.
 

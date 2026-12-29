@@ -97,11 +97,16 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `[k for (k in l) if (c)]` and `{k: d[k] for (k in d.keys())}` where `l` or `d` is a parameter: the parameter (bootstrap). One that names `self` crashes, with both compilers | a loop |
 | in a class with a struct in a field `s` that holds a text or a list: `self.s.list = l`, `f(self.s.text)`, `o.m(self.s)`, and with the bootstrap compiler `self.s.n = 1` and `self.s.list.push(x)`: that struct in every object of the class, whether the method runs or not (loup#3360) | `var s = self.s; s.list = l; self.s = s;`, `let t = self.s.text; f(t);`, `let s = self.s; o.m(s);` |
 | `return Some(s)` of such a struct (loup#2167) | `let o = Some(s); return o;` |
+| `let (a, b) = f();` where a part is a text, list, dict or bytes; `return (g(), n);` where `g` makes a text (bootstrap, loup#2513) | `let t = f(); let a = t.0; let b = t.1;`; the text gets a name before the tuple. Clean: numbers, objects, `for ((a, b) in l)`, tuples that go into a list |
+| in a function that answers `string?`: `Some(if (c) { "" } else { t })`; `Some(t)` on one way out and another function's option (`return g();`) or `Some("…")` on another | `var t = ""; if (c) { t = …; } return Some(t);`; the other function answers "" for none, or its option is taken apart by `match` |
+| `f(l.slice(a, b)).m()` with a list `l`: the slice | `let x = f(l.slice(a, b)); x.m()` |
+| a list, or an object that is kept, given to a method of an interface; a struct given to a method of an interface that may answer it | the other side makes the object and answers it, and the caller fills it (`CacheStorage.place`); what is large goes beside the struct (`NetworkSession.lendBody`) |
+| `Some(func(…) { … })` with a function inside that writes a `nonlocal` of it: the write is lost, silently (bootstrap, loup#4685) | the function gets a name first: `let f = func(…) { … }; Some(f)` |
 | `self.o!` on a field that is an Option of such a struct (loup#2837); such a struct assigned to a `T?` field (loup#4680) | `match (self.o) { Some(s) => … }`; `self.o = Some(s);` |
 | `f() == g()` on new objects | `let a = f(); a == b` |
 | `for (x in d.get(k) ?? [])` where `k` is missing | `let l = d.get(k) ?? []; for (x in l) { … }` |
 | a list parameter handed on to a method of an interface: `func f(c: Cb, l: list[R]) { c.call(l); }` | call `c.call` where the list was made |
-| a function that calls an `extern` itself: the texts, lists and objects in it (bootstrap, loup#2124) | a function of its own around the `extern`, `func sys_close(fd: int32): int32 { return raw_close(fd); }`. No `extern` of any file may be called `sys_…`: in a program with both, the compiler calls the `extern` in place of the function of that name (loup#4684) |
+| a function that calls an `extern` itself: the texts, lists and objects in it (bootstrap, loup#2124) | a function of its own around the `extern`, `func sys_close(fd: int32): int32 { return raw_close(fd); }`. No `extern` of any file may be called `sys_…`: in a program with both, the compiler calls the `extern` in place of the function of that name (loup#4684), and of two `extern`s of one name it takes one for both |
 | a struct, list, dict, bytes, tuple or enum answered through an interface, also in an Option or a Result (loup#2161, loup#1477): each call | an object of a final class that holds it, or an `edits` list that the method fills. Texts are clean |
 
 Loup counts references, so objects that hold each other stay for ever unless one lets go: a parent and its child, a list of listeners and a listener
@@ -111,6 +116,14 @@ document calls them all. The callback that is running needs a name of its own wh
 Give a variable, parameter or field the type of the class that declares the method you call, or of the last class of the chain. A class in
 between that only inherits the method and has a subclass of its own never frees the texts and lists that the call gets or answers; if you hold such
 a type, call through a function whose parameter has the declaring class's type.
+
+A text of a message gets a name before it is handed on: `M.End(m) => { let why = m.why; self.note(why); }`. With `self.note(m.why)` Loup's versions
+from 27 December on never free the message, body and all, once `note` or anything that it calls writes a field named `why`, of whatever class, or calls
+a function value, and also when that arm is never taken (loup#4651). It strikes messages that the function has made, got as an answer or read from
+a field; a message that is itself the parameter is freed, one in a field of an object that came as a parameter is not. The same strikes the whole
+struct (`M.Ask(q) => { self.ask(q); }` where `ask` does `f(q.name)`) and a message that is itself a text, when it goes to a method of an interface
+or a function value. The first is cured in `ask`: `let name = q.name;` at its top, and so on in what gets `q` from it; the second by a name in the
+arm. `tools/losses.py` finds the places.
 
 Names of methods matter as well: a text, bytes or a list that is given to a method through an interface is not freed when any other class
 has a method of the same name (`write`, `read`, `store`) that takes a number or nothing in that place; an answer is not freed when the other method
@@ -126,7 +139,7 @@ word as its element, and the program crashes.
 
 **Never trade a leak for freed memory.** An inherited field `f` that holds an object, or an enum with one, is not always counted when it is taken as
 `self.f`: give the class that declares `f` a method that returns it, and write `let x = self.fNow();`. `tools/soak/borrowed` finds the places that are
-surely wrong, `--all` every use; `tools/losses.py` finds `remove`, `pop`, the closures, the comprehensions, the `Some(…)` in an `if`, the `f(p.items)`, the structs in fields and the externs with a function's name of the table above; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
+surely wrong, `--all` every use; `tools/losses.py` finds `remove`, `pop`, the closures, the comprehensions, the `Some(…)` in an `if`, the `f(p.items)`, the structs in fields, the externs with one name, the tuples, the options of texts and the slices of the table above; `tools/soak/kept` those of `call().list`, and `tools/soak/given` the interfaces that give lists. Tests pass over this; valgrind does not. Then measure:
 
     tools/soak/run [OPERATION...]        # what each time leaves behind
     tools/soak/run --engine ADDRESS...   # the same for loads in the real engine, with scripts
@@ -185,3 +198,6 @@ Large builds (app, engine or js tests, soak) go through `tools/big_build COMMAND
 
 A native build spends most of its time in link-time optimisation. While working, set `LOUP_NATIVE_LTO=off` (and `LOUP_NATIVE_CODEGEN_UNITS=2`);
 measure speed only with it on. `LOUP_BUILD_ENTRY_ONLY=1` checks each module once and not again as an entry of its own.
+
+`--separate` keeps an object for each module in `.loup-cache` of the project and compiles only what changed; the checks still read the whole
+program each time. `tools/native_test.py` uses it. Without effect on Windows so far.
