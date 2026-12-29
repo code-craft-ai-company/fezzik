@@ -1,9 +1,31 @@
 @mode(host.native)
 
-# Lossy WebP: one VP8 key frame (RFC 6386). The names of the modes and of the headers' fields are the RFC's.
+# Lossy WebP: one VP8 key frame (RFC 6386), decoded in steps. The names of the modes and of the headers' fields are the RFC's.
+#
+# There is never more than a row of macroblocks in memory, and the end of the one above it: a row is predicted in one set of planes,
+# where only the last line of the row above stands, since that is all that prediction looks at, and before the filter. Then it goes to a
+# second set, is filtered there and becomes pixels.
 
-from fezzik.codec.common import (ImageError, clampByte, le16, le24);
+from fezzik.base.bitmap import (Bitmap);
+from fezzik.codec.common import (ImageError, clampByte, packedLe16, packedLe24);
 from fezzik.codec.webp_tables import (vp8ModeProbs, vp8UpdateProbs, vp8CoefProbs, vp8DcSteps, vp8AcSteps);
+from fezzik.compress.packed import (Packed);
+
+# What the next step does.
+const HEADER: int = 0;
+const BLOCKS: int = 1;
+const MOVE: int = 2;
+const FILTER: int = 3;
+const PIXELS: int = 4;
+const DONE: int = 5;
+
+# About what one step does: macroblocks decoded or filtered, samples that are moved, and pixels.
+const STEP_BLOCKS: int = 8;
+const STEP_MOVE: int = 32768;
+const STEP_FILTER: int = 32;
+const STEP_PIXELS: int = 8192;
+# The lines of the row above in the second set of planes: its filter changes 3 of them once more, and needs 4.
+const CARRY: int = 8;
 
 # Modes of whole macroblocks; the first four are also the 4x4 modes that such a block counts as for its neighbours.
 const DC_PRED: int = 0;
@@ -14,7 +36,7 @@ const B_PRED: int = 4;
 
 # The boolean decoder, section 7.
 final class Vp8Bools {
-    let d: bytes;
+    let d: Packed;
     var at: int;
     let end: int;
     var value: int = 0;
@@ -22,7 +44,7 @@ final class Vp8Bools {
     # `value` has this many bits more than the 8 that are compared.
     var more: int = -8;
 
-    pub func constructor(d: bytes, start: int, end: int) {
+    pub func constructor(d: Packed, start: int, end: int) {
         self.d = d;
         self.at = start;
         self.end = end;
@@ -34,7 +56,7 @@ final class Vp8Bools {
             while (self.more <= 32) {
                 var b = 0;
                 if (self.at < self.end) {
-                    b = self.d[self.at] as int;
+                    b = self.d.at(self.at);
                     self.at = self.at + 1;
                 }
                 self.value = (self.value << 8) | b;
@@ -91,21 +113,71 @@ final class Vp8Plane {
     }
 
     pub func at(x: int, y: int): int { return (y + 1) * self.stride + x + 1; }
+
+    ## Line `from_` of this plane or of another as wide goes to line `to`.
+    pub safe modifier func take(from1: Vp8Plane, from_: int, to: int): void {
+        var p = from1.at(-1, from_);
+        var q = self.at(-1, to);
+        let end = p + self.stride;
+        while (p < end) {
+            self.s[q] = from1.s[p];
+            p = p + 1;
+            q = q + 1;
+        }
+    }
 }
 
 func small(v: int): int { return if (v < -128) { -128 } else if (v > 127) { 127 } else { v }; }
 
 func gap(a: int, b: int): int { return if (a > b) { a - b } else { b - a }; }
 
-final class Vp8Reader {
-    let d: bytes;
+## Width and height of the key frame in the bytes from `start` to `end`.
+pub func vp8Size(d: Packed, start: int, end: int): (int, int) {
+    if (end - start < 10 or (d.at(start) & 1) != 0) { throw ImageError("webp: no VP8 key frame"); }
+    if (d.at(start + 3) != 0x9D or d.at(start + 4) != 1 or d.at(start + 5) != 0x2A) { throw ImageError("webp: damaged VP8 header"); }
+    let w = packedLe16(d, start + 6) & 0x3FFF;
+    let h = packedLe16(d, start + 8) & 0x3FFF;
+    if (w == 0 or h == 0) { throw ImageError("the image is empty"); }
+    return (w, h);
+}
+
+## Decodes that key frame, whose size `vp8Size` has told, into `out`. With alpha that is there already, in the pixels' upper bytes; otherwise
+## `out` has no pixels yet.
+pub final class Vp8Reader {
+    let d: Packed;
     let start: int;
     let end: int;
-    pub var width: int = 0;
-    pub var height: int = 0;
-    var across: int = 0;
-    var down: int = 0;
-    pub let planes: list[Vp8Plane];
+    let width: int;
+    let height: int;
+    let across: int;
+    let down: int;
+    # Where a row is predicted, and where it is filtered.
+    let planes: list[Vp8Plane];
+    let shown: list[Vp8Plane];
+    var stage: int = HEADER;
+    # The next macroblock, the next plane and line in it to be moved, and the next line of pixels.
+    var mx: int = 0;
+    var my: int = 0;
+    var plane: int = 0;
+    var line: int = 0;
+    var y: int = 0;
+    # The headers' fields, and the partitions with the modes and with the coefficients.
+    var modesPart: Vp8Bools;
+    var parts: list[Vp8Bools] = [];
+    var updateMap: bool = false;
+    var absolute: bool = false;
+    var segmented: bool = false;
+    var treeProbs: list[int];
+    var skipProb: int = -1;
+    var level: int = 0;
+    var intraDelta: int = 0;
+    var splitDelta: int = 0;
+    let out: Bitmap;
+    let hasAlpha: bool;
+    var half: int = -1;
+    # A line of each colour plane at the full width.
+    var us: list[int] = [];
+    var vs: list[int] = [];
     let modeProbs: list[int];
     var coefProbs: list[int];
     # Quantizer steps by segment: Y1 dc, ac, Y2 dc, ac, UV dc, ac.
@@ -124,21 +196,23 @@ final class Vp8Reader {
     let bands: list[int];
     let zigzag: list[int];
     let bigProbs: list[list[int]];
-    # For each macroblock the filter's level, and whether its inner edges are filtered.
+    # For each macroblock of the row the filter's level, and whether its inner edges are filtered.
     var levels: list[int] = [];
     var inner: list[bool] = [];
     var simple: bool = false;
     var sharpness: int = 0;
 
-    pub func constructor(d: bytes, start: int, end: int) {
+    pub func constructor(d: Packed, start: int, end: int, out: Bitmap, hasAlpha: bool) {
         self.d = d;
         self.start = start;
         self.end = end;
-        if (end - start < 10 or (d[start] & 1) != 0) { throw ImageError("webp: no VP8 key frame"); }
-        if (d[start + 3] != 0x9D or d[start + 4] != 1 or d[start + 5] != 0x2A) { throw ImageError("webp: damaged VP8 header"); }
-        self.width = le16(d, start + 6) & 0x3FFF;
-        self.height = le16(d, start + 8) & 0x3FFF;
-        if (self.width == 0 or self.height == 0) { throw ImageError("the image is empty"); }
+        self.modesPart = Vp8Bools(d, 0, 0);
+        self.treeProbs = [255, 255, 255];
+        self.shown = [];
+        self.width = out.width;
+        self.height = out.height;
+        self.out = out;
+        self.hasAlpha = hasAlpha;
         self.across = (self.width + 15) / 16;
         self.down = (self.height + 15) / 16;
         self.planes = [];
@@ -157,43 +231,54 @@ final class Vp8Reader {
             [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]];
     }
 
-    pub safe modifier func read(): void {
+    ## Does some of the work. True when the picture is complete.
+    pub safe modifier func step(): bool {
+        if (self.stage == HEADER) {
+            self.header();
+        } else if (self.stage == BLOCKS) {
+            self.someBlocks();
+        } else if (self.stage == MOVE) {
+            self.moveLines();
+        } else if (self.stage == FILTER) {
+            self.filter();
+        } else if (self.stage == PIXELS) {
+            self.someLines();
+        }
+        return self.stage == DONE;
+    }
+
+    safe modifier func header(): void {
         let d = self.d;
-        let tag = le24(d, self.start);
+        let tag = packedLe24(d, self.start);
         let first = self.start + 10;
         let firstEnd = first + (tag >> 5);
         if (firstEnd > self.end) { throw ImageError("the data ends too early"); }
         let r = Vp8Bools(d, first, firstEnd);
         # Colour space and clamping: neither changes what is decoded here.
         r.number(2);
-        var updateMap = false;
-        var absolute = false;
-        var treeProbs = [255, 255, 255];
-        let segmented = r.number(1) == 1;
-        if (segmented) {
-            updateMap = r.number(1) == 1;
+        self.segmented = r.number(1) == 1;
+        if (self.segmented) {
+            self.updateMap = r.number(1) == 1;
             if (r.number(1) == 1) {
-                absolute = r.number(1) == 1;
+                self.absolute = r.number(1) == 1;
                 for (i in 0..8) {
                     self.segments[i] = r.optional(if (i < 4) { 7 } else { 6 });
                 }
             }
-            if (updateMap) {
+            if (self.updateMap) {
                 for (i in 0..3) {
-                    if (r.number(1) == 1) { treeProbs[i] = r.number(8); }
+                    if (r.number(1) == 1) { self.treeProbs[i] = r.number(8); }
                 }
             }
         }
         self.simple = r.number(1) == 1;
-        let level = r.number(6);
+        self.level = r.number(6);
         self.sharpness = r.number(3);
-        var intraDelta = 0;
-        var splitDelta = 0;
         if (r.number(1) == 1 and r.number(1) == 1) {
             for (i in 0..8) {
                 let v = r.optional(6);
-                if (i == 0) { intraDelta = v; }
-                if (i == 4) { splitDelta = v; }
+                if (i == 0) { self.intraDelta = v; }
+                if (i == 4) { self.splitDelta = v; }
             }
         }
         let count = 1 << r.number(2);
@@ -202,67 +287,115 @@ final class Vp8Reader {
         for (i in 0..5) {
             deltas.push(r.optional(4));
         }
-        self.quantizers(base, deltas, absolute, segmented);
+        self.quantizers(base, deltas, self.absolute, self.segmented);
         r.number(1);
         let updates = vp8UpdateProbs();
         for (i in 0..1056) {
             if (r.bit(updates[i]) == 1) { self.coefProbs[i] = r.number(8); }
         }
-        let skipProb = if (r.number(1) == 1) { r.number(8) } else { -1 };
+        self.skipProb = if (r.number(1) == 1) { r.number(8) } else { -1 };
 
         # The partitions with the coefficients, after a table of all sizes but the last.
-        var parts: list[Vp8Bools] = [];
         var at = firstEnd + 3 * (count - 1);
+        if (at > self.end) { throw ImageError("the data ends too early"); }
         for (i in 0..count) {
             var stop = self.end;
-            if (i < count - 1) { stop = at + le24(d, firstEnd + 3 * i); }
+            if (i < count - 1) { stop = at + packedLe24(d, firstEnd + 3 * i); }
             if (stop > self.end) { stop = self.end; }
             if (at > stop) { at = stop; }
-            parts.push(Vp8Bools(d, at, stop));
+            let part = Vp8Bools(d, at, stop);
+            self.parts.push(part);
             at = stop;
         }
-        self.planes.push(Vp8Plane(self.across * 16, self.down * 16));
-        self.planes.push(Vp8Plane(self.across * 8, self.down * 8));
-        self.planes.push(Vp8Plane(self.across * 8, self.down * 8));
+        self.modesPart = r;
+        for (k in 0..3) {
+            let size = if (k == 0) { 16 } else { 8 };
+            let plane = Vp8Plane(self.across * size, size);
+            self.planes.push(plane);
+            let shown = Vp8Plane(self.across * size, CARRY + size);
+            self.shown.push(shown);
+        }
         let across = self.across;
+        let count1 = self.width + 1;
         self.aboveSet = [0 for i in 0..9 * across];
         self.aboveModes = [DC_PRED for i in 0..4 * across];
-        for (my in 0..self.down) {
-            let part = parts[my & (count - 1)];
+        self.levels = [0 for i in 0..across];
+        self.inner = [false for i in 0..across];
+        self.us = [0 for i in 0..count1];
+        self.vs = [0 for i in 0..count1];
+        self.stage = BLOCKS;
+    }
+
+    safe modifier func someBlocks(): void {
+        let r = self.modesPart;
+        let part = self.parts[self.my & (self.parts.len() - 1)];
+        if (self.mx == 0) {
             for (i in 0..9) {
                 self.leftSet[i] = 0;
             }
             for (i in 0..4) {
                 self.leftModes[i] = DC_PRED;
             }
-            for (mx in 0..self.across) {
-                var segment = 0;
-                if (updateMap) {
-                    segment = if (r.bit(treeProbs[0]) == 0) { r.bit(treeProbs[1]) } else { 2 + r.bit(treeProbs[2]) };
-                }
-                let skip = skipProb >= 0 and r.bit(skipProb) == 1;
-                let mode = self.lumaMode(edits: r, mx);
-                var chroma = DC_PRED;
-                if (r.bit(142) == 1) {
-                    chroma = if (r.bit(114) == 0) { V_PRED } else if (r.bit(183) == 0) { H_PRED } else { TM_PRED };
-                }
-                var some = false;
-                if (skip) {
-                    self.setNone(mx, mode != B_PRED);
-                } else {
-                    some = self.residual(edits: part, mx, mode, segment);
-                }
-                self.predictLuma(mx, my, mode, some);
-                self.predictChroma(edits: self.planes[1], mx, my, chroma, 16);
-                self.predictChroma(edits: self.planes[2], mx, my, chroma, 20);
-                var l = level;
-                if (segmented) { l = if (absolute) { self.segments[4 + segment] } else { l + self.segments[4 + segment] }; }
-                l = l + intraDelta + (if (mode == B_PRED) { splitDelta } else { 0 });
-                self.levels.push(if (l < 0) { 0 } else if (l > 63) { 63 } else { l });
-                self.inner.push(some or mode == B_PRED);
+        }
+        var left = STEP_BLOCKS;
+        while (left > 0 and self.mx < self.across) {
+            left = left - 1;
+            let mx = self.mx;
+            let my = self.my;
+            var segment = 0;
+            if (self.updateMap) {
+                segment = if (r.bit(self.treeProbs[0]) == 0) { r.bit(self.treeProbs[1]) } else { 2 + r.bit(self.treeProbs[2]) };
+            }
+            let skip = self.skipProb >= 0 and r.bit(self.skipProb) == 1;
+            let mode = self.lumaMode(edits: r, mx);
+            var chroma = DC_PRED;
+            if (r.bit(142) == 1) {
+                chroma = if (r.bit(114) == 0) { V_PRED } else if (r.bit(183) == 0) { H_PRED } else { TM_PRED };
+            }
+            var some = false;
+            if (skip) {
+                self.setNone(mx, mode != B_PRED);
+            } else {
+                some = self.residual(edits: part, mx, mode, segment);
+            }
+            self.predictLuma(mx, my, mode, some);
+            self.predictChroma(edits: self.planes[1], mx, my, chroma, 16);
+            self.predictChroma(edits: self.planes[2], mx, my, chroma, 20);
+            var l = self.level;
+            if (self.segmented) { l = if (self.absolute) { self.segments[4 + segment] } else { l + self.segments[4 + segment] }; }
+            l = l + self.intraDelta + (if (mode == B_PRED) { self.splitDelta } else { 0 });
+            self.levels[mx] = if (l < 0) { 0 } else if (l > 63) { 63 } else { l };
+            self.inner[mx] = some or mode == B_PRED;
+            self.mx = mx + 1;
+        }
+        if (self.mx == self.across) { self.stage = MOVE; }
+    }
+
+    # The row is predicted: over to the other planes behind the end of the row above, and its last line becomes the one above.
+    safe modifier func moveLines(): void {
+        var left = STEP_MOVE;
+        while (self.plane < 3) {
+            if (left <= 0) { return; }
+            let size = if (self.plane == 0) { 16 } else { 8 };
+            let plane = self.planes[self.plane];
+            let shown = self.shown[self.plane];
+            let i = self.line;
+            if (i < CARRY) {
+                if (self.my > 0) { shown.take(shown, size + i, i); }
+            } else {
+                shown.take(plane, i - CARRY, i);
+            }
+            left = left - plane.stride;
+            self.line = i + 1;
+            if (self.line == CARRY + size) {
+                plane.take(plane, size - 1, -1);
+                self.line = 0;
+                self.plane = self.plane + 1;
             }
         }
-        if (level > 0) { self.filter(); }
+        self.plane = 0;
+        self.mx = 0;
+        self.stage = if (self.level > 0) { FILTER } else { PIXELS };
     }
 
     # Section 9.6 and 14.1.
@@ -521,7 +654,7 @@ final class Vp8Reader {
 
     safe modifier func predictLuma(mx: int, my: int, mode: int, some: bool): void {
         let plane = self.planes[0];
-        let at = plane.at(16 * mx, 16 * my);
+        let at = plane.at(16 * mx, 0);
         let stride = plane.stride;
         if (mode != B_PRED) {
             fillBlock(edits: plane, at, 16, mode, mx > 0, my > 0);
@@ -549,7 +682,7 @@ final class Vp8Reader {
     }
 
     safe modifier func predictChroma(edits plane: Vp8Plane, mx: int, my: int, mode: int, first: int): void {
-        let at = plane.at(8 * mx, 8 * my);
+        let at = plane.at(8 * mx, 0);
         fillBlock(edits: plane, at, 8, mode, mx > 0, my > 0);
         for (i in 0..4) {
             self.addBlock(edits: plane, at + (i >> 1) * 4 * plane.stride + (i & 1) * 4, first + i);
@@ -558,45 +691,49 @@ final class Vp8Reader {
 
     # ---- The loop filter, section 15 ----
 
+    # Some macroblocks of the row, from the left to the right.
     safe modifier func filter(): void {
-        for (my in 0..self.down) {
-            for (mx in 0..self.across) {
-                let level = self.levels[my * self.across + mx];
-                if (level == 0) { continue; }
-                var inside = level;
-                if (self.sharpness > 0) {
-                    inside = inside >> (if (self.sharpness > 4) { 2 } else { 1 });
-                    if (inside > 9 - self.sharpness) { inside = 9 - self.sharpness; }
-                }
-                if (inside < 1) { inside = 1; }
-                let limit = 2 * level + inside;
-                let hev = if (level >= 40) { 2 } else if (level >= 15) { 1 } else { 0 };
-                let inner = self.inner[my * self.across + mx];
-                let count = if (self.simple) { 1 } else { 3 };
-                for (k in 0..count) {
-                    let plane = self.planes[k];
-                    let size = if (k == 0) { 16 } else { 8 };
-                    let at = plane.at(size * mx, size * my);
-                    let stride = plane.stride;
-                    if (mx > 0) { self.edge(edits: plane, at, 1, stride, size, limit + 4, inside, hev, true); }
-                    if (inner) {
-                        var i = 4;
-                        while (i < size) {
-                            self.edge(edits: plane, at + i, 1, stride, size, limit, inside, hev, false);
-                            i = i + 4;
-                        }
+        var left = STEP_FILTER;
+        while (left > 0 and self.mx < self.across) {
+            left = left - 1;
+            let mx = self.mx;
+            self.mx = mx + 1;
+            let level = self.levels[mx];
+            if (level == 0) { continue; }
+            var inside = level;
+            if (self.sharpness > 0) {
+                inside = inside >> (if (self.sharpness > 4) { 2 } else { 1 });
+                if (inside > 9 - self.sharpness) { inside = 9 - self.sharpness; }
+            }
+            if (inside < 1) { inside = 1; }
+            let limit = 2 * level + inside;
+            let hev = if (level >= 40) { 2 } else if (level >= 15) { 1 } else { 0 };
+            let inner = self.inner[mx];
+            let count = if (self.simple) { 1 } else { 3 };
+            for (k in 0..count) {
+                let plane = self.shown[k];
+                let size = if (k == 0) { 16 } else { 8 };
+                let at = plane.at(size * mx, CARRY);
+                let stride = plane.stride;
+                if (mx > 0) { self.edge(edits: plane, at, 1, stride, size, limit + 4, inside, hev, true); }
+                if (inner) {
+                    var i = 4;
+                    while (i < size) {
+                        self.edge(edits: plane, at + i, 1, stride, size, limit, inside, hev, false);
+                        i = i + 4;
                     }
-                    if (my > 0) { self.edge(edits: plane, at, stride, 1, size, limit + 4, inside, hev, true); }
-                    if (inner) {
-                        var i = 4;
-                        while (i < size) {
-                            self.edge(edits: plane, at + i * stride, stride, 1, size, limit, inside, hev, false);
-                            i = i + 4;
-                        }
+                }
+                if (self.my > 0) { self.edge(edits: plane, at, stride, 1, size, limit + 4, inside, hev, true); }
+                if (inner) {
+                    var i = 4;
+                    while (i < size) {
+                        self.edge(edits: plane, at + i * stride, stride, 1, size, limit, inside, hev, false);
+                        i = i + 4;
                     }
                 }
             }
         }
+        if (self.mx == self.across) { self.stage = PIXELS; }
     }
 
     # Filters an edge of n pixels. `across` steps over the edge, `along` to its next pixel; `outer`: between macroblocks.
@@ -650,6 +787,52 @@ final class Vp8Reader {
             }
             p = p + along;
         }
+    }
+
+    # ---- Pixels ----
+
+    # Lines that the next row does not change any more, neither by itself nor through the colours, which are smoothed.
+    safe modifier func someLines(): void {
+        let w = self.width;
+        let isLast = self.my == self.down - 1;
+        let stop = if (isLast) { self.height } else { 16 * self.my + CARRY };
+        let luma = self.shown[0];
+        let first = 8 * self.my - CARRY;
+        var left = STEP_PIXELS;
+        while (self.y < stop and left > 0) {
+            fancyRow(self.shown[1], self.y, first, self.height, w, edits: self.us);
+            fancyRow(self.shown[2], self.y, first, self.height, w, edits: self.vs);
+            let p = luma.at(0, self.y - 16 * self.my + CARRY);
+            let q = self.y * w;
+            var half = self.half;
+            var x = 0;
+            while (x < w) {
+                let l = (luma.s[p + x] * 19077) >> 8;
+                let u = self.us[x];
+                let v = self.vs[x];
+                let red = channel(l + ((v * 26149) >> 8) - 14234);
+                let green = channel(l - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708);
+                let blue = channel(l + ((u * 33050) >> 8) - 17685);
+                let c = (red << 16) | (green << 8) | blue;
+                if (self.hasAlpha) {
+                    self.out.pairs[(q + x) >> 1] = self.out.pairs[(q + x) >> 1] | (c << (((q + x) & 1) << 5));
+                } else if (half < 0) {
+                    half = 0xFF000000 | c;
+                } else {
+                    self.out.pairs.push(half | ((0xFF000000 | c) << 32));
+                    half = -1;
+                }
+                x = x + 1;
+            }
+            self.half = half;
+            self.y = self.y + 1;
+            left = left - w;
+        }
+        if (self.y < stop) { return; }
+        self.mx = 0;
+        self.my = self.my + 1;
+        self.stage = if (isLast) { DONE } else { BLOCKS };
+        if (isLast and self.half >= 0) { self.out.pairs.push(self.half); }
     }
 }
 
@@ -831,14 +1014,15 @@ safe func rows(edits plane: Vp8Plane, at: int, s: int, even: list[int], odd: lis
     put4(edits: plane, at + 3 * s, fourth, odd[0], odd[1], odd[2]);
 }
 
-# Fills `out` with row y of a chroma plane at the image's full width, weighted 9, 3, 3, 1 from the four nearest samples.
-func fancyRow(plane: Vp8Plane, y: int, height: int, width: int, edits out: list[int]): void {
+# Fills `out` with row y of a chroma plane at the image's full width, weighted 9, 3, 3, 1 from the four nearest samples. The
+# plane's first line is number `first`.
+safe func fancyRow(plane: Vp8Plane, y: int, first: int, height: int, width: int, edits out: list[int]): void {
     let rowsHere = (height + 1) / 2;
     let near = y / 2;
     var far = if (y % 2 == 1) { near + 1 } else { near - 1 };
     if (far < 0 or far >= rowsHere) { far = near; }
-    let n = plane.at(0, near);
-    let f = plane.at(0, far);
+    let n = plane.at(0, near - first);
+    let f = plane.at(0, far - first);
     var n0 = plane.s[n];
     var f0 = plane.s[f];
     out[0] = (3 * n0 + f0 + 2) >> 2;
@@ -858,33 +1042,3 @@ func fancyRow(plane: Vp8Plane, y: int, height: int, width: int, edits out: list[
 }
 
 func channel(v: int): int { return if (v < 0) { 0 } else if (v > 16383) { 255 } else { v >> 6 }; }
-
-pub func vp8Size(d: bytes, start: int): (int, int) { return (le16(d, start + 6) & 0x3FFF, le16(d, start + 8) & 0x3FFF); }
-
-## The pixels (0xFFRRGGBB) of the key frame at d[start .. end).
-pub func decodeVp8(d: bytes, start: int, end: int): list[int] {
-    # Its own part of the file alone: the readers keep copies, and an animation has many.
-    let part = d[start:end];
-    let r = Vp8Reader(part, 0, part.len());
-    safe { r.read(); }
-    let w = r.width;
-    var u: list[int] = [0 for i in 0..w + 1];
-    var v: list[int] = [0 for i in 0..w + 1];
-    var out: list[int] = [];
-    let luma = r.planes[0];
-    for (y in 0..r.height) {
-        fancyRow(r.planes[1], y, r.height, w, edits: u);
-        fancyRow(r.planes[2], y, r.height, w, edits: v);
-        let p = luma.at(0, y);
-        var x = 0;
-        while (x < w) {
-            let l = (luma.s[p + x] * 19077) >> 8;
-            let red = channel(l + ((v[x] * 26149) >> 8) - 14234);
-            let green = channel(l - ((u[x] * 6419) >> 8) - ((v[x] * 13320) >> 8) + 8708);
-            let blue = channel(l + ((u[x] * 33050) >> 8) - 17685);
-            out.push(0xFF000000 | (red << 16) | (green << 8) | blue);
-            x = x + 1;
-        }
-    }
-    return out;
-}
