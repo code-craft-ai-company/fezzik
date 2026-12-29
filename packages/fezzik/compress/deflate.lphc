@@ -3,16 +3,20 @@
 # Compression to DEFLATE (RFC 1951), zlib and gzip: hash chains, greedy matches, and for each block the cheaper of the fixed
 # and a Huffman code of its own.
 
-from fezzik.compress.checksum import (crc32, adler32);
+from fezzik.base.bytes import (copiedBytes);
+from fezzik.compress.checksum import (Crc32, adler32, crc32);
+from fezzik.compress.inflate import (INFLATE_GZIP, INFLATE_ZLIB);
 
 const HASH_SIZE: int = 32768;
 const WINDOW: int = 32768;
 const CHAIN: int = 24;
 const GOOD: int = 64;
 const BLOCK_TOKENS: int = 32768;
+# So much input a DeflateStream compresses at a time.
+const STRETCH: int = 65536;
 
 final class Deflater {
-    let src: bytes;
+    pub var src: bytes;
     pub var out: list[int] = [];
     var acc: int = 0;
     var n: int = 0;
@@ -74,11 +78,20 @@ final class Deflater {
         }
     }
 
-    pub safe modifier func run(): void {
+    ## Compresses `src` from `from1` on; what stands before it was compressed already and serves for matches. `last`: the data ends here.
+    pub safe modifier func run(from1: int, last: bool): void {
         let size = self.src.len();
         var head: list[int] = [-1 for i in 0..HASH_SIZE];
         var prev: list[int] = [-1 for i in 0..WINDOW];
         var at = 0;
+        while (at < from1) {
+            if (at + 3 <= size) {
+                let h = (((self.src[at] as int) << 10) ^ ((self.src[at + 1] as int) << 5) ^ (self.src[at + 2] as int)) & (HASH_SIZE - 1);
+                prev[at & (WINDOW - 1)] = head[h];
+                head[h] = at;
+            }
+            at = at + 1;
+        }
         while (at < size) {
             var best = 0;
             var bestAt = 0;
@@ -133,8 +146,8 @@ final class Deflater {
             }
             if (self.tokens.len() >= BLOCK_TOKENS and at < size) { self.block(false); }
         }
-        self.block(true);
-        if (self.n > 0) { self.put(0, 8 - self.n); }
+        self.block(last);
+        if (last and self.n > 0) { self.put(0, 8 - self.n); }
     }
 
     safe modifier func block(last: bool): void {
@@ -391,7 +404,7 @@ func compress(data: bytes, start: list[int]): list[int] {
     let d = Deflater(data);
     safe {
         d.out = start;
-        d.run();
+        d.run(0, true);
     }
     return d.out;
 }
@@ -417,4 +430,105 @@ pub func gzip(data: bytes): bytes {
         out.push((data.len() >> (8 * k)) & 255);
     }
     return bytesFromInts(out);
+}
+
+## Compresses data that comes in pieces: after each `give` call `next` until it answers nothing, and `end` once at the end. It holds
+## a stretch of the input and the window before it, besides the piece that was given last.
+pub final class DeflateStream {
+    let kind: int;
+    let deflater: Deflater;
+    let crc: Crc32;
+    var adlerA: int = 1;
+    var adlerB: int = 0;
+    var size: int = 0;
+    var given: bytes;
+    var at: int = 0;
+    # The window, of `before` bytes, and the input after it that is not compressed yet.
+    var held: list[int] = [];
+    var before: int = 0;
+    # Whether the deflater still has output that was answered.
+    var answered: bool = false;
+
+    ## `kind` as for InflateStream.
+    pub func constructor(kind: int) {
+        self.kind = kind;
+        self.given = bytesFromInts([]);
+        self.crc = Crc32();
+        self.deflater = Deflater(bytesFromInts([]));
+        let d = self.deflater;
+        safe {
+            if (kind == INFLATE_ZLIB) { d.out = [0x78, 0x9C]; }
+            if (kind == INFLATE_GZIP) { d.out = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]; }
+        }
+    }
+
+    pub safe modifier func give(data: bytes): void {
+        self.given = data;
+        self.at = 0;
+    }
+
+    ## The output of the next stretch; empty when more input is needed first.
+    pub safe modifier func next(): bytes {
+        self.forget();
+        let size = self.given.len();
+        while (self.at < size and self.held.len() - self.before < STRETCH) {
+            self.held.push(self.given[self.at] as int);
+            self.at = self.at + 1;
+        }
+        if (self.held.len() - self.before < STRETCH) { return bytesFromInts([]); }
+        self.squeeze(false);
+        return copiedBytes(self.deflater.out);
+    }
+
+    ## The rest of the output.
+    pub safe modifier func end(): bytes {
+        self.forget();
+        self.squeeze(true);
+        let d = self.deflater;
+        if (self.kind == INFLATE_ZLIB) {
+            let sum = (self.adlerB << 16) | self.adlerA;
+            for (k in 0..4) {
+                safe { d.out.push((sum >> (24 - 8 * k)) & 255); }
+            }
+        } else if (self.kind == INFLATE_GZIP) {
+            let sum = self.crc.value();
+            for (k in 0..4) {
+                safe { d.out.push((sum >> (8 * k)) & 255); }
+            }
+            for (k in 0..4) {
+                safe { d.out.push((self.size >> (8 * k)) & 255); }
+            }
+        }
+        return copiedBytes(self.deflater.out);
+    }
+
+    safe modifier func forget(): void {
+        if (!self.answered) { return; }
+        self.answered = false;
+        let d = self.deflater;
+        safe { d.out = []; }
+    }
+
+    safe modifier func squeeze(last: bool): void {
+        let d = self.deflater;
+        self.answered = true;
+        let end = self.held.len();
+        # The additions for one stretch stay far below 2^63.
+        for (var i = self.before; i < end; i = i + 1) {
+            let b = self.held[i];
+            self.crc.update(b);
+            self.adlerA = self.adlerA + b;
+            self.adlerB = self.adlerB + self.adlerA;
+        }
+        self.adlerA = self.adlerA % 65521;
+        self.adlerB = self.adlerB % 65521;
+        self.size = self.size + end - self.before;
+        safe {
+            d.src = copiedBytes(self.held);
+            d.run(self.before, last);
+            d.src = bytesFromInts([]);
+        }
+        if (end > WINDOW) { self.held = self.held[end - WINDOW:]; }
+        self.before = self.held.len();
+    }
 }
