@@ -21,6 +21,7 @@ from fezzik.engine.scripting import (ResponseCallback, ScriptHost, ScriptRequest
 from fezzik.js.engine import (JsLimits);
 from fezzik.js.objects import (D1, D4, I_TYPE_ERROR, O_ARRAY, O_PROMISE);
 from fezzik.js.value import (JsThrow, NULL, UNDEF, intOf, isNullish, isObj, ofBool, ofInt);
+from fezzik.net.cors import (isNoCorsHeader);
 from fezzik.net.policy import (isForbiddenHeader);
 from fezzik.net.types import (isFieldValue, isToken, latinBytes, latinText, trimHttp);
 from fezzik.url.form import (parseForm, serializeForm);
@@ -63,6 +64,7 @@ pub class PartCalls implements StreamListener {
 const FREE: int = 0;
 const OF_REQUEST: int = 1;
 const FROZEN: int = 2;
+const OF_NO_CORS: int = 3;
 
 pub abstract class JsNet : JsData {
     var headerLists: dict[int, list[(string, string)]] = {};
@@ -103,20 +105,20 @@ pub abstract class JsNet : JsData {
         if (!isToken(name)) { self.vm.throwType("Invalid name: '" + name + "'"); }
         if (!isFieldValue(trimHttp(value))) { self.vm.throwType("Invalid value for the header '" + name + "'"); }
     }
-    # False when the change is to be ignored.
-    safe func mayChange(o: int, name: string): bool {
+    # False when the change is to be ignored. `value`: all that the header then has.
+    safe func mayChange(o: int, name: string, value: string): bool {
         let guard = intOf(self.hidden(o, "guard"));
         if (guard == FROZEN) { self.vm.throwType("Headers are immutable"); }
-        return guard != OF_REQUEST or !isForbiddenHeader(name);
+        return if (guard == OF_NO_CORS) { isNoCorsHeader(name, value) } else { guard != OF_REQUEST or !isForbiddenHeader(name) };
     }
     pub override safe func Headers_new(init: int): int { return self.newHeaders(self.headerPairs(init), FREE); }
     pub override safe func Headers_append(t: int, o: int, name: string, value: string): void {
         self.checkHeader(name, value);
-        if (self.mayChange(o, name)) { self.headerLists[t].push((asciiLower(name), trimHttp(value))); }
+        if (self.mayChange(o, name, withValue(self.headerLists[t], name, trimHttp(value)))) { self.headerLists[t].push((asciiLower(name), trimHttp(value))); }
     }
     pub override safe func Headers_delete(t: int, o: int, name: string): void {
         self.checkHeader(name, "");
-        if (!self.mayChange(o, name)) { return; }
+        if (!self.mayChange(o, name, joinedHeader(self.headerLists[t], name) ?? "")) { return; }
         var kept: list[(string, string)] = [];
         for ((k, v) in self.headerLists[t]) { if (k != asciiLower(name)) { kept.push((k, v)); } }
         self.headerLists[t] = kept;
@@ -133,7 +135,7 @@ pub abstract class JsNet : JsData {
     pub override safe func Headers_has(t: int, o: int, name: string): bool { return self.Headers_get(t, o, name).is_some(); }
     pub override safe func Headers_set(t: int, o: int, name: string, value: string): void {
         self.checkHeader(name, value);
-        if (!self.mayChange(o, name)) { return; }
+        if (!self.mayChange(o, name, trimHttp(value))) { return; }
         self.headerLists[t] = withPair(self.headerLists[t], asciiLower(name), trimHttp(value));
     }
 
@@ -467,14 +469,10 @@ pub abstract class JsNet : JsData {
                 type_ = e.mime;
             }
         }
-        if (type_ != "" and joinedHeader(headers, "content-type").is_none()) { headers.push(("content-type", type_)); }
-        var allowed: list[(string, string)] = [];
-        for ((k, v) in headers) { if (!isForbiddenHeader(k)) { allowed.push((k, v)); } }
         let o = self.bodyObject(IF_Request, data);
         if (moves) { self.moveBody(input, o); } else if (self.isStream(given)) { self.setHidden(o, "stream", given); }
         (self as JsBase).setSlotText(o, SLOT_Request_url, address);
         self.setSlotText(o, SLOT_Request_method, method);
-        self.putSlot(o, SLOT_Request_headers, self.newHeaders(allowed, OF_REQUEST));
         for ((name, at, words) in [("mode", SLOT_Request_mode, "cors no-cors same-origin"), ("credentials", SLOT_Request_credentials, "omit same-origin include"),
                 ("cache", SLOT_Request_cache, "default no-store reload no-cache force-cache only-if-cached"), ("redirect", SLOT_Request_redirect, "follow error manual"),
                 ("referrerPolicy", SLOT_Request_referrerPolicy, " no-referrer no-referrer-when-downgrade same-origin origin strict-origin origin-when-cross-origin strict-origin-when-cross-origin unsafe-url")]) {
@@ -486,7 +484,12 @@ pub abstract class JsNet : JsData {
                 self.putSlot(o, at, self.slot(input, at));
             }
         }
-        if (self.slotText(o, SLOT_Request_mode) == "no-cors" and !["GET", "HEAD", "POST"].contains(method)) { vm.throwType("'" + method + "' is unsupported in no-cors mode."); }
+        let noCors = self.slotText(o, SLOT_Request_mode) == "no-cors";
+        if (noCors and !["GET", "HEAD", "POST"].contains(method)) { vm.throwType("'" + method + "' is unsupported in no-cors mode."); }
+        var allowed: list[(string, string)] = [];
+        for ((k, v) in headers) { if (if (noCors) { isNoCorsHeader(k, withValue(allowed, k, v)) } else { !isForbiddenHeader(k) }) { allowed.push((k, v)); } }
+        if (type_ != "" and joinedHeader(allowed, "content-type").is_none() and (!noCors or isNoCorsHeader("content-type", type_))) { allowed.push(("content-type", type_)); }
+        self.putSlot(o, SLOT_Request_headers, self.newHeaders(allowed, if (noCors) { OF_NO_CORS } else { OF_REQUEST }));
         for ((name, at) in [("integrity", SLOT_Request_integrity), ("referrer", SLOT_Request_referrer)]) {
             let v = self.option(init, name);
             if (v != UNDEF) { (self as JsBase).setSlotText(o, at, vm.toText(v)); }
@@ -508,7 +511,7 @@ pub abstract class JsNet : JsData {
         if (self.bodyUse(o) != 0) { self.vm.throwType("Request body is already used"); }
         let made = self.bodyObject(IF_Request, BodyData(b.data, b.exists));
         self.copyBody(o, made);
-        self.copySlots(o, made, SLOT_Request_headers, OF_REQUEST);
+        self.copySlots(o, made, SLOT_Request_headers, intOf(self.hidden(self.slot(o, SLOT_Request_headers), "guard")));
         return made;
     }
     safe func copySlots(o: int, made: int, headers: int, guard: int): void {
@@ -1058,6 +1061,12 @@ pub func joinedHeader(all: list[(string, string)], name: string): string? {
     for ((k, v) in all) { if (sameNoCase(k, name)) { out.push(v); } }
     if (out.length() == 0) { return None; }
     return Some(out.join(", "));
+}
+
+# The values of a header when one more is added.
+func withValue(all: list[(string, string)], name: string, value: string): string {
+    let old = joinedHeader(all, name);
+    return if (old.is_some()) { (old ?? "") + ", " + value } else { value };
 }
 
 func withPair(all: list[(string, string)], name: string, value: string): list[(string, string)] {
