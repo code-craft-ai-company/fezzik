@@ -117,6 +117,11 @@ zh), all others get English; the time zones of the IANA database; collation by l
 
 Their results for this version are not here yet: the runs of LibJS's tests and of test262 are still to be made.
 
+## Known
+
+- When the system refuses the heap more memory, a script gets a RangeError, "Out of memory". Loup's own lists and texts have no such answer: a process that is refused
+  memory for one of them ends. An embedder that limits the memory of a process should give pages processes of their own.
+
 ## Not yet
 
 - Proper tail calls; `caller` and `arguments` of functions.
