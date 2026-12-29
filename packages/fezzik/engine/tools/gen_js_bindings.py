@@ -11,7 +11,7 @@ js_interfaces.txt, one declaration a line:
                                                   properties: `getExotic` and its like in js_base), apart (not a node although its
                                                   parent is), global
   mixin NAME [host]                               `+ NAME` takes it in; its objects are nodes unless it says host
-  tag NAMES                                       the HTML elements of the interface
+  tag NAMES                                       the HTML elements of the interface; svg NAMES: the SVG elements
   new(params) [= expression]                      the constructor; `new event(…)` and `new html()` are made in one place
   const NAME = number
   @ property attribute TYPE [=default]            reflects a content attribute. TYPE: str str? nstr bool int uint nonneg positive
@@ -63,7 +63,7 @@ HELPERS = []
 class Interface:
     def __init__(self, name, parent, flags, mixin):
         self.name, self.parent, self.flags, self.mixin = name, parent, flags, mixin
-        self.lines, self.children, self.tags = [], [], []
+        self.lines, self.children, self.tags, self.shapes = [], [], [], []
         self.slots = []
 
 
@@ -102,6 +102,8 @@ def read():
             now = all_[head[1]] = Interface(head[1], parent, rest, head[0] == "mixin")
         elif head[0] == "tag":
             now.tags += head[1:]
+        elif head[0] == "svg" and now:
+            now.shapes += head[1:]
         else:
             now.lines.append((number, line))
     return enums, all_
@@ -428,6 +430,12 @@ class Generator:
             for t in i.tags:
                 w(f"        \"{t}\" => {{ return IF_{i.name}; }}")
         w("        _ => { return -1; }\n    }\n}\n")
+        w("## The same for SVG elements.")
+        w("pub func interfaceOfShape(name: string): int {\n    match (name) {")
+        for i in self.order:
+            for t in i.shapes:
+                w(f"        \"{t}\" => {{ return IF_{i.name}; }}")
+        w("        _ => { return IF_SVGElement; }\n    }\n}\n")
         w = bindings.append
         w("pub abstract class JsBindings : JsBase {")
         w("    pub func constructor(host: ScriptHost, limits: JsLimits) { super(host, limits); }")
