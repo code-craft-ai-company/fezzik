@@ -300,7 +300,8 @@ def generate(s):
             for n, t, _ in fields:
                 out += read_value(t, n + "_", 1)
             out += ["    let fault = r.done();", f'    if (fault != "") {{ return Err("{m}: " + fault); }}']
-            # After done() without a fault every handle is there.
+            if any(t.kind in HANDLES for _, t, _ in fields):
+                out.append("    # Without a fault every handle is there: whatever gives None has set one.")
             made = [f"{n} = {n}_{'!' if t.kind in HANDLES else ''}" for n, t, _ in fields]
             out += wrap(f"let m = {m}(", made, ");", "    ") + [f"    return Ok({direction}.{m}(m));", "}", ""]
         out += [f"## Err says what is wrong with a packet; its handles are closed then.",
