@@ -6,10 +6,10 @@
 # most 48 bits and the accumulator is filled to more than that before each, so only a unit at the end of the input can run
 # short; it is then undone, and tried again when more input came.
 
-from fezzik.base.bytes import (copiedBytes);
 from fezzik.compress.held import (Held);
 from fezzik.compress.checksum import (Crc32);
 from fezzik.compress.huffman import (CodeLengths, HuffmanTable);
+from fezzik.compress.packed import (Packed, bytesOfPacked);
 
 pub const INFLATE_RAW: int = 0;
 pub const INFLATE_ZLIB: int = 1;
@@ -30,12 +30,17 @@ const WINDOW: int = 32768;
 # Output that was taken stays until there is this much of it: then all but the window goes.
 const KEEP: int = 1048576;
 const HEADER_MAX: int = 262144;
+# What one step of `Inflater` makes, and how many blocks and members it may begin.
+const STEP: int = 65536;
+const STEP_BLOCKS: int = 32;
+const STEP_KEEP: int = 262144;
 
 pub final class InflateStream {
     let kind: int;
     let limit: int;
     var state: int = 0;
-    var src: bytes;
+    # In an object: bytes that go into a field are copied in a native build.
+    var src: Held;
     var at: int = 0;
     var acc: int = 0;
     var n: int = 0;
@@ -74,6 +79,10 @@ pub final class InflateStream {
     var adlerA: int = 1;
     var adlerB: int = 0;
     var failure: string = "";
+    ## After a `pump`: it stopped for `enough` or `mostBlocks`, and there is more to do without more input.
+    pub var paused: bool = false;
+    ## How many blocks and gzip members a `pump` may begin (-1: without end): they are work even where they give no output.
+    pub var mostBlocks: int = -1;
     ## Whether the checksum at the end must be right.
     pub var verify: bool = true;
 
@@ -82,7 +91,7 @@ pub final class InflateStream {
         self.kind = kind;
         self.limit = limit;
         self.state = if (kind == INFLATE_RAW) { S_BLOCK } else { S_HEAD };
-        self.src = bytesFromInts([]);
+        self.src = Held(b"");
         self.lit = HuffmanTable();
         self.dist = HuffmanTable();
         self.cl = HuffmanTable();
@@ -123,8 +132,8 @@ pub final class InflateStream {
 
     ## Adds input without decoding it.
     pub safe modifier func give(data: bytes): void {
-        if (self.at >= self.src.len() and self.n < 8) {
-            self.src = data;
+        if (self.at >= self.src.data.len() and self.n < 8) {
+            self.src = Held(data);
         } else {
             # The whole bytes in the accumulator go back too: the gzip wrapper reads its header from `src`.
             var rest: list[int] = [];
@@ -135,15 +144,21 @@ pub final class InflateStream {
                 self.n = self.n - 8;
             }
             self.acc = self.acc & ((1 << self.n) - 1);
-            while (self.at < self.src.len()) {
-                rest.push(self.src[self.at] as int);
+            while (self.at < self.src.data.len()) {
+                rest.push(self.src.data[self.at] as int);
                 self.at = self.at + 1;
             }
             for (b in data) {
                 rest.push(b as int);
             }
-            self.src = bytesFromInts(rest);
+            self.src = Held(bytesFromInts(rest));
         }
+        self.at = 0;
+    }
+
+    ## The same for the whole input at once, which is not copied.
+    pub safe modifier func giveAll(data: Held): void {
+        self.src = data;
         self.at = 0;
     }
 
@@ -170,8 +185,8 @@ pub final class InflateStream {
     }
 
     safe modifier func refill(): void {
-        while (self.n <= 48 and self.at < self.src.len()) {
-            self.acc = self.acc | ((self.src[self.at] as int) << self.n);
+        while (self.n <= 48 and self.at < self.src.data.len()) {
+            self.acc = self.acc | ((self.src.data[self.at] as int) << self.n);
             self.at = self.at + 1;
             self.n = self.n + 8;
         }
@@ -186,12 +201,24 @@ pub final class InflateStream {
     }
 
     safe modifier func run(enough: int): void {
+        self.paused = false;
+        var blocks = 0;
         while (self.state != S_DONE) {
             if (self.state == S_CODES) {
                 if (!self.codes(enough)) { return; }
                 continue;
             }
-            if (enough >= 0 and self.out.len() >= enough) { return; }
+            if (enough >= 0 and self.out.len() >= enough) {
+                self.paused = true;
+                return;
+            }
+            if (self.state == S_BLOCK or self.state == S_HEAD) {
+                if (blocks == self.mostBlocks) {
+                    self.paused = true;
+                    return;
+                }
+                blocks = blocks + 1;
+            }
             if (self.state == S_STORED) {
                 if (!self.copyStored(enough)) { return; }
                 continue;
@@ -234,24 +261,24 @@ pub final class InflateStream {
         }
         # The header is read from the bytes: the accumulator gives its whole bytes back.
         let start = self.at - self.n / 8;
-        let end = self.src.len();
+        let end = self.src.data.len();
         if (start < 0) { throw InflateError("gzip: damaged header"); }
         if (end - start < 10) {
-            if (end > start and self.src[start] != 0x1F) { throw InflateError("gzip: not a gzip stream"); }
+            if (end > start and self.src.data[start] != 0x1F) { throw InflateError("gzip: not a gzip stream"); }
             return self.wait(start);
         }
-        if (self.src[start] != 0x1F or self.src[start + 1] != 0x8B or self.src[start + 2] != 8) {
+        if (self.src.data[start] != 0x1F or self.src.data[start + 1] != 0x8B or self.src.data[start + 2] != 8) {
             throw InflateError("gzip: not a gzip stream");
         }
-        let flags = self.src[start + 3] as int;
+        let flags = self.src.data[start + 3] as int;
         var p = start + 10;
         if ((flags & 4) != 0) {
             if (p + 2 > end) { return self.wait(start); }
-            p = p + 2 + (self.src[p] as int) + ((self.src[p + 1] as int) << 8);
+            p = p + 2 + (self.src.data[p] as int) + ((self.src.data[p + 1] as int) << 8);
         }
         var strings = ((flags >> 3) & 1) + ((flags >> 4) & 1);
         while (strings > 0) {
-            while (p < end and self.src[p] != 0) {
+            while (p < end and self.src.data[p] != 0) {
                 p = p + 1;
             }
             p = p + 1;
@@ -268,7 +295,7 @@ pub final class InflateStream {
 
     # The gzip header is not complete: puts everything back and waits.
     safe modifier func wait(start: int): bool {
-        if (self.src.len() - start > HEADER_MAX) { throw InflateError("gzip: header too long"); }
+        if (self.src.data.len() - start > HEADER_MAX) { throw InflateError("gzip: header too long"); }
         self.at = start;
         self.acc = 0;
         self.n = 0;
@@ -396,12 +423,15 @@ pub final class InflateStream {
 
     safe modifier func copyStored(enough: int): bool {
         while (self.stored > 0) {
-            if (enough >= 0 and self.out.len() >= enough) { return false; }
+            if (enough >= 0 and self.out.len() >= enough) {
+                self.paused = true;
+                return false;
+            }
             if (self.dropped + self.out.len() >= self.limit) { throw InflateError("too much output"); }
             if (self.n >= 8) {
                 self.out.push(self.take(8));
-            } else if (self.at < self.src.len()) {
-                self.out.push(self.src[self.at] as int);
+            } else if (self.at < self.src.data.len()) {
+                self.out.push(self.src.data[self.at] as int);
                 self.at = self.at + 1;
             } else {
                 return false;
@@ -425,14 +455,17 @@ pub final class InflateStream {
     # Literals and matches: the main loop. Answers false when it must stop for input or for `enough`.
     safe modifier func codes(enough: int): bool {
         let most = self.limit - self.dropped;
-        let size = self.src.len();
+        let size = self.src.data.len();
         let lit = if (self.isFixed) { self.fixedLit } else { self.lit };
         let dist = if (self.isFixed) { self.fixedDist } else { self.dist };
         var made = self.out.len();
         while (true) {
-            if (enough >= 0 and made >= enough) { return false; }
+            if (enough >= 0 and made >= enough) {
+                self.paused = true;
+                return false;
+            }
             while (self.n <= 48 and self.at < size) {
-                self.acc = self.acc | ((self.src[self.at] as int) << self.n);
+                self.acc = self.acc | ((self.src.data[self.at] as int) << self.n);
                 self.at = self.at + 1;
                 self.n = self.n + 8;
             }
@@ -537,17 +570,17 @@ pub final class InflateStream {
         }
         # 64 bits: more than the accumulator is sure to hold.
         let start = self.at - self.n / 8;
-        if (self.src.len() - start < 8) {
+        if (self.src.data.len() - start < 8) {
             self.n = -1;
             return false;
         }
         var v = 0;
         for (i in 0..4) {
-            v = v | ((self.src[start + i] as int) << (8 * i));
+            v = v | ((self.src.data[start + i] as int) << (8 * i));
         }
         var size = 0;
         for (i in 0..4) {
-            size = size | ((self.src[start + 4 + i] as int) << (8 * i));
+            size = size | ((self.src.data[start + 4 + i] as int) << (8 * i));
         }
         self.sum();
         let made = self.dropped + self.out.len() - self.memberAt;
@@ -573,19 +606,59 @@ pub final class InflateStream {
     }
 }
 
-func whole(kind: int, data: bytes, limit: int): Result[Held, string] {
-    let z = InflateStream(kind, limit);
-    safe {
-        z.give(data);
-        match z.pump(-1) {
-            Err(e) => {
-                return Err(e);
-            },
+## The whole input at hand, decoded in steps.
+pub final class Inflater {
+    let z: InflateStream;
+    ## All that was made so far.
+    pub let made: Packed;
+
+    pub func constructor(kind: int, data: Held, limit: int) {
+        self.z = InflateStream(kind, limit);
+        self.made = Packed();
+        safe {
+            self.z.mostBlocks = STEP_BLOCKS;
+            self.z.giveAll(data);
+        }
+    }
+
+    ## Goes on for about 64 KB of output. True when that was all; an error is the end too.
+    pub safe modifier func step(): Result[bool, string] {
+        let z = self.z;
+        match z.pump(z.taken + STEP) {
+            Err(e) => { return Err(e); },
             Ok(_) => {},
         }
+        # Whole words, but for the last time.
+        let end = if (z.paused) { z.taken + ((z.out.len() - z.taken) & -8) } else { z.out.len() };
+        var i = z.taken;
+        while (i + 8 <= end) {
+            self.made.pushEight(z.out[i] | (z.out[i + 1] << 8) | (z.out[i + 2] << 16) | (z.out[i + 3] << 24)
+                | (z.out[i + 4] << 32) | (z.out[i + 5] << 40) | (z.out[i + 6] << 48) | (z.out[i + 7] << 56));
+            i = i + 8;
+        }
+        while (i < end) {
+            self.made.push(z.out[i]);
+            i = i + 1;
+        }
+        z.taken = end;
+        z.compact(STEP_KEEP);
+        if (z.paused) { return Ok(false); }
         if (!z.finished()) { return Err("the data ends too early"); }
-        return Ok(Held(copiedBytes(z.out)));
+        return Ok(true);
     }
+}
+
+func whole(kind: int, data: bytes, limit: int): Result[Held, string] {
+    let z = Inflater(kind, Held(data), limit);
+    safe {
+        while (true) {
+            match z.step() {
+                Err(e) => { return Err(e); },
+                Ok(all) => { if (all) { break; } },
+            }
+        }
+    }
+    return Ok(Held(bytesOfPacked(z.made)));
 }
 
 # Each comes twice: with a `Held`, which costs nothing to hand on, and as plain bytes.
@@ -614,8 +687,10 @@ pub func gunzipHeld(data: bytes, limit: int): Result[Held, string] { return whol
 pub func gunzip(data: bytes, limit: int): Result[bytes, string] { return plain(whole(INFLATE_GZIP, data, limit)); }
 
 ## HTTP's `Content-Encoding: deflate`, which should be zlib; some servers send raw DEFLATE.
-pub func inflateDetectHeld(data: bytes, limit: int): Result[Held, string] {
+pub func inflateDetectHeld(data: bytes, limit: int): Result[Held, string] { return whole(kindOfDeflate(data), data, limit); }
+## Which of the two it is.
+pub func kindOfDeflate(data: bytes): int {
     let zlib = data.len() >= 2 and (data[0] & 15) == 8 and ((data[0] as int) * 256 + (data[1] as int)) % 31 == 0;
-    return whole(if (zlib) { INFLATE_ZLIB } else { INFLATE_RAW }, data, limit);
+    return if (zlib) { INFLATE_ZLIB } else { INFLATE_RAW };
 }
 pub func inflateDetect(data: bytes, limit: int): Result[bytes, string] { return plain(inflateDetectHeld(data, limit)); }

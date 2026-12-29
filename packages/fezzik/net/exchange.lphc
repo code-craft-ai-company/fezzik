@@ -4,9 +4,8 @@
 
 from fezzik.base.bytes import (copiedBytes);
 from fezzik.compress.held import (Held);
-from fezzik.compress.brotli import (unbrotliHeld);
-from fezzik.compress.inflate import (gunzipHeld, inflateDetectHeld);
-from fezzik.compress.zstd import (unzstdHeld);
+from fezzik.compress.packed import (bytesOfPacked);
+from fezzik.compress.unpack import (Unpacker);
 from fezzik.net.connect import (Channel, Connector, Opening, ProxySettings, proxyFor, proxyHeaders);
 from fezzik.net.http1 import (Http1Parser, writeHead);
 from fezzik.net.http2 import (Http2Client, Http2Stream);
@@ -20,6 +19,10 @@ from fezzik.tls.host import (Clock, Entropy);
 from fezzik.url.url import (Url, hostOf);
 
 const MAX_BODY: int = 536870912;
+# What a compressed body may give: no more than the browser takes from a network process.
+const MAX_UNPACKED: int = 134217728;
+# How long one step unpacks, ms.
+const UNPACK_MILLIS: int = 5;
 const MAX_IDLE_CONNECTIONS: int = 32;
 const IDLE_MILLIS: int = 60000;
 const MAX_REMEMBERED: int = 500;
@@ -290,7 +293,8 @@ const X_CHOOSE: int = 0;
 const X_OPEN: int = 1;
 const X_ONE: int = 2;
 const X_TWO: int = 3;
-const X_DONE: int = 4;
+const X_UNPACK: int = 4;
+const X_DONE: int = 5;
 
 # How much of a body is unpacked at a time.
 const PIECE: int = 32768;
@@ -359,6 +363,11 @@ pub class Exchange {
     var stream: Option[Http2Stream];
     var heardBefore: int;
     var lastNews: int;
+    # An answer whose body is being unpacked: the answer without it, the codings that are still on it, and how much came of it.
+    var half: Response;
+    var codings: list[string];
+    var unpacker: Option[Unpacker];
+    var came: int;
     ## After a `step` that answered false: there is more to do at once.
     pub var eager: bool;
     pub var answer: Response;
@@ -388,6 +397,10 @@ pub class Exchange {
         self.stream = None;
         self.heardBefore = 0;
         self.lastNews = 0;
+        self.half = Response();
+        self.codings = [];
+        self.unpacker = None;
+        self.came = 0;
         self.eager = false;
         self.answer = Response();
         self.live = None;
@@ -400,7 +413,8 @@ pub class Exchange {
             let went = if (self.phase == X_CHOOSE) { self.choose(mayWait) }
                 else if (self.phase == X_OPEN) { self.open(mayWait) }
                 else if (self.phase == X_ONE) { self.readOne(mayWait) }
-                else { self.readTwo(mayWait) };
+                else if (self.phase == X_TWO) { self.readTwo(mayWait) }
+                else { self.unpack(mayWait) };
             if (not went) { return false; }
         }
         return true;
@@ -453,8 +467,75 @@ pub class Exchange {
     # It is over with `answer`.
     safe modifier func give(answer: Response, good: bool): void {
         self.letGo(good);
+        self.unpacker = None;
+        self.half = Response();
         self.phase = X_DONE;
-        self.answer = if (answer.kind == "error") { answer } else { decoded(self.wire, answer) };
+        if (answer.kind == "error" or self.wire.method == "HEAD" or answer.body.length() == 0) {
+            self.answer = answer;
+            return;
+        }
+        let codings = codingsOf(answer.headers);
+        if (codings.length() == 0) {
+            self.answer = answer;
+        } else if (codings.length() > 5) {
+            self.answer = networkError("The answer is coded too many times.");
+        } else {
+            self.came = answer.body.length();
+            self.half = withoutBody(answer);
+            self.codings = codings;
+            self.undo(Held(answer.body));
+            self.phase = X_UNPACK;
+        }
+    }
+
+    # Begins to undo the last coding.
+    safe modifier func undo(data: Held): void {
+        let last = self.codings.length() - 1;
+        self.unpacker = Some(Unpacker(self.codings[last], data, MAX_UNPACKED));
+        self.codings = self.codings[0:last];
+    }
+
+    # Content-Encoding, a few milliseconds at a time.
+    safe modifier func unpack(mayWait: bool): bool {
+        let clock = self.lines.clock;
+        var until = clock.unixMillis() + UNPACK_MILLIS;
+        while (true) {
+            let u = self.unpacker!;
+            var isAll = false;
+            var why = "";
+            match u.step() {
+                Ok(all) => { isAll = all; },
+                Err(e) => { why = e; },
+            }
+            if (why != "") {
+                self.give(networkError("The answer cannot be unpacked (" + u.coding + ": " + why + ")."), true);
+                return true;
+            }
+            if (isAll) {
+                if (self.codings.length() == 0) {
+                    self.answer = withBody(self.half, u);
+                    self.half = Response();
+                    self.unpacker = None;
+                    self.phase = X_DONE;
+                    return true;
+                }
+                let made = u.made();
+                let next = Held(bytesOfPacked(made));
+                self.undo(next);
+            }
+            if (clock.unixMillis() >= until) {
+                if (not self.observer.progress(self.came, self.came)) {
+                    self.give(networkError("The loading was cancelled."), true);
+                    return true;
+                }
+                if (not mayWait) {
+                    self.eager = true;
+                    return false;
+                }
+                until = clock.unixMillis() + UNPACK_MILLIS;
+            }
+        }
+        return true;
     }
 
     # The old connection was closed: once more, on another.
@@ -698,46 +779,27 @@ pub func pathOf(url: Url): string {
     };
 }
 
-func unpacked(coding: string, data: bytes): Result[Held, string] {
-    if (coding == "gzip" or coding == "x-gzip") { return gunzipHeld(data, MAX_BODY); }
-    if (coding == "deflate") { return inflateDetectHeld(data, MAX_BODY); }
-    if (coding == "br") { return unbrotliHeld(data, MAX_BODY); }
-    if (coding == "zstd") { return unzstdHeld(data, MAX_BODY); }
-    return Err("unknown");
-}
-
-# Undoes Content-Encoding.
-safe func decoded(request: Request, response: Response): Response {
-    if (request.method == "HEAD" or response.body.length() == 0) {
-        return response;
-    }
+# What Content-Encoding names, in the order in which it was done.
+func codingsOf(headers: list[Header]): list[string] {
     var codings: list[string] = [];
-    for (v in headerValues(response.headers, "content-encoding")) {
+    for (v in headerValues(headers, "content-encoding")) {
         for (c in splitList(v.toLowerCase())) {
             if (c != "identity") {
                 codings.push(c);
             }
         }
     }
-    if (codings.length() > 5) {
-        return networkError("The answer is coded too many times.");
-    }
-    var body = response.body;
-    var i = codings.length() - 1;
-    while (i >= 0) {
-        let coding = codings[i];
-        i = i - 1;
-        # Matched at once: a Result kept from a match is never freed in a native build (docs/loup-findings.md).
-        match unpacked(coding, body) {
-            Ok(h) => {
-                body = h.data;
-            },
-            Err(why) => {
-                return networkError("The answer cannot be unpacked (" + coding + ": " + why + ").");
-            },
-        }
-    }
-    let out = response.copied();
-    out.body = body;
-    return out;
+    return codings;
+}
+
+func withoutBody(r: Response): Response {
+    return Response(status = r.status, statusText = r.statusText, url = r.url, headers = r.headers, kind = r.kind, error = r.error,
+        redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol);
+}
+
+func withBody(r: Response, u: Unpacker): Response {
+    # With a name: a native build never frees an object that goes straight from one call to the next.
+    let made = u.made();
+    return Response(status = r.status, statusText = r.statusText, url = r.url, headers = r.headers, body = bytesOfPacked(made), kind = r.kind,
+        error = r.error, redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol);
 }

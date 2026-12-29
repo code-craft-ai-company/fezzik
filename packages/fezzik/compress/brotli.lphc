@@ -2,12 +2,28 @@
 
 # Brotli (RFC 7932). The names are the RFC's.
 
-from fezzik.base.bytes import (copiedBytes);
 from fezzik.compress.held import (Held);
 from fezzik.compress.brotli_data import (brotliWords, brotliWordBits, brotliAffixes, brotliTransforms, brotliContexts);
 from fezzik.compress.huffman import (CodeLengths, HuffmanTable);
+from fezzik.compress.packed import (Packed, bytesOfPacked);
 
 class BrotliError : Exception {}
+
+# Output stays in a list until there is this much; then all but the last part goes to the packed bytes.
+const OPEN_MOST: int = 262144;
+const OPEN_KEEP: int = 65536;
+# What one step makes, how many meta-blocks without output it may pass, and how many codes it may read.
+const STEP: int = 65536;
+const STEP_HEADS: int = 32;
+const STEP_CODES: int = 32;
+
+const P_HEAD: int = 0;
+const P_RAW: int = 1;
+const P_CODES: int = 2;
+const P_COMMAND: int = 3;
+const P_INSERT: int = 4;
+const P_COPY: int = 5;
+const P_DONE: int = 6;
 
 # One of the three categories of block types: literals, commands, distances.
 final class BlockKind {
@@ -24,13 +40,61 @@ final class BlockKind {
     }
 }
 
-final class Unbrotli {
-    let src: bytes;
+# A meta-block while it is read.
+final class MetaBlock {
+    pub let lk: BlockKind;
+    pub let ck: BlockKind;
+    pub let dk: BlockKind;
+    pub var postfix: int = 0;
+    pub var direct: int = 0;
+    pub var modes: list[int] = [];
+    pub var litMap: list[int] = [];
+    pub var distMap: list[int] = [];
+    # The codes, and how many of the literals and distances there are to be.
+    pub var litTrees: int = 0;
+    pub var distTrees: int = 0;
+    pub let lits: list[HuffmanTable];
+    pub let commands: list[HuffmanTable];
+    pub let dists: list[HuffmanTable];
+    # What is left of the command: literals; then a copy of `length` from `from_` on, counted from the start of all output.
+    pub var cmd: int = 0;
+    pub var insert: int = 0;
+    pub var length: int = 0;
+    pub var from_: int = 0;
+
+    pub func constructor(lk: BlockKind, ck: BlockKind, dk: BlockKind) {
+        self.lk = lk;
+        self.ck = ck;
+        self.dk = dk;
+        self.lits = [];
+        self.commands = [];
+        self.dists = [];
+    }
+}
+
+## A Brotli stream, decoded in steps.
+pub final class Unbrotli {
+    let src: Held;
     let limit: int;
     var at: int = 0;
     var acc: int = 0;
     var n: int = 0;
-    pub var out: list[int] = [];
+    # The last part of the output; `gone` bytes are before it, in `made`.
+    var out: list[int] = [];
+    var gone: int = 0;
+    ## All that was made, once the last step has answered true.
+    pub let made: Packed;
+    var phase: int = P_HEAD;
+    var begun: bool = false;
+    var window: int = 0;
+    # The last four distances, the last one first.
+    var ring: list[int];
+    # Where the meta-block ends in the output, whether it is the last one, and the block itself.
+    var end: int = 0;
+    var isLast: bool = false;
+    var meta: Option[MetaBlock] = None;
+    let insOff: list[int];
+    let copyOff: list[int];
     let transforms: list[int];
     let affixes: list[bytes];
     let wordBits: list[int];
@@ -54,9 +118,13 @@ final class Unbrotli {
     let clBits: list[int];
     let clValues: list[int];
 
-    pub func constructor(src: bytes, limit: int) {
+    pub func constructor(src: Held, limit: int) {
         self.src = src;
         self.limit = limit;
+        self.made = Packed();
+        self.ring = [4, 11, 15, 16];
+        self.insOff = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
+        self.copyOff = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
         self.transforms = brotliTransforms();
         self.affixes = brotliAffixes();
         self.wordBits = brotliWordBits();
@@ -68,7 +136,7 @@ final class Unbrotli {
         self.copyBits = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
         self.countBase = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
         self.countBits = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24];
-        self.mostMoved = 2097152 + 16 * src.len();
+        self.mostMoved = 2097152 + 16 * src.data.len();
         self.cl = HuffmanTable();
         self.lens = CodeLengths();
         self.clOrder = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -78,8 +146,8 @@ final class Unbrotli {
 
     # At least 49 bits, or all that are left; zeros follow the end, and `n` falls below 0 when they were used.
     safe modifier func refill(): void {
-        while (self.n <= 48 and self.at < self.src.len()) {
-            self.acc = self.acc | ((self.src[self.at] as int) << self.n);
+        while (self.n <= 48 and self.at < self.src.data.len()) {
+            self.acc = self.acc | ((self.src.data[self.at] as int) << self.n);
             self.at = self.at + 1;
             self.n = self.n + 8;
         }
@@ -113,7 +181,63 @@ final class Unbrotli {
         return 1 + (1 << k) + self.bits(k);
     }
 
-    pub safe modifier func run(): void {
+    ## Goes on for about 64 KB of output. True when that was all; an error is the end too.
+    pub safe modifier func step(): Result[bool, string] {
+        try {
+            self.run(self.size() + STEP);
+            if (self.phase == P_DONE) { self.settle(0); } else if (self.out.len() >= OPEN_MOST) { self.settle(OPEN_KEEP); }
+            return Ok(self.phase == P_DONE);
+        } catch (BrotliError as e) {
+            return Err(e.message);
+        } catch (Exception as e) {
+            return Err("brotli: damaged data");
+        }
+    }
+
+    func size(): int { return self.gone + self.out.len(); }
+
+    # Packs the output but for the last `keep` bytes.
+    safe modifier func settle(keep: int): void {
+        # Whole words, but for the last time.
+        let n = if (keep == 0) { self.out.len() } else { (self.out.len() - keep) & -8 };
+        var i = 0;
+        while (i + 8 <= n) {
+            self.made.pushEight(self.out[i] | (self.out[i + 1] << 8) | (self.out[i + 2] << 16) | (self.out[i + 3] << 24)
+                | (self.out[i + 4] << 32) | (self.out[i + 5] << 40) | (self.out[i + 6] << 48) | (self.out[i + 7] << 56));
+            i = i + 8;
+        }
+        while (i < n) {
+            self.made.push(self.out[i]);
+            i = i + 1;
+        }
+        self.out = self.out[n:];
+        self.gone = self.gone + n;
+    }
+
+    safe modifier func run(enough: int): void {
+        if (!self.begun) {
+            self.begun = true;
+            self.window = self.windowSize();
+        }
+        var heads = 0;
+        while (self.phase != P_DONE and self.size() < enough) {
+            if (self.phase == P_HEAD) {
+                if (heads == STEP_HEADS) { return; }
+                heads = heads + 1;
+                self.head();
+            } else if (self.phase == P_RAW) {
+                self.raw(enough);
+            } else if (self.phase == P_CODES) {
+                # The codes of a block are work of their own.
+                if (!self.someCodes()) { return; }
+                self.phase = P_COMMAND;
+            } else {
+                self.commands(enough);
+            }
+        }
+    }
+
+    safe modifier func windowSize(): int {
         var windowBits = 16;
         if (self.bits(1) == 1) {
             let a = self.bits(3);
@@ -125,44 +249,57 @@ final class Unbrotli {
                 windowBits = if (b == 0) { 17 } else { 8 + b };
             }
         }
-        let window = (1 << windowBits) - 16;
-        # The last four distances, the last one first.
-        var ring: list[int] = [4, 11, 15, 16];
-        while (true) {
-            let last = self.bits(1) == 1;
-            if (last and self.bits(1) == 1) { return; }
-            let nibbles = self.bits(2) + 4;
-            if (nibbles == 7) {
-                if (last or self.bits(1) != 0) { throw BrotliError("brotli: damaged header"); }
-                let k = self.bits(2);
-                var skip = 0;
-                for (i in 0..k) {
-                    skip = skip | (self.bits(8) << (8 * i));
-                }
-                if (k > 0) {
-                    if ((skip >> (8 * (k - 1))) == 0) { throw BrotliError("brotli: damaged header"); }
-                    skip = skip + 1;
-                }
-                self.align();
-                if (skip > self.src.len() - self.at) { throw BrotliError("the data ends too early"); }
-                self.at = self.at + skip;
-                continue;
-            }
-            let size = self.bits(4 * nibbles) + 1;
-            if (nibbles > 4 and ((size - 1) >> (4 * nibbles - 4)) == 0) { throw BrotliError("brotli: damaged header"); }
-            if (size > self.limit - self.out.len()) { throw BrotliError("too much output"); }
-            if (!last and self.bits(1) == 1) {
-                self.align();
-                if (size > self.src.len() - self.at) { throw BrotliError("the data ends too early"); }
-                for (i in 0..size) {
-                    self.out.push(self.src[self.at + i] as int);
-                }
-                self.at = self.at + size;
-                continue;
-            }
-            self.metaBlock(size, window, edits: ring);
-            if (last) { return; }
+        return (1 << windowBits) - 16;
+    }
+
+    # The head of a meta-block, up to its codes.
+    safe modifier func head(): void {
+        let last = self.bits(1) == 1;
+        self.isLast = last;
+        if (last and self.bits(1) == 1) {
+            self.phase = P_DONE;
+            return;
         }
+        let nibbles = self.bits(2) + 4;
+        if (nibbles == 7) {
+            if (last or self.bits(1) != 0) { throw BrotliError("brotli: damaged header"); }
+            let k = self.bits(2);
+            var skip = 0;
+            for (i in 0..k) {
+                skip = skip | (self.bits(8) << (8 * i));
+            }
+            if (k > 0) {
+                if ((skip >> (8 * (k - 1))) == 0) { throw BrotliError("brotli: damaged header"); }
+                skip = skip + 1;
+            }
+            self.align();
+            if (skip > self.src.data.len() - self.at) { throw BrotliError("the data ends too early"); }
+            self.at = self.at + skip;
+            return;
+        }
+        let size = self.bits(4 * nibbles) + 1;
+        if (nibbles > 4 and ((size - 1) >> (4 * nibbles - 4)) == 0) { throw BrotliError("brotli: damaged header"); }
+        if (size > self.limit - self.size()) { throw BrotliError("too much output"); }
+        self.end = self.size() + size;
+        if (!last and self.bits(1) == 1) {
+            self.align();
+            if (size > self.src.data.len() - self.at) { throw BrotliError("the data ends too early"); }
+            self.phase = P_RAW;
+            return;
+        }
+        let m = self.metaBlock();
+        self.meta = Some(m);
+        self.phase = P_CODES;
+    }
+
+    safe modifier func raw(enough: int): void {
+        let stop = if (self.end < enough) { self.end } else { enough };
+        let count = stop - self.size();
+        for (i in 0..count) {
+            self.out.push(self.src.data[self.at + i] as int);
+        }
+        self.at = self.at + count;
+        if (stop == self.end) { self.phase = P_HEAD; }
     }
 
     # To the next whole byte; the bytes in the accumulator go back.
@@ -204,104 +341,182 @@ final class Unbrotli {
         k.left = self.blockCount(k);
     }
 
-    safe modifier func metaBlock(size: int, window: int, edits ring: list[int]): void {
+    safe modifier func metaBlock(): MetaBlock {
         let lk = self.blockKind();
         let ck = self.blockKind();
         let dk = self.blockKind();
-        let postfix = self.bits(2);
-        let direct = self.bits(4) << postfix;
-        var modes: list[int] = [];
+        let m = MetaBlock(lk, ck, dk);
+        m.postfix = self.bits(2);
+        m.direct = self.bits(4) << m.postfix;
         for (i in 0..lk.types) {
-            modes.push(self.bits(2) * 512);
+            m.modes.push(self.bits(2) * 512);
         }
-        let litTrees = self.contextMap(64 * lk.types);
-        let litMap = self.map;
-        let distTrees = self.contextMap(4 * dk.types);
-        let distMap = self.map;
-        let lits = self.codes(litTrees, 256);
-        let commands = self.codes(ck.types, 704);
-        let dists = self.codes(distTrees, 16 + direct + (48 << postfix));
-        let insOff = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
-        let copyOff = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
-        let end = self.out.len() + size;
-        var produced = self.out.len();
-        var p1 = if (produced > 0) { self.out[produced - 1] } else { 0 };
-        var p2 = if (produced > 1) { self.out[produced - 2] } else { 0 };
-        while (produced < end) {
-            if (ck.left == 0) { self.nextBlock(edits: ck); }
-            ck.left = ck.left - 1;
-            let cmd = self.symbol(commands[ck.current]);
-            let cell = cmd >> 6;
-            let ins = insOff[cell] + ((cmd >> 3) & 7);
-            let copy = copyOff[cell] + (cmd & 7);
-            var insert = self.insBase[ins] + self.bits(self.insBits[ins]);
-            let length = self.copyBase[copy] + self.bits(self.copyBits[copy]);
-            if (insert > end - produced) { throw BrotliError("brotli: damaged data"); }
-            produced = produced + insert;
-            while (insert > 0) {
-                if (lk.left == 0) { self.nextBlock(edits: lk); }
-                var run = if (insert < lk.left) { insert } else { lk.left };
-                insert = insert - run;
-                lk.left = lk.left - run;
-                let mode = modes[lk.current];
-                let mapAt = 64 * lk.current;
-                while (run > 0) {
-                    let context = self.contexts[mode + p1] | self.contexts[mode + 256 + p2];
-                    p2 = p1;
-                    p1 = self.symbol(lits[litMap[mapAt + context]]);
-                    self.out.push(p1);
-                    run = run - 1;
-                }
-            }
-            if (produced == end) { return; }
-            var code = 0;
-            if (cmd >= 128) {
-                if (dk.left == 0) { self.nextBlock(edits: dk); }
-                dk.left = dk.left - 1;
-                let context = if (length > 4) { 3 } else { length - 2 };
-                code = self.symbol(dists[distMap[4 * dk.current + context]]);
-            }
-            var distance = 0;
-            if (code < 4) {
-                distance = ring[code];
-            } else if (code < 16) {
-                let from1 = if (code < 10) { code - 4 } else { code - 10 };
-                let delta = if (from1 % 2 == 0) { -(from1 / 2 + 1) } else { from1 / 2 + 1 };
-                distance = ring[if (code < 10) { 0 } else { 1 }] + delta;
-                if (distance <= 0) { throw BrotliError("brotli: damaged distance"); }
-            } else if (code < 16 + direct) {
-                distance = code - 15;
+        m.litTrees = self.contextMap(64 * lk.types);
+        m.litMap = self.map;
+        m.distTrees = self.contextMap(4 * dk.types);
+        m.distMap = self.map;
+        return m;
+    }
+
+    # Some of the block's codes. True when it has them all.
+    safe modifier func someCodes(): bool {
+        let m = self.meta!;
+        for (k in 0..STEP_CODES) {
+            let t = HuffmanTable();
+            if (m.lits.len() < m.litTrees) {
+                self.code(edits: t, 256);
+                m.lits.push(t);
+            } else if (m.commands.len() < m.ck.types) {
+                self.code(edits: t, 704);
+                m.commands.push(t);
+            } else if (m.dists.len() < m.distTrees) {
+                self.code(edits: t, 16 + m.direct + (48 << m.postfix));
+                m.dists.push(t);
             } else {
-                let c = code - direct - 16;
-                let h = c >> postfix;
-                let k = 1 + (c >> (postfix + 1));
-                let offset = ((2 + (h & 1)) << k) - 4;
-                distance = ((offset + self.bits(k)) << postfix) + (c & ((1 << postfix) - 1)) + direct + 1;
+                return true;
             }
-            let most = if (produced < window) { produced } else { window };
-            if (distance > most) {
-                self.word(length, distance - most - 1);
-                if (self.out.len() > end) { throw BrotliError("brotli: damaged data"); }
-                produced = self.out.len();
-            } else {
-                if (code != 0) {
-                    ring[3] = ring[2];
-                    ring[2] = ring[1];
-                    ring[1] = ring[0];
-                    ring[0] = distance;
-                }
-                if (length > end - produced) { throw BrotliError("brotli: damaged data"); }
-                var p = produced - distance;
-                let stop = p + length;
-                while (p < stop) {
-                    self.out.push(self.out[p]);
-                    p = p + 1;
-                }
-                produced = produced + length;
-            }
-            p1 = self.out[produced - 1];
-            p2 = if (produced > 1) { self.out[produced - 2] } else { 0 };
         }
+        return false;
+    }
+
+    # Commands until there is `enough` output or the block ends.
+    safe modifier func commands(enough: int): void {
+        let m = self.meta!;
+        let lk = m.lk;
+        let ck = m.ck;
+        let end = self.end;
+        let gone = self.gone;
+        var produced = self.size();
+        while (produced < enough) {
+            if (self.phase == P_COMMAND) {
+                if (produced == end) {
+                    self.finish();
+                    return;
+                }
+                if (ck.left == 0) { self.nextBlock(edits: ck); }
+                ck.left = ck.left - 1;
+                let cmd = self.symbol(m.commands[ck.current]);
+                let cell = cmd >> 6;
+                let ins = self.insOff[cell] + ((cmd >> 3) & 7);
+                let copy = self.copyOff[cell] + (cmd & 7);
+                m.cmd = cmd;
+                m.insert = self.insBase[ins] + self.bits(self.insBits[ins]);
+                m.length = self.copyBase[copy] + self.bits(self.copyBits[copy]);
+                if (m.insert > end - produced) { throw BrotliError("brotli: damaged data"); }
+                self.phase = P_INSERT;
+            }
+            if (self.phase == P_INSERT) {
+                var insert = if (m.insert < enough - produced) { m.insert } else { enough - produced };
+                m.insert = m.insert - insert;
+                if (insert > 0) {
+                    let had = self.out.len();
+                    var p1 = if (had > 0) { self.out[had - 1] } else { 0 };
+                    var p2 = if (had > 1) { self.out[had - 2] } else { 0 };
+                    produced = produced + insert;
+                    while (insert > 0) {
+                        if (lk.left == 0) { self.nextBlock(edits: lk); }
+                        var run = if (insert < lk.left) { insert } else { lk.left };
+                        insert = insert - run;
+                        lk.left = lk.left - run;
+                        let mode = m.modes[lk.current];
+                        let mapAt = 64 * lk.current;
+                        while (run > 0) {
+                            let context = self.contexts[mode + p1] | self.contexts[mode + 256 + p2];
+                            p2 = p1;
+                            p1 = self.symbol(m.lits[m.litMap[mapAt + context]]);
+                            self.out.push(p1);
+                            run = run - 1;
+                        }
+                    }
+                }
+                if (m.insert > 0) { return; }
+                if (produced == end) {
+                    self.finish();
+                    return;
+                }
+                if (!self.distance(edits: m, produced)) {
+                    # A word of the dictionary, which is there already.
+                    produced = self.size();
+                    if (produced > end) { throw BrotliError("brotli: damaged data"); }
+                    self.phase = P_COMMAND;
+                    continue;
+                }
+                if (m.length > end - produced) { throw BrotliError("brotli: damaged data"); }
+                self.phase = P_COPY;
+            }
+            let count = if (m.length < enough - produced) { m.length } else { enough - produced };
+            var p = m.from_ - gone;
+            let stop = p + count;
+            # What is packed already, by words.
+            let packed = if (stop < 0) { stop } else { 0 };
+            while (p < packed) {
+                let at = gone + p;
+                var word = self.made.eightAt(at >> 3) >> ((at & 7) * 8);
+                var left = 8 - (at & 7);
+                if (left > packed - p) { left = packed - p; }
+                p = p + left;
+                while (left > 0) {
+                    self.out.push(word & 255);
+                    word = word >> 8;
+                    left = left - 1;
+                }
+            }
+            while (p < stop) {
+                self.out.push(self.out[p]);
+                p = p + 1;
+            }
+            produced = produced + count;
+            m.from_ = m.from_ + count;
+            m.length = m.length - count;
+            if (m.length == 0) { self.phase = P_COMMAND; }
+        }
+    }
+
+    safe modifier func finish(): void {
+        self.meta = None;
+        self.phase = if (self.isLast) { P_DONE } else { P_HEAD };
+    }
+
+    # Reads where the command copies from, into `from_`. False when it was a word of the dictionary, which it adds itself.
+    safe modifier func distance(edits m: MetaBlock, produced: int): bool {
+        var code = 0;
+        if (m.cmd >= 128) {
+            let dk = m.dk;
+            if (dk.left == 0) { self.nextBlock(edits: dk); }
+            dk.left = dk.left - 1;
+            let context = if (m.length > 4) { 3 } else { m.length - 2 };
+            code = self.symbol(m.dists[m.distMap[4 * dk.current + context]]);
+        }
+        var distance = 0;
+        if (code < 4) {
+            distance = self.ring[code];
+        } else if (code < 16) {
+            let from1 = if (code < 10) { code - 4 } else { code - 10 };
+            let delta = if (from1 % 2 == 0) { -(from1 / 2 + 1) } else { from1 / 2 + 1 };
+            distance = self.ring[if (code < 10) { 0 } else { 1 }] + delta;
+            if (distance <= 0) { throw BrotliError("brotli: damaged distance"); }
+        } else if (code < 16 + m.direct) {
+            distance = code - 15;
+        } else {
+            let c = code - m.direct - 16;
+            let h = c >> m.postfix;
+            let k = 1 + (c >> (m.postfix + 1));
+            let offset = ((2 + (h & 1)) << k) - 4;
+            distance = ((offset + self.bits(k)) << m.postfix) + (c & ((1 << m.postfix) - 1)) + m.direct + 1;
+        }
+        let most = if (produced < self.window) { produced } else { self.window };
+        if (distance > most) {
+            self.word(m.length, distance - most - 1);
+            return false;
+        }
+        if (code != 0) {
+            self.ring[3] = self.ring[2];
+            self.ring[2] = self.ring[1];
+            self.ring[1] = self.ring[0];
+            self.ring[0] = distance;
+        }
+        m.from_ = produced - distance;
+        return true;
     }
 
     # Section 8: a word of the static dictionary, transformed.
@@ -395,16 +610,6 @@ final class Unbrotli {
             }
         }
         return trees;
-    }
-
-    safe modifier func codes(count: int, alphabet: int): list[HuffmanTable] {
-        var out: list[HuffmanTable] = [];
-        for (i in 0..count) {
-            let t = HuffmanTable();
-            self.code(edits: t, alphabet);
-            out.push(t);
-        }
-        return out;
     }
 
     # Section 3.4 and 3.5: a prefix code.
@@ -513,15 +718,16 @@ final class Unbrotli {
 
 ## A Brotli stream, as HTTP's `br` and WOFF2 have it.
 pub func unbrotliHeld(data: bytes, limit: int): Result[Held, string] {
-    try {
-        let b = Unbrotli(data, limit);
-        safe { b.run(); }
-        return Ok(Held(copiedBytes(b.out)));
-    } catch (BrotliError as e) {
-        return Err(e.message);
-    } catch (Exception as e) {
-        return Err("brotli: damaged data");
+    let b = Unbrotli(Held(data), limit);
+    safe {
+        while (true) {
+            match b.step() {
+                Err(e) => { return Err(e); },
+                Ok(all) => { if (all) { break; } },
+            }
+        }
     }
+    return Ok(Held(bytesOfPacked(b.made)));
 }
 
 ## The same as plain bytes.
