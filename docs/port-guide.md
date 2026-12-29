@@ -172,6 +172,9 @@ What ships is compiled, so compile where possible (maintainer, 2026-12-24): a pa
 
 Native traps that valgrind alone shows are at the end of `docs/loup-findings.md`: read them.
 
+macOS and Windows are type-checked here and not run. On the first Mac, run the suites of `sandbox`, `ipc` and `process` before page processes are
+switched on there, and `test_stack_of_a_page` first: the size of the main stack is a matter of the system.
+
 What works on the interpreter and not natively is a fault of the compiler or of ours. Write it down in `docs/loup-findings.md` and go
 round it. Never put a large bytes literal or list in the source: a native build turns it into one store per element. Use a text and
 decode it at run time.

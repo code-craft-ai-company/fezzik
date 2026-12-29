@@ -33,9 +33,9 @@ On Windows `startSandboxed(profile, arguments, channel): Result[WindowsHelper, s
 
 | | Always, or Err | Where the system has it |
 |---|---|---|
-| Linux, x86-64 and arm64 | no new privileges; no capabilities; a system call filter that names what is allowed; not traceable; no core file; 1024 descriptors; 8 GB of address space (page, decoder); for the network process Landlock | namespaces of its own (page, decoder); Landlock (page, decoder) |
-| macOS | Seatbelt, nothing allowed by default; no limit on memory | |
-| Windows | an AppContainer of its own without capabilities, and without the rights that all apps have (page, decoder); nothing of the environment but `SystemRoot`; a job of one process, with 8 GB of memory (page, decoder); no child processes | no new code; strict handle checks; no extensions; libraries of this machine only |
+| Linux, x86-64 and arm64 | no new privileges; no capabilities; a system call filter that names what is allowed; not traceable; no core file; 1024 descriptors; 16 GB of address space (page) or 8 GB (decoder); a page process has a main stack of 8 MB; for the network process Landlock | namespaces of its own (page, decoder); Landlock (page, decoder) |
+| macOS | Seatbelt, nothing allowed by default; no limit on memory; a page process has a main stack of 8 MB | |
+| Windows | an AppContainer of its own without capabilities, and without the rights that all apps have (page, decoder); nothing of the environment but `SystemRoot`; a job of one process, with 8 GB of memory (page) or 4 GB (decoder); no child processes; a page process has a main stack of 8 MB, by the program's header | no new code; strict handle checks; no extensions; libraries of this machine only |
 
 **Checked:** Linux x86-64, kernel 6.18, as root with and without capabilities. `tools/hostile` tries 40 things in each profile: files, sockets, processes, tracing,
 devices, memory that runs. It first does those that are harmless without a sandbox, to show that they work there. The refusals of the system
