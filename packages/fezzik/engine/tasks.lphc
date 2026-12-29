@@ -11,23 +11,31 @@ class Timer {
     pub let callback: Callback;
     pub let every: float;
     pub let repeats: bool;
-    pub var due: float;
     pub let nesting: int;
 
-    pub func constructor(id: int, callback: Callback, due: float, every: float, repeats: bool, nesting: int) {
+    pub func constructor(id: int, callback: Callback, every: float, repeats: bool, nesting: int) {
         self.id = id;
         self.callback = callback;
-        self.due = due;
         self.every = every;
         self.repeats = repeats;
         self.nesting = nesting;
     }
+}
 
-    pub safe modifier func again(now: float): void { self.due = now + self.every; }
+final class NoCallback implements Callback {
+    pub func constructor() {}
+    pub func call(time: float): void {}
 }
 
 pub class Tasks {
+    # One that ran or was cleared is `none` until half of them are: `remove` costs as much as the dict is large.
     var timers: dict[int, Timer];
+    let none: Timer;
+    var gaps: int = 0;
+    # A heap: the next one is the first. The turn of a timer that was cleared stays until it is the first or half of them are such.
+    var turns: list[int];
+    # When they are due.
+    var dues: list[float] = [];
     var frames: list[(int, Callback)];
     var queue: list[Callback];
     # The older tasks, the next one last.
@@ -35,12 +43,14 @@ pub class Tasks {
     var last: int;
     # How deep timers set timers: from 5 on they wait 4 ms.
     var nesting: int;
-    var turns: int = 0;
+    var rounds: int = 0;
     # The document is gone. A script of it may still run, but nothing that it asks for comes any more.
     var closed: bool = false;
 
     pub func constructor() {
         self.timers = {};
+        self.none = Timer(0, NoCallback(), 0.0, false, 0);
+        self.turns = [];
         self.frames = [];
         self.queue = [];
         self.last = 0;
@@ -48,16 +58,87 @@ pub class Tasks {
     }
 
     pub safe modifier func setTimer(now: float, ms: float, repeats: bool, callback: Callback): int {
-        if (self.closed or self.timers.len() >= MOST_TIMERS) { return 0; }
+        if (self.closed or self.timers.len() - self.gaps >= MOST_TIMERS) { return 0; }
         var wait = if (ms > 0.0) { ms } else { 0.0 };
         if (wait > 2147483647.0) { wait = 0.0; }
         if (self.nesting >= 5 and wait < 4.0) { wait = 4.0; }
         self.last = self.last + 1;
-        self.timers[self.last] = Timer(self.last, callback, now + wait, if (wait < 4.0) { 4.0 } else { wait }, repeats, self.nesting + 1);
+        self.timers[self.last] = Timer(self.last, callback, if (wait < 4.0) { 4.0 } else { wait }, repeats, self.nesting + 1);
+        self.addTurn(self.last, now + wait);
         return self.last;
     }
 
-    pub safe modifier func clearTimer(id: int): void { self.timers.remove(id); }
+    pub safe modifier func clearTimer(id: int): void {
+        self.dropTimer(id);
+        self.skipCleared();
+    }
+
+    func hasTimer(id: int): bool {
+        match (self.timers.get(id)) {
+            Some(t) => { return t.id != 0; }
+            None => { return false; }
+        }
+    }
+
+    safe modifier func dropTimer(id: int): void {
+        if (!self.hasTimer(id)) { return; }
+        self.timers[id] = self.none;
+        self.gaps = self.gaps + 1;
+        if (self.gaps <= 64 or self.gaps * 2 <= self.timers.len()) { return; }
+        var left: dict[int, Timer] = {};
+        for ((n, t) in self.timers.entries()) { if (t.id != 0) { left[n] = t; } }
+        self.timers = left;
+        self.gaps = 0;
+    }
+
+    safe modifier func addTurn(id: int, due: float): void {
+        self.turns.push(id);
+        self.dues.push(due);
+        var at = self.turns.length() - 1;
+        while (at > 0) {
+            let up = (at - 1) // 2;
+            if (!self.isBefore(id, due, up)) { break; }
+            self.turns[at] = self.turns[up];
+            self.dues[at] = self.dues[up];
+            at = up;
+        }
+        self.turns[at] = id;
+        self.dues[at] = due;
+    }
+
+    func isBefore(id: int, due: float, at: int): bool { return due < self.dues[at] or (due == self.dues[at] and id < self.turns[at]); }
+
+    safe modifier func dropFirstTurn(): void {
+        let n = self.turns.length() - 1;
+        let id = self.turns[n];
+        let due = self.dues[n];
+        let a = self.turns.pop();
+        let b = self.dues.pop();
+        if (n == 0) { return; }
+        var at = 0;
+        while (2 * at + 1 < n) {
+            var down = 2 * at + 1;
+            if (down + 1 < n and self.isBefore(self.turns[down + 1], self.dues[down + 1], down)) { down = down + 1; }
+            if (self.isBefore(id, due, down)) { break; }
+            self.turns[at] = self.turns[down];
+            self.dues[at] = self.dues[down];
+            at = down;
+        }
+        self.turns[at] = id;
+        self.dues[at] = due;
+    }
+
+    # So that the first turn is that of a timer.
+    safe modifier func skipCleared(): void {
+        if (self.turns.length() > 64 and self.turns.length() > 2 * (self.timers.len() - self.gaps)) {
+            let turns = self.turns;
+            let dues = self.dues;
+            self.turns = [];
+            self.dues = [];
+            for ((i, id) in turns.enumerate()) { if (self.hasTimer(id)) { self.addTurn(id, dues[i]); } }
+        }
+        while (self.turns.length() > 0 and !self.hasTimer(self.turns[0])) { self.dropFirstTurn(); }
+    }
 
     pub safe modifier func requestFrame(callback: Callback): int {
         self.last = self.last + 1;
@@ -82,16 +163,14 @@ pub class Tasks {
     }
     ## When the next timer is due; -1.0 for none.
     pub func nextDue(): float {
-        var best = -1.0;
-        for (t in self.timers.values()) { if (best < 0.0 or t.due < best) { best = t.due; } }
-        return best;
+        return if (self.turns.length() == 0) { -1.0 } else { self.dues[0] };
     }
 
     ## Runs one task or the timer that is due longest. False when nothing was to do. Tasks that always queue the next one do not keep the timers
     ## waiting for ever.
     pub safe modifier func runOne(now: float, time: float): bool {
-        self.turns = self.turns + 1;
-        if (self.hasTasks() and (self.turns % 16 != 0 or !self.isTimerDue(now))) {
+        self.rounds = self.rounds + 1;
+        if (self.hasTasks() and (self.rounds % 16 != 0 or !self.isTimerDue(now))) {
             if (self.ready.length() == 0) {
                 for (var i = self.queue.length() - 1; i >= 0; i = i - 1) { self.ready.push(self.queue[i]); }
                 self.queue = [];
@@ -101,17 +180,16 @@ pub class Tasks {
             c.call(time);
             return true;
         }
-        var next: Timer? = None;
-        for (t in self.timers.values()) {
-            if (t.due > now) { continue; }
-            match (next) {
-                Some(n) => { if (t.due < n.due or (t.due == n.due and t.id < n.id)) { next = Some(t); } }
-                None => { next = Some(t); }
-            }
-        }
-        match (next) {
+        if (!self.isTimerDue(now)) { return false; }
+        match (self.timers.get(self.turns[0])) {
             Some(t) => {
-                if (t.repeats) { t.again(now); } else { self.timers.remove(t.id); }
+                self.dropFirstTurn();
+                if (t.repeats) {
+                    self.addTurn(t.id, now + t.every);
+                } else {
+                    self.dropTimer(t.id);
+                }
+                self.skipCleared();
                 self.nesting = t.nesting;
                 t.callback.call(time);
                 self.nesting = 0;
@@ -132,6 +210,9 @@ pub class Tasks {
         self.closed = true;
         self.ready = [];
         self.timers = {};
+        self.gaps = 0;
+        self.turns = [];
+        self.dues = [];
         self.frames = [];
         self.queue = [];
     }
