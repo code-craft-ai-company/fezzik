@@ -11,7 +11,8 @@ function's arguments follow it up to its `T_RIGHT_PAREN`. Units are in lower cas
 **`fezzik.css.sheet`** — `parseStyleSheet(text, baseUrl, origin): StyleSheet`, `parseDeclarationList(text)` for style attributes,
 `Declaration {name, value, important}`, `CssRule` (`kind` is a `RULE_*`, which says what fields it uses), `parseRule`. For CSSOM:
 `insertRule deleteRule insertRuleInto deleteRuleFrom setSelectorText setMedia setDisabled cssText`. Whoever loads an `@import`
-gives it its sheet with `rule.setSheet(…)`, then calls `sheet.touch()`.
+gives it its sheet with `rule.setSheet(…)`, then calls `sheet.touch()`. Rules stand in each other 32 deep at most, in a text that is
+read and by `insertRuleInto`.
 
 **`fezzik.css.selector`** — `parseSelectorText(text): list[Selector]?`, `selector.specificity`, `selector.pseudo`,
 `matches(sel, tree, node, context)`, `querySelector`, `querySelectorAll`, `Matcher(tree, context)` for many nodes, the interface
