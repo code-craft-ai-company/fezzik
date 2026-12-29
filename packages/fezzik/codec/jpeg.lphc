@@ -1,13 +1,17 @@
 @mode(host.native)
 
 # JPEG (ITU-T T.81): baseline, extended sequential with 8 bits and progressive, Huffman-coded, in all samplings; greyscale, YCbCr, RGB,
-# CMYK and YCCK. A cut or damaged file shows what was decoded.
+# CMYK and YCCK, decoded in steps. A cut or damaged file shows what was decoded.
 #
 # The inverse DCT is the exact integer one after Loeffler, Ligtenberg and Moschytz (1989) and halved chroma is smoothed by
 # weights of 3 to 1, both rounded so that the pixels are those that the usual library makes.
+#
+# A list takes 8 bytes for each element, so samples and coefficients are packed: eight samples to an int, the leftmost lowest, and four
+# coefficients of 16 bits. A row of a block is thus one int.
 
 from fezzik.base.bitmap import (Bitmap, DecodedImage);
-from fezzik.codec.common import (ImageError, be16, isAt, clampByte, checkSize, still, oriented, exifOrientation);
+from fezzik.codec.common import (ImageError, StepReader, Turning, be16, packedBe16, isAt, clampByte, checkSize, still, exifOrientation);
+from fezzik.compress.packed import (Packed, packed, partOfPacked);
 
 const LOOK: int = 9;
 # The most scans that are read: a small file could otherwise ask for endless work.
@@ -16,6 +20,25 @@ const MAX_SCANS: int = 200;
 const MOST_WORK: int = 1024;
 # Never more than this, however large the image is; the usual scans of 8192 x 8192 pixels take half of it.
 const MOST_WORK_EVER: int = 1000000000;
+
+# What the next step does.
+const HEADERS: int = 0;
+const PLANES: int = 1;
+const SEGMENTS: int = 2;
+const SCAN: int = 3;
+const INTERVAL: int = 4;
+const TRANSFORM: int = 5;
+const COLORS: int = 6;
+const TURN: int = 7;
+const DONE: int = 8;
+
+# About what one step does: bytes that are searched for a marker, ints that are cleared, blocks, pixels.
+const STEP_BYTES: int = 32768;
+const STEP_FILL: int = 32768;
+const STEP_BLOCKS: int = 64;
+const STEP_PIXELS: int = 8192;
+# What `marker` answers when it has not found one yet.
+const NOT_YET: int = -1;
 
 final class JpegCode {
     # For each LOOK bits: length * 256 + symbol, or 0 when the code is longer.
@@ -74,14 +97,19 @@ final class Component {
     pub var height: int = 0;
     pub var across: int = 0;
     pub var down: int = 0;
+    # The samples, across * down * 8 ints; the coefficients, 16 ints for each block.
     pub var plane: list[int] = [];
     pub var coef: list[int] = [];
     pub var quant: list[int] = [];
     pub var dcCode: int = 0;
     pub var acCode: int = 0;
     pub var pred: int = 0;
-    # One row at the image's full width.
-    pub var row: list[int] = [];
+    # Four rows, each of `room` numbers: three of samples, where row r of the plane has the place r % 3 and `held` says which one
+    # is there, and one at the image's full width. The result of `upsample` starts at `from_`.
+    pub var rows: list[int] = [];
+    pub var room: int = 0;
+    pub var held: list[int] = [-1, -1, -1];
+    pub var from_: int = 0;
 
     pub func constructor(id: int, h: int, v: int, table: int) {
         self.id = id;
@@ -91,15 +119,17 @@ final class Component {
     }
 }
 
-final class JpegReader {
-    let d: bytes;
+pub final class JpegReader : StepReader {
+    let d: Packed;
+    let maxPixels: int;
     var at: int = 2;
-    pub var width: int = 0;
-    pub var height: int = 0;
+    var stage: int = HEADERS;
     var progressive: bool = false;
     var comps: list[Component] = [];
     var hMax: int = 1;
     var vMax: int = 1;
+    var mcusX: int = 0;
+    var mcusY: int = 0;
     let natural: list[int];
     var quants: list[int];
     var known: list[bool];
@@ -108,7 +138,24 @@ final class JpegReader {
     var jfif: bool = false;
     # The Adobe marker's transform; -1 without the marker.
     var adobe: int = -1;
-    pub var orientation: int = 1;
+    # The current scan: its components, columns and rows of MCUs, or of blocks when it has one component, and the next one of them.
+    var scans: int = 0;
+    var parts: list[Component] = [];
+    var columns: int = 0;
+    var total: int = 0;
+    var next: int = 0;
+    var blocks: int = 1;
+    var ss: int = 0;
+    var se: int = 0;
+    var ah: int = 0;
+    var al: int = 0;
+    # The component and the block that are transformed next; the next row of pixels, and a pixel that waits for its neighbour.
+    var comp: int = 0;
+    var place: int = 0;
+    var y: int = 0;
+    var half: int = -1;
+    var picture: Bitmap = Bitmap(0, 0, false, []);
+    var turning: Turning? = None;
     # The bit reader: the low n bits of acc, of which the last `pad` do not come from the file.
     var acc: int = 0;
     var n: int = 0;
@@ -119,8 +166,10 @@ final class JpegReader {
     var block: list[int];
     var work: list[int];
 
-    pub func constructor(d: bytes) {
+    pub func constructor(d: Packed, maxPixels: int) {
+        super();
         self.d = d;
+        self.maxPixels = maxPixels;
         self.natural = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
             35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
         self.quants = [1 for i in 0..256];
@@ -130,94 +179,148 @@ final class JpegReader {
         self.work = [0 for i in 0..64];
     }
 
-    # To the next marker; answers its second byte, or 0 at the end.
+    pub override func isSized(): bool { return self.stage != HEADERS; }
+
+    ## Does some of the work, mostly less than half a millisecond. True when `result` is there.
+    pub override safe modifier func step(): bool {
+        if (self.stage == HEADERS) {
+            self.look();
+        } else if (self.stage == PLANES) {
+            self.planes();
+        } else if (self.stage == SEGMENTS) {
+            self.segments();
+        } else if (self.stage == SCAN) {
+            self.someBlocks();
+        } else if (self.stage == INTERVAL) {
+            self.nextInterval();
+        } else if (self.stage == TRANSFORM) {
+            self.transform();
+        } else if (self.stage == COLORS) {
+            self.someRows();
+        } else if (self.stage == TURN) {
+            let t = self.turning!;
+            if (t.step()) {
+                let b = t.result;
+                self.result = Some(still(b));
+                self.stage = DONE;
+            }
+        }
+        return self.stage == DONE;
+    }
+
+    # To the next marker; answers its second byte, 0 at the end, or NOT_YET.
     safe modifier func marker(): int {
-        let size = self.d.len();
+        let size = self.d.length();
+        let stop = self.at + STEP_BYTES;
         while (self.at + 1 < size) {
-            if (self.d[self.at] == 0xFF) {
-                let m = self.d[self.at + 1] as int;
+            if (self.d.at(self.at) == 0xFF) {
+                let m = self.d.at(self.at + 1);
                 if (m != 0 and m != 0xFF) {
                     self.at = self.at + 2;
                     return m;
                 }
             }
             self.at = self.at + 1;
+            if (self.at >= stop) { return NOT_YET; }
         }
         return 0;
     }
 
-    ## Reads up to and with the frame header.
-    pub safe modifier func header(): void {
-        while (true) {
-            let m = self.marker();
-            if (m == 0 or m == 0xD9 or m == 0xDA) { throw ImageError("jpeg: no frame"); }
-            if (self.segment(m)) { return; }
+    # Reads up to the first scan. All that the size depends on stands before it.
+    safe modifier func look(): void {
+        let m = self.marker();
+        if (m == NOT_YET) { return; }
+        if (m == 0 or m == 0xD9 or m == 0xDA) {
+            if (self.comps.len() == 0) { throw ImageError("jpeg: no frame"); }
+            if (m != 0xDA) { throw ImageError("jpeg: no image data"); }
+            self.at = self.at - 2;
+            self.begin();
+            return;
+        }
+        self.segment(m);
+    }
+
+    # The markers between the scans.
+    safe modifier func segments(): void {
+        let m = if (self.scans < MAX_SCANS) { self.marker() } else { 0 };
+        if (m == NOT_YET) { return; }
+        if (m == 0 or m == 0xD9) {
+            self.endScans();
+            return;
+        }
+        try {
+            if (m == 0xDA) { self.scan(); } else { self.segment(m); }
+        } catch (ImageError as e) {
+            if (self.scans == 0) { throw ImageError(e.message); }
+            self.endScans();
         }
     }
 
-    # Reads one marker's segment. Answers whether it was the frame header.
-    safe modifier func segment(m: int): bool {
-        if (m == 0x01 or (m >= 0xD0 and m <= 0xD8)) { return false; }
-        if (self.at + 2 > self.d.len()) { throw ImageError("the data ends too early"); }
-        let start = self.at + 2;
-        var end = self.at + be16(self.d, self.at);
-        if (end > self.d.len()) { end = self.d.len(); }
-        self.at = if (end > start) { end } else { start };
+    # Reads one marker's segment.
+    safe modifier func segment(m: int): void {
+        if (m == 0x01 or (m >= 0xD0 and m <= 0xD8)) { return; }
+        if (self.at + 2 > self.d.length()) { throw ImageError("the data ends too early"); }
+        let from_ = self.at + 2;
+        var to = self.at + packedBe16(self.d, self.at);
+        if (to > self.d.length()) { to = self.d.length(); }
+        if (to < from_) { to = from_; }
+        self.at = to;
+        if (m != 0xDB and m != 0xC4 and m != 0xDD and m != 0xE0 and m != 0xE1 and m != 0xEE and (m < 0xC0 or m > 0xCF or m == 0xC8 or m == 0xCC)) { return; }
+        # Named: what is made for a call is never freed in a native build (docs/loup-findings.md).
+        let d = partOfPacked(self.d, from_, to - from_);
+        let end = d.len();
         if (m == 0xDB) {
-            var p = start;
+            var p = 0;
             while (p < end) {
-                let wide = self.d[p] >= 16;
-                let t = (self.d[p] & 15) as int;
+                let wide = d[p] >= 16;
+                let t = (d[p] & 15) as int;
                 p = p + 1;
                 if (t > 3 or p + (if (wide) { 128 } else { 64 }) > end) { throw ImageError("jpeg: damaged quantization table"); }
                 for (i in 0..64) {
-                    self.quants[t * 64 + self.natural[i]] = if (wide) { be16(self.d, p + 2 * i) } else { self.d[p + i] as int };
+                    self.quants[t * 64 + self.natural[i]] = if (wide) { be16(d, p + 2 * i) } else { d[p + i] as int };
                 }
                 p = p + (if (wide) { 128 } else { 64 });
             }
         } else if (m == 0xC4) {
-            var p = start;
+            var p = 0;
             while (p + 17 <= end) {
-                let c = self.d[p] as int;
+                let c = d[p] as int;
                 var count = 0;
                 for (i in 0..16) {
-                    count = count + (self.d[p + 1 + i] as int);
+                    count = count + (d[p + 1 + i] as int);
                 }
                 if ((c & 15) > 3 or c > 0x13 or count > 256 or p + 17 + count > end) { throw ImageError("jpeg: damaged Huffman table"); }
                 let which = (c >> 4) * 4 + (c & 15);
-                self.codes[which].build(self.d, p + 1);
+                self.codes[which].build(d, p + 1);
                 self.known[which] = true;
                 p = p + 17 + count;
             }
         } else if (m == 0xDD) {
-            if (end - start >= 2) { self.restart = be16(self.d, start); }
+            if (end >= 2) { self.restart = be16(d, 0); }
         } else if (m == 0xE0) {
-            if (isAt(self.d, start, b"JFIF\0")) { self.jfif = true; }
+            if (isAt(d, 0, b"JFIF\0")) { self.jfif = true; }
         } else if (m == 0xE1) {
-            if (isAt(self.d, start, b"Exif\0\0") and self.orientation == 1) { self.orientation = exifOrientation(self.d, start + 6, end); }
+            if (isAt(d, 0, b"Exif\0\0") and self.orientation == 1 and self.stage == HEADERS) { self.orientation = exifOrientation(d, 6, end); }
         } else if (m == 0xEE) {
-            if (isAt(self.d, start, b"Adobe") and end - start >= 12) { self.adobe = self.d[start + 11] as int; }
+            if (isAt(d, 0, b"Adobe") and end >= 12) { self.adobe = d[11] as int; }
         } else if (m >= 0xC0 and m <= 0xCF and m != 0xC8 and m != 0xCC) {
             if (m > 0xC2) { throw ImageError("jpeg: a kind of coding that is not supported"); }
             if (self.comps.len() > 0) { throw ImageError("jpeg: a second frame"); }
-            self.frame(start, end, m == 0xC2);
-            return true;
+            self.frame(d, end, m == 0xC2);
         }
-        return false;
     }
 
-    safe modifier func frame(start: int, end: int, progressive: bool): void {
-        let d = self.d;
+    safe modifier func frame(d: bytes, end: int, progressive: bool): void {
         self.progressive = progressive;
-        if (end - start < 6) { throw ImageError("jpeg: damaged header"); }
-        if (d[start] != 8) { throw ImageError("jpeg: only 8 bits a sample are supported"); }
-        self.height = be16(d, start + 1);
-        self.width = be16(d, start + 3);
-        let count = d[start + 5] as int;
+        if (end < 6) { throw ImageError("jpeg: damaged header"); }
+        if (d[0] != 8) { throw ImageError("jpeg: only 8 bits a sample are supported"); }
+        self.height = be16(d, 1);
+        self.width = be16(d, 3);
+        let count = d[5] as int;
         if (self.width == 0 or self.height == 0) { throw ImageError("the image is empty"); }
-        if ((count != 1 and count != 3 and count != 4) or end - start < 6 + 3 * count) { throw ImageError("jpeg: damaged header"); }
+        if ((count != 1 and count != 3 and count != 4) or end < 6 + 3 * count) { throw ImageError("jpeg: damaged header"); }
         for (i in 0..count) {
-            let p = start + 6 + 3 * i;
+            let p = 6 + 3 * i;
             let h = (d[p + 1] >> 4) as int;
             let v = (d[p + 1] & 15) as int;
             if (h < 1 or h > 4 or v < 1 or v > 4 or d[p + 2] > 3) { throw ImageError("jpeg: damaged header"); }
@@ -227,57 +330,69 @@ final class JpegReader {
         }
     }
 
-    pub safe modifier func read(maxPixels: int): Bitmap {
-        self.header();
-        checkSize(self.width, self.height, maxPixels);
-        let mcusX = (self.width + 8 * self.hMax - 1) / (8 * self.hMax);
-        let mcusY = (self.height + 8 * self.vMax - 1) / (8 * self.vMax);
+    # The first scan is there: sizes, and what the scans may cost.
+    safe modifier func begin(): void {
+        checkSize(self.width, self.height, self.maxPixels);
+        self.mcusX = (self.width + 8 * self.hMax - 1) / (8 * self.hMax);
+        self.mcusY = (self.height + 8 * self.vMax - 1) / (8 * self.vMax);
         for (c in self.comps) {
             c.width = (self.width * c.h + self.hMax - 1) / self.hMax;
             c.height = (self.height * c.v + self.vMax - 1) / self.vMax;
-            c.across = mcusX * c.h;
-            c.down = mcusY * c.v;
-            let samples = c.across * c.down * 64;
+            c.across = self.mcusX * c.h;
+            c.down = self.mcusY * c.v;
             self.workLeft = self.workLeft + c.across * c.down * MOST_WORK;
-            if (self.progressive) {
-                c.coef = [0 for i in 0..samples];
-            } else {
-                c.plane = [128 for i in 0..samples];
-            }
         }
         if (self.workLeft > MOST_WORK_EVER) { self.workLeft = MOST_WORK_EVER; }
-        var scans = 0;
-        while (scans < MAX_SCANS) {
-            let m = self.marker();
-            if (m == 0 or m == 0xD9) { break; }
-            try {
-                if (m == 0xDA) {
-                    self.scan(mcusX, mcusY);
-                    scans = scans + 1;
-                } else {
-                    self.segment(m);
+        self.stage = PLANES;
+    }
+
+    # Room for all coefficients, or for all samples where the blocks are transformed at once.
+    safe modifier func planes(): void {
+        var left = STEP_FILL;
+        for (c in self.comps) {
+            if (self.progressive) {
+                let all = c.across * c.down * 16;
+                while (c.coef.len() < all and left > 0) {
+                    c.coef.push(0);
+                    left = left - 1;
                 }
-            } catch (ImageError as e) {
-                if (scans == 0) { throw ImageError(e.message); }
-                break;
+            } else {
+                left = self.grey(edits: c, left);
             }
+            if (left == 0) { return; }
         }
-        if (scans == 0) { throw ImageError("jpeg: no image data"); }
-        if (self.progressive) { self.transformAll(); }
-        return self.colors();
+        self.stage = SEGMENTS;
+    }
+
+    # Up to `left` more ints of samples of 128. Answers how many it did not need.
+    safe modifier func grey(edits c: Component, left: int): int {
+        let eight = (0x80808080 << 32) | 0x80808080;
+        let all = c.across * c.down * 8;
+        var some = left;
+        while (c.plane.len() < all and some > 0) {
+            c.plane.push(eight);
+            some = some - 1;
+        }
+        return some;
+    }
+
+    safe modifier func endScans(): void {
+        if (self.scans == 0) { throw ImageError("jpeg: no image data"); }
+        self.parts = [];
+        if (self.progressive) { self.stage = TRANSFORM; } else { self.beginColors(); }
     }
 
     # ---- Bits ----
 
     safe modifier func fill(): void {
         self.acc = self.acc & ((1 << self.n) - 1);
-        let size = self.d.len();
+        let size = self.d.length();
         while (self.n <= 48) {
             var b = 0;
             if (self.at < size) {
-                b = self.d[self.at] as int;
+                b = self.d.at(self.at);
                 if (b == 0xFF) {
-                    if (self.at + 1 < size and self.d[self.at + 1] == 0) {
+                    if (self.at + 1 < size and self.d.at(self.at + 1) == 0) {
                         self.at = self.at + 2;
                     } else {
                         # A marker: it stays, and zeros come.
@@ -338,16 +453,18 @@ final class JpegReader {
 
     # ---- Scans ----
 
-    safe modifier func scan(mcusX: int, mcusY: int): void {
-        let start = self.at + 2;
-        let end = self.at + be16(self.d, self.at);
-        if (end > self.d.len() or end - start < 1) { throw ImageError("the data ends too early"); }
-        let count = self.d[start] as int;
-        if (count < 1 or count > 4 or end - start < 4 + 2 * count) { throw ImageError("jpeg: damaged scan"); }
+    # The header of a scan.
+    safe modifier func scan(): void {
+        if (self.at + 2 > self.d.length()) { throw ImageError("the data ends too early"); }
+        let length = packedBe16(self.d, self.at) - 2;
+        let d = partOfPacked(self.d, self.at + 2, length);
+        if (d.len() < length or length < 1) { throw ImageError("the data ends too early"); }
+        let count = d[0] as int;
+        if (count < 1 or count > 4 or length < 4 + 2 * count) { throw ImageError("jpeg: damaged scan"); }
         var parts: list[Component] = [];
         for (i in 0..count) {
-            let id = self.d[start + 1 + 2 * i] as int;
-            let tables = self.d[start + 2 + 2 * i] as int;
+            let id = d[1 + 2 * i] as int;
+            let tables = d[2 + 2 * i] as int;
             for (c in self.comps) {
                 if (c.id == id and parts.len() == i) {
                     c.dcCode = tables >> 4;
@@ -358,102 +475,133 @@ final class JpegReader {
             }
             if (parts.len() <= i) { throw ImageError("jpeg: damaged scan"); }
         }
-        let p = start + 1 + 2 * count;
-        let ss = self.d[p] as int;
-        let se = self.d[p + 1] as int;
-        let ah = (self.d[p + 2] >> 4) as int;
-        let al = (self.d[p + 2] & 15) as int;
-        if (self.progressive and (ss > se or se > 63 or al > 13 or (ss == 0 and se != 0) or (ss > 0 and count > 1))) {
+        let p = 1 + 2 * count;
+        self.ss = d[p] as int;
+        self.se = d[p + 1] as int;
+        self.ah = (d[p + 2] >> 4) as int;
+        self.al = (d[p + 2] & 15) as int;
+        if (self.progressive and (self.ss > self.se or self.se > 63 or self.al > 13 or (self.ss == 0 and self.se != 0) or (self.ss > 0 and count > 1))) {
             throw ImageError("jpeg: damaged scan");
         }
         for (c in parts) {
-            let dc = !self.progressive or (ss == 0 and ah == 0);
-            let ac = !self.progressive or ss > 0;
+            let dc = !self.progressive or (self.ss == 0 and self.ah == 0);
+            let ac = !self.progressive or self.ss > 0;
             if ((dc and !self.known[c.dcCode]) or (ac and !self.known[c.acCode])) { throw ImageError("jpeg: a Huffman table is missing"); }
             if (c.quant.len() == 0) { c.quant = self.quants[64 * c.table:64 * c.table + 64]; }
         }
-        self.at = end;
-        self.reset(parts);
+        self.at = self.at + 2 + length;
+        self.parts = parts;
+        self.reset();
         # One component alone: its own blocks row by row, without those that only fill MCUs.
-        let single = count == 1;
-        let only = parts[0];
-        let columns = if (single) { (only.width + 7) / 8 } else { mcusX };
-        let rows = if (single) { (only.height + 7) / 8 } else { mcusY };
-        let total = columns * rows;
-        var blocks = 1;
-        if (!single) {
-            blocks = 0;
-            for (c in parts) { blocks = blocks + c.h * c.v; }
+        if (count == 1) {
+            let only = parts[0];
+            self.columns = (only.width + 7) / 8;
+            self.total = self.columns * ((only.height + 7) / 8);
+            self.blocks = 1;
+        } else {
+            self.columns = self.mcusX;
+            self.total = self.mcusX * self.mcusY;
+            self.blocks = 0;
+            for (c in parts) { self.blocks = self.blocks + c.h * c.v; }
         }
         # A block is some work even where it has few coefficients.
-        self.workLeft = self.workLeft - total * blocks * (8 + (if (self.progressive) { se - ss + 1 } else { 64 }));
+        self.workLeft = self.workLeft - self.total * self.blocks * (8 + (if (self.progressive) { self.se - self.ss + 1 } else { 64 }));
         if (self.workLeft < 0) { throw ImageError("jpeg: too many scans"); }
-        var i = 0;
-        while (i < total) {
-            if (self.restart > 0 and i > 0 and i % self.restart == 0) {
-                if (!self.nextInterval(parts)) { return; }
-            }
-            let mx = i % columns;
-            let my = i / columns;
-            if (single) {
-                self.one(edits: only, mx, my, ss, se, ah, al);
+        self.next = 0;
+        self.stage = SCAN;
+    }
+
+    safe modifier func someBlocks(): void {
+        var left = STEP_BLOCKS;
+        while (self.next < self.total and left > 0) {
+            left = left - self.blocks;
+            let mx = self.next % self.columns;
+            let my = self.next / self.columns;
+            if (self.parts.len() == 1) {
+                let only = self.parts[0];
+                self.one(edits: only, mx, my);
             } else {
-                for (c in parts) {
+                for (c in self.parts) {
                     for (y in 0..c.v) {
                         for (x in 0..c.h) {
-                            self.one(edits: c, mx * c.h + x, my * c.v + y, ss, se, ah, al);
+                            self.one(edits: c, mx * c.h + x, my * c.v + y);
                         }
                     }
                 }
             }
-            i = i + 1;
+            self.next = self.next + 1;
             if (self.pad > self.n) {
                 # Past the end of this interval's data: on with the next interval, if there is one.
-                if (self.restart == 0) { return; }
-                i = (i + self.restart - 1) / self.restart * self.restart;
+                if (self.restart == 0) {
+                    self.endScan();
+                    return;
+                }
+                self.next = (self.next + self.restart - 1) / self.restart * self.restart;
+            }
+            if (self.restart > 0 and self.next < self.total and self.next % self.restart == 0) {
+                self.stage = INTERVAL;
+                return;
             }
         }
+        if (self.next >= self.total) { self.endScan(); }
     }
 
-    safe modifier func reset(parts: list[Component]): void {
+    safe modifier func endScan(): void {
+        self.scans = self.scans + 1;
+        self.stage = SEGMENTS;
+    }
+
+    safe modifier func reset(): void {
         self.acc = 0;
         self.n = 0;
         self.pad = 0;
         self.eobRun = 0;
-        for (c in parts) {
+        for (c in self.parts) {
             c.pred = 0;
         }
     }
 
     # After a restart interval: finds the restart marker. Another marker ends the scan.
-    safe modifier func nextInterval(parts: list[Component]): bool {
+    safe modifier func nextInterval(): void {
         let m = self.marker();
+        if (m == NOT_YET) { return; }
         if (m < 0xD0 or m > 0xD7) {
             if (m != 0) { self.at = self.at - 2; }
-            return false;
+            self.endScan();
+            return;
         }
-        self.reset(parts);
-        return true;
+        self.reset();
+        self.stage = SCAN;
     }
 
-    safe modifier func one(edits c: Component, bx: int, by: int, ss: int, se: int, ah: int, al: int): void {
+    # The coefficient at `p` of a list that holds four to an int.
+    func coefficient(c: Component, p: int): int {
+        return (c.coef[p >> 2] << (48 - ((p & 3) << 4))) >> 48;
+    }
+
+    safe modifier func setCoefficient(edits c: Component, p: int, v: int): void {
+        let shift = (p & 3) << 4;
+        c.coef[p >> 2] = (c.coef[p >> 2] & (bnot (0xFFFF << shift))) | ((v & 0xFFFF) << shift);
+    }
+
+    safe modifier func one(edits c: Component, bx: int, by: int): void {
         if (!self.progressive) {
             self.baseline(edits: c, bx, by);
             return;
         }
         let at = (by * c.across + bx) * 64;
-        if (ss == 0) {
-            if (ah == 0) {
+        if (self.ss == 0) {
+            if (self.ah == 0) {
                 let k = self.symbol(self.codes[c.dcCode]);
                 c.pred = c.pred + self.signed(if (k > 15) { 0 } else { k });
-                c.coef[at] = c.pred << al;
+                self.setCoefficient(edits: c, at, c.pred << self.al);
             } else if (self.bit() == 1) {
-                c.coef[at] = c.coef[at] | (1 << al);
+                self.setCoefficient(edits: c, at, self.coefficient(c, at) | (1 << self.al));
             }
-        } else if (ah == 0) {
-            self.acFirst(edits: c, at, ss, se, al);
+        } else if (self.ah == 0) {
+            self.acFirst(edits: c, at, self.ss, self.se, self.al);
         } else {
-            self.acRefine(edits: c, at, ss, se, al);
+            self.acRefine(edits: c, at, self.ss, self.se, self.al);
         }
     }
 
@@ -480,7 +628,7 @@ final class JpegReader {
             last = k;
             k = k + 1;
         }
-        self.idct(edits: c, (by * c.across * 8 + bx) * 8, c.across * 8, last == 0);
+        self.idct(edits: c, by * c.across * 8 + bx, c.across, last == 0);
     }
 
     safe modifier func acFirst(edits c: Component, at: int, ss: int, se: int, al: int): void {
@@ -505,7 +653,7 @@ final class JpegReader {
             k = k + r;
             let v = self.signed(size);
             if (k > 63) { return; }
-            c.coef[at + self.natural[k]] = v << al;
+            self.setCoefficient(edits: c, at + self.natural[k], v << al);
             k = k + 1;
         }
     }
@@ -528,11 +676,12 @@ final class JpegReader {
                 # Over r coefficients that are still zero, correcting those that are not.
                 while (k <= se) {
                     let p = at + self.natural[k];
-                    if (c.coef[p] != 0) {
-                        self.correct(edits: c, p, plus);
+                    let old = self.coefficient(c, p);
+                    if (old != 0) {
+                        self.correct(edits: c, p, old, plus);
                     } else {
                         if (r == 0) {
-                            if (v != 0) { c.coef[p] = v; }
+                            if (v != 0) { self.setCoefficient(edits: c, p, v); }
                             break;
                         }
                         r = r - 1;
@@ -545,55 +694,67 @@ final class JpegReader {
         if (self.eobRun > 0) {
             while (k <= se) {
                 let p = at + self.natural[k];
-                if (c.coef[p] != 0) { self.correct(edits: c, p, plus); }
+                let old = self.coefficient(c, p);
+                if (old != 0) { self.correct(edits: c, p, old, plus); }
                 k = k + 1;
             }
             self.eobRun = self.eobRun - 1;
         }
     }
 
-    safe modifier func correct(edits c: Component, p: int, plus: int): void {
+    safe modifier func correct(edits c: Component, p: int, v: int, plus: int): void {
         if (self.bit() == 0) { return; }
-        let v = c.coef[p];
-        if ((v & plus) == 0) { c.coef[p] = if (v > 0) { v + plus } else { v - plus }; }
+        if ((v & plus) == 0) { self.setCoefficient(edits: c, p, if (v > 0) { v + plus } else { v - plus }); }
     }
 
-    safe modifier func transformAll(): void {
-        for (c in self.comps) {
-            c.plane = [128 for i in 0..c.coef.len()];
-            if (c.quant.len() == 0) { continue; }
-            for (by in 0..c.down) {
-                for (bx in 0..c.across) {
-                    let at = (by * c.across + bx) * 64;
-                    var flat = true;
-                    var i = 0;
-                    while (i < 64) {
-                        let v = c.coef[at + i];
-                        self.block[i] = v * c.quant[i];
-                        if (v != 0 and i > 0) { flat = false; }
-                        i = i + 1;
-                    }
-                    self.idct(edits: c, (by * c.across * 8 + bx) * 8, c.across * 8, flat);
-                }
-            }
-            c.coef = [];
+    # Some coefficients of a progressive picture become samples.
+    safe modifier func transform(): void {
+        if (self.comp == self.comps.len()) {
+            self.beginColors();
+            return;
         }
+        let c = self.comps[self.comp];
+        if (self.grey(edits: c, STEP_FILL) == 0) { return; }
+        let all = if (c.quant.len() == 0) { 0 } else { c.across * c.down };
+        var left = 2 * STEP_BLOCKS;
+        while (self.place < all and left > 0) {
+            let at = self.place * 16;
+            var flat = true;
+            var i = 0;
+            while (i < 16) {
+                let four = c.coef[at + i];
+                if (four != 0) {
+                    let k = i * 4;
+                    self.block[k] = ((four << 48) >> 48) * c.quant[k];
+                    self.block[k + 1] = ((four << 32) >> 48) * c.quant[k + 1];
+                    self.block[k + 2] = ((four << 16) >> 48) * c.quant[k + 2];
+                    self.block[k + 3] = (four >> 48) * c.quant[k + 3];
+                    if (i > 0 or (four >> 16) != 0) { flat = false; }
+                }
+                i = i + 1;
+            }
+            self.idct(edits: c, self.place / c.across * c.across * 8 + self.place % c.across, c.across, flat);
+            self.place = self.place + 1;
+            left = left - 1;
+        }
+        if (self.place < all) { return; }
+        c.coef = [];
+        self.place = 0;
+        self.comp = self.comp + 1;
     }
 
     # ---- Samples ----
 
-    # The inverse DCT of `block` into the plane at `at`; `block` is zero afterwards.
+    # The inverse DCT of `block` into the plane at `at`, whose rows have `stride` ints; `block` is zero afterwards.
     safe modifier func idct(edits c: Component, at: int, stride: int, flat: bool): void {
         if (flat) {
             let v = clampByte(((self.block[0] + 4) >> 3) + 128);
+            let four = v * 0x1010101;
+            let eight = (four << 32) | four;
             self.block[0] = 0;
             var p = at;
             for (y in 0..8) {
-                var x = 0;
-                while (x < 8) {
-                    c.plane[p + x] = v;
-                    x = x + 1;
-                }
+                c.plane[p] = eight;
                 p = p + stride;
             }
             return;
@@ -689,51 +850,70 @@ final class JpegReader {
             let o1 = b5 * 16819 + z2 + z4;
             let o2 = b3 * 25172 + z2 + z3;
             let o3 = b1 * 12299 + z1 + z4;
-            c.plane[p] = clampByte((t0 + o3) >> 18);
-            c.plane[p + 7] = clampByte((t0 - o3) >> 18);
-            c.plane[p + 1] = clampByte((t1 + o2) >> 18);
-            c.plane[p + 6] = clampByte((t1 - o2) >> 18);
-            c.plane[p + 2] = clampByte((t2 + o1) >> 18);
-            c.plane[p + 5] = clampByte((t2 - o1) >> 18);
-            c.plane[p + 3] = clampByte((t3 + o0) >> 18);
-            c.plane[p + 4] = clampByte((t3 - o0) >> 18);
+            c.plane[p] = clampByte((t0 + o3) >> 18) | (clampByte((t1 + o2) >> 18) << 8) | (clampByte((t2 + o1) >> 18) << 16)
+                | (clampByte((t3 + o0) >> 18) << 24) | (clampByte((t3 - o0) >> 18) << 32) | (clampByte((t2 - o1) >> 18) << 40)
+                | (clampByte((t1 - o2) >> 18) << 48) | (clampByte((t0 - o3) >> 18) << 56);
             p = p + stride;
             i = i + 8;
         }
     }
 
-    # Fills c.row with row y of the image.
+    # Answers where in c.rows row r of the plane starts, which it unpacks unless it is still there.
+    safe modifier func sampleRow(edits c: Component, r: int): int {
+        let slot = r % 3;
+        let to = slot * c.room;
+        if (c.held[slot] == r) { return to; }
+        c.held[slot] = r;
+        let from_ = r * c.across;
+        var i = 0;
+        var p = to;
+        while (i < c.across) {
+            let v = c.plane[from_ + i];
+            c.rows[p] = v & 255;
+            c.rows[p + 1] = (v >> 8) & 255;
+            c.rows[p + 2] = (v >> 16) & 255;
+            c.rows[p + 3] = (v >> 24) & 255;
+            c.rows[p + 4] = (v >> 32) & 255;
+            c.rows[p + 5] = (v >> 40) & 255;
+            c.rows[p + 6] = (v >> 48) & 255;
+            c.rows[p + 7] = (v >> 56) & 255;
+            p = p + 8;
+            i = i + 1;
+        }
+        return to;
+    }
+
+    # Makes row y of the image, which then starts at c.from_ in c.rows.
     safe modifier func upsample(edits c: Component, y: int): void {
-        let stride = c.across * 8;
         let w = self.width;
         let halfX = self.hMax == 2 * c.h and c.width > 2;
         let halfY = self.vMax == 2 * c.v;
         let fullX = self.hMax == c.h;
         let cy = y * c.v / self.vMax;
-        let base = cy * stride;
+        let base = self.sampleRow(edits: c, cy);
         if (fullX and self.vMax == c.v) {
-            var x = 0;
-            while (x < w) {
-                c.row[x] = c.plane[base + x];
-                x = x + 1;
-            }
+            c.from_ = base;
             return;
         }
-        # The row next to it, above for the upper half of a sample and below for the lower one.
+        let to = 3 * c.room;
+        c.from_ = to;
         var near = base;
-        if (y % 2 == 0) {
-            if (cy > 0) { near = base - stride; }
-        } else if (cy + 1 < c.height) {
-            near = base + stride;
-        }
-        if (fullX and halfY) {
-            let bias = if (y % 2 == 0) { 1 } else { 2 };
-            var x = 0;
-            while (x < w) {
-                c.row[x] = (3 * c.plane[base + x] + c.plane[near + x] + bias) >> 2;
-                x = x + 1;
+        if (halfY and (fullX or halfX)) {
+            # The row next to it, above for the upper half of a sample and below for the lower one.
+            if (y % 2 == 0) {
+                if (cy > 0) { near = self.sampleRow(edits: c, cy - 1); }
+            } else if (cy + 1 < c.height) {
+                near = self.sampleRow(edits: c, cy + 1);
             }
-            return;
+            if (fullX) {
+                let bias = if (y % 2 == 0) { 1 } else { 2 };
+                var x = 0;
+                while (x < w) {
+                    c.rows[to + x] = (3 * c.rows[base + x] + c.rows[near + x] + bias) >> 2;
+                    x = x + 1;
+                }
+                return;
+            }
         }
         if (halfX and (halfY or self.vMax == c.v)) {
             # Weights of 3 to 1 across, and also down when that is halved too.
@@ -743,15 +923,14 @@ final class JpegReader {
             let leftBias = if (halfY) { 8 } else { 1 };
             let rightBias = if (halfY) { 7 } else { 2 };
             let last = c.width - 1;
-            var before = 0;
-            var here = own * c.plane[base] + other * c.plane[near];
-            var x = 0;
+            var here = own * c.rows[base] + other * c.rows[near];
+            var before = here;
+            var x = to;
             var i = 0;
             while (i <= last) {
-                let next = if (i < last) { own * c.plane[base + i + 1] + other * c.plane[near + i + 1] } else { here };
-                if (i == 0) { before = here; }
-                c.row[x] = (3 * here + before + leftBias) >> shift;
-                c.row[x + 1] = (3 * here + next + rightBias) >> shift;
+                let next = if (i < last) { own * c.rows[base + i + 1] + other * c.rows[near + i + 1] } else { here };
+                c.rows[x] = (3 * here + before + leftBias) >> shift;
+                c.rows[x + 1] = (3 * here + next + rightBias) >> shift;
                 before = here;
                 here = next;
                 x = x + 2;
@@ -761,49 +940,74 @@ final class JpegReader {
         }
         var x = 0;
         while (x < w) {
-            c.row[x] = c.plane[base + x * c.h / self.hMax];
+            c.rows[to + x] = c.rows[base + x * c.h / self.hMax];
             x = x + 1;
         }
     }
 
-    safe modifier func colors(): Bitmap {
+    safe modifier func beginColors(): void {
+        for (c in self.comps) {
+            c.room = if (c.across * 8 > self.width + 2) { c.across * 8 } else { self.width + 2 };
+            let count = 4 * c.room;
+            c.rows = [0 for i in 0..count];
+        }
+        self.picture = Bitmap(self.width, self.height, false, []);
+        self.stage = COLORS;
+    }
+
+    safe modifier func someRows(): void {
+        let ycc = self.isYcc();
+        var some = 0;
+        while (self.y < self.height and some < STEP_PIXELS) {
+            for (c in self.comps) {
+                self.upsample(edits: c, self.y);
+            }
+            self.colors(ycc);
+            self.y = self.y + 1;
+            some = some + self.width;
+        }
+        if (self.y < self.height) { return; }
+        if (self.half >= 0) {
+            self.picture.pairs.push(self.half);
+            self.half = -1;
+        }
+        self.comps = [];
+        let b = self.picture;
+        self.picture = Bitmap(0, 0, false, []);
+        if (self.orientation == 1) {
+            self.result = Some(still(b));
+            self.stage = DONE;
+        } else {
+            self.turning = Some(Turning(b, self.orientation));
+            self.stage = TURN;
+        }
+    }
+
+    # Whether the first three components are brightness and two colour differences.
+    func isYcc(): bool {
+        if (self.comps.len() != 3) { return self.adobe == 2; }
+        if (self.jfif) { return true; }
+        if (self.adobe >= 0) { return self.adobe != 0; }
+        return !(self.comps[0].id == 82 and self.comps[1].id == 71 and self.comps[2].id == 66);
+    }
+
+    # The current row, from what `upsample` made, becomes pixels behind the ones before.
+    safe modifier func colors(ycc: bool): void {
         let w = self.width;
         let count = self.comps.len();
-        for (c in self.comps) {
-            c.row = [0 for i in 0..w + 2];
-        }
-        var ycc = true;
-        if (count == 3) {
-            if (!self.jfif) {
-                if (self.adobe >= 0) {
-                    ycc = self.adobe != 0;
-                } else {
-                    ycc = !(self.comps[0].id == 82 and self.comps[1].id == 71 and self.comps[2].id == 66);
-                }
-            }
-        } else {
-            ycc = self.adobe == 2;
-        }
-        var pix: list[uint32] = [];
-        for (y in 0..self.height) {
-            for (c in self.comps) {
-                self.upsample(edits: c, y);
-            }
-            let a = self.comps[0];
-            var x = 0;
-            if (count == 1) {
-                while (x < w) {
-                    pix.push((0xFF000000 | (a.row[x] * 0x10101)) as uint32);
-                    x = x + 1;
-                }
-                continue;
-            }
-            let b = self.comps[1];
-            let c = self.comps[2];
-            while (x < w) {
-                var red = a.row[x];
-                var green = b.row[x];
-                var blue = c.row[x];
+        let a = self.comps[0];
+        let b = if (count > 1) { self.comps[1] } else { a };
+        let c = if (count > 1) { self.comps[2] } else { a };
+        let d = if (count > 3) { self.comps[3] } else { a };
+        var half = self.half;
+        var x = 0;
+        while (x < w) {
+            var red = a.rows[a.from_ + x];
+            var green = red;
+            var blue = red;
+            if (count > 1) {
+                green = b.rows[b.from_ + x];
+                blue = c.rows[c.from_ + x];
                 if (ycc) {
                     let l = red;
                     let cb = green - 128;
@@ -814,7 +1018,7 @@ final class JpegReader {
                 }
                 if (count == 4) {
                     # CMYK stands in files the way Photoshop writes it, 255 meaning no ink; YCCK gives its complement.
-                    let k = self.comps[3].row[x];
+                    let k = d.rows[d.from_ + x];
                     if (ycc) {
                         red = 255 - red;
                         green = 255 - green;
@@ -824,27 +1028,34 @@ final class JpegReader {
                     green = green * k / 255;
                     blue = blue * k / 255;
                 }
-                pix.push((0xFF000000 | (red << 16) | (green << 8) | blue) as uint32);
-                x = x + 1;
             }
+            let v = 0xFF000000 | (red << 16) | (green << 8) | blue;
+            if (half < 0) { half = v; } else {
+                self.picture.pairs.push(half | (v << 32));
+                half = -1;
+            }
+            x = x + 1;
         }
-        return Bitmap(w, self.height, false, pix);
+        self.half = half;
     }
 }
 
 pub func isJpeg(d: bytes): bool { return isAt(d, 0, b"\xFF\xD8\xFF"); }
 
 pub func jpegSize(d: bytes): (int, int)? {
-    let r = JpegReader(d);
-    safe { r.header(); }
-    if (r.orientation >= 5) { return Some((r.height, r.width)); }
-    return Some((r.width, r.height));
+    let r = JpegReader(packed(d), 0x7FFFFFFF);
+    safe {
+        while (!r.isSized()) { let done = r.step(); }
+    }
+    let w = if (r.orientation >= 5) { r.height } else { r.width };
+    let h = if (r.orientation >= 5) { r.width } else { r.height };
+    return Some((w, h));
 }
 
 pub func decodeJpeg(d: bytes, maxPixels: int): DecodedImage {
-    let r = JpegReader(d);
+    let r = JpegReader(packed(d), maxPixels);
     safe {
-        let b = r.read(maxPixels);
-        return still(oriented(b, r.orientation));
+        while (!r.step()) {}
     }
+    return r.result!;
 }
