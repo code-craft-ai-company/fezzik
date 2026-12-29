@@ -7,6 +7,7 @@ from fezzik.base.bitmap import (Bitmap, DecodedImage);
 from fezzik.base.display import (DisplayItem);
 from fezzik.base.glyphs import (FontSource);
 from fezzik.codec.image import (decodeImage);
+from fezzik.engine.drawings import (Drawings);
 from fezzik.paint.painter import (Painter);
 from fezzik.paint.surface import (Surface);
 from fezzik.svg.image import (SvgImage, parseSvgImage);
@@ -25,6 +26,13 @@ const MOST_SIDE: int = 8192;
 const MANY_HELD: int = 268435456;
 const MOST_HELD: int = 1073741824;
 const NOT_SHOWN_MS: int = 10000;
+
+## A sum that those who hold something keep up to date.
+pub class HeldBytes {
+    pub var bytes: int;
+    pub func constructor() { self.bytes = 0; }
+    pub safe modifier func add(n: int): void { self.bytes = self.bytes + n; }
+}
 
 pub class Picture {
     pub let url: string;
@@ -47,9 +55,13 @@ pub class Picture {
     var vector: SvgImage?;
     # The bytes of the pictures inside the SVG.
     var inside: int;
-    # The SVG as last drawn: "width height scale".
-    var drawnFor: string;
-    var drawn: Bitmap?;
+    ## Its number among the pictures of the document.
+    pub var number: int;
+    # What its pixels take, and where that is counted too.
+    var held: int;
+    var sum: HeldBytes;
+    # The last mark when it was asked for (see `Drawings`).
+    var asked: int;
     # The file, for when the pixels are let go.
     var file: Packed;
     var shownAt: int;
@@ -69,10 +81,33 @@ pub class Picture {
         self.since = -1;
         self.vector = None;
         self.inside = 0;
-        self.drawnFor = "";
-        self.drawn = None;
+        self.number = 0;
+        self.held = 0;
+        self.sum = HeldBytes();
+        self.asked = -1;
         self.file = Packed();
         self.shownAt = 0;
+    }
+
+    ## Counts its bytes in `sum` from now on, and no longer where they were counted before.
+    pub safe modifier func countIn(sum: HeldBytes): void {
+        self.sum.add(-self.held);
+        self.sum = sum;
+        self.sum.add(self.held);
+    }
+
+    pub safe modifier func setNumber(number: int): void { self.number = number; }
+
+    safe modifier func setFrames(frames: list[Bitmap]): void {
+        self.frames = frames;
+        self.recount();
+    }
+
+    safe modifier func recount(): void {
+        var n = self.inside;
+        for (f in self.frames) { n = n + f.bytesHeld(); }
+        self.sum.add(n - self.held);
+        self.held = n;
     }
 
     pub safe modifier func fail(): void {
@@ -96,14 +131,14 @@ pub class Picture {
     pub safe modifier func take(file: Packed, d: DecodedImage): void {
         # Its pixels come back: the rest is known. With less room than the first time an animation may have fewer frames.
         if (self.isResting()) {
-            self.frames = d.frames;
+            self.setFrames(d.frames);
             return;
         }
         if (d.frames.length() == 0) {
             self.fail();
             return;
         }
-        self.frames = d.frames;
+        self.setFrames(d.frames);
         self.file = file;
         self.loops = d.loops;
         for (ms in d.delays) {
@@ -168,6 +203,7 @@ pub class Picture {
                 }
                 self.vector = Some(v);
                 self.inside = held;
+                self.recount();
                 self.width = v.width;
                 self.height = v.height;
                 self.ratio = v.ratio;
@@ -179,26 +215,21 @@ pub class Picture {
         }
     }
 
-    ## What its pixels take, in bytes.
-    pub func bytesHeld(): int {
-        var n = self.inside;
-        for (f in self.frames) { n = n + f.bytesHeld(); }
-        match (self.drawn) {
-            Some(b) => { n = n + b.bytesHeld(); }
-            None => {}
-        }
-        return n;
+    ## What its pixels take, in bytes. An SVG drawn as a bitmap counts in `Drawings`.
+    pub func bytesHeld(): int { return self.held; }
+
+    ## Lets the pixels go when nobody has asked for them for a while before `now` and the list of the page does not hold them by `mark`, the last
+    ## one; the file brings them back. Answers how many bytes that were.
+    pub safe modifier func rest(now: int, mark: int): int {
+        if (self.frames.length() == 0 or self.shownAt >= now - NOT_SHOWN_MS or self.asked >= mark) { return 0; }
+        for (f in self.frames) { if (f.isShown(mark)) { return 0; } }
+        let n = self.held;
+        self.setFrames([]);
+        return n - self.held;
     }
 
-    ## Lets the pixels go when nobody has asked for them for a while before `now` and none of them is marked as shown now; the file brings them
-    ## back. Answers how many bytes that were.
-    pub safe modifier func rest(now: int): int {
-        if (self.frames.length() == 0 or self.shownAt >= now - NOT_SHOWN_MS) { return 0; }
-        for (f in self.frames) { if (f.isShown(now)) { return 0; } }
-        let n = self.bytesHeld();
-        self.frames = [];
-        return n;
-    }
+    ## Notes that it was asked for, and which mark was the last one.
+    pub safe modifier func ask(mark: int): void { self.asked = mark; }
 
     ## Whether it is good and its pixels were let go.
     pub func isResting(): bool { return self.state == PICTURE_READY and self.vector == None and self.frames.length() == 0; }
@@ -232,18 +263,26 @@ pub class Picture {
         return now + 10;
     }
 
-    ## The picture now, None while there is none. An SVG is drawn for this size in CSS px (0.0: its own) at this scale.
+    func sidesFor(width: float, height: float): (float, float) {
+        let w = if (width > 0.0) { width } else if (self.width > 0.0) { self.width } else { 300.0 };
+        return (w, if (height > 0.0) { height } else if (self.height > 0.0) { self.height } else if (self.ratio > 0.0) { w / self.ratio } else { 150.0 });
+    }
+
+    ## The name among the drawings of an SVG in this size, "" for other pictures and those that are not there; and its sides in CSS px.
+    pub func nameOf(width: float, height: float, scale: float): (string, float, float) {
+        if (self.vector == None or self.state != PICTURE_READY) { return ("", 0.0, 0.0); }
+        let (w, h) = self.sidesFor(width, height);
+        return (i"svg {$ self.number $} {$ w $} {$ h $} {$ scale $}", w, h);
+    }
+
+    ## The picture now, None while there is none. An SVG is drawn for this size in CSS px (0.0: its own) at this scale,
+    ## each time anew: `Pictures.bitmapOf` keeps it.
     pub safe modifier func bitmap(now: int, width: float, height: float, scale: float, fonts: FontSource): Bitmap? {
         if (self.state != PICTURE_READY) { return None; }
         match (self.vector) {
             Some(v) => {
-                var w = if (width > 0.0) { width } else if (self.width > 0.0) { self.width } else { 300.0 };
-                var h = if (height > 0.0) { height } else if (self.height > 0.0) { self.height } else if (self.ratio > 0.0) { w / self.ratio } else { 150.0 };
-                let key = w.to_string() + " " + h.to_string() + " " + scale.to_string();
-                if (key == self.drawnFor) { return self.drawn; }
-                self.drawnFor = key;
-                self.drawn = Some(drawItems(v.items(w, h, scale, fonts), w, h, scale, fonts));
-                return self.drawn;
+                let (w, h) = self.sidesFor(width, height);
+                return Some(drawItems(v.items(w, h, scale, fonts), w, h, scale, fonts));
             }
             None => {}
         }
@@ -279,44 +318,107 @@ pub class Pictures {
     # Those that were to be shown while their pixels were let go.
     var missed: dict[string, bool];
     var lastLook: int;
+    # The bytes of all in `all`.
+    var sum: HeldBytes;
+    var count: int;
+    ## What the document has drawn for itself.
+    pub let drawings: Drawings;
+    ## How often there was no room to draw something.
+    pub var denials: int;
+    # When `room` last let pixels go, and after which mark.
+    var sweptAt: int;
+    var sweptMark: int;
+    ## The bytes of those that are decoded and not yet here, as the document last counted them.
+    pub var coming: int;
 
     pub func constructor() {
         self.all = {};
         self.waiting = [];
         self.missed = {};
         self.lastLook = 0;
+        self.coming = 0;
+        self.sum = HeldBytes();
+        self.count = 0;
+        self.drawings = Drawings();
+        self.denials = 0;
+        self.sweptAt = -1;
+        self.sweptMark = -1;
     }
 
     pub safe modifier func close(): void {
         self.all = {};
         self.waiting = [];
         self.missed = {};
+        self.sum = HeldBytes();
+        self.drawings.close();
     }
 
-    ## What the decoded pixels take, in bytes.
-    pub func bytesHeld(): int {
-        var n = 0;
-        for (p in self.all.values()) { n = n + p.bytesHeld(); }
-        return n;
-    }
+    ## What the decoded pixels and the drawings take, in bytes.
+    pub func bytesHeld(): int { return self.sum.bytes + self.drawings.held; }
 
-    ## Whether `room` will let pixels go. Who asks for room marks the bitmaps that are on the screen before (`Bitmap.setShown`): a page that
-    ## stands still does not ask for its pictures.
+    ## Whether `room` will let pixels go. Who asks for room marks the bitmaps of the page's list before, so that it knows more that may go: a page
+    ## that stands still does not ask for its pictures.
     ## `coming` are the bytes of those that are decoded and not yet here.
     pub func isMany(coming: int): bool { return self.bytesHeld() + coming > MANY_HELD; }
 
     ## The bytes that the pixels of one more may take, at the time `now` of the document.
     pub safe modifier func room(now: int, coming: int): int {
-        var held = self.bytesHeld() + coming;
-        if (held > MANY_HELD) {
-            for (p in self.all.values()) { if (held > MANY_HELD) { held = held - p.rest(now); } }
+        let mark = self.drawings.mark;
+        # Once for each mark and time: all are looked at.
+        if (self.isMany(coming) and (self.sweptMark != mark or self.sweptAt != now)) {
+            if (self.sweptMark != mark) { self.drawings.dropAll(); }
+            self.sweptMark = mark;
+            self.sweptAt = now;
+            for (p in self.all.values()) { if (self.isMany(coming)) { p.rest(now, mark); } }
         }
+        let held = self.bytesHeld() + coming;
         return if (held < MOST_HELD) { MOST_HELD - held } else { 0 };
+    }
+
+    pub safe modifier func setComing(coming: int): void { self.coming = coming; }
+
+    ## Whether something of this size in CSS px may be drawn at this scale.
+    pub safe modifier func mayDraw(width: float, height: float, scale: float, now: int): bool {
+        if (sidePx(width, scale) * sidePx(height, scale) * 8 <= self.room(now, self.coming)) { return true; }
+        self.denials = self.denials + 1;
+        return false;
+    }
+
+    ## Whether `bitmapOf` would have to draw it.
+    pub func isUndrawn(p: Picture, width: float, height: float, scale: float): bool {
+        let named = p.nameOf(width, height, scale);
+        return named.0 != "" and !self.drawings.has(named.0);
+    }
+
+    ## The bitmap of `p` as `Picture.bitmap` gives it. An SVG is kept in each size; to be drawn it asks for room first, and without it there is None.
+    pub safe modifier func bitmapOf(edits p: Picture, now: int, width: float, height: float, scale: float, fonts: FontSource): Bitmap? {
+        p.ask(self.drawings.mark);
+        let named = p.nameOf(width, height, scale);
+        let name = named.0;
+        if (name == "") { return p.bitmap(now, width, height, scale, fonts); }
+        match (self.drawings.find(name, now)) {
+            Some(b) => { return Some(b); }
+            None => {}
+        }
+        if (!self.mayDraw(named.1, named.2, scale, now)) { return None; }
+        match (p.bitmap(now, width, height, scale, fonts)) {
+            Some(b) => {
+                self.drawings.put(name, b, now);
+                return Some(b);
+            }
+            None => { return None; }
+        }
     }
 
     pub func find(url: string): Picture? { return self.all.get(url); }
     ## Who wants it after all gets it anew.
-    pub safe modifier func forget(url: string): void { self.all.remove(url); }
+    pub safe modifier func forget(url: string): void {
+        match (self.all.get(url)) {
+            Some(p) => { p.countIn(HeldBytes()); }
+            None => {}
+        }
+        self.all.remove(url);
+    }
 
     pub safe modifier func want(url: string): Picture {
         match (self.all.get(url)) {
@@ -324,6 +426,9 @@ pub class Pictures {
             None => {}
         }
         let p = Picture(url);
+        self.count = self.count + 1;
+        p.setNumber(self.count);
+        p.countIn(self.sum);
         self.all[url] = p;
         self.waiting.push(p);
         return p;
@@ -332,7 +437,7 @@ pub class Pictures {
     ## The picture for the screen. Painting does not wait for a decoder: without its pixels there is None, and `takeMissed` has it.
     pub safe modifier func show(url: string, now: int, width: float, height: float, scale: float, fonts: FontSource): Bitmap? {
         let p = self.want(url);
-        let b = p.bitmap(now, width, height, scale, fonts);
+        let b = self.bitmapOf(edits: p, now, width, height, scale, fonts);
         if (b == None and p.isResting()) { self.missed[url] = true; }
         return b;
     }
