@@ -38,6 +38,8 @@ pub const HISTORY_PUSH: int = 0;
 pub const HISTORY_REPLACE: int = 1;
 ## Going to an entry that is there, or loading again.
 pub const HISTORY_KEEP: int = 2;
+## An empty document that stands in for one on its way: the history does not hear of it.
+pub const HISTORY_NONE: int = 3;
 
 ## `Embedder.onSelectMenu` gets one number for the node and its frame.
 pub const MENU_FRAMES: int = 4294967296;
@@ -53,6 +55,9 @@ pub interface FrameOwner {
     func number(): int;
     func newNumber(): int;
     func embedder(): Embedder;
+    ## As in ContentOwner.
+    func scriptTime(): float;
+    func notCounted(from_: float): void;
     func options(): PageOptions;
     func partition(): Partition;
     func languages(): list[ScriptLanguage];
@@ -73,6 +78,12 @@ pub interface FrameOwner {
     func openWindow(n: Navigation, features: string): int;
     ## The frame's document is another, or its address: `how` is HISTORY_*, `entry` that of the navigation.
     func committed(frame: Frame, how: int, entry: int): void;
+    ## Where a new frame goes that its element sends with `n`: when the user came back to the page around it, to where the frame was then.
+    func restored(frame: Frame, n: Navigation): Navigation;
+    ## The number of the history's entry that a frame shows, -1 for none.
+    func entryOf(frame: Frame): int;
+    ## The element of a frame was taken out: the steps that it made go with it.
+    func forgotten(frame: Frame): void;
     ## Around the events that tell a document its end: until then nothing goes anywhere.
     func leaving(on: bool): void;
     func isLeaving(): bool;
@@ -170,6 +181,14 @@ pub class Frame implements ContentOwner {
     pub var scale: float;
     pub var dark: bool;
     pub var name: string;
+    ## Where it stands among the frames of the page: "/1/0" is the first frame in the second one. It is the same when the page is loaded again.
+    pub var spot: string;
+    ## The address that its element had at first.
+    pub var wanted: string;
+    # How many frames its document has made.
+    var made: int;
+    # Whether the user came back to its document: the frames in it go to where they were.
+    var isBack: bool;
     ## What the `sandbox` attributes of this frame and those around it still allow; None: no sandbox.
     pub var allowed: list[string]?;
     # The scroll bar that the pointer holds, where it took it, and how far it was scrolled then.
@@ -211,6 +230,10 @@ pub class Frame implements ContentOwner {
         self.scale = scale;
         self.dark = false;
         self.name = "";
+        self.spot = "";
+        self.wanted = "";
+        self.made = 0;
+        self.isBack = false;
         self.allowed = None;
         self.bar = None;
         self.barFrom = 0.0;
@@ -230,6 +253,8 @@ pub class Frame implements ContentOwner {
     pub func page(): int { return self.owner().number(); }
     pub func newNumber(): int { return self.owner().newNumber(); }
     pub func embedder(): Embedder { return self.owner().embedder(); }
+    pub func scriptTime(): float { return self.owner().scriptTime(); }
+    pub safe modifier func notCounted(from_: float): void { self.owner().notCounted(from_); }
     pub func hasActed(): bool { return self.owner().lastAct() >= 0.0; }
     pub func options(): PageOptions { return self.owner().options(); }
     pub func partition(): Partition { return self.owner().partition(); }
@@ -253,11 +278,20 @@ pub class Frame implements ContentOwner {
             if (self.depth() >= DEEPEST) { return; }
             frame = self.owner().addFrame(self, node);
             match (frame) {
-                Some(f) => { self.children.push(f); }
+                Some(f) => {
+                    f.spot = self.spot + "/" + self.made.to_string();
+                    self.made = self.made + 1;
+                    self.children.push(f);
+                }
                 None => { return; }
             }
         }
         let f = frame!;
+        # A document that is there stays in the history when its element is given another address.
+        let how = match (f.content) {
+            Some(x) => if (x.complete) { HISTORY_PUSH } else { HISTORY_REPLACE },
+            None => HISTORY_REPLACE,
+        };
         f.name = c.doc.attributeOr(node, "name", "");
         f.allowed = self.allowed;
         match (c.doc.attribute(node, "sandbox")) {
@@ -270,7 +304,7 @@ pub class Frame implements ContentOwner {
         }
         match (c.doc.attribute(node, "srcdoc")) {
             Some(text) => {
-                f.navigate(Navigation(url = "about:srcdoc", asker = byDocument(c.number, c.policy), how = HISTORY_REPLACE, html = Some(text), referrer = c.policy.url.href()));
+                self.sendTo(edits: f, fresh, Navigation(url = "about:srcdoc", asker = byDocument(c.number, c.policy), how = how, html = Some(text), referrer = c.policy.url.href()));
                 return;
             }
             None => {}
@@ -283,10 +317,25 @@ pub class Frame implements ContentOwner {
                 None => {}
             }
         } else if (!fresh) { return; }
-        f.navigate(Navigation(url = url, asker = byDocument(c.number, c.policy), how = HISTORY_REPLACE, referrer = c.policy.url.href()));
+        self.sendTo(edits: f, fresh, Navigation(url = url, asker = byDocument(c.number, c.policy), how = how, referrer = c.policy.url.href()));
     }
 
-    func isOut(): bool {
+    # Sends a frame to what its element names.
+    safe modifier func sendTo(edits f: Frame, fresh: bool, n: Navigation): void {
+        if (!fresh) {
+            f.navigate(n);
+            return;
+        }
+        f.wanted = n.url;
+        if (!self.isBack or self.content!.complete) {
+            f.navigate(n);
+            return;
+        }
+        let back = self.owner().restored(f, n);
+        f.navigate(back);
+    }
+
+    pub func isOut(): bool {
         match (self.parent) {
             Some(p) => {
                 for (f in p.children) { if (f.number == self.number) { return false; } }
@@ -299,6 +348,7 @@ pub class Frame implements ContentOwner {
         var kept: list[Frame] = [];
         for (f in self.children) {
             if (f.node == node) {
+                self.owner().forgotten(f);
                 f.close();
                 self.owner().dropFrame(f.number);
             } else { kept.push(f); }
@@ -383,7 +433,7 @@ pub class Frame implements ContentOwner {
             Some(n) => {
                 # The first document belongs to the one around the frame, whoever sent the frame elsewhere in the meantime.
                 let maker = self.maker();
-                let blank = Navigation(url = "about:blank", asker = maker, how = HISTORY_REPLACE, referrer = n.referrer);
+                let blank = Navigation(url = "about:blank", asker = maker, how = if (self.parent == None) { HISTORY_REPLACE } else { HISTORY_NONE }, referrer = n.referrer);
                 if (n.html == None and n.url == "about:blank" and n.asker.document == maker.document) { self.waiting = None; }
                 self.show(parseUrl("about:blank", None)!, "null", "text/html", "", [], blank, "utf-8");
                 match (self.content) {
@@ -620,6 +670,18 @@ pub class Frame implements ContentOwner {
             }
         }
         self.waiting = Some(n);
+    }
+
+    ## Gives up a way through the history that it is on: what it shows still is what the history shows again.
+    pub safe modifier func stay(): void {
+        match (self.waiting) {
+            Some(n) => { if (n.how == HISTORY_KEEP and !n.reload) { self.waiting = None; } }
+            None => {}
+        }
+        match (self.arriving) {
+            Some(a) => { if (a.how.how == HISTORY_KEEP and !a.how.reload) { self.forgetArrival(); } }
+            None => {}
+        }
     }
 
     # Whether a page wants to go to an address that is too long, which the console is told. A data: address is a document of its own.
@@ -1024,6 +1086,8 @@ pub class Frame implements ContentOwner {
         self.pressed = -1.0;
         self.touched = -1.0;
         self.moved = [];
+        self.made = 0;
+        self.isBack = n.how == HISTORY_KEEP and !n.reload;
         self.arriving = coming;
         self.shotKey = "";
         let c = Content(self, policy, mime, n.referrer, headerOf(headers, "last-modified") ?? "", self.owner().systemFonts(), self.width, self.height, self.scale,
@@ -1591,7 +1655,7 @@ pub class Frame implements ContentOwner {
     ## Loads its document anew, with the rights of the one that had asked for it.
     pub safe modifier func reload(): void {
         match (self.content) {
-            Some(c) => { self.navigate(Navigation(url = c.policy.url.href(), asker = self.asker, how = HISTORY_REPLACE, html = self.given, reload = true)); }
+            Some(c) => { self.navigate(Navigation(url = c.policy.url.href(), asker = self.asker, how = HISTORY_KEEP, entry = self.owner().entryOf(self), html = self.given, reload = true)); }
             None => {}
         }
     }

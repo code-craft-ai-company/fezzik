@@ -22,7 +22,7 @@ from fezzik.engine.js_tables import (IF_Attr, IF_Comment, IF_DOMException, IF_Do
     IF_HTMLDocument, IF_HTMLElement, IF_HTMLUnknownElement, IF_MathMLElement, IF_Node, IF_ProcessingInstruction, IF_Range, IF_SVGElement, IF_SVGSVGElement,
     IF_ShadowRoot, IF_Text, IF_Window, IF_XMLDocument, INTERFACES, enumText, interfaceOfTag, interfaceText, isExotic, slotsText);
 from fezzik.engine.scripting import (ErrorReport, Pixels, ScriptHost, ScriptSocket, SocketListener);
-from fezzik.js.engine import (JsEngine, JsHost, JsLimits, JsResult);
+from fezzik.js.engine import (HOST_LOOK, JsEngine, JsHost, JsLimits, JsResult);
 from fezzik.js.heap import (FINAL);
 from fezzik.js.interp import (Interp);
 from fezzik.js.modules import (ModuleSource);
@@ -287,9 +287,15 @@ pub class WebVm : JsEngine {
     }
 }
 
+# How long a script may go on whose document has gone, in ms.
+const LAST_WORDS: float = 1000.0;
+
 ## What the engine asks of its embedder; the world answers.
 class VmHost implements JsHost {
     var world: JsBase? = None;
+    # Once the document has gone: its clock, until its last script has ended, and when that has to be.
+    var clock: ScriptHost? = None;
+    var end: float = 0.0;
     var seed: int = 88172645463325252;
 
     pub func constructor() {}
@@ -297,6 +303,10 @@ class VmHost implements JsHost {
     pub safe modifier func setWorld(world: JsBase?, seed: int): void {
         self.world = world;
         if (seed != 0) { self.seed = seed; }
+    }
+    pub safe modifier func setClock(clock: ScriptHost?, end: float): void {
+        self.clock = clock;
+        self.end = end;
     }
 
     pub safe func now(): float {
@@ -371,6 +381,10 @@ class VmHost implements JsHost {
                     w.vm.stepBack(before);
                 }
             }
+            None => {}
+        }
+        match (self.clock) {
+            Some(c) => { return c.now() > self.end; }
             None => { return true; }
         }
     }
@@ -574,11 +588,13 @@ pub abstract class JsBase {
         self.closed = true;
         let gone = self.killListeners();
         self.hooks.setWorld(None, 0);
+        self.hooks.setClock(Some(self.host), self.host.now() + LAST_WORDS);
         self.vm.end();
     }
 
     ## Lets go of what holds the world, for a world and its engine hold each other. No script runs any more.
     pub safe modifier func letAllGo(): void {
+        self.hooks.setClock(None, 0.0);
         # Those that were added since `shut`.
         self.events.forget(self.killListeners());
         self.busy = [];
@@ -1197,19 +1213,25 @@ pub abstract class JsBase {
     # The thrown value that a report on the way to `window.onerror` is about.
     pub var reported: int = UNDEF;
 
-    ## Tells the document of an error that no script caught.
-    pub safe func report(v: int, inPromise: bool): void {
+    ## What is told of an error that no script caught.
+    pub safe func toldOf(v: int, inPromise: bool): ErrorReport {
         let inner = if (self.isA(v, IF_DOMException)) { self.hidden(v, "error") } else { v };
         let both = self.vm.placeOf(inner);
         let url = both.0;
         let line = both.1;
         let column = both.2;
         let text = self.errorText(v);
+        return ErrorReport(message = text, url = if (url == "") { self.host.url() } else { url }, line = line, column = column,
+            stack = if (self.vm.isKind(inner, O_ERROR)) { self.vm.stackText(inner) } else { text }, token = 1, inPromise = inPromise, isPlaced = url != "");
+    }
+
+    ## Tells the document of an error that no script caught.
+    pub safe func report(v: int, inPromise: bool): void {
+        let told = self.toldOf(v, inPromise);
         let was = self.reported;
         let m = self;
         safe { m.reported = v; }
-        self.host.reportError(ErrorReport(message = text, url = if (url == "") { self.host.url() } else { url }, line = line, column = column,
-            stack = if (self.vm.isKind(inner, O_ERROR)) { self.vm.stackText(inner) } else { text }, token = 1, inPromise = inPromise, isPlaced = url != ""));
+        self.host.reportError(told);
         safe { m.reported = was; }
     }
 
@@ -1229,13 +1251,13 @@ pub abstract class JsBase {
     # The other layers ask for them here. Loup 1.36.1 never frees what an interface answers in an Option when the interface is in an inherited
     # field, nor what is only passed on (loup#4527).
     pub safe func contentBoxOf(node: int): Box? {
-        match (self.host.contentBox(node)) {
+        match (self.looked().contentBox(node)) {
             Some(x) => { return Some(x); }
             None => { return None; }
         }
     }
     pub safe func paddingBoxOf(node: int): Box? {
-        match (self.host.paddingBox(node)) {
+        match (self.looked().paddingBox(node)) {
             Some(x) => { return Some(x); }
             None => { return None; }
         }
@@ -1253,7 +1275,7 @@ pub abstract class JsBase {
         }
     }
     pub safe func placeAtPoint(x: float, y: float): Place? {
-        match (self.host.caretFromPoint(x, y)) {
+        match (self.looked().caretFromPoint(x, y)) {
             Some(x) => { return Some(x); }
             None => { return None; }
         }
@@ -1291,6 +1313,36 @@ pub abstract class JsBase {
     pub safe func whenDone(p: int, f: fn(bool, int): void): void { self.vm.whenSettled(p, f); }
 
     pub safe func enter(f: fn(): int): int { return self.enterQuiet(f).value; }
+
+    ## The host, for what may lay out the page first: whether the script is to go on is asked before.
+    pub safe func looked(): ScriptHost {
+        self.vm.countWork(HOST_LOOK);
+        return self.host;
+    }
+    # Counts the nodes from `t` to `last`, or all in `t`, as work of the script: a walk alone is short beside what is done with them.
+    safe func countNodes(t: int, last: int): void {
+        var n = 0;
+        var at = t;
+        while (at >= 0 and at != last) {
+            n = n + 1;
+            if (n >= HOST_LOOK) {
+                self.vm.countWork(n);
+                n = 0;
+            }
+            at = self.doc.following(at, t);
+        }
+        self.vm.countWork(n);
+    }
+    ## `t`, whose nodes are all gone through now.
+    pub safe func walked(t: int): int {
+        self.countNodes(t, -1);
+        return t;
+    }
+    ## HTML that is read or was written, whose length tells the work.
+    pub safe func written(html: string): string {
+        self.vm.countWork(html.byteLength() / 16);
+        return html;
+    }
 
     ## The same, and says whether it went well.
     pub safe func enterQuiet(f: fn(): int): JsResult {

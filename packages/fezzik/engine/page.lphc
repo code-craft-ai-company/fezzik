@@ -12,7 +12,7 @@ from fezzik.engine.bridge import (Bridge);
 from fezzik.engine.content import (Content, sooner);
 from fezzik.engine.embed import (ASK_ALERT, ASK_SLOW, ASK_PERMISSION, ASK_PROMPT, Embedder, PageOptions, Question);
 from fezzik.engine.find import (findInPage);
-from fezzik.engine.frame import (ACT_LASTS, Frame, FrameOwner, HISTORY_KEEP, HISTORY_PUSH, HISTORY_REPLACE, MENU_FRAMES, Navigation);
+from fezzik.engine.frame import (ACT_LASTS, Frame, FrameOwner, HISTORY_KEEP, HISTORY_NONE, HISTORY_PUSH, HISTORY_REPLACE, MENU_FRAMES, Navigation);
 from fezzik.engine.host import (FrameHost, PageServices, mayBeShownAs, mayLookInto);
 from fezzik.engine.loading import (LANGUAGES, Partition, USER_AGENT);
 from fezzik.engine.policy import (Asker, byNobody, byTheUser);
@@ -24,12 +24,13 @@ from fezzik.style.engine import (BrowserSheets);
 from fezzik.url.url import (Url, parseUrl);
 
 const MOST_FRAMES: int = 200;
-const MOST_ENTRIES: int = 100;
+const MOST_STEPS: int = 100;
 # The bytes of one state that a script gives to the history, and of all that a page keeps.
 const MOST_OF_STATE: int = 16777216;
 const MOST_OF_STATES: int = 67108864;
-# The same for all frames in it, which have one state each.
+# The same for all frames in it together, and what the history keeps of their addresses and of documents that were given as text.
 const MOST_OF_FRAME_STATES: int = 33554432;
+const MOST_OF_FRAME_TEXTS: int = 33554432;
 # How long one call of `tick` works on loads and scripts, ms.
 const BUDGET: float = 8.0;
 const FRAME: float = 16.7;
@@ -44,6 +45,8 @@ const DRAWN_DIRTY: int = 1;
 const DRAWN_ALL: int = 2;
 # How long a script may hold up everything before the user is asked, ms. What it waits for does not count.
 const SLOW: float = 5000.0;
+# How long a script may wait for something outside without a question, ms.
+const MOST_LEFT_OUT: float = 60000.0;
 
 pub interface EngineServices {
     func embedder(): Embedder;
@@ -92,6 +95,35 @@ class Awaited implements ReplyCallback {
 
 func apart(a: int, b: int): int { return if (a > b) { a - b } else { b - a }; }
 
+func copyOf(all: dict[string, HistoryEntry]): dict[string, HistoryEntry] {
+    var out: dict[string, HistoryEntry] = {};
+    for ((k, e) in all.entries()) { out[k] = e; }
+    return out;
+}
+func sizeOf(e: HistoryEntry): int { return e.url.byteLength() + (e.html ?? "").byteLength(); }
+
+# Whether a step has the entry `number` at `key`.
+func isOf(s: HistoryStep, key: string, number: int): bool {
+    return match (s.inner.get(key)) {
+        Some(e) => e.number == number,
+        None => false,
+    };
+}
+
+# Whether the document that a frame shows can go to an entry as it is.
+func mayShow(frame: Frame, e: HistoryEntry): bool {
+    match (frame.content) {
+        Some(c) => {
+            match (parseUrl(e.url, None)) {
+                Some(u) => { return e.origin == c.policy.origin and mayBeShownAs(c.policy.url, u, frame.embedder()); }
+                None => { return false; }
+            }
+        }
+        None => { return false; }
+    }
+}
+
+# A document that a frame shows, or a place or state of it, with what the history keeps of it. It is in all steps in which the frame showed it.
 class HistoryEntry {
     pub var url: string;
     pub var state: string;
@@ -108,8 +140,14 @@ class HistoryEntry {
     ## The origin of the document that was loaded for it, and what the frame that opened the page allowed.
     pub var origin: string;
     pub var sandbox: list[string]?;
-    pub func constructor(number: int, url: string, content: int, origin: string, html: string?, asker: Asker, sandbox: list[string]?) {
+    ## The address that the element of the frame had, "" for the page itself.
+    pub let wanted: string;
+    ## The empty document that a frame begins with: what comes next takes its place.
+    pub let isBlank: bool;
+    pub func constructor(number: int, url: string, content: int, origin: string, html: string?, asker: Asker, sandbox: list[string]?, wanted: string, isBlank: bool) {
         self.number = number;
+        self.wanted = wanted;
+        self.isBlank = isBlank;
         self.origin = origin;
         self.sandbox = sandbox;
         self.url = url;
@@ -124,9 +162,10 @@ class HistoryEntry {
         self.x = x;
         self.y = y;
     }
-    ## Another document stands for it now. What the one before kept here is not for a stranger.
-    pub safe modifier func own(content: int, url: string, origin: string): void {
-        if (content != self.content and (origin != self.origin or (origin == "null" and url != self.url))) {
+    ## Another document stands for it now. What the one before kept here is not for a stranger: true when it is one.
+    pub safe modifier func own(content: int, url: string, origin: string, html: string?): bool {
+        let isStranger = content != self.content and (origin != self.origin or (origin == "null" and (url != self.url or (html ?? "") != (self.html ?? ""))));
+        if (isStranger) {
             self.state = "";
             self.x = 0;
             self.y = 0;
@@ -134,10 +173,57 @@ class HistoryEntry {
         self.content = content;
         self.url = url;
         self.origin = origin;
+        self.html = html;
+        return isStranger;
     }
     pub safe modifier func change(state: string, url: string): void {
         self.state = state;
         self.url = url;
+    }
+}
+
+# A step of the tab's history: what the page and each of its frames showed then.
+class HistoryStep {
+    pub let number: int;
+    pub var top: HistoryEntry;
+    ## By the key of the frame.
+    pub var inner: dict[string, HistoryEntry];
+    ## A frame made it without an act of the user, who is not to be held up by it.
+    pub let isUnasked: bool;
+    pub func constructor(number: int, top: HistoryEntry, inner: dict[string, HistoryEntry], isUnasked: bool) {
+        self.number = number;
+        self.top = top;
+        self.inner = inner;
+        self.isUnasked = isUnasked;
+    }
+    pub safe modifier func setTop(e: HistoryEntry): void { self.top = e; }
+    pub safe modifier func put(key: string, e: HistoryEntry): void { self.inner[key] = e; }
+    ## Forgets the frames in the one at `key`, "" for the page.
+    pub safe modifier func forgetIn(key: string): void {
+        if (self.inner.len() == 0) { return; }
+        let start = key + "/";
+        var kept: dict[string, HistoryEntry] = {};
+        for ((k, e) in self.inner.entries()) { if (!k.startsWith(start)) { kept[k] = e; } }
+        self.inner = kept;
+    }
+    pub safe modifier func forget(key: string): void {
+        self.forgetIn(key);
+        self.inner.remove(key);
+    }
+    pub func isLike(other: HistoryStep): bool {
+        if (self.top.number != other.top.number or self.inner.len() != other.inner.len()) { return false; }
+        for ((k, e) in self.inner.entries()) { if (!isOf(other, k, e.number)) { return false; } }
+        return true;
+    }
+}
+
+# A frame that a step through the history sends to another entry.
+class HistoryChange {
+    pub let frame: Frame;
+    pub let to: HistoryEntry;
+    pub func constructor(frame: Frame, to: HistoryEntry) {
+        self.frame = frame;
+        self.to = to;
     }
 }
 
@@ -151,15 +237,20 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub let top: Frame;
     var hosts: dict[int, FrameHost];
     pub var closed: bool;
-    # History of the top frame.
-    var entries: list[HistoryEntry];
+    # The history: the steps of the tab, and which of them it shows.
+    var steps: list[HistoryStep];
     var at: int;
-    # The number of the last entry.
+    # The entries that the inner frames show, by the frame's number.
+    var shown: dict[int, HistoryEntry];
+    # The act of the user that a frame has made a step for: each allows one.
+    var paid: float;
+    # Counts the ways through the history, and the steps that are made.
+    var ways: int;
+    # The number of the last entry or step.
     var lastEntry: int;
     var document_: int;
-    var states: dict[int, string];
-    # Scroll to here when the document that comes is ready.
-    var restore: HistoryEntry?;
+    # Where a frame scrolls to when the document that comes is ready.
+    var restores: dict[int, HistoryEntry];
     var act_: float;
     # The documents whose scripts run, the innermost last.
     var askers: list[Content];
@@ -182,6 +273,9 @@ pub class Page implements FrameOwner, PageServices, PageView {
     # The turn in which scripts were stopped: none of the page runs for long until the next one.
     var stoppedTurn: int;
     var slowSince: float;
+    # What the script has waited since then, but for the calls of the embedder, and what those had taken before.
+    var leftOut: float;
+    var awayAt: float;
     # The top document that asked last, how often it did, and whether the user wants no more of it.
     var asker: int;
     var askedTimes: int;
@@ -226,13 +320,17 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.slowTurn = -1;
         self.stoppedTurn = -1;
         self.slowSince = 0.0;
+        self.leftOut = 0.0;
+        self.awayAt = 0.0;
         self.closed = false;
-        self.entries = [];
+        self.steps = [];
+        self.shown = {};
+        self.paid = -1.0;
+        self.ways = 0;
         self.at = -1;
         self.lastEntry = 0;
         self.document_ = 0;
-        self.states = {};
-        self.restore = None;
+        self.restores = {};
         self.act_ = -1.0;
         self.askers = [];
         self.mayOpen = false;
@@ -341,8 +439,9 @@ pub class Page implements FrameOwner, PageServices, PageView {
         if (self.at < 0) { return; }
         let me = self;
         if (self.later(func(): void { safe { me.reload(); } })) { return; }
-        let e = self.entries[self.at];
-        self.top.navigate(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = e.number, html = e.html, reload = true, sandbox = e.sandbox));
+        let s = self.steps[self.at];
+        let e = s.top;
+        self.top.navigate(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = s.number, html = e.html, reload = true, sandbox = e.sandbox));
     }
 
     pub safe modifier func stop(): void {
@@ -351,60 +450,118 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.top.stop();
     }
     pub func canGoBack(): bool { return self.at > 0; }
-    ## The entry shown, from 0; -1 before the first.
+    ## The step shown, from 0; -1 before the first.
     pub func historyAt(): int { return self.at; }
-    pub func canGoForward(): bool { return self.at + 1 < self.entries.length(); }
-    pub safe modifier func back(): void { self.go(-1); }
-    pub safe modifier func forward(): void { self.go(1); }
+    pub func canGoForward(): bool { return self.at + 1 < self.steps.length(); }
+    ## Back and forward for the user: the steps that a frame made by itself are gone over.
+    pub safe modifier func back(): void {
+        var to = self.at;
+        while (to > 1 and self.steps[to].isUnasked) { to = to - 1; }
+        self.go(if (to > 0) { to - 1 - self.at } else { -1 });
+    }
+    pub safe modifier func forward(): void {
+        var to = self.at + 1;
+        while (to + 1 < self.steps.length() and self.steps[to + 1].isUnasked) { to = to + 1; }
+        self.go(to - self.at);
+    }
 
-    pub safe modifier func go(delta: int): void {
+    pub safe modifier func go(delta: int): void { self.goFrom(None, delta); }
+    pub safe modifier func goFor(frame: Frame, delta: int): void { self.goFrom(Some(frame), delta); }
+
+    # `from_`: the frame whose script asks. One in a sandbox may only go where it could send every frame that changes.
+    safe modifier func goFrom(from_: Frame?, delta: int): void {
         if (delta == 0) {
             self.reload();
             return;
         }
         let to = self.at + delta;
-        if (to < 0 or to >= self.entries.length()) {
-            self.embedder().onHistoryGo(self.number_, delta);
+        if (to < 0 or to >= self.steps.length()) {
+            if (self.maySend(from_, self.top)) { self.embedder().onHistoryGo(self.number_, delta); }
             return;
         }
         let me = self;
-        if (self.later(func(): void { safe { me.go(delta); } })) { return; }
-        let e = self.entries[to];
-        if (e.content == self.document_ and self.mayShow(e)) {
-            self.traverse(to, e);
+        if (self.later(func(): void { safe { me.goFrom(from_, delta); } })) { return; }
+        let s = self.steps[to];
+        let e = s.top;
+        let isOther = e.number != self.steps[self.at].top.number;
+        if (isOther and !self.maySend(from_, self.top)) { return; }
+        if (isOther and (e.content != self.document_ or !mayShow(self.top, e))) {
+            self.top.navigate(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = s.number, html = e.html, sandbox = e.sandbox));
             return;
         }
-        self.top.navigate(Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = e.number, html = e.html, sandbox = e.sandbox));
+        let changes = self.changesIn(self.top, s);
+        for (c in changes) { if (!self.maySend(from_, c.frame)) { return; } }
+        self.at = to;
+        self.ways = self.ways + 1;
+        let way = self.ways;
+        for (f in self.frames.values()) {
+            match (self.shown.get(f.number)) {
+                Some(x) => { if (!x.isBlank) { f.stay(); } }
+                None => {}
+            }
+        }
+        if (isOther) { self.traverse(edits: self.top, e); }
+        # The scripts that hear of it may take frames out, or go elsewhere themselves.
+        for (c in changes) {
+            let f = c.frame;
+            let x = c.to;
+            if (self.closed or self.ways != way) { return; }
+            match (f.content) {
+                Some(d) => {
+                    if (f.isOut()) { continue; }
+                    if (x.content == d.number and mayShow(f, x)) {
+                        self.shown[f.number] = x;
+                        self.traverse(edits: f, x);
+                    } else { f.navigate(Navigation(url = x.url, asker = x.asker, how = HISTORY_KEEP, entry = x.number, html = x.html)); }
+                }
+                None => {}
+            }
+        }
     }
 
-    # Whether the document that is shown can go to an entry as it is.
-    func mayShow(e: HistoryEntry): bool {
-        match (self.top.content) {
-            Some(c) => {
-                match (parseUrl(e.url, None)) {
-                    Some(u) => { return e.origin == c.policy.origin and mayBeShownAs(c.policy.url, u, self.embedder()); }
-                    None => { return false; }
+    func maySend(from_: Frame?, frame: Frame): bool {
+        return match (from_) {
+            Some(f) => f.allowed == None or f.maySend(frame),
+            None => true,
+        };
+    }
+
+    # What changes in the frames of `parent` with a step; of those in a frame that gets another document nothing is said.
+    func changesIn(parent: Frame, s: HistoryStep): list[HistoryChange] {
+        var out: list[HistoryChange] = [];
+        for (f in parent.children) {
+            match (s.inner.get(f.spot)) {
+                Some(e) => {
+                    match (self.shown.get(f.number)) {
+                        Some(x) => {
+                            if (x.number != e.number) { out.push(HistoryChange(f, e)); }
+                            if (x.content != e.content) { continue; }
+                        }
+                        None => { continue; }
+                    }
                 }
+                None => {}
             }
-            None => { return false; }
+            let more = self.changesIn(f, s);
+            for (c in more) { out.push(c); }
         }
+        return out;
     }
 
     # Goes to an entry of the document that is shown.
-    safe modifier func traverse(to: int, e: HistoryEntry): void {
-        let c = self.top.content!;
+    safe modifier func traverse(edits f: Frame, e: HistoryEntry): void {
+        let c = f.content!;
         let old = c.policy.url;
-        self.at = to;
         match (parseUrl(e.url, None)) {
             Some(u) => {
-                self.top.setAddress(u);
+                f.setAddress(u);
                 match (self.mainWorld(c)) {
                     Some(w) => { w.popState(e.state); }
                     None => {}
                 }
                 if (!c.closed) {
                     let moved = c.rendering.scrollTo(0, e.x, e.y);
-                    if (u.href() != old.href() and u.withoutFragment() == old.withoutFragment()) { self.top.addressChanged(old.href(), u.href()); }
+                    if (u.href() != old.href() and u.withoutFragment() == old.withoutFragment()) { f.addressChanged(old.href(), u.href()); }
                 }
             }
             None => {}
@@ -917,9 +1074,14 @@ pub class Page implements FrameOwner, PageServices, PageView {
         if (!self.isAsking()) { c.playMedia(); }
         if (c.closed) { return; }
         let scrolled = r.takeScrolled();
-        if (scrolled.length() > 0 and self.at >= 0 and f.number == self.top.number) {
-            let (x, y) = r.scrollOf(0);
-            self.entries[self.at].scrolled(x, y);
+        if (scrolled.length() > 0) {
+            match (self.entryShown(f)) {
+                Some(e) => {
+                    let (x, y) = r.scrollOf(0);
+                    e.scrolled(x, y);
+                }
+                None => {}
+            }
         }
         if (self.isAsking()) { return; }
         if (f.takeResized() and c.events.isHeard("resize")) { let heard = c.events.fire(WINDOW, "resize", false, false); }
@@ -1076,7 +1238,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub safe modifier func dropFrame(number: int): void {
         self.frames.remove(number);
         self.dropHost(number);
-        self.states.remove(number);
+        self.shown.remove(number);
+        self.restores.remove(number);
     }
 
     pub func topFrame(): Frame { return self.top; }
@@ -1097,69 +1260,289 @@ pub class Page implements FrameOwner, PageServices, PageView {
         }
     }
 
+    # The entry that a frame shows.
+    func entryShown(frame: Frame): HistoryEntry? {
+        if (frame.number != self.top.number) { return self.shown.get(frame.number); }
+        if (self.at < 0) { return None; }
+        return Some(self.steps[self.at].top);
+    }
+    safe modifier func nextEntry(): int {
+        self.lastEntry = self.lastEntry + 1;
+        return self.lastEntry;
+    }
+
     pub safe modifier func committed(frame: Frame, how: int, entry: int): void {
+        if (frame.content == None) { return; }
+        let c = frame.content!;
+        let url = c.policy.url.href();
+        if (frame.number != self.top.number) {
+            self.committedIn(frame, c, url, how, entry);
+            return;
+        }
+        let fresh = c.number != self.document_;
+        self.document_ = c.number;
+        if (fresh) {
+            self.found = [];
+            self.foundAt = -1;
+            self.restores.remove(frame.number);
+        }
+        if (how == HISTORY_KEEP) {
+            let to = self.stepAt(entry);
+            if (to >= 0) {
+                self.at = to;
+                let e = self.steps[to].top;
+                self.restores[frame.number] = e;
+                if (e.own(c.number, url, c.policy.origin, frame.given)) {
+                    for (s in self.steps) { if (s.top.number == e.number) { s.forgetIn(""); } }
+                    self.tidy();
+                }
+                return;
+            }
+        }
+        let e = HistoryEntry(self.nextEntry(), url, c.number, c.policy.origin, frame.given, frame.asker, frame.allowed, "", false);
+        # The step that it was to go to may be gone.
+        if (how != HISTORY_REPLACE or self.at < 0) {
+            var inner: dict[string, HistoryEntry] = {};
+            if (!fresh and self.at >= 0) { inner = copyOf(self.steps[self.at].inner); }
+            self.ways = self.ways + 1;
+            self.steps = self.steps.slice(0, self.at + 1);
+            self.steps.push(HistoryStep(self.nextEntry(), e, inner, false));
+            if (self.steps.length() > MOST_STEPS) { self.steps = self.steps.slice(1); }
+            self.at = self.steps.length() - 1;
+            return;
+        }
+        let old = self.steps[self.at].top.number;
+        for (s in self.steps) {
+            if (s.top.number != old) { continue; }
+            s.setTop(e);
+            if (fresh) { s.forgetIn(""); }
+        }
+        if (fresh) { self.tidy(); }
+    }
+
+    # The same of a frame in the page.
+    safe modifier func committedIn(frame: Frame, c: Content, url: string, how: int, entry: int): void {
+        let key = frame.spot;
+        let was = self.shown.get(frame.number);
+        let fresh = match (was) {
+            Some(x) => x.content != c.number,
+            None => true,
+        };
+        if (fresh) { self.restores.remove(frame.number); }
+        if (how == HISTORY_KEEP) {
+            match (self.entryIn(key, entry)) {
+                Some(e) => {
+                    self.shown[frame.number] = e;
+                    self.restores[frame.number] = e;
+                    if (e.own(c.number, url, c.policy.origin, frame.given)) {
+                        for (s in self.steps) { if (isOf(s, key, e.number)) { s.forgetIn(key); } }
+                        self.tidy();
+                    }
+                    self.limitTexts();
+                    return;
+                }
+                None => {}
+            }
+        }
+        let e = HistoryEntry(self.nextEntry(), url, c.number, c.policy.origin, frame.given, frame.asker, None, frame.wanted, was == None and url == "about:blank");
+        self.shown[frame.number] = e;
+        if (self.at < 0 or how == HISTORY_NONE) { return; }
+        # On a way through the history the step is that of the documents that are to come. Those that are there still, and what is in them, have no
+        # part in it.
+        let here = self.steps[self.at];
+        if (!self.isShowing(here, frame.parent!)) { return; }
+        match (was) {
+            Some(x) => { if (!x.isBlank and here.inner.containsKey(key) and !isOf(here, key, x.number)) { return; } }
+            None => {}
+        }
+        let isNext = match (was) {
+            Some(x) => how == HISTORY_PUSH and !x.isBlank and (!fresh or x.url != url or url.startsWith("about:srcdoc")) and self.hasRoomFor(e),
+            None => false,
+        };
+        # Room for the new step may cost the one shown.
+        let last = here;
+        if (isNext and self.makeStep()) {
+            let isAsked = self.act_ != self.paid and frame.userActs();
+            if (isAsked) { self.paid = self.act_; }
+            self.ways = self.ways + 1;
+            let inner = copyOf(last.inner);
+            let s = HistoryStep(self.nextEntry(), last.top, inner, !isAsked);
+            if (fresh) { s.forgetIn(key); }
+            s.put(key, e);
+            self.steps.push(s);
+            self.at = self.steps.length() - 1;
+            self.limitTexts();
+            return;
+        }
+        # It takes the place of what the frame showed in this step, wherever else that is; the first document of a frame was there in all steps of the
+        # document around it.
+        let old = match (self.steps[self.at].inner.get(key)) {
+            Some(x) => x.number,
+            None => -1,
+        };
+        for (s in self.steps) {
+            if (old >= 0 and !isOf(s, key, old)) { continue; }
+            if (old < 0 and (s.inner.containsKey(key) or !self.isShowing(s, frame.parent!))) { continue; }
+            if (fresh) { s.forgetIn(key); }
+            s.put(key, e);
+        }
+        if (fresh and old >= 0) { self.tidy(); }
+        self.limitTexts();
+    }
+
+    # Whether the history can keep the address and the text of one more document in a frame.
+    func hasRoomFor(e: HistoryEntry): bool { return self.textsKept() + sizeOf(e) <= MOST_OF_FRAME_TEXTS; }
+    ## The bytes of the addresses and texts that the history keeps for the documents in frames.
+    pub func textsKept(): int {
+        var known: dict[int, bool] = {};
+        var all = 0;
+        for (s in self.steps) {
+            for (x in s.inner.values()) {
+                if (known.containsKey(x.number)) { continue; }
+                known[x.number] = true;
+                all = all + sizeOf(x);
+            }
+        }
+        return all;
+    }
+
+    # Forgets what frames showed when it is too much, in the steps farthest away first. A frame that a step says nothing of stays as it is.
+    safe modifier func limitTexts(): void {
+        var all = self.textsKept();
+        if (all <= MOST_OF_FRAME_TEXTS) { return; }
+        for (round in 0..MOST_STEPS) {
+            var far = -1;
+            for (i in 0..self.steps.length()) {
+                if (i == self.at or self.steps[i].inner.len() == 0) { continue; }
+                if (far < 0 or apart(i, self.at) > apart(far, self.at)) { far = i; }
+            }
+            if (far < 0) { break; }
+            self.steps[far].forgetIn("");
+            all = self.textsKept();
+            if (all <= MOST_OF_FRAME_TEXTS) { break; }
+        }
+        let here = self.steps[self.at];
+        for (round in 0..MOST_FRAMES) {
+            if (all <= MOST_OF_FRAME_TEXTS) { break; }
+            var most = -1;
+            var key = "";
+            for ((k, e) in here.inner.entries()) {
+                if (sizeOf(e) > most) {
+                    most = sizeOf(e);
+                    key = k;
+                }
+            }
+            if (most < 0) { break; }
+            here.forget(key);
+            all = self.textsKept();
+        }
+        self.tidy();
+    }
+
+    # Makes room for a step of a frame after the one shown. The oldest that a frame made goes first; the page's own do not go for it.
+    safe modifier func makeStep(): bool {
+        var kept = self.steps.slice(0, self.at + 1);
+        if (kept.length() >= MOST_STEPS) {
+            var i = 1;
+            while (i < kept.length() and kept[i].top.number != kept[i - 1].top.number) { i = i + 1; }
+            if (i >= kept.length()) { return false; }
+            kept = kept.slice(0, i) + kept.slice(i + 1);
+        }
+        self.steps = kept;
+        self.at = kept.length() - 1;
+        return true;
+    }
+
+    # Whether the document in `frame` is that of a step.
+    func isShowing(s: HistoryStep, frame: Frame): bool {
+        if (frame.number == self.top.number) { return s.top.content == self.document_; }
         match (frame.content) {
             Some(c) => {
-                self.states.remove(frame.number);
-                if (frame.number != self.top.number) { return; }
-                let fresh = c.number != self.document_;
-                self.document_ = c.number;
-                let url = c.policy.url.href();
-                if (fresh) {
-                    self.found = [];
-                    self.foundAt = -1;
-                    self.restore = None;
+                match (s.inner.get(frame.spot)) {
+                    Some(e) => { return c.number == e.content; }
+                    None => { return false; }
                 }
-                if (how == HISTORY_KEEP) {
-                    let to = self.entryAt(entry);
-                    if (to >= 0) {
-                        self.at = to;
-                        let e = self.entries[to];
-                        e.own(c.number, url, c.policy.origin);
-                        self.restore = Some(e);
-                        return;
-                    }
-                }
-                self.lastEntry = self.lastEntry + 1;
-                let e = HistoryEntry(self.lastEntry, url, c.number, c.policy.origin, frame.given, frame.asker, frame.allowed);
-                # The entry that it was to go to may be gone.
-                if (how != HISTORY_REPLACE or self.at < 0) {
-                    self.entries = self.entries.slice(0, self.at + 1);
-                    self.entries.push(e);
-                    if (self.entries.length() > MOST_ENTRIES) { self.entries = self.entries.slice(1); }
-                    self.at = self.entries.length() - 1;
-                } else { self.entries[self.at] = e; }
             }
-            None => {}
+            None => { return false; }
         }
     }
 
-    func entryAt(number: int): int {
-        for (i in 0..self.entries.length()) { if (self.entries[i].number == number) { return i; } }
+    # Takes out steps in which nothing changes any more.
+    safe modifier func tidy(): void {
+        var kept: list[HistoryStep] = [];
+        var at = self.at;
+        for (i in 0..self.steps.length()) {
+            let s = self.steps[i];
+            if (kept.length() > 0) {
+                if (s.isLike(kept[kept.length() - 1])) {
+                    if (i <= self.at) { at = at - 1; }
+                    continue;
+                }
+            }
+            kept.push(s);
+        }
+        self.steps = kept;
+        self.at = at;
+    }
+
+    pub safe modifier func forgotten(frame: Frame): void {
+        if (self.closed or !self.shown.containsKey(frame.number)) { return; }
+        for (s in self.steps) { if (self.isShowing(s, frame.parent!)) { s.forget(frame.spot); } }
+        self.tidy();
+    }
+
+    pub func restored(frame: Frame, n: Navigation): Navigation {
+        if (self.at < 0 or !self.isShowing(self.steps[self.at], frame.parent!)) { return n; }
+        match (self.steps[self.at].inner.get(frame.spot)) {
+            Some(e) => {
+                if (e.wanted != n.url) { return n; }
+                # Its first document is the one that the page names now.
+                if (e.url == n.url) { return Navigation(url = n.url, asker = n.asker, how = HISTORY_KEEP, entry = e.number, html = n.html, referrer = n.referrer); }
+                return Navigation(url = e.url, asker = e.asker, how = HISTORY_KEEP, entry = e.number, html = e.html);
+            }
+            None => { return n; }
+        }
+    }
+
+    pub func entryOf(frame: Frame): int {
+        return match (self.shown.get(frame.number)) {
+            Some(e) => e.number,
+            None => -1,
+        };
+    }
+
+    func stepAt(number: int): int {
+        for (i in 0..self.steps.length()) { if (self.steps[i].number == number) { return i; } }
         return -1;
+    }
+    func entryIn(key: string, number: int): HistoryEntry? {
+        for (s in self.steps) { if (isOf(s, key, number)) { return s.inner.get(key); } }
+        return None;
     }
 
     # Goes back to where the user was, when the document has become long enough, or is complete.
     safe modifier func restoreScroll(): void {
-        match (self.restore) {
-            Some(e) => {
-                match (self.top.content) {
-                    Some(c) => {
-                        if (!c.complete) { return; }
-                        self.restore = None;
-                        if (e.x != 0 or e.y != 0) { let moved = c.rendering.scrollTo(0, e.x, e.y); }
+        if (self.restores.len() == 0) { return; }
+        let all = self.restores;
+        var kept: dict[int, HistoryEntry] = {};
+        for ((number, e) in all.entries()) {
+            match (self.frames.get(number)) {
+                Some(f) => {
+                    match (f.content) {
+                        Some(c) => { if (!c.complete) { kept[number] = e; } else if (e.x != 0 or e.y != 0) { let moved = c.rendering.scrollTo(0, e.x, e.y); } }
+                        None => {}
                     }
-                    None => {}
                 }
+                None => {}
             }
-            None => {}
         }
+        self.restores = kept;
     }
 
     pub func failed(url: string, reason: string): void { self.embedder().onLoadFailed(self.number_, url, reason); }
 
     pub safe modifier func loaded(frame: Frame): void {
-        if (frame.number == self.top.number and self.restore == None and frame.content != None) {
+        if (frame.number == self.top.number and !self.restores.containsKey(frame.number) and frame.content != None) {
             let c = frame.content!;
             let f = frame;
             if (c.policy.url.fragment != None and c.rendering.scrollOf(0) == (0, 0)) { f.goToFragment(); }
@@ -1282,6 +1665,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
                 let e = self.embedder();
                 let from_ = e.monotonic();
                 let since = self.slowSince;
+                let leftOut = self.leftOut;
+                let away = e.waited() - self.awayAt;
                 let all = self.askers;
                 # What runs meanwhile has a clock of its own.
                 try {
@@ -1289,8 +1674,9 @@ pub class Page implements FrameOwner, PageServices, PageView {
                     if (e.canWait()) { e.waitFor(func(): bool { return answer.done; }); }
                 } finally {
                     self.askers = all;
-                    self.slowSince = since;
-                    self.notCounted(from_);
+                    self.slowSince = since + e.monotonic() - from_;
+                    self.leftOut = leftOut;
+                    self.awayAt = e.waited() - away;
                 }
                 # An alert that cannot be waited for stays, as nothing hangs on its answer.
                 if (!answer.done and (kind != ASK_ALERT or e.canWait())) { self.takeBack(); }
@@ -1302,18 +1688,30 @@ pub class Page implements FrameOwner, PageServices, PageView {
     }
     pub safe modifier func shouldStop(origin: string): bool {
         if (self.stoppedTurn == self.turn) { return true; }
-        let now = self.embedder().monotonic();
-        if (self.slowTurn != self.turn and self.askers.length() == 0) { self.slowSince = now; }
+        if (self.slowTurn != self.turn and self.askers.length() == 0) { self.startClock(); }
         self.slowTurn = self.turn;
-        if (now - self.slowSince < SLOW) { return false; }
+        let e = self.embedder();
+        # The page stands still while its script waits, so one that does little else is asked about in the end.
+        let waited = self.leftOut + e.waited() - self.awayAt;
+        if (e.monotonic() - self.slowSince - (if (waited < MOST_LEFT_OUT) { waited } else { MOST_LEFT_OUT }) < SLOW) { return false; }
         # The user is being asked something else: this script ends, the one that waits for the answer does not.
         if (self.isAsking()) { return true; }
         let goOn = self.askAndWait(ASK_SLOW, origin, "A script on this page does not end, and nothing else on the page works until it does. Keep waiting?", "") != None;
-        self.slowSince = self.embedder().monotonic();
+        self.startClock();
         if (!goOn) { self.stoppedTurn = self.turn; }
         return !goOn;
     }
-    pub safe modifier func notCounted(from_: float): void { self.slowSince = self.slowSince + self.embedder().monotonic() - from_; }
+    safe modifier func startClock(): void {
+        let e = self.embedder();
+        self.slowSince = e.monotonic();
+        self.awayAt = e.waited();
+        self.leftOut = 0.0;
+    }
+    pub func scriptTime(): float {
+        let e = self.embedder();
+        return e.monotonic() - e.waited();
+    }
+    pub safe modifier func notCounted(from_: float): void { self.leftOut = self.leftOut + self.scriptTime() - from_; }
     # Declines what a script asks.
     safe modifier func takeBack(): void {
         for (q in self.questions.slice(0)) {
@@ -1346,49 +1744,83 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub func historyLength(): int {
         let given = self.embedder().historyLength(self.number_);
         if (given >= 0) { return given; }
-        return if (self.entries.length() == 0) { 1 } else { self.entries.length() };
+        return if (self.steps.length() == 0) { 1 } else { self.steps.length() };
     }
     pub func historyState(frame: Frame): string {
-        if (frame.number == self.top.number and self.at >= 0) { return self.entries[self.at].state; }
-        return self.states.get(frame.number) ?? "";
+        return match (self.entryShown(frame)) {
+            Some(e) => e.state,
+            None => "",
+        };
     }
-    # Whether a state of so many bytes can be kept. For the page itself the entries that are farthest away give theirs up; a frame takes nothing from others.
-    safe modifier func makeRoom(frame: int, n: int): bool {
+    # Whether a state of so many bytes can be kept. The entries of the same frame that are farthest away give theirs up; a frame takes nothing from
+    # others.
+    safe modifier func makeRoom(frame: Frame, n: int, replace: bool): bool {
         if (n > MOST_OF_STATE) { return false; }
+        let isTop = frame.number == self.top.number;
+        let most = if (isTop) { MOST_OF_STATES } else { MOST_OF_FRAME_STATES };
+        let here = match (self.entryShown(frame)) {
+            Some(e) => e.number,
+            None => -1,
+        };
         var all = n;
-        if (frame != self.top.number) {
-            for ((k, s) in self.states.entries()) { if (k != frame) { all = all + s.byteLength(); } }
-            return all <= MOST_OF_FRAME_STATES;
+        var known: dict[int, bool] = {};
+        # Those of this frame, and the first step of each.
+        var own: list[HistoryEntry] = [];
+        var places: list[int] = [];
+        for (i in 0..self.steps.length()) {
+            let s = self.steps[i];
+            if (isTop) {
+                if (known.containsKey(s.top.number)) { continue; }
+                known[s.top.number] = true;
+                all = all + s.top.state.byteLength();
+                own.push(s.top);
+                places.push(i);
+                continue;
+            }
+            for ((k, e) in s.inner.entries()) {
+                if (known.containsKey(e.number)) { continue; }
+                known[e.number] = true;
+                if (!replace or e.number != here) { all = all + e.state.byteLength(); }
+                if (k == frame.spot) {
+                    own.push(e);
+                    places.push(i);
+                }
+            }
         }
-        for (e in self.entries) { all = all + e.state.byteLength(); }
-        for (round in 0..MOST_ENTRIES) {
-            if (all <= MOST_OF_STATES) { return true; }
+        # A document that is in no step has a state all the same.
+        if (!isTop) {
+            for (e in self.shown.values()) {
+                if (known.containsKey(e.number) or (replace and e.number == here)) { continue; }
+                all = all + e.state.byteLength();
+            }
+        }
+        for (round in 0..MOST_STEPS + 1) {
+            if (all <= most) { return true; }
             var far = -1;
-            for (i in 0..self.entries.length()) {
-                if (i == self.at or self.entries[i].state == "") { continue; }
-                if (far < 0 or apart(i, self.at) > apart(far, self.at)) { far = i; }
+            for (i in 0..own.length()) {
+                if (own[i].number == here or own[i].state == "") { continue; }
+                if (far < 0 or apart(places[i], self.at) > apart(places[far], self.at)) { far = i; }
             }
             if (far < 0) { return false; }
-            let e = self.entries[far];
+            let e = own[far];
             all = all - e.state.byteLength();
             e.change("", e.url);
         }
-        return all <= MOST_OF_STATES;
+        return all <= most;
     }
     pub safe modifier func setHistory(frame: Frame, state: string, url: Url?, replace: bool): bool {
         let f = frame;
         if (f.content == None) { return true; }
-        if (!self.makeRoom(f.number, state.byteLength())) { return false; }
+        if (!self.makeRoom(f, state.byteLength(), replace)) { return false; }
         match (url) {
             Some(u) => { f.setAddress(u); }
             None => {}
         }
-        if (f.number != self.top.number) {
-            self.states[f.number] = state;
-            return true;
-        }
         if (!replace) { self.committed(f, HISTORY_PUSH, -1); }
-        self.entries[self.at].change(state, f.content!.policy.url.href());
+        match (self.entryShown(f)) {
+            Some(e) => { e.change(state, f.content!.policy.url.href()); }
+            None => {}
+        }
         return true;
     }
     pub func lastAct(): float { return self.act_; }
@@ -1404,7 +1836,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     pub safe modifier func beginAsking(asker: Content): void {
         # The clock of a script starts with the first call into it, whether or not the engine is asked before it is slow.
-        if (self.askers.length() == 0) { self.slowSince = self.embedder().monotonic(); }
+        if (self.askers.length() == 0) { self.startClock(); }
         self.askers.push(asker);
     }
     pub safe modifier func endAsking(): void {

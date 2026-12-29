@@ -79,6 +79,10 @@ class Site : Embedder {
     pub let clock: list[float];
     let network: NetworkSession?;
     let kept: StorageBackend?;
+    # How often "/hold" answers without a page.
+    let holds: list[int];
+    # What the embedder says that pages have waited in its calls.
+    let away: list[float];
     # What happens when a page asks to be closed.
     pub var closing: Option[fn(): void];
     # What goes on while the user is asked; without it nobody answers.
@@ -89,6 +93,8 @@ class Site : Embedder {
         self.pages = {};
         self.lines = [];
         self.clock = [0.0];
+        self.away = [0.0];
+        self.holds = [0];
         self.closing = None;
         self.meanwhile = None;
     }
@@ -111,6 +117,7 @@ class Site : Embedder {
         self.clock[0] = self.clock[0] + 0.05;
         return self.clock[0];
     }
+    pub override func waited(): float { return self.away[0]; }
     pub override func now(): float { return 1.7e12 + self.clock[0]; }
     pub override func entropy(n: int): bytes? {
         var out: list[int] = [];
@@ -124,6 +131,17 @@ class Site : Embedder {
     pub override func isStandardScheme(scheme: string): bool { return scheme == "app"; }
     pub override safe func serve(request: OutgoingRequest): Answer? {
         let path = request.url.split("?")[0];
+        if (path.endsWith("/arm")) { self.holds[0] = 1; }
+        if (path.endsWith("/hold") and self.holds[0] > 0) {
+            self.holds[0] = self.holds[0] - 1;
+            return Some(Answer(204, [], b""));
+        }
+        # A server that is slow, here and where the embedder waits for it.
+        if (path.contains("/slow")) { self.clock[0] = self.clock[0] + 6000.0; }
+        if (path.contains("/away")) {
+            self.clock[0] = self.clock[0] + 6000.0;
+            self.away[0] = self.away[0] + 6000.0;
+        }
         if (path == "app://x/echo") { return Some(Answer(201, [("content-type", "application/json"), ("x-method", request.method)], request.body)); }
         match (self.pages.get(path)) {
             Some(text) => { return Some(Answer(200, [("content-type", if (path.endsWith(".js")) { "text/javascript" } else if (path.endsWith(".json")) { "application/json" } else if (path.endsWith(".xml")) { "application/xml" } else if (path.endsWith(".svg")) { "image/svg+xml" } else { "text/html" })], bytesOf(text))); }
@@ -416,6 +434,143 @@ safe func test_js_ways_of_inner_frames(): void {
     expectEq(r.said(), "first|a|again|in|b|in|c|b|in", "ways of inner frames");
 }
 
+# A script is not slow for a server that is, unless it does nothing but wait for it.
+safe func test_js_waiting_is_not_slow(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>T</title><script>" + """
+        const get = u => { const x = new XMLHttpRequest(); x.open('GET', u, false); x.send(); return x.responseText; }, work = () => { for (let i = 0; i < 1000; i++) performance.now(); };
+        const next = f => new Promise(ok => { const from = performance.now(); setTimeout(() => { setTimeout(() => ok(Math.round((performance.now() - from) / 1000))); f(); }, 20); });
+        setTimeout(async () => {
+            const a = get('slow'); work(); console.log(a);
+            const b = get('away'); work(); console.log(b);
+            const m = await import('./slow.js'); work(); console.log(m.default);
+            console.log(await next(() => { get('away'); for (;;) performance.now(); }));
+            console.log(await next(() => { get('slow'); for (;;) performance.now(); }));
+            console.log(await next(() => { for (;;) get('slow'); }));
+            console.log(await next(() => { for (;;) get('away'); }), 'END');
+        }, 20);""" + "</script>", "slow": "slow", "away": "away", "slow.js": "export default 'module';"});
+    r.open("a");
+    for (i in 0..200) { if (!r.said().contains("END")) { r.wait(1000.0); } }
+    var said: list[string] = [];
+    for (l in r.site.lines) { if (!l.startsWith("ERROR ")) { said.push(l); } }
+    expectEq(said.join(","), "slow,away,module,11,11,66,66 END", "waiting");
+    expectEq((r.site.lines.length() - said.length()).to_string(), "4", "scripts that were stopped");
+}
+
+# Work on the document counts for the script that asks for it, so that one which does nothing else can be stopped as well. The site's clock
+# goes on with each look at it: of 3,000 nodes, every second call has to look.
+safe func test_js_work_counts(): void {
+    expectEq(runFor(200.0, "<div id=top></div>", """
+        const top_ = document.getElementById('top'); top_.innerHTML = '<p>text</p>'.repeat(1500);
+        const spent = f => { const from = performance.now(); for (let i = 0; i < 200; i++) f(i); return performance.now() - from; };
+        const live = top_.getElementsByTagName('b'), html = top_.innerHTML, range = new Range(), other = top_.cloneNode(true); range.selectNodeContents(top_);
+        const work = {
+            all: () => top_.querySelectorAll('b'), first: () => top_.querySelector('b'), text: () => top_.textContent, clone: () => top_.cloneNode(true),
+            equal: () => top_.isEqualNode(other), html: () => other.innerHTML = html + html, read: () => other.innerHTML + other.outerHTML,
+            live: i => { top_.lastChild.remove(); top_.append(document.createElement('p')); return live.length; }, range: () => range.cloneContents(),
+            normal: () => top_.normalize(), box: () => top_.getBoundingClientRect(), style: () => getComputedStyle(top_).color,
+        };
+        const idle = spent(() => top_.id);
+        console.log(idle < 1, Object.keys(work).filter(k => spent(work[k]) < 4).join() || 'all');
+    """), "true all", "what counts");
+}
+
+# What a worker's timer that closes it still does: its own promises run, the next timer does not.
+safe func test_js_worker_closes_itself(): void {
+    let r = Rig({"a": "<!DOCTYPE html><script>const w = new Worker('w.js'); w.onmessage = e => console.log(e.data);</script>",
+        "w.js": """setTimeout(() => { postMessage('one'); Promise.resolve().then(() => console.log('job')); close(); }, 1);
+setTimeout(() => console.log('second'), 2);
+for (const from = performance.now(); performance.now() - from < 20;);"""}, Some(PosixWorkers()));
+    r.open("a");
+    var until = clockMs(1) + 60000.0;
+    while (clockMs(1) < until and !r.said().contains("one")) { let next = r.page.tick(0); }
+    until = clockMs(1) + 100.0;
+    while (clockMs(1) < until) { let next = r.page.tick(0); }
+    r.engine.close();
+    expectEq(r.said(), "one|job", "a worker that closes itself");
+}
+
+# Steps of the frames are steps of the page: by scripts, by fragment and by a load, and again after the page was left.
+safe func test_js_history_of_frames(): void {
+    let r = Rig({"a": """<!DOCTYPE html><title>T</title><iframe src=f></iframe><iframe src=g></iframe><script>
+        const until = (t, name) => new Promise(ok => t.addEventListener(name, ok, { once: true })), say = (...a) => console.log(...a);
+        const [one, two] = document.querySelectorAll('iframe'), f = frames[0], g = frames[1];
+        const tell = () => say(history.length, f.location.search + f.location.hash, f.history.state, g.document.body.textContent);
+        onload = async () => {
+            if (sessionStorage.left) { tell(); history.go(-3); await until(two, 'load'); tell(); say('END'); return; }
+            tell();
+            f.history.pushState(1, '', '?p'); f.location.hash = 'x'; g.location = 'h'; await until(two, 'load'); tell();
+            history.back(); await until(two, 'load'); tell();
+            f.onpopstate = e => say('pop', e.state); f.onhashchange = e => say('hash');
+            f.history.back(); tell(); history.back(); tell();
+            history.go(3); await until(two, 'load'); tell();
+            f.location.reload(); await until(one, 'load'); tell();
+            sessionStorage.left = 1; location = 'b';
+        };</script>""", "f": "f", "g": "g", "h": "h", "b": "<script>onload = () => setTimeout(() => history.back(), 20);</script>"});
+    r.open("a");
+    r.wait(400.0);
+    expectEq(r.said(), "1  null g|4 ?p#x null h|4 ?p#x null g|pop 1|hash|4 ?p 1 g|pop null|4  null g|pop null|4 ?p#x null h|4 ?p#x null h|5 ?p#x null h|5  null g|END", "steps of frames");
+}
+
+# A frame in a sandbox goes through its own steps, a frame that is taken out takes its steps along, and what a frame does by itself does not hold up
+# the user, nor drive out the steps of the page.
+safe func test_js_history_of_frames_and_others(): void {
+    let r = Rig({"first": "<!DOCTYPE html><title>T</title>first", "a": """<!DOCTYPE html><title>T</title><div id=d><iframe src=f></iframe></div><iframe sandbox=allow-scripts src=in></iframe><script>
+        const wait = () => new Promise(ok => setTimeout(ok, 15)), say = (...a) => console.log(...a), f = document.querySelector('iframe'), text = i => frames[i].document.body.textContent;
+        onmessage = async e => {
+            say(e.data, history.length);
+            f.src = 'g'; await wait(); say(history.length, text(0));
+            frames[0].location.replace('h'); await wait(); say(history.length);
+            history.back(); await wait(); say(text(0));
+            history.forward(); await wait(); say(text(0));
+            f.remove(); await wait(); say(history.length);
+            history.pushState(5, ''); d.append(f); await wait(); say(history.length, text(1));
+            for (let i = 0; i < 200; i++) frames[1].history.pushState(i, '');
+            say(history.length, frames[1].history.state, history.state); history.go(-98); say(history.state, 'END');
+        };</script>""", "f": "f", "g": "g", "h": "h",
+        "in": """<script>
+        onpopstate = e => { if (e.state === 1) { history.go(-2); setTimeout(() => parent.postMessage('stayed at ' + history.state, '*'), 10); } };
+        onload = () => { history.pushState(1, ''); history.pushState(2, ''); history.back(); };</script>"""});
+    r.open("first");
+    r.open("a");
+    r.wait(400.0);
+    expectEq(r.said(), "stayed at 1 4|4 g|4|f|h|3|4 g|100 199 5|null END", "frames and others");
+    r.page.forward();
+    r.wait(50.0);
+    r.page.back();
+    r.wait(50.0);
+    expectEq(r.page.url() + " " + r.page.historyAt().to_string(), "app://x/a 1", "the steps that nobody asked for");
+}
+
+# On the way back the document that is still there has no part in the step of the one that is to come.
+safe func test_js_history_belongs_to_its_document(): void {
+    let r = Rig({"a": """<!DOCTYPE html><title>T</title><iframe src=hold></iframe><script>
+        const wait = () => new Promise(ok => setTimeout(ok, 20)), f = document.querySelector('iframe');
+        onload = async () => {
+            f.contentWindow.location = 'app://y/other'; await wait();
+            await fetch('arm'); history.back(); await wait();
+            frames[0].postMessage('go', '*'); await wait();
+            history.forward(); history.back(); await wait();
+            console.log(history.length, frames[0].document.body.textContent.trim(), frames[0].frames[0].document.body.textContent, 'END');
+        };</script>""", "arm": "", "hold": "hold<iframe src=app://x/child></iframe>", "child": "child", "app://y/planted": "planted",
+        "app://y/other": "<iframe src=app://x/child></iframe><script>onmessage = () => frames[0].location.replace('app://y/planted');</script>"});
+    r.open("a");
+    r.wait(400.0);
+    expectEq(r.said(), "2 hold child END", "the frame in the frame");
+}
+
+# What the history keeps of documents that were given as text has a limit, whatever page they were in.
+safe func test_js_history_of_large_texts(): void {
+    let page = "<!DOCTYPE html><title>T</title><iframe></iframe><script>document.querySelector('iframe').srcdoc = '<p>text</p><!--' + 'x'.repeat(9 << 20) + '-->'; let next = Number(location.pathname.slice(2)) + 1; onload = () => { if (next < 6 && !sessionStorage.back) setTimeout(() => location = 'p' + next, 10); else { sessionStorage.back = 1; console.log(next, history.length, frames[0].document.body.textContent); } };</script>";
+    let r = Rig({"p1": page, "p2": page, "p3": page, "p4": page, "p5": page});
+    r.open("p1");
+    r.wait(400.0);
+    expect(r.page.textsKept() <= 33554432, "the texts that are kept: " + r.page.textsKept().to_string());
+    r.page.go(-4);
+    r.wait(200.0);
+    expectEq(r.said(), "6 5 text|2 5 text", "pages with large texts");
+    expect(r.page.textsKept() <= 33554432, "the same after a way back: " + r.page.textsKept().to_string());
+}
+
 # As HTML and as XML a tree of any depth can be written.
 safe func test_js_deep_tree_as_text(): void {
     expectEq(run("", """
@@ -533,6 +688,43 @@ safe func test_js_frame_goes_on_after_errors(): void {
     r.wait(300.0);
     let no = "!SecurityError|";
     expectEq(r.said(), "!7|" + no + no + no + "symbol|in SecurityError|" + no + "fine|timer|job|end", "goes on");
+}
+
+# An error that another frame made and nobody caught reads as one of the page's own.
+safe func test_js_errors_of_other_frames(): void {
+    let tosses = "var tosses = [() => { throw new TypeError('far'); }, () => { document.createElement('1'); }, () => { throw { x: 1 }; }, () => { throw 7; }, () => { null.x; }];";
+    let r = Rig({"a": "<!DOCTYPE html><iframe src=b></iframe><script>" + tosses + """
+        let seen = [];
+        const all = list => {
+            seen = [];
+            for (const f of list) { const t = new EventTarget(); t.addEventListener('go', () => f()); t.dispatchEvent(new Event('go')); }
+            return seen.join();
+        };
+        onload = () => {
+            onerror = (text, url, line, column, e) => { seen.push(text + ' ' + (e && e.name)); return true; };
+            const own = all(tosses), far = all(frames[0].tosses);
+            console.log(own === far ? 'same' : own + ' / ' + far);
+            onerror = (text, url, line) => { console.log(url, line); return true; };
+            all([frames[0].tosses[0]]);
+            onerror = null;
+            all([frames[0].tosses[0]]);
+        };
+    </script>""", "b": "<script>\n" + tosses + "</script>"});
+    r.open("a");
+    r.wait(100.0);
+    expect(r.said().startsWith("same|app://x/b 2|ERROR Uncaught TypeError: far\n    at "), "errors of another frame: " + r.said());
+    expect(r.said().contains("(app://x/b:2:") or r.said().contains("at app://x/b:2:"), "with the place: " + r.said());
+    # A script of another origin says nothing, in whichever frame it ran.
+    let page = """<!DOCTYPE html><iframe src=/frame></iframe><script>onload = () => {
+        onerror = (text, url, line, column, e) => { console.log(text, url + '|', line, column, e); return true; };
+        const t = new EventTarget(), far = frames[0].toss;
+        t.addEventListener('go', () => far()); t.dispatchEvent(new Event('go'));
+    };</script>""";
+    let two = Rig({"a": ""}, None, Some(FontSet(None)), Some(NetworkSession(TwoSites(page), TrustStore(), FarClock(), FarChance())));
+    two.page.navigate("http://a.test/");
+    expect(two.page.settle(5000.0), "the page loads");
+    two.wait(100.0);
+    expectEq(two.said(), "Script error. | 0 0 null", "another origin's script in a frame");
 }
 
 # Two documents whose origin is "null" are not of one origin, whoever holds whom.
@@ -1336,6 +1528,28 @@ safe func test_js_frames_that_left(): void {
     r.wait(500.0);
     let said = r.said();
     expect(said.contains("hi app://x,second app://x 0"), "what frames do that are gone: " + said);
+    let endless = Rig({"a": "<!DOCTYPE html><title>T</title><script>setTimeout(() => console.log('goes on'), 3000); onmessage = e => console.log(e.data);</script><iframe src=f></iframe><iframe src=g></iframe>",
+        "f": "<script>const p = performance, me = frameElement; setTimeout(() => { me.remove(); for (;;) p.now(); });</script>",
+        "g": "<p>x<script>const pm = parent.postMessage, me = frameElement, d = document; setTimeout(() => { me.remove(); d.body.getBoundingClientRect(); pm('last words', '*'); });</script>"});
+    endless.open("a");
+    endless.wait(4000.0);
+    expect(endless.said().contains("last words"), "it does what it still had to do: " + endless.said());
+    expect(endless.said().contains("goes on"), "a frame that is gone does not hold up the page: " + endless.said());
+    # Whether it goes or stays, its time is that of the script that calls it.
+    for (act in ["me.remove(); for (;;) p.now();", "for (const from = p.now(); p.now() - from < 100;); me.remove();"]) {
+        let many = Rig({"a": "<!DOCTYPE html><title>T</title><body><script>setTimeout(() => {" + """
+            const from = performance.now();
+            setTimeout(() => console.log(performance.now() - from < 8000 ? 'in time' : 'late'));
+            for (;;) {
+                const f = document.createElement('iframe'); document.body.append(f);
+                const spin = f.contentWindow.Function('me', 'const p = performance; """ + act + """');
+                try { spin(f); } catch (e) {}
+            }
+        }, 200);</script>"""});
+        many.open("a");
+        many.wait(12000.0);
+        expect(many.said().contains("in time"), "nor do many of them, one after the other: " + many.said());
+    }
 }
 
 # Frames keep their states next to those of the page around them.
@@ -1454,6 +1668,8 @@ class SiteLine implements Connection {
         if (path.startsWith("/to/")) { return Held(bytesOf("HTTP/1.1 302 Found\r\nLocation: http://b.test/" + path.substring(4, path.byteLength()) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")); }
         let (kind, body) = if (path.endsWith(".css")) { ("text/css", "#e { color: red } @media all { #e { top: 1px } }") }
             else if (path.endsWith("n.js") and path != "/own.js") { ("text/javascript", ";") }
+            else if (path == "/toss.js") { ("text/javascript", "function toss() { throw new Error('secret'); }") }
+            else if (path == "/frame") { ("text/html", "<script src=http://b.test/toss.js></script>") }
             else if (path == "/late.js") { ("text/javascript", "Promise.reject(new Error('r1')); Promise.reject('r2'); setTimeout(() => { throw 'plain' }); setTimeout(() => eval('throw new Error(1)'));") }
             else if (path.endsWith(".js")) { ("text/javascript", "setTimeout(() => { throw new Error('told later') }); throw 'told';") }
             else if (path.endsWith(".svg")) { ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4' fill='#123456'/></svg>") }
