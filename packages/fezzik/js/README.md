@@ -119,7 +119,8 @@ Their results for this version are not here yet: the runs of LibJS's tests and o
 
 ## Known
 
-- When the system refuses the heap more memory, a script gets a RangeError, "Out of memory". Loup's own lists and texts have no such answer: a process that is refused
+- When the system refuses the heap more memory, a script usually gets a RangeError, "Out of memory"; when the refusal
+  meets the list of values held between two collections, the script is stopped instead and cannot catch it. Loup's own lists and texts have no such answer: a process that is refused
   memory for one of them ends. An embedder that limits the memory of a process should give pages processes of their own.
 
 ## Not yet
