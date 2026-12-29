@@ -38,7 +38,7 @@ A value is an `int`. `fezzik.js.value` has the tests (`isObj`, `isStr`, `isNum`,
 
 | | |
 |---|---|
-| `JsEngine(host: JsHost, limits: JsLimits)` | `JsLimits {heapWords, steps, stack, nesting}`, all with defaults; `QuietHost()` is a host for tests |
+| `JsEngine(host: JsHost, limits: JsLimits)` | `JsLimits {heapWords, steps, stack, nesting}`, all with defaults; `QuietHost()` is a host for tests. Throws `JsStop` when the system has no memory for it, as `newRealm` may |
 | `newRealm(): int`, `newRealmWith(globalClass, payload)` | a global object with all built-ins, or one of a host class; `globalOf(realm)`, `setGlobalThis(realm, o)`, `enterRealm(realm)` |
 | `evalScript(realm, source, name): JsResult` | `JsResult {ok, value, message, stack, stopped}` |
 | `evalScriptAt(realm, source, name, line)` | the same for a source that begins at a line of its file; a failed `JsResult` has `source`, `line` and `column`: where the error was made, or where a value that is no Error was thrown; line 0 when that is not known |
@@ -85,7 +85,7 @@ arguments of `call`, and both of `resolvePromise`). In a loop over a list of pai
 
 A value is one int (NaN-boxing): the bits of a double, or, in the range of the negative NaNs, a small integer or a tag and an address; so values need no allocation, equal
 numbers have equal bits, and the common tests are comparisons of ints. Loup counts references and never frees a cycle, so cells
-name each other by address in one row of words (`words.lphc`), which a mark and sweep collector clears; a cell costs its words and no allocation of Loup's. Registers and
+name each other by address in one row of words (`words.lphc`; `rows.lphc` asks the system for its memory as it grows), which a mark and sweep collector clears; a cell costs its words and no allocation of Loup's. Registers and
 frames are rows too: a call allocates nothing. Compiled code, the trees and scopes behind it and a closed realm go with the collector as well.
 
 No method of these classes may be called `finalize`: Loup takes that for a destructor, and then guards every read of a list, which made the engine ten times slower.

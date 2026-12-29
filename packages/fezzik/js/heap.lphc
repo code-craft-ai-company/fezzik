@@ -43,6 +43,8 @@ pub const KIND_SHIFT: int = 32;
 pub const CHECK_HELD: bool = false;
 pub const SIZE_MASK: int = 0xFFFFFFFF;
 pub const MARK: int = 0x1000000000000000;
+# Marked, but there was no room to note that its words are still to be looked at.
+const WAITING: int = 0x2000000000000000;
 
 # A table: insertion-ordered entries [key, value, extra] with a hash index once there are more than eight.
 pub const T_USED: int = 1;
@@ -56,6 +58,11 @@ const EXACT: int = 256;
 
 ## The most words a heap can have.
 const MOST_WORDS: int = 134217728;
+const MOST_MARKS: int = 16777216;
+# Words behind the heap that the system has given already: when it gives no more, a part lasts until the next collection, and
+# SPARE_ERROR of them are for the error that a script hears of.
+const SPARE: int = 262144;
+const SPARE_ERROR: int = 100000;
 const MOST_TEMPS: int = 16777216;
 # Kept free below it, for the error that says so.
 const SPARE_TEMPS: int = 65536;
@@ -87,9 +94,16 @@ pub abstract class Heap {
     pub var due: int = 0;
     ## The most words the heap may have.
     pub var limitWords: int = 0;
+    # `limitWords` before the system refused memory; 0 when it did not since the last collection.
+    var usualLimit: int = 0;
     pub var liveWords: int = 0;
     pub var collections: int = 0;
-    var markStack: list[int] = [];
+    # Marked cells whose words are still to be looked at.
+    let marks: Words = Words(MOST_MARKS);
+    var markTop: int = 0;
+    ## How many there may be; the others are found by a walk through the heap.
+    pub var mostMarks: int = MOST_MARKS;
+    var anyWaiting: bool = false;
     var weaks: list[int] = [];
     var weakCells: list[int] = [];
 
@@ -126,14 +140,16 @@ pub abstract class Heap {
         let m = self;
         safe {
             m.freeHead.reach(EXACT);
-            m.temps.reach(8192);
             m.tempLimit = 8192;
             m.limitWords = if (limitWords > MOST_WORDS - 4000000) { MOST_WORDS - 4000000 } else { limitWords };
-            m.mem.reserve(m.limitWords + 4000000);
-            m.mem.reach(65536);
+            # With the usual limit of 64,000,000 this is just within 2 ** 26: a row reserves a power of two.
+            m.mem.reserve(m.limitWords + 3000000);
+            m.due = if (CHECK_HELD) { 1500 } else { 2000000 };
+        }
+        if (!self.temps.reach(8192) or !self.marks.reach(8192) or !self.mem.reachWith(65536, SPARE)) { throw JsStop("out of memory"); }
+        safe {
             m.cur = 2;
             m.curEnd = m.mem.size;
-            m.due = if (CHECK_HELD) { 1500 } else { 2000000 };
         }
     }
 
@@ -198,13 +214,12 @@ pub abstract class Heap {
         let usual = MOST_TEMPS - SPARE_TEMPS;
         if (t < usual) {
             let to = if (t * 2 < usual) { t * 2 } else { usual };
-            m.temps.reach(to);
+            if (!m.temps.reach(to)) { throw JsStop("out of memory"); }
             safe { m.tempLimit = to; }
             return;
         }
         # The last ones are for the error object; without a collection after it there are no more.
-        if (t >= MOST_TEMPS) { throw JsStop("out of memory"); }
-        m.temps.reach(MOST_TEMPS);
+        if (t >= MOST_TEMPS or !m.temps.reach(MOST_TEMPS)) { throw JsStop("out of memory"); }
         safe {
             m.tempLimit = MOST_TEMPS;
             m.due = 0;
@@ -273,14 +288,34 @@ pub abstract class Heap {
         if (start + n > to) { to = start + n; }
         if (to > self.limitWords) {
             to = start + n;
-            if (to > self.limitWords) { self.heapFull(); }
+            if (to > self.limitWords) { self.full(); }
         }
-        m.mem.reach(to);
+        if (!m.mem.reachWith(to, SPARE) and !m.mem.reachWith(start + n, SPARE)) { self.scarce(start + n); }
         safe {
             m.cur = start;
             m.curEnd = m.mem.size;
         }
         return start;
+    }
+
+    # Raises the script's error, unless there is no more for the error either.
+    func full(): void {
+        if (self.limitWords >= self.mem.most()) { throw JsStop("out of memory"); }
+        self.heapFull();
+    }
+
+    # The system gives no more memory: makes n words usable out of the spare ones, or raises the script's error. A collection is due.
+    func scarce(n: int): void {
+        let m = self;
+        if (self.usualLimit == 0) {
+            safe {
+                m.usualLimit = m.limitWords;
+                m.due = 0;
+                if (m.limitWords > m.mem.opened - SPARE_ERROR) { m.limitWords = m.mem.opened - SPARE_ERROR; }
+            }
+            if (n > self.limitWords) { self.full(); }
+        }
+        if (n > self.mem.opened or !m.mem.reach(n)) { throw JsStop("out of memory"); }
     }
 
     pub func raiseLimit(words: int): void {
@@ -335,7 +370,7 @@ pub abstract class Heap {
             if (CHECK_HELD and self.isStale(v)) { return; }
             if ((h & MARK) == 0) {
                 self.mem[a] = h | MARK;
-                self.markStack.push(a);
+                self.later(a);
             }
         }
     }
@@ -352,9 +387,45 @@ pub abstract class Heap {
     pub func reachRealm(a: int): void { }
     pub var anyClosing: bool = false;
 
+    # Notes a marked cell whose words are still to be looked at.
+    func later(a: int): void {
+        let m = self;
+        let t = m.markTop;
+        if (t >= m.marks.size or t >= m.mostMarks) {
+            if (m.anyWaiting or t >= m.mostMarks or !m.marks.reach(t * 2)) {
+                safe { m.anyWaiting = true; }
+                m.mem[a] = m.mem[a] | WAITING;
+                return;
+            }
+        }
+        m.marks[t] = a;
+        safe { m.markTop = t + 1; }
+    }
+
     func drain(): void {
-        while (self.markStack.length() > 0) {
-            let a = self.markStack.pop();
+        self.drainMarks();
+        let m = self;
+        while (self.anyWaiting) {
+            safe { m.anyWaiting = false; }
+            let end = self.mem.size;
+            var a = 2;
+            while (a < end) {
+                let h = self.mem[a];
+                if ((h & WAITING) != 0) {
+                    m.mem[a] = h ^ WAITING;
+                    self.later(a);
+                    self.drainMarks();
+                }
+                a = a + (h & SIZE_MASK);
+            }
+        }
+    }
+
+    func drainMarks(): void {
+        let m = self;
+        while (self.markTop > 0) {
+            safe { m.markTop = m.markTop - 1; }
+            let a = self.marks[self.markTop];
             let h = self.mem[a];
             let kind = (h >> KIND_SHIFT) & 0xFF;
             if (kind == K_STRING or kind == K_BIGINT or kind == K_RAW) { continue; }
@@ -380,7 +451,7 @@ pub abstract class Heap {
                     if (CHECK_HELD and self.isStale(v)) { continue; }
                     if ((g & MARK) == 0) {
                         self.mem[b] = g | MARK;
-                        self.markStack.push(b);
+                        self.later(b);
                     }
                 }
             }
@@ -484,6 +555,10 @@ pub abstract class Heap {
             m.asked = 0;
             m.collections = m.collections + 1;
             m.due = if (CHECK_HELD) { 1500 } else if (live > 2000000) { live } else { 2000000 };
+            if (m.usualLimit != 0) {
+                m.limitWords = m.usualLimit;
+                m.usualLimit = 0;
+            }
             if (m.due > m.limitWords / 4) { m.due = m.limitWords / 4; }
         }
     }
