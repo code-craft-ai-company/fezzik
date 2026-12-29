@@ -34,8 +34,17 @@ Test: `tools/check` runs `tests/cases.lphc` on Stage0's interpreter (5 to 10 min
 the same from the test file (Stage0's test runner cannot run Loup's compiler itself: "unsupported instruction: FfiBoundaryCheck"), `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
 code generator. It runs the 31 scripts of the cases in 2.3 s of processor time, compiling included, with 274 MB at most.
 
+`web.dom` asks its host for most things by a text through `web.js` ("loup:page listen …"); `WebPage.asked` answers. What it does not know it refuses, and
+the script gets a ValueError with the reason.
+
 ## Not yet
 
+- In a page: `engine/guest_world.lphc` does not build together with `js` with the present Loup (an error in Loup's own sources, by a name both have),
+  and the application does not add the language.
+- Of `web.dom`: listening on the window or with `capture`; `onLoad`, `activeElement`, `hasFocus`, `currentUrl`, `navigate`, the history, messages between
+  frames, style sheets, form fields, the parts of a request beyond `fetch` and `fetchRequest`, headers and bytes of an answer; of an event
+  `currentTarget` and `relatedTarget`; of an element `tag`, `parent`, `children`, `closest`, `matches`, `contains`, `connected`, `insertBefore`,
+  the selection, the scroll position, `innerExtent`, `contentExtent` and the capture of a pointer.
 - `await` at the top level of a script. `runtime.compile`, `runtime.debug`. `runtime.ui().stdout` with the grant `ui` writes to the process.
 - A page's own modules need a `ModuleStore` that writes files; without one their import is an error.
 - The helpers of ui.web for dragging and slots are written after loup-web.js and have no test. Nor has ui.web itself.

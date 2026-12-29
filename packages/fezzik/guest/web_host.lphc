@@ -28,6 +28,13 @@ const HELPER_RELAYOUT: int = 5;
 
 # Handles from here on are events and responses; nodes stay below.
 const PASSING: int = 4294967296;
+# How web.dom asks its host beyond the basic calls, through web.js, and the one function of a script that the answers go to.
+const PAGE_CALL: string = "loup:page ";
+const PROGRAM: string = "loup:program ";
+# Between the fields of an answer that has several.
+const SEP: string = "\u{1f}";
+# Texts that a script may put down for a later question.
+const MOST_HELD: int = 100;
 # Steps between two looks at the clock and the memory.
 const STEPS_PER_CHECK: int = 1024;
 
@@ -51,6 +58,15 @@ pub class GuestCallback {
     pub let session: int;
     pub var slot: int;
     pub let helper: Option[Helper];
+    ## For a listener, timer or request of web.dom: the script's own number of it. `slot` is then the function of the whole script, which
+    ## gets this number and a value as text.
+    pub var number: string = "";
+    ## The name for web.dom: "program number".
+    pub var name: string = "";
+    pub var node: int = -1;
+    pub var event: string = "";
+    pub var once: bool = false;
+    pub var timer: int = 0;
 
     pub func constructor(kind: int, session: int, slot: int, helper: Option[Helper]) {
         self.kind = kind;
@@ -137,6 +153,12 @@ pub class WebPage implements WebHost {
     var openError: string;
     # Nodes that a helper already looks after: "drag:5".
     var watched: dict[string, bool];
+    # For web.dom: the callback of each script's one function, by its number, and those of its listeners, timers and requests, by name.
+    var programs: dict[string, int];
+    var lastProgram: int;
+    var named: dict[string, int];
+    var held: dict[int, string];
+    var lastHeld: int;
 
     pub func constructor(host: PageHost, limits: GuestLimits) {
         self.host = host;
@@ -158,6 +180,11 @@ pub class WebPage implements WebHost {
         self.openLine = "";
         self.openError = "";
         self.watched = {};
+        self.programs = {};
+        self.lastProgram = 0;
+        self.named = {};
+        self.held = {};
+        self.lastHeld = 0;
     }
 
     pub modifier func setKeeper(k: Option[EntryKeeper]): void { self.keeper = k; }
@@ -266,6 +293,11 @@ pub class WebPage implements WebHost {
         }
         let c = found.unwrap();
         let gone = self.callbacks.remove(id);
+        if (c.name != "") {
+            # Its function is that of the whole script.
+            let old = self.named.remove(c.name);
+            return;
+        }
         if (c.session < 0 or c.session >= sessions.len()) {
             return;
         }
@@ -549,12 +581,16 @@ pub class WebPage implements WebHost {
         if (cb_id < 0) {
             return;
         }
-        let verb = if (method == "") { "GET" } else { method };
-        let sent = if (verb == "GET" or verb == "HEAD") { "" } else { body };
         safe {
-            self.host.fetch(url, verb, sent, self.register(RESPONSE));
+            self.fetchFor(url, method, body, self.register(RESPONSE));
         }
         self.back();
+    }
+
+    func fetchFor(url: string, method: string, body: string, callback: int): void {
+        let verb = if (method == "") { "GET" } else { method };
+        let sent = if (verb == "GET" or verb == "HEAD") { "" } else { body };
+        self.host.fetch(url, verb, sent, callback);
     }
 
     pub func resp_status(h: int): int {
@@ -594,6 +630,8 @@ pub class WebPage implements WebHost {
             }
             if (name.starts_with("__ww_")) {
                 out = self.component(name, arg);
+            } else if (name.starts_with(PAGE_CALL)) {
+                out = self.asked(name[PAGE_CALL.len():name.len()], arg);
             } else {
                 out = self.host.callScript(name, arg);
             }
@@ -607,8 +645,269 @@ pub class WebPage implements WebHost {
             return;
         }
         safe {
-            self.host.exportFunction(name, self.register(EXPORT));
+            let id = self.register(EXPORT);
+            if (name.starts_with(PROGRAM)) {
+                # Not for the page's JavaScript.
+                self.programs[name[PROGRAM.len():name.len()]] = id;
+                return;
+            }
+            self.host.exportFunction(name, id);
         }
+    }
+
+    # ---- The questions of web.dom ----
+
+    # "name argument argument" and a free text. The answer: "" for nothing, "=" before a free text, "!" before the reason of a refusal,
+    # which web.dom throws as a ValueError.
+    modifier func asked(question: string, text: string): string {
+        let words = question.split(" ");
+        let name = words[0];
+        var a: list[string] = [];
+        for (i in 1..7) {
+            a.push(if (i < words.len()) { words[i] } else { "" });
+        }
+        if (name.starts_with("event.")) {
+            return self.askedEvent(name, a, text);
+        }
+        if (name.starts_with("answer.")) {
+            return self.askedAnswer(name, a);
+        }
+        match (name) {
+            "program" => {
+                self.lastProgram = self.lastProgram + 1;
+                return self.lastProgram.to_string();
+            }
+            "hold" => {
+                if (self.held.len() >= MOST_HELD) {
+                    return "!too many texts are held";
+                }
+                self.lastHeld = self.lastHeld + 1;
+                self.held[self.lastHeld] = text;
+                return self.lastHeld.to_string();
+            }
+            "listen" => { return self.listen(a, text); }
+            "listen.end" => {
+                self.endNamed(a[0] + " " + a[1]);
+                return "";
+            }
+            "timer" => {
+                let c = self.callbackFor(TIMER, a[0], a[1]);
+                if (c < 0) {
+                    return "!unknown program";
+                }
+                let ms = whole(a[2]);
+                let known = self.callbacks[c];
+                safe {
+                    known.timer = self.host.setTimer(if (ms < 0) { 0 } else { ms }, c);
+                }
+                return "";
+            }
+            "timer.end" => { return if (self.endNamed(a[0] + " " + a[1])) { "1" } else { "0" }; }
+            "fetch.plain" => {
+                let method = self.taken(a[2]);
+                let body = self.taken(a[3]);
+                let c = self.callbackFor(RESPONSE, a[0], a[1]);
+                if (c < 0) {
+                    return "!unknown program";
+                }
+                self.fetchFor(text, method, body, c);
+                return "";
+            }
+            "component.written" => { return "0"; }
+            _ => {}
+        }
+        return self.askedNode(name, a, text);
+    }
+
+    # A text put down with "hold", which is used once.
+    modifier func taken(number: string): string {
+        let n = whole(number);
+        let t = self.held.get(n) ?? "";
+        let old = self.held.remove(n);
+        return t;
+    }
+
+    # A callback that tells the program of web.dom's `number`; -1 when there is no such program.
+    modifier func callbackFor(kind: int, program: string, number: string): int {
+        let id = self.programs.get(program) ?? -1;
+        if (id < 0) {
+            return -1;
+        }
+        let p = self.callbacks[id];
+        let c = GuestCallback(kind, p.session, p.slot, None);
+        safe {
+            c.number = number;
+            c.name = program + " " + number;
+        }
+        let made = self.keep(c);
+        self.named[c.name] = made;
+        return made;
+    }
+
+    # Ends a listener or a timer; false when it is over already.
+    modifier func endNamed(name: string): bool {
+        let id = self.named.get(name) ?? -1;
+        if (id < 0) {
+            return false;
+        }
+        self.endListening(id);
+        let c = self.callbacks[id];
+        if (c.timer != 0) {
+            self.host.clearTimer(c.timer);
+        }
+        let gone = self.callbacks.remove(id);
+        let old = self.named.remove(name);
+        return true;
+    }
+
+    ## Takes the listener behind a callback from its node.
+    pub func endListening(id: int): void {
+        match self.callbacks.get(id) {
+            Some(c) => {
+                if (c.node >= 0) {
+                    self.host.removeListener(c.node, c.event, id);
+                }
+            }
+            None => {}
+        }
+    }
+
+    # program, number, target, "-" with the letters of the options.
+    modifier func listen(a: list[string], event: string): string {
+        if (a[2] == "window") {
+            return "!this browser does not let Loup listen on the window yet";
+        }
+        if (a[3].contains("c")) {
+            return "!this browser does not let Loup listen with `capture` yet";
+        }
+        let n = if (a[2] == "document") { self.host.document() } else { self.node(whole(a[2])) };
+        if (n < 0) {
+            return "";
+        }
+        let id = self.callbackFor(LISTENER, a[0], a[1]);
+        if (id < 0) {
+            return "!unknown program";
+        }
+        let c = self.callbacks[id];
+        safe {
+            c.node = n;
+            c.event = event;
+            c.once = a[3].contains("o");
+        }
+        self.host.addListener(n, event, id);
+        return "";
+    }
+
+    modifier func askedEvent(name: string, a: list[string], text: string): string {
+        let e = self.event(whole(a[0]));
+        if (e < 0) {
+            return "!an event can be read only while its handler runs";
+        }
+        match (name) {
+            "event.passes" => { return bit(self.host.eventPath(e).contains(self.node(whole(a[1])))); }
+            "event.key" => {
+                return [self.heldKeys(e), bit(self.host.eventProperty(e, "repeat") == "true"), bit(self.host.eventProperty(e, "isComposing") == "true"),
+                    self.host.eventProperty(e, "code"), self.host.eventProperty(e, "key")].join(SEP);
+            }
+            "event.pointer" => {
+                var out: list[string] = [self.heldKeys(e)];
+                for (p in ["clientX", "clientY", "pageX", "pageY", "button", "buttons", "pointerId", "pointerType", "deltaX", "deltaY"]) {
+                    let v = self.host.eventProperty(e, p);
+                    out.push(if (v == "" and p != "pointerType") { "0" } else { v });
+                }
+                return out.join(SEP);
+            }
+            "event.input" => {
+                return [bit(self.host.eventProperty(e, "isComposing") == "true"), self.host.eventProperty(e, "inputType"),
+                    self.host.eventProperty(e, "data")].join(SEP);
+            }
+            _ => {}
+        }
+        return notOffered(name);
+    }
+
+    func heldKeys(e: int): string {
+        var out: list[string] = [];
+        for (p in ["shiftKey", "ctrlKey", "altKey", "metaKey"]) {
+            out.push(bit(self.host.eventProperty(e, p) == "true"));
+        }
+        return out.join(SEP);
+    }
+
+    func askedAnswer(name: string, a: list[string]): string {
+        match self.responses.get(whole(a[0])) {
+            Some(r) => {
+                if (name == "answer.status") {
+                    return "=" + r.status.to_string();
+                }
+                if (name == "answer.text") {
+                    return "=" + r.text;
+                }
+                return notOffered(name);
+            }
+            None => {
+                return "!a Response can be read only while the callback that got it runs";
+            }
+        }
+    }
+
+    # The questions about a node: its handle is the last argument, but for "all".
+    modifier func askedNode(name: string, a: list[string], text: string): string {
+        match (name) {
+            "all" => {
+                let n = if (a[0] == "document") { self.host.document() } else { self.node(whole(a[0])) };
+                var out: list[string] = [];
+                if (n >= 0) {
+                    for (x in self.host.querySelectorAll(n, text)) {
+                        out.push(self.handle(x).to_string());
+                    }
+                }
+                return out.join(" ");
+            }
+            "get" => {
+                let h = whole(a[0]);
+                let e = self.event(h);
+                if (e >= 0) {
+                    return "=" + self.host.eventProperty(e, text);
+                }
+                let n = self.node(h);
+                return if (n < 0) { "=" } else { "=" + self.host.property(n, text) };
+            }
+            "set" => {
+                let n = self.node(whole(a[1]));
+                if (n >= 0) {
+                    self.host.setProperty(n, a[0], text);
+                }
+                return "";
+            }
+            "style" => {
+                let n = self.node(whole(a[1]));
+                if (n >= 0) {
+                    self.host.setStyle(n, a[0], text);
+                }
+                return "";
+            }
+            "do" => {
+                let n = self.node(whole(a[1]));
+                if (n >= 0) {
+                    let done = self.host.callMethod(n, if (a[0] == "focusInPlace") { "focus" } else { a[0] });
+                }
+                return "";
+            }
+            "bounds" => {
+                let n = self.node(whole(a[0]));
+                if (n < 0) {
+                    return "0 0 0 0";
+                }
+                var out: list[string] = [];
+                for (v in self.host.rect(n)) {
+                    out.push(v.to_string());
+                }
+                return out.join(" ");
+            }
+            _ => {}
+        }
+        return notOffered(name);
     }
 
     pub func wc_define(tag: string, attrs: string, on_connect_cb: int, on_attr_cb: int): void {
@@ -876,6 +1175,28 @@ pub class WebPage implements WebHost {
         self.host.removeAttribute(h.node, "data-dragging");
         self.host.dispatchEvent(h.host, h.event, h.size.to_string(), true, true);
     }
+}
+
+func notOffered(name: string): string { return "!this browser does not offer '" + name + "' to Loup yet"; }
+
+func bit(on: bool): string { return if (on) { "1" } else { "0" }; }
+
+# A whole number from a script: 0 when the text is none, or one of more than 15 digits.
+func whole(text: string): int {
+    let below = text.starts_with("-");
+    let digits = if (below) { text[1:text.len()] } else { text };
+    if (digits == "" or digits.byteLength() > 15) {
+        return 0;
+    }
+    var n = 0;
+    for (i in 0..digits.byteLength()) {
+        let c = digits.byteAt(i) as int;
+        if (c < 48 or c > 57) {
+            return 0;
+        }
+        n = n * 10 + c - 48;
+    }
+    return if (below) { 0 - n } else { n };
 }
 
 # `count` fields of a text split at "|"; the last keeps any further "|".

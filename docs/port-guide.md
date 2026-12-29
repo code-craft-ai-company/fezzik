@@ -182,6 +182,22 @@ decode it at run time.
 Few tests, for now: one `tests/<name>_test.lpscr` per package with the cases that show that the main path works. The large suites (WPT,
 test262) come when the parts stand together.
 
+## A change of `LOUP_COMMIT`
+
+A new Loup is a new compiler, a new library and, for `guest`, a new part of the program. The suites of `process`, `js`, `engine` and the application do not
+show all of that. Run as well:
+
+- `packages/fezzik/guest/tools/check build`, all cases. `guest` compiles Loup's front end and interpreter in, and is the host of `web.dom`, `web.js`,
+  `web.storage` and `web.components`. Read before that what changed in `source/testsites/loup-web.js`, in those modules and in `interface WebHost`:
+  a call that the host does not know is no error of the build. `check` covers the package and not `engine/guest_world.lphc`.
+- The native tests of every other package, not only of those four.
+- `--own` (the compiler that Fezzik ships with) and `--libos`: the bootstrap compiler proves nothing about them.
+- `js/tools/conformance.py`, and `js/tools/test262.py` against the counts of the last time: wrong code shows there first. `js/tools/speed.py` with LTO on.
+- Memory: `tools/losses.py`, `tools/soak/run`, and valgrind on the application with a page that loads, sends and stores. A new compiler can free too
+  early or not at all, and tests pass over both. Look also whether the ways round in the table under Memory are still needed.
+- `process/tools/hostile` and `sandbox/tools/hostile`: they rest on the system calls that the runtime makes.
+- The type check of the application for macOS and Windows.
+
 ## Each package's README.md
 
 What it does, its public functions with one line each, "Not yet", and the sources. Under a page.
