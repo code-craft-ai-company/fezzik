@@ -1,185 +1,295 @@
 @mode(host.native)
 
-# GIF89a with its animations.
+# GIF89a with its animations, decoded in steps.
 
 from fezzik.base.bitmap import (Bitmap, DecodedImage);
-from fezzik.codec.common import (ImageError, Canvas, le16, isAt);
+from fezzik.codec.common import (ImageError, StepReader, Canvas, KEEP, CLEAR, RESTORE, grow, le16, packedLe16, isAt);
+from fezzik.compress.packed import (Packed, packed, partOfPacked);
 
-final class GifReader {
-    let d: bytes;
-    var at: int = 0;
-    var width: int = 0;
-    var height: int = 0;
+# What the next step does.
+const LOOK: int = 0;
+const BLOCKS: int = 1;
+const SKIP: int = 2;
+const FILL: int = 3;
+const CODES: int = 4;
+const DRAW: int = 5;
+const DONE: int = 6;
+
+# About what one step does: blocks, and pixels or codes.
+const STEP_BLOCKS: int = 256;
+const STEP_PIXELS: int = 8192;
+
+pub final class GifReader : StepReader {
+    let d: Packed;
+    let maxPixels: int;
+    var at: int = 13;
+    var stage: int = LOOK;
+    # Where it goes on after the data blocks that are skipped.
+    var after: int = BLOCKS;
+    var canvas: Canvas? = None;
+    # The pixels that the images may still have, whatever part of them the canvas shows.
+    var room: int;
+    var loops: int = 1;
+    var globalColors: list[int] = [];
+    # From the graphic control extension before an image.
+    var delay: int = 0;
+    var clear: int = -1;
+    var disposal: int = 0;
+    # The image: its place, its pixels, and the next one of them.
+    var left: int = 0;
+    var top: int = 0;
+    var picture: Bitmap = Bitmap(0, 0, false, []);
+    var isInterlaced: bool = false;
+    var palette: list[int] = [];
+    var x: int = 0;
+    var y: int = 0;
+    var pass: int = 0;
     # LZW: for each code the one before it and its last byte, and the bytes of a string, last one first.
     var prefix: list[int];
     var suffix: list[int];
     var stack: list[int];
+    # The size of the first codes and of the next one, the code that is defined next, the last one read and its string's first byte.
+    var least: int = 0;
+    var bits: int = 0;
+    var next: int = 0;
+    var old: int = -1;
+    var firstByte: int = 0;
+    # The bits that were read, and what is left of the data block.
+    var acc: int = 0;
+    var n: int = 0;
+    var blockLeft: int = 0;
 
-    pub func constructor(d: bytes) {
+    pub func constructor(d: Packed, maxPixels: int) {
+        super();
         self.d = d;
+        self.maxPixels = maxPixels;
+        self.room = maxPixels;
         self.prefix = [0 for i in 0..4097];
         self.suffix = [0 for i in 0..4097];
         self.stack = [0 for i in 0..4098];
     }
 
-    pub safe modifier func read(maxPixels: int): DecodedImage {
-        let size = self.d.len();
-        if (size < 13) { throw ImageError("gif: no header"); }
-        self.width = le16(self.d, 6);
-        self.height = le16(self.d, 8);
-        let canvas = Canvas(self.width, self.height, maxPixels);
-        let flags = self.d[10] as int;
-        self.at = 13;
-        var globalColors: list[int] = [];
-        if ((flags & 0x80) != 0) { globalColors = self.colors(flags & 7); }
-        # The pixels that the images may still have, whatever part of them the canvas shows.
-        var room = maxPixels;
-        var loops = 1;
-        # From the graphic control extension before an image.
-        var delay = 0;
-        var clear = -1;
-        var disposal = 0;
-        while (self.at < size and canvas.hasRoom()) {
-            let block = self.d[self.at];
+    pub override func isSized(): bool { return self.stage != LOOK; }
+
+    ## Does some of the work, mostly less than half a millisecond. True when `result` is there.
+    pub override safe modifier func step(): bool {
+        if (self.stage == LOOK) {
+            self.look();
+        } else if (self.stage == BLOCKS) {
+            self.blocks();
+        } else if (self.stage == SKIP) {
+            self.skip();
+        } else if (self.stage == FILL) {
+            if (grow(edits: self.picture, (self.picture.width * self.picture.height + 1) / 2)) { self.begin(); }
+        } else if (self.stage == CODES) {
+            self.codes();
+        } else if (self.stage == DRAW) {
+            self.draw();
+        }
+        return self.stage == DONE;
+    }
+
+    safe modifier func look(): void {
+        if (self.d.length() < 13) { throw ImageError("gif: no header"); }
+        self.width = packedLe16(self.d, 6);
+        self.height = packedLe16(self.d, 8);
+        let canvas = Canvas(self.width, self.height, self.maxPixels);
+        self.canvas = Some(canvas);
+        let flags = self.d.at(10);
+        if ((flags & 0x80) != 0) { self.globalColors = self.colors(flags & 7); }
+        self.stage = BLOCKS;
+    }
+
+    safe modifier func finish(): void {
+        # Asked before the canvas has a name: what a name holds when an exception passes is not freed in a native build.
+        if (self.canvas!.count() == 0) { throw ImageError("the image has no frame"); }
+        let all = self.canvas!.result(self.loops);
+        self.result = Some(all);
+        self.stage = DONE;
+    }
+
+    # Goes over blocks up to an image that is to be decoded.
+    safe modifier func blocks(): void {
+        let d = self.d;
+        let size = d.length();
+        var some = 0;
+        while (self.at < size and self.canvas!.hasRoom()) {
+            if (some == STEP_BLOCKS) { return; }
+            some = some + 1;
+            let block = d.at(self.at);
             self.at = self.at + 1;
             if (block == 0x21) {
                 if (self.at + 1 >= size) { break; }
-                let label = self.d[self.at];
-                let start = self.at + 2;
+                self.extension(self.at + 2);
                 self.at = self.at + 1;
-                if (label == 0xF9 and start + 4 <= size) {
-                    let f = self.d[start] as int;
-                    delay = le16(self.d, start + 1) * 10;
-                    clear = if ((f & 1) != 0) { self.d[start + 3] as int } else { -1 };
-                    disposal = (f >> 2) & 7;
-                } else if (label == 0xFF and (isAt(self.d, start, b"NETSCAPE2.0") or isAt(self.d, start, b"ANIMEXTS1.0"))
-                    and start + 15 <= size and self.d[start + 12] == 1) {
-                    let n = le16(self.d, start + 13);
-                    loops = if (n == 0) { 0 } else { n + 1 };
-                }
-                self.skipBlocks();
+                self.after = BLOCKS;
+                self.stage = SKIP;
+                return;
             } else if (block == 0x2C) {
                 if (self.at + 9 > size) { break; }
-                let x = le16(self.d, self.at);
-                let y = le16(self.d, self.at + 2);
-                let w = le16(self.d, self.at + 4);
-                let h = le16(self.d, self.at + 6);
-                let f = self.d[self.at + 8] as int;
-                self.at = self.at + 9;
-                var colors = globalColors;
-                if ((f & 0x80) != 0) { colors = self.colors(f & 7); }
-                if (w == 0 or h == 0) {
-                    self.at = self.at + 1;
-                    self.skipBlocks();
-                } else {
-                    if (w * h > room) {
-                        if (canvas.count() > 0) { break; }
-                        throw ImageError("the image is too large");
-                    }
-                    room = room - w * h;
-                    let pix = self.image(w, h, (f & 0x40) != 0, colors, clear);
-                    if (pix.len() == 0) { throw ImageError("gif: damaged image data"); }
-                    if (disposal == 3) { canvas.save(); }
-                    let frame = Bitmap(w, h, false, pix);
-                    canvas.place(x, y, frame, true);
-                    canvas.show(delay);
-                    if (disposal == 2) {
-                        canvas.clear(x, y, w, h);
-                    } else if (disposal == 3) {
-                        canvas.restore();
-                    }
-                }
-                delay = 0;
-                clear = -1;
-                disposal = 0;
+                self.image();
+                return;
             } else if (block == 0x3B) {
                 break;
             }
         }
-        return canvas.result(loops);
+        self.finish();
     }
 
-    safe modifier func skipBlocks(): void {
-        while (self.at < self.d.len()) {
-            let n = self.d[self.at] as int;
-            self.at = self.at + 1 + n;
-            if (n == 0) { return; }
+    safe modifier func extension(start: int): void {
+        let label = self.d.at(start - 2);
+        # Named: what is made for a call is never freed in a native build (docs/loup-findings.md).
+        let d = partOfPacked(self.d, start, 15);
+        if (label == 0xF9 and d.len() >= 4) {
+            let f = d[0] as int;
+            self.delay = le16(d, 1) * 10;
+            self.clear = if ((f & 1) != 0) { d[3] as int } else { -1 };
+            self.disposal = (f >> 2) & 7;
+        } else if (label == 0xFF and (isAt(d, 0, b"NETSCAPE2.0") or isAt(d, 0, b"ANIMEXTS1.0")) and d.len() == 15 and d[12] == 1) {
+            let n = le16(d, 13);
+            self.loops = if (n == 0) { 0 } else { n + 1 };
         }
+    }
+
+    # The head of an image.
+    safe modifier func image(): void {
+        let d = self.d;
+        self.left = packedLe16(d, self.at);
+        self.top = packedLe16(d, self.at + 2);
+        let w = packedLe16(d, self.at + 4);
+        let h = packedLe16(d, self.at + 6);
+        let f = d.at(self.at + 8);
+        self.at = self.at + 9;
+        var colors = self.globalColors;
+        if ((f & 0x80) != 0) { colors = self.colors(f & 7); }
+        if (w == 0 or h == 0) {
+            self.at = self.at + 1;
+            self.after = BLOCKS;
+            self.stage = SKIP;
+            self.forget();
+            return;
+        }
+        if (w * h > self.room) {
+            if (self.canvas!.count() == 0) { throw ImageError("the image is too large"); }
+            self.finish();
+            return;
+        }
+        self.room = self.room - w * h;
+        if (self.at >= d.length()) { throw ImageError("gif: damaged image data"); }
+        self.least = d.at(self.at);
+        self.at = self.at + 1;
+        if (self.least < 1 or self.least > 11) { throw ImageError("gif: damaged image data"); }
+        self.palette = [];
+        for (i in 0..(1 << self.least)) {
+            self.palette.push(if (i == self.clear) { 0 } else if (i < colors.len()) { colors[i] } else { 0xFF000000 });
+        }
+        self.isInterlaced = (f & 0x40) != 0;
+        self.picture = Bitmap(w, h, false, []);
+        self.stage = FILL;
+    }
+
+    # The next image has a graphic control extension of its own, or none.
+    safe modifier func forget(): void {
+        self.delay = 0;
+        self.clear = -1;
+        self.disposal = 0;
+    }
+
+    safe modifier func skip(): void {
+        var some = 0;
+        while (self.at < self.d.length()) {
+            if (some == STEP_PIXELS) { return; }
+            some = some + 1;
+            let n = self.d.at(self.at);
+            self.at = self.at + 1 + n;
+            if (n == 0) { break; }
+        }
+        self.stage = self.after;
     }
 
     safe modifier func colors(bits: int): list[int] {
         var out: list[int] = [];
         for (i in 0..(2 << bits)) {
-            if (self.at + 3 > self.d.len()) { break; }
-            out.push(0xFF000000 | ((self.d[self.at] as int) << 16) | ((self.d[self.at + 1] as int) << 8) | (self.d[self.at + 2] as int));
+            if (self.at + 3 > self.d.length()) { break; }
+            out.push(0xFF000000 | (self.d.at(self.at) << 16) | (self.d.at(self.at + 1) << 8) | self.d.at(self.at + 2));
             self.at = self.at + 3;
         }
         return out;
     }
 
-    # The pixels of one image, transparent where it has none; empty when it has no data at all.
-    safe modifier func image(w: int, h: int, interlaced: bool, colors: list[int], clear: int): list[uint32] {
-        var pix: list[uint32] = [0 as uint32 for i in 0..w * h];
-        if (self.at >= self.d.len()) { return []; }
-        let least = self.d[self.at] as int;
-        self.at = self.at + 1;
-        if (least < 1 or least > 11) { return []; }
-        var palette: list[uint32] = [];
-        for (i in 0..(1 << least)) {
-            palette.push((if (i == clear) { 0 } else if (i < colors.len()) { colors[i] } else { 0xFF000000 }) as uint32);
-        }
-        let clearCode = 1 << least;
+    safe modifier func begin(): void {
+        let clearCode = 1 << self.least;
         for (i in 0..clearCode) {
             self.suffix[i] = i;
         }
-        var bits = least + 1;
-        var next = clearCode + 2;
-        var old = -1;
-        var firstByte = 0;
-        var acc = 0;
-        var n = 0;
-        var left = 0;
-        var x = 0;
-        var y = 0;
-        var row = 0;
-        var pass = 0;
+        self.bits = self.least + 1;
+        self.next = clearCode + 2;
+        self.old = -1;
+        self.firstByte = 0;
+        self.acc = 0;
+        self.n = 0;
+        self.blockLeft = 0;
+        self.x = 0;
+        self.y = 0;
+        self.pass = 0;
+        self.stage = CODES;
+    }
+
+    # Some codes of the image. What it has no data for stays transparent.
+    safe modifier func codes(): void {
+        let d = self.d;
+        let b = self.picture;
+        let w = b.width;
+        let h = b.height;
+        let size = d.length();
+        let clearCode = 1 << self.least;
+        var bits = self.bits;
+        var next = self.next;
+        var old = self.old;
+        var acc = self.acc;
+        var n = self.n;
+        var x = self.x;
+        var row = self.y * w;
+        var work = 0;
         var done = false;
-        let size = self.d.len();
-        while (!done) {
+        while (!done and work < STEP_PIXELS) {
+            work = work + 1;
             while (n < bits) {
-                if (left == 0) {
-                    if (self.at >= size or self.d[self.at] == 0) {
+                if (self.blockLeft == 0) {
+                    if (self.at >= size or d.at(self.at) == 0) {
                         done = true;
                         break;
                     }
-                    left = self.d[self.at] as int;
+                    self.blockLeft = d.at(self.at);
                     self.at = self.at + 1;
                 }
                 if (self.at >= size) {
                     done = true;
                     break;
                 }
-                acc = acc | ((self.d[self.at] as int) << n);
+                acc = acc | (d.at(self.at) << n);
                 n = n + 8;
                 self.at = self.at + 1;
-                left = left - 1;
+                self.blockLeft = self.blockLeft - 1;
             }
             if (done) { break; }
             var code = acc & ((1 << bits) - 1);
             acc = acc >> bits;
             n = n - bits;
             if (code == clearCode) {
-                bits = least + 1;
+                bits = self.least + 1;
                 next = clearCode + 2;
                 old = -1;
                 continue;
             }
-            if (code == clearCode + 1) { break; }
-            if (code > next or (old < 0 and code >= clearCode) or (code == next and next >= 4096)) { break; }
+            if (code == clearCode + 1 or code > next or (old < 0 and code >= clearCode) or (code == next and next >= 4096)) {
+                done = true;
+                break;
+            }
             let current = code;
             var top = 0;
             if (code == next) {
-                self.stack[0] = firstByte;
+                self.stack[0] = self.firstByte;
                 top = 1;
                 code = old;
             }
@@ -188,42 +298,61 @@ final class GifReader {
                 top = top + 1;
                 code = self.prefix[code];
             }
-            firstByte = code;
+            self.firstByte = code;
             self.stack[top] = code;
             top = top + 1;
             if (old >= 0 and next < 4096) {
                 self.prefix[next] = old;
-                self.suffix[next] = firstByte;
+                self.suffix[next] = code;
                 next = next + 1;
                 if (next == (1 << bits) and bits < 12) { bits = bits + 1; }
             }
             old = current;
+            work = work + top;
             while (top > 0) {
                 top = top - 1;
-                pix[row + x] = palette[self.stack[top]];
+                b.put(row + x, self.palette[self.stack[top]]);
                 x = x + 1;
                 if (x == w) {
                     x = 0;
-                    if (!interlaced) {
-                        y = y + 1;
-                    } else {
-                        y = y + (if (pass == 0) { 8 } else { 16 >> pass });
-                        while (y >= h and pass < 3) {
-                            pass = pass + 1;
-                            y = 8 >> pass;
-                        }
-                    }
-                    if (y >= h) {
+                    self.nextRow(h);
+                    if (self.y >= h) {
                         done = true;
                         break;
                     }
-                    row = y * w;
+                    row = self.y * w;
                 }
             }
         }
-        self.at = self.at + left;
-        self.skipBlocks();
-        return pix;
+        self.bits = bits;
+        self.next = next;
+        self.old = old;
+        self.acc = acc;
+        self.n = n;
+        self.x = x;
+        if (!done) { return; }
+        self.at = self.at + self.blockLeft;
+        self.after = DRAW;
+        self.stage = SKIP;
+        self.canvas!.draw(self.left, self.top, b, true, self.delay, if (self.disposal == 2) { CLEAR } else if (self.disposal == 3) { RESTORE } else { KEEP });
+        self.picture = Bitmap(0, 0, false, []);
+        self.forget();
+    }
+
+    safe modifier func nextRow(h: int): void {
+        if (!self.isInterlaced) {
+            self.y = self.y + 1;
+            return;
+        }
+        self.y = self.y + (if (self.pass == 0) { 8 } else { 16 >> self.pass });
+        while (self.y >= h and self.pass < 3) {
+            self.pass = self.pass + 1;
+            self.y = 8 >> self.pass;
+        }
+    }
+
+    safe modifier func draw(): void {
+        if (self.canvas!.step()) { self.stage = BLOCKS; }
     }
 }
 
@@ -232,6 +361,9 @@ pub func isGif(d: bytes): bool { return isAt(d, 0, b"GIF87a") or isAt(d, 0, b"GI
 pub func gifSize(d: bytes): (int, int)? { return Some((le16(d, 6), le16(d, 8))); }
 
 pub func decodeGif(d: bytes, maxPixels: int): DecodedImage {
-    let r = GifReader(d);
-    safe { return r.read(maxPixels); }
+    let r = GifReader(packed(d), maxPixels);
+    safe {
+        while (!r.step()) {}
+    }
+    return r.result!;
 }
