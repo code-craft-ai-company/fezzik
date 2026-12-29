@@ -37,6 +37,7 @@ Layers: `PushFilter` runs `filter` over what is drawn in it, `PushMask` puts its
 `BackdropFilter` reads what the current layer has so far, not the ones below it. `FilterFunction.Reference` is left out here.
 
 A canvas's shadow is made on a picture of the part of the canvas that the shape and its blur touch; one of more than 16 million px is not drawn.
+An operation that changes what lies around the shape too (`copy`, `source-in` and the like) is done in strips of 2 million px.
 
 Not yet: subpixel (LCD) text, colour spaces other than sRGB, drawing on
 more than one core. In the canvas: shadow offsets are rounded to whole px, `letterSpacing`, `wordSpacing` and `direction` by text content (one
