@@ -23,7 +23,8 @@ How it goes: `render` walks the tree into a scene (`scene`: paths, glyphs, pictu
 `gradients` and `effects`; `lower` turns the scene into display items. A `<filter>` and a clip of several paths become a bitmap (`raster`).
 
 Bounds: `<use>`, patterns, markers and measuring may add 20000 elements to those of the tree; elements 192 deep and references 32 deep;
-cycles draw nothing.
+cycles draw nothing. The surfaces that a bitmap has open at once, for filters, opacity, masks and clips in each other, have 64 million px in all;
+beyond that a filtered group is left out, others are drawn without the effect.
 
 ## Not yet
 

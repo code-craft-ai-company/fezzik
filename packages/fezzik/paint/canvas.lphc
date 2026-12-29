@@ -14,7 +14,7 @@ from fezzik.paint.device import (Device, roundPx);
 from fezzik.paint.raster import (StrokeStyle, strokePath, pathContains);
 from fezzik.paint.scale import (scaled);
 from fezzik.paint.shader import (inverse);
-from fezzik.paint.surface import (Surface, premultiply, unpremultiply, scalePixel, fillRow);
+from fezzik.paint.surface import (MAX_SIDE, Surface, premultiply, unpremultiply, scalePixel, fillRow);
 from fezzik.paint.text import (GlyphCache);
 from fezzik.paint.trig import (sine, cosine, PI, TAU);
 
@@ -36,6 +36,8 @@ const STYLE_RADIAL: int = 2;
 const STYLE_CONIC: int = 3;
 const STYLE_PATTERN: int = 4;
 const MOST_SAVED: int = 10000;
+## A shadow whose picture would have more px than this is not drawn.
+pub const SHADOW_PX: int = 16000000;
 
 func finite(v: float): bool { return v < 1.0e30 and v > -1.0e30; }
 
@@ -181,6 +183,8 @@ pub class Canvas2D {
     let glyphs: GlyphCache;
     var device: Device;
     var saved: list[CanvasState] = [];
+    ## The sides of the picture that the last shadow was made on, 0 when it lay out of sight or was too large.
+    pub var shadowSize: (int, int) = (0, 0);
     # The current path, in px of the canvas: a point is transformed when it is added.
     var path: Path = Path();
     var hasPoint: bool = false;
@@ -536,10 +540,14 @@ pub class Canvas2D {
     safe modifier func drawPath(path: Path, m: Matrix, evenOdd: bool, style: CanvasStyle): void {
         let state = self.state;
         if (casts(state)) {
-            let side = self.shadowDevice();
-            if (usePaint(edits: side, style, state)) {
-                side.fillPath(path, m, evenOdd);
-                self.castShadow(side);
+            match (self.shadowDevice(path, m)) {
+                Some(side) => {
+                    if (usePaint(edits: side, style, state)) {
+                        side.fillPath(path, m, evenOdd);
+                        self.castShadow(side);
+                    }
+                }
+                None => {}
             }
         }
         let d = self.device;
@@ -559,38 +567,73 @@ pub class Canvas2D {
 
     # ---- Shadows ----
 
-    ## A device to draw the shape on that casts a shadow into the canvas.
-    safe func shadowDevice(): Device {
+    ## A device to draw the shape on that casts a shadow into the canvas, as large as what `shape`, through m, and its blur touch of what shows.
+    ## None when that is too large.
+    safe modifier func shadowDevice(shape: Path, m: Matrix): Device? {
         let state = self.state;
+        let d = self.device;
         let far = reach(boxWidth(state.shadowBlur / 2.0));
-        let s = Surface(self.surface.width + 2 * far, self.surface.height + 2 * far);
-        let d = Device(s);
-        d.start(shares: s, -far - roundPx(state.shadowX), -far - roundPx(state.shadowY));
-        return d;
+        let b = boundsOf(shape, m);
+        # Where the shape has to be for its shadow to lie in the clip.
+        let left = d.x0 - roundPx(state.shadowX);
+        let top = d.y0 - roundPx(state.shadowY);
+        let right = left + d.x1 - d.x0;
+        let bottom = top + d.y1 - d.y0;
+        var x0 = maxOf(b.0, left) - far;
+        let y0 = maxOf(b.1, top) - far;
+        var w = minOf(b.2, right) + far - x0;
+        var h = minOf(b.3, bottom) + far - y0;
+        self.shadowSize = (0, 0);
+        if (d.isEmpty() or w <= 0 or h <= 0) {
+            w = 0;
+            h = 0;
+        }
+        if (w > MAX_SIDE) {
+            # The clip is no wider: only some of what is around it is left out, on both sides.
+            x0 = x0 + (w - MAX_SIDE) // 2;
+            w = MAX_SIDE;
+        }
+        if (w * h > SHADOW_PX) {
+            return None;
+        }
+        self.shadowSize = (w, h);
+        let s = Surface(w, h);
+        let side = Device(s);
+        side.start(shares: s, x0, y0);
+        return Some(side);
     }
 
     ## Draws the shadow of what stands on `side`.
     safe modifier func castShadow(side: Device): void {
         let state = self.state;
-        let w = side.target.width;
-        let h = side.target.height;
-        let width = boxWidth(state.shadowBlur / 2.0);
+        let picture = side.target;
+        let w = picture.width;
+        let h = picture.height;
         var cells: list[int] = [];
-        for (p in side.target.bitmap.pixels) {
+        for (p in picture.bitmap.pixels) {
             cells.push(((p as int) >> 24) << 8);
         }
-        blurPlane(edits: cells, w, h, width);
+        blurPlane(edits: cells, w, h, boxWidth(state.shadowBlur / 2.0));
         let color = premultiply(state.shadowColor);
-        let shadow = Surface(w, h);
         var i = 0;
         while (i < w * h) {
-            shadow.bitmap.pixels[i] = scalePixel(color, (cells[i] + 128) >> 8) as uint32;
+            picture.bitmap.pixels[i] = scalePixel(color, (cells[i] + 128) >> 8) as uint32;
             i = i + 1;
         }
         let d = self.device;
-        d.shader.pixels(shadow.bitmap, side.originX + roundPx(state.shadowX), side.originY + roundPx(state.shadowY), 255);
-        d.useShader();
+        let x0 = side.originX + roundPx(state.shadowX);
+        let y0 = side.originY + roundPx(state.shadowY);
         d.op = state.op;
+        if (isUnbounded(state.op)) {
+            # Around it there is no shadow, which changes the canvas too.
+            d.useColor(0);
+            d.fillRect(d.x0, d.y0, d.x1, y0);
+            d.fillRect(d.x0, y0 + h, d.x1, d.y1);
+            d.fillRect(d.x0, y0, x0, y0 + h);
+            d.fillRect(x0 + w, y0, d.x1, y0 + h);
+        }
+        d.shader.pixels(picture.bitmap, x0, y0, 255);
+        d.useShader();
         d.fillRect(d.x0, d.y0, d.x1, d.y1);
         d.op = OP_OVER;
     }
@@ -651,7 +694,10 @@ pub class Canvas2D {
         var from_ = image;
         var straight = false;
         let place = roundRectPath(px, py, qx, qy, []);
-        if (m.b == 0.0 and m.c == 0.0 and m.a > 0.0 and m.d > 0.0 and floor(x0) == x0 and floor(y0) == y0 and floor(outW) == outW and floor(outH) == outH) {
+        # Far larger ones are no whole numbers of px, but go through the matrix.
+        let isNear = x0 > -1.0e9 and x0 < 1.0e9 and y0 > -1.0e9 and y0 < 1.0e9 and outW < 1.0e9 and outH < 1.0e9;
+        if (isNear and m.b == 0.0 and m.c == 0.0 and m.a > 0.0 and m.d > 0.0 and floor(x0) == x0 and floor(y0) == y0 and floor(outW) == outW
+            and floor(outH) == outH) {
             # On whole px: made in the size it has there, only where it shows.
             let vx = clampInt(-x0, 0, outW);
             let vy = clampInt(-y0, 0, outH);
@@ -688,11 +734,15 @@ pub class Canvas2D {
             }
         }
         if (casts(state)) {
-            let side = self.shadowDevice();
-            side.shader.image(from_, toImage, state.smooth, 0.0, 0.0, alpha);
-            side.useShader();
-            side.fillPath(place, m, false);
-            self.castShadow(side);
+            match (self.shadowDevice(place, m)) {
+                Some(side) => {
+                    side.shader.image(from_, toImage, state.smooth, 0.0, 0.0, alpha);
+                    side.useShader();
+                    side.fillPath(place, m, false);
+                    self.castShadow(side);
+                }
+                None => {}
+            }
         }
         let d = self.device;
         if (not straight) {
@@ -863,10 +913,14 @@ pub class Canvas2D {
             return;
         }
         if (casts(state)) {
-            let side = self.shadowDevice();
-            if (usePaint(edits: side, state.fill, state)) {
-                self.drawRuns(edits: side, runs, start, m);
-                self.castShadow(side);
+            match (self.shadowDevice(placeOfRuns(runs, start), m)) {
+                Some(side) => {
+                    if (usePaint(edits: side, state.fill, state)) {
+                        self.drawRuns(edits: side, runs, start, m);
+                        self.castShadow(side);
+                    }
+                }
+                None => {}
             }
         }
         let d = self.device;
@@ -916,6 +970,44 @@ func alphaOf(state: CanvasState): int { return roundPx((if (state.alpha > 1.0) {
 
 func casts(state: CanvasState): bool {
     return ((state.shadowColor >> 24) & 255) != 0 and (state.shadowBlur > 0.0 or state.shadowX != 0.0 or state.shadowY != 0.0);
+}
+
+## The px that a path, through m, may touch.
+func boundsOf(path: Path, m: Matrix): (int, int, int, int) {
+    var x0 = 1.0e9;
+    var y0 = 1.0e9;
+    var x1 = -1.0e9;
+    var y1 = -1.0e9;
+    var i = 0;
+    while (i + 1 < path.points.length()) {
+        let x = m.a * path.points[i] + m.c * path.points[i + 1] + m.e;
+        let y = m.b * path.points[i] + m.d * path.points[i + 1] + m.f;
+        x0 = if (x < x0) { x } else { x0 };
+        y0 = if (y < y0) { y } else { y0 };
+        x1 = if (x > x1) { x } else { x1 };
+        y1 = if (y > y1) { y } else { y1 };
+        i = i + 2;
+    }
+    return (roundPx(x0 - 1.0), roundPx(y0 - 1.0), roundPx(x1 + 1.0), roundPx(y1 + 1.0));
+}
+
+## Where a text shows whose first glyph is at `start`, in 1/64: marks and swashes reach out of the line.
+safe func placeOfRuns(runs: list[GlyphRun], start: float): Path {
+    let out = Path();
+    var next = start;
+    for (run in runs) {
+        let size = run.size as float;
+        var pen = next;
+        next = next + (run.width as float);
+        for (i in 0..run.glyphs.len()) {
+            let x = pen + (run.xOffsets[i] as float);
+            let y = -(run.yOffsets[i] as float);
+            out.moveTo((x - 2.0 * size) / 64.0, (y - 3.0 * size) / 64.0);
+            out.lineTo((x + (run.advances[i] as float) + 2.0 * size) / 64.0, (y + 2.0 * size) / 64.0);
+            pen = pen + (run.advances[i] as float);
+        }
+    }
+    return out;
 }
 
 func widthOf(runs: list[GlyphRun]): float {

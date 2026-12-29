@@ -36,6 +36,8 @@ pictures) are asked through `FontSource`; a text's shadow then has the glyphs' s
 Layers: `PushFilter` runs `filter` over what is drawn in it, `PushMask` puts its content on the layer around it by a `MASK_*`,
 `BackdropFilter` reads what the current layer has so far, not the ones below it. `FilterFunction.Reference` is left out here.
 
+A canvas's shadow is made on a picture of the part of the canvas that the shape and its blur touch; one of more than 16 million px is not drawn.
+
 Not yet: subpixel (LCD) text, colour spaces other than sRGB, drawing on
 more than one core. In the canvas: shadow offsets are rounded to whole px, `letterSpacing`, `wordSpacing` and `direction` by text content (one
 direction holds for a whole text), ink bounds in `measureText`. Blurs stop growing at a standard deviation of 150 px, dashes at 50000 a path.

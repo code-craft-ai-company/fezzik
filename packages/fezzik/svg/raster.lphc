@@ -19,6 +19,9 @@ from fezzik.svg.scene import (FILL_COLOR, FILL_LINEAR, FILL_RADIAL, Fill, NODE_G
 
 ## More px than this are never drawn at once.
 pub const MOST_PX: int = 16000000;
+## The px of all surfaces that are open at once, of groups in groups too. Beyond it a filter's group is left out, and others are drawn without
+## opacity, blending, a mask or a cut by several paths.
+pub const MOST_OPEN_PX: int = 64000000;
 ## What the steps of one filter may write in all.
 const MOST_FILTER_PX: int = 160000000;
 ## Effects deeper in each other than this are left out.
@@ -32,6 +35,10 @@ pub class SceneRaster {
     let scale: float;
     let toDevice: Matrix;
     var depth: int = 0;
+    # The px that were open before it started.
+    var before: int = 0;
+    ## The most px that were open at once, with those.
+    pub var mostOpen: int = 0;
 
     pub func constructor(glyphs: GlyphCache, scale: float) {
         self.glyphs = glyphs;
@@ -39,13 +46,39 @@ pub class SceneRaster {
         self.toDevice = Matrix(a = scale, b = 0.0, c = 0.0, d = scale, e = 0.0, f = 0.0);
     }
 
-    ## The w x h device px from (left, top) on, premultiplied.
-    pub safe modifier func draw(nodes: list[SceneNode], left: int, top: int, w: int, h: int, depth: int): Bitmap {
+    ## The w x h device px from (left, top) on, premultiplied. `open`: the px of the surfaces that stand open around it.
+    pub safe modifier func draw(nodes: list[SceneNode], left: int, top: int, w: int, h: int, depth: int, open: int = 0): Bitmap {
         let surface = Surface(w, h);
         self.depth = depth;
+        self.before = open;
         self.device.start(shares: surface, left, top);
+        self.opened();
         self.nodes(nodes);
         return surface.bitmap;
+    }
+
+    func open(): int { return self.before + self.device.pixelsHeld(); }
+
+    safe modifier func opened(): void {
+        let n = self.open();
+        if (n > self.mostOpen) { self.mostOpen = n; }
+    }
+
+    ## May so many px more be open?
+    safe modifier func hasRoom(px: int): bool {
+        if (self.open() + px > MOST_OPEN_PX) { self.device.letGo(); }
+        return self.open() + px <= MOST_OPEN_PX;
+    }
+
+    ## `n` layers as large as the clip.
+    safe modifier func hasLayers(n: int): bool {
+        let d = self.device;
+        return d.isEmpty() or self.hasRoom(n * (d.x1 - d.x0) * (d.y1 - d.y0));
+    }
+
+    safe modifier func pushLayer(alpha: int, op: int): void {
+        self.device.pushLayer(alpha, op);
+        self.opened();
     }
 
     safe modifier func nodes(nodes: list[SceneNode]): void {
@@ -182,9 +215,9 @@ pub class SceneRaster {
             self.device.saveClip();
             if (depth < DEEPEST) {
                 for (inner in p.clips) {
-                    if (self.clip(inner)) {
+                    if (self.clip(inner) and self.hasLayers(2)) {
                         # A union inside: a layer of its own, cut by it.
-                        self.device.pushLayer(255, OP_OVER);
+                        self.pushLayer(255, OP_OVER);
                         self.fillWhite(p.path, p.evenOdd);
                         self.cut(inner, depth + 1);
                         self.device.popLayer();
@@ -204,7 +237,7 @@ pub class SceneRaster {
 
     ## Takes away from the open layer what the clip does not let through.
     safe modifier func cut(c: SceneClip, depth: int): void {
-        self.device.pushLayer(255, OP_DESTINATION_IN);
+        self.pushLayer(255, OP_DESTINATION_IN);
         self.clipShape(c, depth);
         self.device.popLayer();
     }
@@ -227,10 +260,13 @@ pub class SceneRaster {
             None => {}
         }
         let alpha = low(n.opacity * 255.0 + 0.5);
-        let layered = (alpha < 255 or n.blendMode != 0 or cuts.length() > 0 or n.mask != None or blends(n.children)) and self.depth < DEEPEST;
+        # What cuts it is a second one.
+        let two = cuts.length() > 0 or n.mask != None;
+        let layered = (alpha < 255 or n.blendMode != 0 or two or blends(n.children)) and self.depth < DEEPEST
+            and self.hasLayers(if (two) { 2 } else { 1 });
         if (not d.isEmpty()) {
             if (layered) {
-                d.pushLayer(if (alpha > 255) { 255 } else { alpha }, n.blendMode);
+                self.pushLayer(if (alpha > 255) { 255 } else { alpha }, n.blendMode);
             }
             match (n.filter) {
                 Some(f) => { self.filtered(n, f); }
@@ -242,7 +278,7 @@ pub class SceneRaster {
                 }
                 match (n.mask) {
                     Some(m) => {
-                        d.pushLayer(255, OP_DESTINATION_IN);
+                        self.pushLayer(255, OP_DESTINATION_IN);
                         self.nodes(m.nodes);
                         if (m.luminance) {
                             let s = d.target;
@@ -275,7 +311,14 @@ pub class SceneRaster {
         if (w <= 0 or h <= 0 or w * h > MOST_PX or w * h * (f.steps.length() + 1) > MOST_FILTER_PX) {
             return;
         }
-        let picture = SceneRaster(self.glyphs, self.scale).draw(n.children, x0, y0, w, h, self.depth);
+        # Nothing is kept meanwhile that does not have to be.
+        d.letGo();
+        if (not self.hasRoom(w * h)) {
+            return;
+        }
+        let inner = SceneRaster(self.glyphs, self.scale);
+        let picture = inner.draw(n.children, x0, y0, w, h, self.depth, self.open());
+        if (inner.mostOpen > self.mostOpen) { self.mostOpen = inner.mostOpen; }
         let result = runFilter(f.steps, picture, self.scale, x0, y0);
         d.shader.pixels(result, x0, y0, 255);
         d.useShader();
