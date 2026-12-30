@@ -45,6 +45,7 @@ the connection has failed; `fault()` tells which, "" for the first. `unsent()`: 
 - `linux`: `socketPair()`, `linuxTransport(descriptor)`, `linuxPair()`, `LinuxMemorySource()`; `macos`: `socketPair()`, `macTransport`, `MacMemorySource`; over `posix`.
   `PosixTransport.descriptor()` is for an event loop.
 - `windows`: `pipePair()`, `WindowsTransport(pipe, peer process)`, which makes a handle of its own for that process, `WindowsMemorySource()`.
+  Shared memory is created with an access list of its own; `tools/windows` tries on a machine that a handle to read gives none to write.
 
 Descriptors that are made or received here are not inherited by programs that this one starts. On macOS they are marked in a second call: until then no other
 thread may start one.
