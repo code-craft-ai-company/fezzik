@@ -30,7 +30,8 @@ Then, in the browser process:
 
 ## What a page process is not believed
 
-**This is the design. It is unfinished and has not been reviewed to the end, so do not rely on it for isolation yet.** The browser keeps it switched off.
+**This is the design. Nobody outside the project has reviewed it yet (`specs/browser`, tasks.md br.55).** The browser has it switched on for Linux and off for macOS and
+Windows, where it has not run.
 
 The browser process fixes the site of a process before it hears of a page, for good; one without a site never gets a document from the web. It holds which
 documents each page has, from the answers that it delivered itself. By that it checks:
@@ -139,7 +140,7 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
 - 1.2 MB over a web socket and back take about 1 s: bytes are copied one by one (loup#2291).
 - `bufferedAmount` of a web socket there says only what the script sent since the last look, not what waits for the server; and a message of more than
   16 MB ends the socket when the network process does not take it at once.
-- Audio and Loup's grants do not reach a sandboxed page.
+- Sound (`Embedder.audio`) does not reach a sandboxed page, and `PageOptions.loupGrants` have no effect there.
 - A reader gets the lines of a text exactly, and within a line places as if every letter were as wide as the others; after a scroll all places are
   told anew within some tenths of a second.
 - Two processes of one origin cannot have its IndexedDB at the same time. Later the browser process is to own the databases, and page processes ask it.
