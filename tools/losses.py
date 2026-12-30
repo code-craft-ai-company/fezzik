@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finds eleven forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
+"""Finds twelve forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
 
 1. `remove` or `pop` on a list or dict of structs or tuples with a text, list or object in them, and `remove` on a dict
    whose values are of an interface or a function type.
@@ -19,6 +19,8 @@
    or calls a function value (loup#4651, new in Loup's versions from 27 December on): then the whole enum stays. Also `f(text)` with a text that is
    itself what the `match` took out, when `f` or what gets it from `f` is a method of an interface or a function value; and `f(p)` when `f` does `g(p.text)`.
    A message that is itself a parameter (not a field of one) is freed, and not looked at for these two.
+12. A function that answers a list of structs with a text, bytes or list in them, and does it with a field, or with a name for one:
+   `let out = self.items; self.items = []; return out;`. Push them into a list of the function's own.
 
 usage: tools/losses.py [ROOT]; ends with 1 if there is any. LOUP_DIR is the Loup checkout. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
@@ -147,7 +149,8 @@ for f, t in files.items():
     kind = ""
     for m in re.finditer(r"\): ([^{};\n]*)\? \{|\): [^{};\n]* \{|\breturn if ?\(", t):
         if m[0][0] == ")":
-            kind = m[1] or ""
+            long = re.match(r"\): Option\[(.*)\] \{$", m[0])
+            kind = long[1] if long else m[1] or ""
             continue
         first = end(t, m.start(), "(", ")")
         middle = end(t, first, "{", "}")
@@ -456,6 +459,17 @@ for f, t in files.items():
         close = end(t, m.start(), "(", ")")
         if end(t, m.end() - 1, "(", ")") == close - 1 and re.match(r"\.\w+\(", t[close:]) and re.search(r"\b%s(: list\[| = (utf8Bytes|bytesOf)\()" % re.escape(m[1]), t):
             found.append((f, t[:m.start()].count("\n") + 1, f"the slice of `{m[1]}` in a chain of calls"))
+for f, t in files.items():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = end(t, m.start(), "(", ")")
+        g = re.match(r"\s*: ?list\[(\w+)\] ?(?=\{)", t[rest:])
+        if not g or g[1] not in structs or not any(re.match(r"string|bytes|list\[|dict\[|Option\[(string|bytes|list)", k or "") for k in fields.get(g[1], {}).values()):
+            continue
+        a = rest + g.end()
+        b = end(t, a, "{", "}")
+        for r in re.finditer(r"\breturn (\w+(?:\.\w+)*);", t[a:b]):
+            if "." in r[1] or re.search(r"\b(?:let|var) %s(?:: [^=;]*)? = \w+(?:\.\w+)+;" % r[1], t[a:b]):
+                found.append((f, t[:a + r.start()].count("\n") + 1, f"`{m[1]}` answers a list of structs that stands in a field"))
 for f, line, what in sorted(set(found)):
     print(f"{os.path.relpath(f, ROOT)}:{line}: {what}")
 sys.exit(1 if found else 0)
