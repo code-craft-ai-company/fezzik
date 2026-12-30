@@ -89,7 +89,7 @@ documents each page has, from the answers that it delivered itself. By that it c
   once a second, and twenty times when a process is at half of that or grows fast, and on Linux the system gives it no more than half as much again, or just
   that where `/proc` hides other processes; a network process may hold `NetSettings.memory` (1 GB). 256 requests of a process may be under way. When all hold
   too much together, the largest process of the site that holds most goes. Of shared memory a page gets its pictures, which are used again at other sizes, and
-  at most 256 MB of fonts, the same for all.
+  at most 256 MB of fonts, the same for all: a page process reads them there and has no copy.
 
 A process that breaks a rule of the messages, dies, or says nothing for 30 s ends alone. Its tabs show an error page with a link to reload, at most three times a
 minute by themselves. A network process has no files, and works for the servers of one

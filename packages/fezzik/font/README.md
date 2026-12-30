@@ -14,7 +14,8 @@ hostile input: reads outside a file answer 0, and steps, depth and sizes are bou
 - `disk`: what finding fonts needs of the disk; `disk_posix`, `disk_windows` and `disk_io` (interpreter) give it.
 - `host_fonts`: `systemFonts(disk): FontSet` with the fonts of the machine, found and read lazily; `HostFonts(disk, dirs)`, the provider;
   `fontDirectories()`; `bundledFace()`, DejaVu Sans from `loup.ui.text.dejavu_data`, used when the machine has no fonts.
-- `face`: `parseFont(data, index): Result[FontFace, string]` for TrueType, CFF, CFF2 and collections. `FontFace` has metrics, names, `axes`,
+- `face`: `parseFont(data, index): Result[FontFace, string]` for TrueType, CFF, CFF2 and collections. `parseFontAt(FontBytes, index)`
+  reads a file where it lies, such as in memory that several processes share. `FontFace` has metrics, names, `axes`,
   `withAxes(values)`, `glyphOf`, `advance`, `outline`, `colorLayers`, `paletteColor`, `bitmap`.
 - `woff`: `unwrapWebFont(data): Result[bytes, string]` for WOFF and WOFF2; other files pass unchanged.
 - `shape`: `Shaper(face).shape(text, rtl, features, language): ShapedText` in font units: GSUB, GPOS, GDEF, kerning, Arabic joining, the Indic
