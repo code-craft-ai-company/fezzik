@@ -63,6 +63,8 @@ const MOST_MARKS: int = 16777216;
 # SPARE_ERROR of them are for the error that a script hears of.
 const SPARE: int = 262144;
 const SPARE_ERROR: int = 100000;
+# The free runs from EXACT words on are in lists by size, eight for each doubling.
+const RUN_CLASSES: int = 152;
 const MOST_TEMPS: int = 16777216;
 # Kept free below it, for the error that says so.
 const SPARE_TEMPS: int = 65536;
@@ -72,13 +74,21 @@ const HOST_OBJECT: int = 41;
 const FUNCTION_KIND: int = 18;
 const NATIVE_KIND: int = 19;
 
+# The list for a free run of n words, EXACT at least: those of a class are less than an eighth apart.
+func classOf(n: int): int {
+    var e = 8;
+    while ((n >> (e + 1)) != 0) { e = e + 1; }
+    return (e - 8) * 8 + ((n >> (e - 3)) & 7);
+}
+
 pub abstract class Heap {
     ## Steps until `tick`.
     pub var steps: int = 1000000;
     pub let mem: Words = Words(0);
-    ## The first free cell of each size below EXACT.
-    let freeHead: Words = Words(EXACT);
-    var runs: list[int] = [];
+    ## The first free cell of each size below EXACT; behind them the first run of each class. The next one is in the word behind the size.
+    let freeHead: Words = Words(EXACT + RUN_CLASSES);
+    # No class above this one has a run.
+    var mostRun: int = -1;
     var cur: int = 0;
     var curEnd: int = 0;
     let temps: Words = Words(MOST_TEMPS);
@@ -139,7 +149,7 @@ pub abstract class Heap {
     pub func initHeap(limitWords: int): void {
         let m = self;
         safe {
-            m.freeHead.reach(EXACT);
+            m.freeHead.reach(EXACT + RUN_CLASSES);
             m.tempLimit = 8192;
             m.limitWords = if (limitWords > MOST_WORDS - 4000000) { MOST_WORDS - 4000000 } else { limitWords };
             # With the usual limit of 64,000,000 this is just within 2 ** 26: a row reserves a power of two.
@@ -233,7 +243,11 @@ pub abstract class Heap {
         # What is freed stays unused for long, so that who still points there is seen.
         if (CHECK_HELD and self.mem.size < self.limitWords / 2) { return; }
         if (n >= EXACT) {
-            self.runs.push(a);
+            let c = classOf(n);
+            self.mem[a + 1] = self.freeHead[EXACT + c];
+            self.freeHead[EXACT + c] = a;
+            let m = self;
+            if (c > self.mostRun) { safe { m.mostRun = c; } }
         } else if (n > 1) {
             self.mem[a + 1] = self.freeHead[n];
             self.freeHead[n] = a;
@@ -241,32 +255,58 @@ pub abstract class Heap {
     }
 
     # A region of at least n words for `cur`.
+    # Makes a free run with room for n words the current one. Looks at a few of the class of n, and takes any of a greater one.
+    func findRun(n: int): bool {
+        let m = self;
+        var first = 0;
+        if (n >= EXACT) {
+            let c = classOf(n);
+            var a = self.freeHead[EXACT + c];
+            var before = 0;
+            for (var i = 0; i < 40 and a != 0; i = i + 1) {
+                let next = self.mem[a + 1];
+                if ((self.mem[a] & SIZE_MASK) >= n) {
+                    if (before == 0) { m.freeHead[EXACT + c] = next; } else { m.mem[before + 1] = next; }
+                    self.takeRun(a);
+                    return true;
+                }
+                before = a;
+                a = next;
+            }
+            first = c + 1;
+        }
+        for (var c = first; c <= self.mostRun; c = c + 1) {
+            let a = self.freeHead[EXACT + c];
+            if (a != 0) {
+                m.freeHead[EXACT + c] = self.mem[a + 1];
+                self.takeRun(a);
+                return true;
+            }
+        }
+        if (self.mostRun >= first) { safe { m.mostRun = first - 1; } }
+        return false;
+    }
+
+    func takeRun(a: int): void {
+        let m = self;
+        safe {
+            m.cur = a;
+            m.curEnd = a + (m.mem[a] & SIZE_MASK);
+        }
+    }
+
     func refill(n: int): int {
         let m = self;
-        if (self.curEnd == self.mem.size and self.curEnd > 0 and self.runs.length() == 0) { return self.extend(self.cur, n); }
+        if (n >= EXACT and self.curEnd == self.mem.size and self.curEnd > 0 and self.mostRun < 0) { return self.extend(self.cur, n); }
         self.release(self.cur, self.curEnd - self.cur);
         safe {
             m.cur = 0;
             m.curEnd = 0;
         }
-        var i = self.runs.length() - 1;
-        let stop = if (i > 40) { i - 40 } else { 0 };
-        while (i >= stop) {
-            let a = self.runs[i];
-            let size = self.mem[a] & SIZE_MASK;
-            if (size >= n) {
-                m.runs[i] = m.runs[m.runs.length() - 1];
-                m.runs.pop();
-                safe {
-                    m.cur = a;
-                    m.curEnd = a + size;
-                }
-                return a;
-            }
-            i = i - 1;
-        }
-        if (n <= 24) {
-            for (var k = EXACT - 1; k >= 48; k = k - 1) {
+        if (self.findRun(n)) { return self.cur; }
+        if (n < EXACT) {
+            # Before there have to be more words: a smaller piece than a run, if it has room.
+            for (var k = EXACT - 1; k > n; k = k - 1) {
                 let a = self.freeHead[k];
                 if (a != 0) {
                     m.freeHead[k] = m.mem[a + 1];
@@ -525,8 +565,8 @@ pub abstract class Heap {
 
     func sweep(): void {
         let m = self;
-        for (var i = 0; i < EXACT; i = i + 1) { m.freeHead[i] = 0; }
-        safe { m.runs = []; }
+        for (var i = 0; i < EXACT + RUN_CLASSES; i = i + 1) { m.freeHead[i] = 0; }
+        safe { m.mostRun = -1; }
         let end = self.mem.size;
         var a = 2;
         var run = 0;
