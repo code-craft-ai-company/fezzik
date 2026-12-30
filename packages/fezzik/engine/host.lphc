@@ -24,12 +24,13 @@ from fezzik.encoding.decode import (decodeTextOf);
 from fezzik.engine.content import (Content, lookAgain);
 from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_PROMPT, LOG_ERROR, Embedder, PERMISSION_CLIPBOARD_READ);
 from fezzik.engine.frame import (Frame, HISTORY_PUSH, HISTORY_REPLACE, MOST_OF_ADDRESS, Navigation);
+from fezzik.engine.keepalive import (KeptAsker, KeptRequests);
 from fezzik.engine.policy import (byDocument);
 from fezzik.engine.loading import (originOfUrl, randomOf);
 from fezzik.engine.pictures import (PICTURE_READY, PICTURE_WAITING);
 from fezzik.engine.scripting import (MotionTiming, BoxList, Callback, ErrorReport, HostFunction, PictureState, Pixels, RandomBytes, ReplyCallback, ResponseCallback,
     ScriptHost, ScriptRequest, ScriptResponse, ScriptSocket, ScriptSource, ScriptWorld, SocketListener, StorageArea, StreamListener, SvgSpot, VIEWPORT, Loads,
-    PageTimes);
+    PageTimes, requestSize);
 from fezzik.engine.streams import (OpenStream, PageParts, PageSocket, PartsLoad, PartsOpener, SocketOpener);
 from fezzik.engine.timing import (LoadClock, TimedLoad);
 from fezzik.net.cookies import (CookieContext);
@@ -82,6 +83,7 @@ pub interface PageServices {
     ## As in ContentOwner.
     func scriptTime(): float;
     func notCounted(from_: float): void;
+    func keptRequests(): KeptRequests;
     func endAsking(): void;
     func asking(): Content?;
     func requestClose(): void;
@@ -131,12 +133,22 @@ class FetchTask implements Callback, OpenStream {
         self.since = time;
     }
     pub func isOver(): bool { return self.over; }
+    ## The document is gone.
     pub safe modifier func drop(): void {
+        match (self.load) {
+            Some(l) => { if (!self.over and self.request.keepalive) { self.host.leaveAlone(l); } else { l.drop(); } }
+            None => {}
+        }
         self.over = true;
+        self.load = None;
+    }
+    ## The script wants it no more.
+    pub safe modifier func cancel(): void {
         match (self.load) {
             Some(l) => { l.drop(); }
             None => {}
         }
+        self.over = true;
         self.load = None;
     }
     pub safe modifier func call(time: float): void {
@@ -157,7 +169,7 @@ class FetchTask implements Callback, OpenStream {
 
 ## A script's request on its way.
 pub class ScriptLoad implements PartsLoad {
-    let job: LoadJob?;
+    pub let job: LoadJob?;
     let request: Request;
     # A scheme of the embedder's, of another origin.
     let foreign: bool;
@@ -659,8 +671,8 @@ pub class FrameHost implements ScriptHost {
         self.content.keepStream(task);
         if (!task.isOver()) {
             self.waiting.push(task);
-            # The script may take the address back right after this.
-            if (request.url.startsWith("blob:")) { task.ask(self.content.now()); }
+            # The script may take the address back right after this, and the document may go.
+            if (request.keepalive or request.url.startsWith("blob:")) { task.ask(self.content.now()); }
         }
         self.content.tasks.queueTask(task);
         return self.fetches;
@@ -672,13 +684,26 @@ pub class FrameHost implements ScriptHost {
         self.waiting = left;
     }
     pub safe modifier func cancelFetch(number: int): void {
-        for (t in self.waiting) { if (t.isNumber(number)) { t.drop(); } }
+        for (t in self.waiting) { if (t.isNumber(number)) { t.cancel(); } }
         self.fetched();
         match (self.parts.get(number)) {
             Some(p) => { p.drop(); }
             None => {}
         }
         self.parts.remove(number);
+    }
+
+    pub override func mayOutlive(size: int): bool {
+        let kept = self.services.keptRequests();
+        return !self.content.closed and kept.mayTake(self.keptAsker(), size);
+    }
+    func keptAsker(): KeptAsker { return KeptAsker(self.frame_.parent == None, self.content.policy.origin, self.content.number); }
+    pub safe func leaveAlone(load: ScriptLoad): void {
+        let kept = self.services.keptRequests();
+        match (load.job) {
+            Some(j) => { kept.leftAlone(j, self.services.embedder().monotonic()); }
+            None => {}
+        }
     }
 
     pub func session(): NetworkSession { return self.frame_.partition().session; }
@@ -756,6 +781,10 @@ pub class FrameHost implements ScriptHost {
                 # A page is not told whether another site sends the user on.
                 if (request.mode == "no-cors" and request.redirect != "follow" and (url.scheme == "http" or url.scheme == "https") and
                     (request.opaque or originOfUrl(url, self.services.embedder()) != c.policy.origin)) { return refusedLoad("Another origin."); }
+                let size = requestSize(request);
+                # Other schemes answer at once.
+                let outlives = request.keepalive and (url.scheme == "http" or url.scheme == "https");
+                if (outlives and !self.mayOutlive(size)) { return refusedLoad("Too much is to outlive the document."); }
                 var r = c.policy.request(url, request.destination, None);
                 if (request.opaque) { r.origin = "null"; }
                 r.method = request.method;
@@ -779,6 +808,10 @@ pub class FrameHost implements ScriptHost {
                 let body = if (r.isLent) { Some(packed(plain)) } else { None };
                 let clock = LoadClock(self.services.embedder());
                 let job = self.frame_.partition().beginLent(r, body, self.services.number(), Some(c.policy), "", false, clock);
+                if (outlives) {
+                    let kept = self.services.keptRequests();
+                    kept.keep(job, self.keptAsker(), size, clock);
+                }
                 # Without the body: a native build never frees this one.
                 let load = ScriptLoad(Some(job), r, foreign, "");
                 if (c.log.counts(url)) { load.setTimed(TimedLoad(c.log, url, request.initiator, clock)); }

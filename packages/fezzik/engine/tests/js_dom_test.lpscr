@@ -9,7 +9,7 @@ from fezzik.base.glyphs import (FontMetrics, FontSource, GlyphRun);
 from fezzik.base.path import (Path);
 from fezzik.dom.custom import (Reaction);
 from fezzik.engine.clone import (bytesOf, parseClone);
-from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, PageMessage, PageOptions, Question, SCRIPT_LOUP);
+from fezzik.engine.embed import (Answer, Embedder, OutgoingRequest, PageMessage, PageOptions, Question, RequestDecision, SCRIPT_LOUP);
 from fezzik.engine.engine import (Engine);
 from fezzik.engine.area import (StorageArea);
 from fezzik.engine.frame import (Navigation);
@@ -122,6 +122,12 @@ class Site : Embedder {
         self.holds = [0];
         self.closing = None;
         self.meanwhile = None;
+    }
+    # The address at whose request this embedder throws.
+    pub var refused: string = "";
+    pub override func onRequest(request: OutgoingRequest): RequestDecision {
+        if (request.url == self.refused) { throw IoError("Not there."); }
+        return RequestDecision.Proceed;
     }
     pub override func onAsk(question: Question): bool {
         if (!self.atOnce) { return self.meanwhile != None; }
@@ -1305,6 +1311,183 @@ class GatedWeb implements Connector {
     pub override func tells(): bool { return true; }
     pub override func canDial(): bool { return true; }
     pub override func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { return GatedDialing(self.gate); }
+}
+
+# Servers that nobody reaches before the gate opens; `asked`: what came to them.
+class LateWeb implements Connector {
+    let gate: BodyGate;
+    pub let asked: list[string] = [];
+    pub func constructor(gate: BodyGate) { self.gate = gate; }
+    pub func connect(host: string, port: int): Connection { return LateLine(self); }
+    pub override func tells(): bool { return true; }
+    pub override func canDial(): bool { return true; }
+    pub override func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { return LateDialing(self, self.gate); }
+}
+class LateDialing implements Dialing {
+    let web: LateWeb;
+    let gate: BodyGate;
+    pub func constructor(web: LateWeb, gate: BodyGate) {
+        self.web = web;
+        self.gate = gate;
+    }
+    pub func poll(): int { return if (self.gate.open) { 1 } else { 0 }; }
+    pub func why(): string { return ""; }
+    pub func connection(): Connection { return LateLine(self.web); }
+    pub func drop(): void {}
+}
+class LateLine implements Connection {
+    let web: LateWeb;
+    var text: string = "";
+    var told: bool = false;
+    pub func constructor(web: LateWeb) { self.web = web; }
+    pub override safe func ready(): int { return 1; }
+    pub safe modifier func sendRaw(data: Held): void { self.text = self.text + data.data.decode(); }
+    pub safe modifier func receive(): Held {
+        if (self.told) { return Held(b""); }
+        self.told = true;
+        self.web.asked.push(self.text.split("\r\n")[0] + " " + self.text.slice(self.text.length() - 4));
+        return Held(bytesOf("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+    }
+    pub func close(): void {}
+}
+
+# A beacon and a fetch with keepalive reach their servers although the document is gone, another fetch does not.
+safe func test_js_beacons(): void {
+    let gate = BodyGate();
+    let web = LateWeb(gate);
+    let r = Rig({"a": """<!DOCTYPE html><script>
+        const say = (...a) => console.log(...a), sent = n => navigator.sendBeacon('http://c.test/big', 'x'.repeat(n));
+        for (const f of [() => navigator.sendBeacon('ftp://x/'), () => navigator.sendBeacon('http://'), () => navigator.sendBeacon()]) try { f(); } catch (e) { say(e.name); }
+        fetch('http://e.test/big', { method: 'POST', mode: 'no-cors', keepalive: true, body: 'x'.repeat(65537) }).catch(e => { say(e.name); });
+        onload = () => setTimeout(() => {
+            say(sent(65537), navigator.sendBeacon('http://a.test/one', 'left'), navigator.sendBeacon('http://b.test/two', new URLSearchParams('k=gone')), sent(65536), sent(65000));
+            fetch('http://d.test/three', { method: 'POST', mode: 'no-cors', keepalive: true, body: 'kept' }).catch(() => {}); fetch('http://d.test/four', { method: 'POST', mode: 'no-cors', body: 'lost' }).catch(() => {});
+            const stop = new AbortController(); fetch('http://d.test/five', { method: 'POST', mode: 'no-cors', keepalive: true, body: 'lost', signal: stop.signal }).catch(e => { say(e.name); }); stop.abort();
+            setTimeout(() => { location = 'b'; }, 10);
+        }, 20);
+        </script>""", "b": "<!DOCTYPE html><script>console.log('b')</script>"}, None, None, Some(NetworkSession(web, TrustStore(), FarClock(), FarChance())));
+    r.page.navigate("app://x/a");
+    r.wait(300.0);
+    expectEq(r.said(), "TypeError|TypeError|TypeError|TypeError|false true true false true|AbortError|b", "beacons");
+    expectEq(web.asked.length().to_string(), "0", "before the gate opens");
+    gate.lift();
+    r.wait(300.0);
+    var got = web.asked.slice(0);
+    got.sort(func(a: string, b: string): int { return if (a < b) { -1 } else if (a > b) { 1 } else { 0 }; });
+    expectEq(got.join("|"), "POST /big HTTP/1.1 xxxx|POST /one HTTP/1.1 left|POST /three HTTP/1.1 kept|POST /two HTTP/1.1 gone", "what arrived");
+}
+
+# Answers of /k… wait for the gate; /khop leads to /kend. `asked`: the headers of what came to /kend.
+class HopWeb implements Connector {
+    let gate: BodyGate;
+    pub let asked: list[string] = [];
+    pub func constructor(gate: BodyGate) { self.gate = gate; }
+    pub func connect(host: string, port: int): Connection { return HopLine(self, self.gate); }
+    pub override func tells(): bool { return true; }
+}
+class HopLine implements Connection {
+    let web: HopWeb;
+    let gate: BodyGate;
+    var text: string = "";
+    var told: bool = false;
+    pub func constructor(web: HopWeb, gate: BodyGate) {
+        self.web = web;
+        self.gate = gate;
+    }
+    pub override safe func ready(): int { return if (self.gate.open or !self.text.contains(" /k")) { 1 } else { 0 }; }
+    pub safe modifier func sendRaw(data: Held): void { self.text = self.text + data.data.decode(); }
+    pub safe modifier func receive(): Held {
+        if (self.told) { return Held(b""); }
+        self.told = true;
+        if (self.text.contains(" /khop ")) { return Held(bytesOf("HTTP/1.1 307 Temporary Redirect\r\nLocation: /kend\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")); }
+        if (self.text.contains(" /kend ")) {
+            for (line in self.text.split("\r\n")) {
+                let name = line.split(":")[0].toLowerCase();
+                if (name == "cookie" or name == "referer" or name == "origin" or line == "left") { self.web.asked.push(line.split("Mozilla")[0]); }
+            }
+        }
+        let page = if (self.text.contains(" /first ")) { "<script>document.cookie = 'c=1; SameSite=Strict'; console.log(navigator.sendBeacon('/khop', 'left')); setTimeout(() => { location = 'http://c.test/next'; }, 10);</script>" } else { "<script>console.log(location.host);</script>" };
+        return Held(bytesOf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + page.byteLength().to_string() + "\r\nConnection: close\r\n\r\n" + page));
+    }
+    pub func close(): void {}
+}
+
+# A beacon that is sent on when another site is in the tab goes as the first site's.
+safe func test_js_beacons_sent_on(): void {
+    let gate = BodyGate();
+    let web = HopWeb(gate);
+    let r = Rig({"a": ""}, None, None, Some(NetworkSession(web, TrustStore(), FarClock(), FarChance())));
+    r.page.navigate("http://a.test/first");
+    r.wait(400.0);
+    expectEq(r.said() + " " + web.asked.length().to_string(), "true|c.test 0", "the next site is there");
+    gate.lift();
+    r.wait(400.0);
+    var got = web.asked.slice(0);
+    got.sort(func(a: string, b: string): int { return if (a < b) { -1 } else if (a > b) { 1 } else { 0 }; });
+    expectEq(got.join("|"), "Cookie: c=1|Origin: http://a.test|Referer: http://a.test/first|left", "as whose it goes");
+}
+
+# When the embedder throws at a beacon that is sent on, it does so once, and the beacon is over.
+safe func test_js_beacons_and_exceptions(): void {
+    let gate = BodyGate();
+    let web = HopWeb(gate);
+    let r = Rig({"a": ""}, None, None, Some(NetworkSession(web, TrustStore(), FarClock(), FarChance())));
+    r.page.navigate("http://a.test/first");
+    r.wait(400.0);
+    let site = r.site;
+    site.refused = "http://a.test/kend";
+    gate.lift();
+    var thrown = 0;
+    let end = site.clock[0] + 400.0;
+    while (site.clock[0] < end) { try { let next = r.page.tick(0); } catch (IoError as x) { thrown = thrown + 1; } }
+    r.page.navigate("http://c.test/again");
+    r.wait(400.0);
+    expectEq(thrown.to_string() + " " + web.asked.length().to_string() + " " + r.said(), "1 0 true|c.test|c.test", "once, and the next page works");
+}
+
+# One site after the other in the tab, each with all that it may send: the page has a limit, and the oldest make room.
+safe func test_js_beacons_of_many_sites(): void {
+    let gate = BodyGate();
+    let web = LateWeb(gate);
+    var pages: dict[string, string] = {"a": ""};
+    for (i in 1..7) { pages["app://n" + i.to_string() + "/a"] = "<script>let n = 0; while (n < 50 && navigator.sendBeacon('http://b.test/" + i.to_string() + "', 'f')) n++; console.log(n);</script>"; }
+    let r = Rig(pages, None, None, Some(NetworkSession(web, TrustStore(), FarClock(), FarChance())));
+    for (i in 1..7) {
+        r.page.navigate("app://n" + i.to_string() + "/a");
+        r.wait(60.0);
+    }
+    r.open("a");
+    expectEq(r.said(), "32|32|32|32|32|32", "what each may send");
+    gate.lift();
+    r.wait(1500.0);
+    var counts = [0, 0, 0, 0, 0, 0, 0];
+    for (x in web.asked) {
+        let i = int.parse(x.slice(6, 7));
+        counts[i] = counts[i] + 1;
+    }
+    var came: list[string] = [];
+    for (n in counts) { came.push(n.to_string()); }
+    expectEq(came.join(","), "0,0,0,32,32,32,32", "what arrives");
+}
+# Frames have a number of their own, what is over counts no more, and what an abort ends neither.
+safe func test_js_beacons_of_frames(): void {
+    let gate = BodyGate();
+    let send = "<script>onmessage = e => { let n = 0; while (n < 50 && navigator.sendBeacon('http://b.test/x', 'f')) n++; e.source.postMessage(n, '*'); };</script>";
+    let r = Rig({"a": """<!DOCTYPE html><iframe src=app://y/f></iframe><iframe src=app://z/f></iframe><iframe src=app://v/f></iframe><iframe src=app://w/f></iframe><iframe sandbox=allow-scripts src=app://y/f></iframe><script>
+        const ask = i => new Promise(ok => { onmessage = e => ok(e.data); frames[i].postMessage('', '*'); }), wait = ms => new Promise(ok => setTimeout(ok, ms));
+        const all = async () => { const out = []; for (let i = 0; i < frames.length; i++) out.push(await ask(i)); return out.join(); };
+        const own = () => { let n = 0; while (n < 50 && navigator.sendBeacon('http://b.test/x', 'f')) n++; return n; };
+        const stop = () => { const c = new AbortController(); fetch('http://b.test/y', { method: 'POST', mode: 'no-cors', keepalive: true, body: 'x'.repeat(60000), signal: c.signal }).catch(() => {}); c.abort(); };
+        onload = async () => { for (let i = 0; i < 40; i++) stop(); await wait(20); console.log(await all(), own()); document.querySelector('iframe').remove(); console.log(own()); globalThis.again = async () => console.log(await ask(0), own()); };
+        </script>""", "app://y/f": send, "app://z/f": send, "app://v/f": send, "app://w/f": send}, None, None, Some(NetworkSession(LateWeb(gate), TrustStore(), FarClock(), FarChance())));
+    r.page.navigate("app://x/a");
+    r.wait(600.0);
+    expectEq(r.said(), "32,32,32,0,0 32|0", "while none is over");
+    gate.lift();
+    r.wait(600.0);
+    let more = r.page.evaluate(0, "again()");
+    r.wait(100.0);
+    expectEq(r.said(), "32,32,32,0,0 32|0|32 32", "when all are over");
 }
 
 # Bodies are read by the world itself, whatever the page's promises and arrays do. `given`: the engine's functions that a page's `then` got.
