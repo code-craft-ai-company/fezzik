@@ -9,11 +9,14 @@ from fezzik.engine.frame import (Frame, Navigation);
 from fezzik.engine.loading import (Partition);
 from fezzik.engine.page import (EngineServices, Page);
 from fezzik.engine.scripting import (ScriptLanguage);
+from fezzik.engine.windows import (FarWindow, FarWindows);
 from fezzik.engine.watched import (CallsOut, WatchedEmbedder);
 from fezzik.font.fontset import (FontSet);
 from fezzik.style.engine import (BrowserSheets);
 
 const MOST_PAGES: int = 1000;
+# Windows elsewhere, and frames in them, that one group of pages can know.
+const MOST_FAR: int = 1000;
 
 # Scripts that wait while others run, one in another on one stack. Each more needs room there for all the calls that the languages allow.
 const MOST_WAITS: int = 2;
@@ -43,6 +46,9 @@ pub class Engine implements EngineServices {
     var last: int;
     # Scripts that wait now.
     var waits: int;
+    # Windows whose pages are in another engine, by their number.
+    var far: dict[int, FarWindow];
+    var farWindows_: FarWindows?;
 
     pub func constructor(embedder: Embedder) {
         self.calls = CallsOut();
@@ -56,6 +62,8 @@ pub class Engine implements EngineServices {
         self.decodings_ = Decodings();
         self.last = 0;
         self.waits = 0;
+        self.far = {};
+        self.farWindows_ = None;
     }
 
     ## Adds a language for scripts, before the first page. Without any the engine shows pages as with scripts turned off.
@@ -145,6 +153,18 @@ pub class Engine implements EngineServices {
     pub safe modifier func openedBy(opener: int, options: PageOptions, n: Navigation): int {
         if (self.pages.len() >= MOST_PAGES) { return -1; }
         let p = self.newPage(options);
+        p.top.name = n.name;
+        match (self.pages.get(opener)) {
+            # A window with a store of its own knows nothing of this one.
+            Some(o) => {
+                if (n.held and o.options().partition == options.partition) {
+                    p.group = o.group;
+                    p.openerFrame = n.opener;
+                    p.byScript = true;
+                }
+            }
+            None => {}
+        }
         self.embedder_.onPageOpened(p.number(), opener);
         if (p.closed) { return -1; }
         p.openFor(n);
@@ -171,5 +191,117 @@ pub class Engine implements EngineServices {
             None => {}
         }
         self.pages.remove(number);
+        self.dropFar();
+    }
+
+    # ---- windows of other pages
+
+    pub func framesIn(group: int, number: int): list[Frame] {
+        for (p in self.pages.values()) {
+            if (p.group == group) {
+                match (p.frameByNumber(number)) {
+                    Some(f) => { return [f]; }
+                    None => {}
+                }
+            }
+        }
+        return [];
+    }
+    pub func windowsNamed(group: int, name: string): list[Frame] {
+        var out: list[Frame] = [];
+        for (p in self.pages.values()) { if (p.group == group and !p.closed and p.top.name == name) { out.push(p.top); } }
+        return out;
+    }
+    pub func farIn(group: int, number: int): list[FarWindow] {
+        match (self.far.get(number)) {
+            Some(w) => { return if (w.group == group) { [w] } else { [] }; }
+            None => { return []; }
+        }
+    }
+    pub func openerIn(group: int, number: int): int {
+        var opener = -1;
+        for (p in self.pages.values()) { if (p.group == group and p.top.number == number) { opener = p.openerFrame; } }
+        for (w in self.farIn(group, number)) { opener = w.opener; }
+        if (opener < 0 or (self.framesIn(group, opener).length() == 0 and self.farIn(group, opener).length() == 0)) { return -1; }
+        return opener;
+    }
+    pub func isScripted(group: int, number: int): bool {
+        for (p in self.pages.values()) { if (p.group == group and p.top.number == number) { return p.byScript; } }
+        for (w in self.farIn(group, number)) { return w.byScript; }
+        return false;
+    }
+    pub func pageOf(group: int, frame: int): int {
+        for (p in self.pages.values()) { if (p.group == group and p.top.number == frame) { return p.number(); } }
+        return -1;
+    }
+    pub safe modifier func sendIn(group: int, number: int, n: Navigation): void {
+        for (p in self.pages.values()) {
+            if (p.group == group and p.frameByNumber(number) != None) {
+                p.sentByOther(number, n);
+                return;
+            }
+        }
+    }
+    pub func farWindows(): FarWindows? { return self.farWindows_; }
+
+    ## Who is told what scripts do to windows whose pages are elsewhere.
+    pub safe modifier func reachFar(windows: FarWindows): void { self.farWindows_ = Some(windows); }
+    ## The page goes on in another engine. It closes here, and scripts of other pages that know its window go on seeing one.
+    pub safe modifier func pageWentFar(page: int): void {
+        match (self.pages.get(page)) {
+            Some(p) => {
+                let n = p.top.number;
+                self.far[n] = FarWindow(n, p.group, page, -1, self.openerIn(p.group, n), p.byScript);
+                p.close();
+                self.dropFar();
+            }
+            None => {}
+        }
+    }
+    ## The window of a page that went, or that `openedByFar` named, is closed.
+    pub safe modifier func farWindowGone(page: int): void {
+        var left: list[int] = [];
+        for (w in self.far.values()) { if (w.page == page) { left.push(w.number); } }
+        for (n in left) { self.far.remove(n); }
+    }
+    ## The page `page` was opened by a window elsewhere: `far` is a number for its page that no page here has, `frame` as in FarWindow.
+    pub safe modifier func openedByFar(page: int, far: int, frame: int): void {
+        match (self.pages.get(page)) {
+            Some(p) => {
+                p.openerFrame = self.farNumber(p.group, far, frame);
+                p.byScript = true;
+            }
+            None => {}
+        }
+    }
+    ## A message for a frame of a page here, -1 for the one in the tab, from a frame of a far window. `origin` is the sender's.
+    pub safe modifier func heardFromFar(page: int, frame: int, far: int, farFrame: int, data: string, origin: string, targetOrigin: string): void {
+        match (self.pages.get(page)) {
+            Some(p) => { p.hearFar(frame, self.farNumber(p.group, far, farFrame), data, origin, targetOrigin); }
+            None => {}
+        }
+    }
+    # The number of a far window here, -1 when there are too many. Whoever names one has made sure that the two may know each other.
+    safe modifier func farNumber(group: int, page: int, frame: int): int {
+        var count = 0;
+        for (w in self.far.values()) {
+            if (w.group == group) {
+                count = count + 1;
+                if (w.page == page and w.frame == frame) { return w.number; }
+            }
+        }
+        if (count >= MOST_FAR) { return -1; }
+        let n = self.newNumber();
+        self.far[n] = FarWindow(n, group, page, frame, -1, false);
+        return n;
+    }
+    # Those that no page here can know any more.
+    safe modifier func dropFar(): void {
+        if (self.far.len() == 0) { return; }
+        var groups: dict[int, bool] = {};
+        for (p in self.pages.values()) { groups[p.group] = true; }
+        var left: list[int] = [];
+        for (w in self.far.values()) { if (!groups.containsKey(w.group)) { left.push(w.number); } }
+        for (n in left) { self.far.remove(n); }
     }
 }

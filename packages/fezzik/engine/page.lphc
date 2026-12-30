@@ -2,6 +2,7 @@
 
 # A page: a tree of frames, the history of the top one, input, painting and time. It is a `PageView`, so that a window can show it.
 
+from fezzik.dom.syntax import (asciiLower);
 from fezzik.access.tree import (AccessTree);
 from fezzik.base.glyphs import (FontSource);
 from fezzik.base.units import (LuRect, luToFloat);
@@ -17,8 +18,9 @@ from fezzik.engine.find import (findInPage);
 from fezzik.engine.frame import (ACT_LASTS, Frame, FrameOwner, HISTORY_KEEP, HISTORY_NONE, HISTORY_PUSH, HISTORY_REPLACE, MENU_FRAMES, Navigation);
 from fezzik.engine.host import (FrameHost, PageServices, mayBeShownAs, mayLookInto);
 from fezzik.engine.loading import (LANGUAGES, Partition, USER_AGENT);
-from fezzik.engine.policy import (Asker, byNobody, byTheUser);
+from fezzik.engine.policy import (Asker, byNobody, byTheUser, isSameOrigin);
 from fezzik.engine.rendering import (within);
+from fezzik.engine.windows import (FarWindow, FarWindows);
 from fezzik.engine.scripting import (Callback, MOST_POSTED, MOST_RECEIVED, NoMemory, POST_HEAD, ReplyCallback, ScriptHost, ScriptLanguage, ScriptWorld);
 from fezzik.engine.watched import (CallsOut);
 from fezzik.js.value import (JsStop, JsThrow);
@@ -32,6 +34,8 @@ const FAULT: string = "Something went wrong in the browser while it worked on th
 # How often requests without a document are looked at, ms.
 const KEPT_LOOK: float = 10.0;
 const NO_MEMORY: string = "The system has no memory for the scripts of this page.";
+# Frames within frames, with some to spare.
+const MOST_AROUND: int = 10;
 const MOST_FRAMES: int = 200;
 const MOST_STEPS: int = 100;
 # The bytes of one state that a script gives to the history, and of all that a page keeps.
@@ -77,6 +81,18 @@ pub interface EngineServices {
     func openedBy(opener: int, options: PageOptions, n: Navigation): int;
     func frameByNumber(number: int): Frame?;
     func forgetPage(number: int): void;
+    ## The frame of this number in a page of this group, or nothing. A list, for native code never frees the option of an interface (loup#4527).
+    func framesIn(group: int, number: int): list[Frame];
+    ## The windows of the other pages of the group that have this name.
+    func windowsNamed(group: int, name: string): list[Frame];
+    func farIn(group: int, number: int): list[FarWindow];
+    ## The frame that opened the window whose top frame has this number, -1 for none or one that is gone.
+    func openerIn(group: int, number: int): int;
+    ## Whether a script opened that window.
+    func isScripted(group: int, number: int): bool;
+    func pageOf(group: int, frame: int): int;
+    func sendIn(group: int, number: int, n: Navigation): void;
+    func farWindows(): FarWindows?;
     ## Closes the pages whose closing had to wait for a script.
     func finish(): void;
 }
@@ -293,6 +309,10 @@ class HistoryChange {
 pub class Page implements FrameOwner, PageServices, PageView {
     let number_: int;
     let engine: EngineServices;
+    ## The pages whose windows can know each other have the same; and what opened this one: the number of a frame, -1 for nothing that is known.
+    pub var group: int;
+    pub var openerFrame: int;
+    pub var byScript: bool;
     let options_: PageOptions;
     let partition_: Partition;
     let bridge: Bridge;
@@ -387,6 +407,9 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     pub func constructor(number: int, engine: EngineServices, options: PageOptions, partition: Partition) {
         self.number_ = number;
+        self.group = number;
+        self.openerFrame = -1;
+        self.byScript = false;
         self.engine = engine;
         self.options_ = options;
         self.partition_ = partition;
@@ -1496,6 +1519,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub func framesNamed(name: string): list[Frame] {
         var out: list[Frame] = [];
         for (f in self.frames.values()) { if (f.name == name) { out.push(f); } }
+        let others = self.engine.windowsNamed(self.group, name);
+        for (f in others) { if (f.number != self.top.number) { out.push(f); } }
         return out;
     }
 
@@ -1508,6 +1533,142 @@ pub class Page implements FrameOwner, PageServices, PageView {
             Some(options) => { return self.engine.openedBy(self.number_, options, n); }
             None => { return -1; }
         }
+    }
+
+    # ---- windows of other pages
+
+    pub func anyFrame(number: int): list[Frame] {
+        match (self.frames.get(number)) {
+            Some(f) => { return [f]; }
+            None => { return self.engine.framesIn(self.group, number); }
+        }
+    }
+    pub func isFar(number: int): bool { return self.engine.farIn(self.group, number).length() > 0; }
+    pub func openerOf(number: int): int { return self.engine.openerIn(self.group, number); }
+    pub safe modifier func disown(frame: Frame): void { if (frame.number == self.top.number) { self.openerFrame = -1; } }
+
+    pub func mayReach(from_: Frame, number: int): bool {
+        match (self.frames.get(number)) {
+            Some(f) => { return from_.maySend(f); }
+            None => {}
+        }
+        let opener = self.openerOf(number);
+        # HTML, "one permitted sandboxed navigator".
+        if (from_.isBoxed()) { return opener == from_.number; }
+        if (number == self.openerFrame and from_.number == self.top.number) { return self.isThere(number); }
+        if (opener >= 0) {
+            if (opener == from_.number) { return true; }
+            match (self.frames.get(opener)) {
+                Some(o) => { if (isSameOrigin(o.originNow(), from_.originNow())) { return true; } }
+                None => {}
+            }
+        }
+        let there = self.engine.framesIn(self.group, number);
+        for (f in there) {
+            var at: Frame? = Some(f);
+            for (i in 0..MOST_AROUND) {
+                match (at) {
+                    Some(x) => {
+                        if (isSameOrigin(x.originNow(), from_.originNow())) { return true; }
+                        at = x.parent;
+                    }
+                    None => { break; }
+                }
+            }
+        }
+        return false;
+    }
+    # As FarWindow has it.
+    func spotOf(frame: Frame): int { return if (frame.number == self.top.number) { -1 } else { frame.number }; }
+    ## The frame whose document wants the window that `wishFor` answers for, in the same way.
+    pub func askingFrame(url: string): int {
+        let n = self.wishFor(url).opener;
+        return if (n == self.top.number) { -1 } else { n };
+    }
+    func isThere(number: int): bool { return self.anyFrame(number).length() > 0 or self.isFar(number); }
+
+    pub safe modifier func sendOther(number: int, n: Navigation): void { self.engine.sendIn(self.group, number, n); }
+    ## The same for a script of another page.
+    pub safe modifier func sentByOther(number: int, n: Navigation): void {
+        let me = self;
+        if (self.later(func(): void { safe { me.sentByOther(number, n); } })) { return; }
+        if (self.fault != "") { return; }
+        let before = self.enter();
+        try {
+            match (self.frames.get(number)) {
+                Some(f) => { f.navigate(n); }
+                None => {}
+            }
+        } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
+    }
+    pub safe modifier func sendFar(from_: Frame, number: int, address: string, referrer: string, replaces: bool): bool {
+        if (!self.mayReach(from_, number)) { return false; }
+        # It would run in the document that is there, which has another origin.
+        if (asciiLower(address).startsWith("javascript:")) { return true; }
+        let all = self.engine.farIn(self.group, number);
+        match (self.engine.farWindows()) {
+            Some(w) => { for (x in all) { w.sendWindowAway(self.number_, self.spotOf(from_), x.page, x.frame, address, referrer, replaces); } }
+            None => {}
+        }
+        return all.length() > 0;
+    }
+
+    ## Only a window that a script opened can be closed by one.
+    pub safe modifier func closeOther(from_: Frame, number: int): void {
+        if (number == self.top.number) {
+            if (from_.maySend(self.top)) { self.requestClose(); }
+            return;
+        }
+        if (!self.engine.isScripted(self.group, number) or !self.mayReach(from_, number)) { return; }
+        let page = self.engine.pageOf(self.group, number);
+        if (page >= 0) {
+            self.embedder().onCloseRequest(page);
+            return;
+        }
+        let all = self.engine.farIn(self.group, number);
+        match (self.engine.farWindows()) {
+            Some(w) => { for (x in all) { w.closeFarWindow(self.number_, self.spotOf(from_), x.page); } }
+            None => {}
+        }
+    }
+    ## Only just after the user did something in this page.
+    pub safe modifier func frontOther(from_: Frame, number: int): void {
+        if (self.act_ < 0.0 or self.embedder().monotonic() - self.act_ > ACT_LASTS or !self.mayReach(from_, number)) { return; }
+        let page = self.engine.pageOf(self.group, number);
+        if (page >= 0) { self.embedder().onFrontRequest(page); }
+    }
+
+    ## A message from a far window; `source` is its number here, -1 for one that is not known.
+    pub safe modifier func hearFar(frame: int, source: int, data: string, origin: string, targetOrigin: string): void {
+        if (self.fault != "") { return; }
+        match (self.frames.get(if (frame < 0) { self.top.number } else { frame })) {
+            Some(f) => {
+                match (f.content) {
+                    Some(c) => {
+                        let n = data.byteLength() + POST_HEAD;
+                        if (c.closed or n > MOST_POSTED or c.received + n > MOST_RECEIVED) { return; }
+                        if (targetOrigin != "*" and !isSameOrigin(targetOrigin, c.policy.origin)) { return; }
+                        c.countPosted(source, n);
+                        c.tasks.queueTask(MessageTask(c, data, origin, source, source, n, true));
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    safe modifier func postFar(from_: Frame, sender: Content, to: int, data: string, targetOrigin: string): bool {
+        if (data.byteLength() + POST_HEAD > MOST_POSTED) { return false; }
+        let origin = sender.policy.origin;
+        let word = if (targetOrigin == "/") { origin } else { targetOrigin };
+        if (word == "null") { return true; }
+        let all = self.engine.farIn(self.group, to);
+        var good = true;
+        match (self.engine.farWindows()) {
+            Some(w) => { for (x in all) { good = w.postToFar(self.number_, self.spotOf(from_), x.page, x.frame, data, origin, word); } }
+            None => {}
+        }
+        return good;
     }
 
     # The entry that a frame shows.
@@ -1879,29 +2040,28 @@ pub class Page implements FrameOwner, PageServices, PageView {
     }
 
     pub safe modifier func post(from_: Frame, sender: Content, to: int, data: string, targetOrigin: string): bool {
-        match (self.engine.frameByNumber(to)) {
-            Some(f) => {
-                match (f.content) {
-                    Some(c) => {
-                        let n = data.byteLength() + POST_HEAD;
-                        if (self.postedBy(sender.number, c) + n > MOST_POSTED) { return false; }
-                        let origin = sender.policy.origin;
-                        # What is not for that document waits all the same: the limit must not tell whose it is.
-                        var heard = true;
-                        if (targetOrigin == "/" and origin == "null") {
-                            # "null" is no origin that two could share, but for the files of this computer.
-                            if (c.number != sender.number and !(sender.policy.url.scheme == "file" and c.policy.url.scheme == "file" and c.policy.origin == "null")) { heard = false; }
-                        } else if (targetOrigin != "*" and (c.policy.origin == "null" or c.policy.origin != (if (targetOrigin == "/") { origin } else { targetOrigin }))) { heard = false; }
-                        # Documents that come and go have a count of their own each. What is too much then is lost without a word, as the
-                        # sender must not learn what others send.
-                        if (c.closed or c.received + n > MOST_RECEIVED) { return true; }
-                        c.countPosted(sender.number, n);
-                        c.tasks.queueTask(MessageTask(c, if (heard) { data } else { "" }, origin, from_.number, sender.number, n, heard));
-                    }
-                    None => {}
+        let there = self.anyFrame(to);
+        if (there.length() == 0) { return self.postFar(from_, sender, to, data, targetOrigin); }
+        for (f in there) {
+            match (f.content) {
+                Some(c) => {
+                    let n = data.byteLength() + POST_HEAD;
+                    if (self.postedBy(sender.number, c) + n > MOST_POSTED) { return false; }
+                    let origin = sender.policy.origin;
+                    # What is not for that document waits all the same: the limit must not tell whose it is.
+                    var heard = true;
+                    if (targetOrigin == "/" and origin == "null") {
+                        # "null" is no origin that two could share, but for the files of this computer.
+                        if (c.number != sender.number and !(sender.policy.url.scheme == "file" and c.policy.url.scheme == "file" and c.policy.origin == "null")) { heard = false; }
+                    } else if (targetOrigin != "*" and (c.policy.origin == "null" or c.policy.origin != (if (targetOrigin == "/") { origin } else { targetOrigin }))) { heard = false; }
+                    # Documents that come and go have a count of their own each. What is too much then is lost without a word, as the
+                    # sender must not learn what others send.
+                    if (c.closed or c.received + n > MOST_RECEIVED) { return true; }
+                    c.countPosted(sender.number, n);
+                    c.tasks.queueTask(MessageTask(c, if (heard) { data } else { "" }, origin, from_.number, sender.number, n, heard));
                 }
+                None => {}
             }
-            None => {}
         }
         return true;
     }
