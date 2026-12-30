@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finds twelve forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
+"""Finds the forms that a native build of Loup never frees, or crashes on; docs/port-guide.md says what to write instead.
 
 1. `remove` or `pop` on a list or dict of structs or tuples with a text, list or object in them, and `remove` on a dict
    whose values are of an interface or a function type.
@@ -32,6 +32,11 @@
    struct with these as fields.
 19. A local `dict[K, S]` with a struct S, or a call that answers one, that is put into a field or anything else, given away, named again or used in a
    closure. Fill the dict where it stays, or return it from a function.
+20. In a field that is a list or dict of structs: `self.l[i] = S(…)` and `clear()`; and `self.d[k] = l` where the dict holds lists of structs. A list of
+   its own that then takes the field's place (`self.l = out;`), or a final class instead of the struct.
+21. `match (f(…)) { Some(l) => … }` where `f` answers an option of a list, or `Ok(l)` of a `Result`: `for (x in l)`, `l[i]`, `l.slice(…)`, `l.join(…)` with that `l`.
+   A name first: `let all = l;`. With structs or tuples in the list nothing helps: the function that answers it is named.
+22. A function that answers a list or dict of structs, and not the same local on every way out: `return [];` or `return g(…);` beside `return out;`.
 
 usage: tools/losses.py [ROOT]; ends with 1 if there is any. LOUP_DIR is the Loup checkout. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
@@ -568,8 +573,10 @@ for f, t in files.items():
             found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers a tuple with structs, or with a list of tuples of numbers"))
     for m in re.finditer(r"\b(?:let|var) (\w+)(?:: %s)? = ([^;]*);" % DICT, t):
         by = re.search(r"(\w+)$", called(m[3] + "_", len(m[3]) - 1)) if m[3].endswith(")") else None
-        # A field is no local: before it only its class is open.
-        if not (m[2] in all_structs or by and by[1] in dicts) or re.search(r"\n    (?:pub )?$", t[:m.start()]):
+        if not (m[2] in all_structs or by and by[1] in dicts):
+            continue
+        # A field is no local: four spaces in, and what began in the first column is no function.
+        if re.search(r"\n    (?:pub )?$", t[:m.start()]) and not re.search(r"\bfunc\b", (re.findall(r"^\w.*", t[:m.start()], re.M) or [""])[-1]):
             continue
         rest = t[m.end():block_end(t, m.end())]
         for r in re.finditer(r"(?<![\w.])%s\b(?!\s*[\w\[.(:]| =)" % m[1], rest):
@@ -583,6 +590,62 @@ for f, t in files.items():
         close = end(t, m.start(), "(", ")")
         if re.match(r"\s*[,)]", t[close:]) and called(t, m.start()) not in ("", "if", "while", "match", "for"):
             found.append((f, t[:m.start()].count("\n") + 1, f"the dict of structs that `{m[1]}` answers, given away at once"))
+
+
+def names_of_others(name, where, f):
+    """`name` alone when the file `f` can mean another function of that name: it neither declares nor imports one of those in `where`."""
+    t = files[f]
+    if f in where or re.search(r"\bimport \([^)]*\b%s\b" % name, t):
+        return set()
+    kinds = {k for g in where for k in re.findall(r"\b(?:class|struct|interface) (\w+)", files[g])}
+    return set() if re.search(r"\b(%s)\b" % "|".join(sorted(kinds) or ["_none"]), t) else {name}
+
+
+FIELD = re.compile(r"^    (?:pub )?(?:var|let) (\w+): ((?:list\[|dict\[\w+, )[^=;]*\])(?: = [^;]*)?;", re.M)
+INNER = r"list\[(?:\w+|\([^()]*\))\]"
+lists = {}
+for f, t in files.items():
+    for m in FIELD.finditer(t):
+        g = re.match(r"(list|dict)\[(?:\w+, )?(.*)\]$", m[2])
+        flat, nested = g[2] in all_structs, bool(re.match(INNER + "$", g[2])) and bool(set(re.findall(r"\w+", g[2])) & all_structs)
+        if flat or nested:
+            for r in re.finditer(r"\bself\.%s(\.clear\(\)|\[)" % m[1], t):
+                if r[1] == "[" and (flat and g[1] == "dict" or not re.match(r" = ", t[end(t, r.end() - 1, "[", "]"):])):
+                    continue
+                found.append((f, t[:r.start()].count("\n") + 1, f"structs in the field `{m[1]}` replaced or cleared in place"))
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = end(t, m.start(), "(", ")")
+        g = re.match(r"\s*: ?(?:Option\[|Result\[)?((?:list)\[.*?\])(\?|\]|, )", t[rest:].split("{")[0].split("\n")[0] + "\n")
+        if not g or g[2] != "?" and not re.match(r"\s*: ?(Option|Result)\[", t[rest:]):
+            continue
+        inner = g[1][5:-1]
+        if inner in all_structs or inner.startswith("("):
+            found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers an option or a Result of a list of structs or tuples"))
+        else:
+            lists.setdefault(m[1], set()).add(f)
+for f, t in files.items():
+    for m in re.finditer(r"\bmatch \(?((?:\w+\.)*)(\w+)\(", t):
+        x = end(t, m.start(2), "(", ")")
+        g = re.match(r"\)? \{", t[x:])
+        if m[2] not in lists or not g or m[2] in names_of_others(m[2], lists[m[2]], f):
+            continue
+        body = t[x + g.end() - 1:end(t, x + g.end() - 1, "{", "}")]
+        for a in re.finditer(r"\b(?:Some|Ok)\((\w+)\) => \{", body):
+            arm = body[a.end():end(body, a.end() - 1, "{", "}")]
+            r = re.search(r" in %s\)|(?<![\w.])%s(\[|\.(slice|join|enumerate)\()" % (a[1], a[1]), arm)
+            if r and not re.search(r"\b(let|var) %s\b" % a[1], arm[:r.start()]):
+                found.append((f, t[:x + g.end() - 1 + a.end() + r.start()].count("\n") + 1, f"the list `{a[1]}` out of the answer of `{m[2]}` used without a name of its own"))
+for f, t in files.items():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = end(t, m.start(), "(", ")")
+        g = re.match(r"\s*: ?(?:list|dict)\[(?:\w+, )?(\w+)\] ?(?=\{)", t[rest:])
+        if not g or g[1] not in all_structs:
+            continue
+        inside = t[rest + g.end():end(t, rest + g.end(), "{", "}")]
+        for c in reversed(list(re.finditer(r"\bfunc ?\(", inside))):
+            inside = inside[:c.start()] + inside[end(inside, inside.index("{", end(inside, c.start(), "(", ")")), "{", "}"):]
+        if len({x.strip() for x in re.findall(r"\breturn ([^;]*);", inside)}) > 1:
+            found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers a list or dict of structs, on some ways out another than on others"))
 for f, line, what in sorted(set(found)):
     print(f"{os.path.relpath(f, ROOT)}:{line}: {what}")
 sys.exit(1 if found else 0)
