@@ -14,13 +14,12 @@ from fezzik.net.host_trust import (systemTrust);
 from fezzik.net.hosts import (HostList);
 from fezzik.net.near import (AddressRule);
 from fezzik.net.socket import (WebSocketLine);
-from fezzik.net.types import (InterceptAction, LoadObserver, Request, RequestInterceptor, Response, headerValues, networkError);
+from fezzik.net.types import (InterceptAction, LoadObserver, Request, RequestInterceptor, Response, networkError);
 from fezzik.net.websocket import (WS_TEXT, openingRequest);
 from fezzik.ipc.transport import (Transport);
 from fezzik.sandbox.profile import (networkProfile);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.tls.host import (Entropy);
-from fezzik.url.url import (hostOf, parseUrl);
 from .convert import (LABEL, cookieIn, cookieOut, cutText, headersIn, headersOut, takePacked);
 from .system import (EXIT_SANDBOX, EXIT_SEND, EXIT_THROWN, ProcessSystem, exitFor);
 
@@ -97,11 +96,8 @@ pub class WorkerLoad implements RequestInterceptor, LoadObserver {
     let cookies: LentCookies;
     let session: NetworkSession;
     var isOver: bool;
-    # What the last answer promised of https.
-    var promise: string;
 
     pub func constructor(guest: WorkerGuest, number: int, cookies: LentCookies, session: NetworkSession) {
-        self.promise = "";
         self.guest = guest;
         self.number = number;
         self.cookies = cookies;
@@ -115,9 +111,8 @@ pub class WorkerLoad implements RequestInterceptor, LoadObserver {
         let both = c.news();
         let changed = both.changed;
         let gone = both.gone;
-        let promise = self.promise;
-        self.promise = "";
-        return AskHop(number = self.number, promise = cutText(promise, 8192), method = asked.method, url = asked.url, headers = headersOut(asked.headers), cookies = changed,
+        let promise = promiseOf(self.session);
+        return AskHop(number = self.number, promise = promise, method = asked.method, url = asked.url, headers = headersOut(asked.headers), cookies = changed,
                 gone = gone);
     }
 
@@ -153,21 +148,6 @@ pub class WorkerLoad implements RequestInterceptor, LoadObserver {
             }
         }
     }
-    ## The browser process keeps such promises and makes https of http. The session here forgets them: else it would ask an address that the browser
-    ## does not know of, and what comes from there counts as false.
-    pub override safe modifier func hopAnswered(request: Request, response: Response): void {
-        let url = request.url;
-        # Without https the header counts for nothing.
-        if (!url.startsWith("https:")) { return; }
-        let all = headerValues(response.headers, "strict-transport-security");
-        if (all.length() > 0) {
-            self.promise = all[0];
-            match (parseUrl(url, None)) {
-                Some(u) => { self.session.hsts.note(hostOf(u), "max-age=0", 0); }
-                None => {}
-            }
-        }
-    }
 
     # During a request the browser says only that it is over, or that the list of hosts is another.
     pub safe modifier func progress(received: int, total: int): bool {
@@ -192,7 +172,7 @@ func pieceOf(data: bytes, from_: int, to: int): bytes {
 
 # The connector, and what it opened last: the loop has to wait for that connection.
 # It has no `dial`: this process does one thing at a time and may wait.
-class NotingConnector implements Connector {
+pub class NotingConnector implements Connector {
     let inner: Connector;
     pub var last: Connection?;
     pub func constructor(inner: Connector) {
@@ -218,7 +198,7 @@ class NotingConnector implements Connector {
     }
 }
 
-class NetworkRole {
+pub class NetworkRole {
     let guest: WorkerGuest;
     let system: ProcessSystem;
     let parent: Transport;
@@ -276,7 +256,7 @@ class NetworkRole {
         }
     }
 
-    safe modifier func tell(number: int, r: Response, live: bool): void {
+    pub safe modifier func tell(number: int, r: Response, live: bool): void {
         let n = r.body.length();
         var at = 0;
         while (at < n) {
@@ -290,7 +270,8 @@ class NetworkRole {
         let changed = both.changed;
         let gone = both.gone;
         let m = Fetched(number = number, status = r.status, statusText = cutText(r.statusText, LABEL), url = r.url, headers = headersOut(r.headers), kind = r.kind,
-            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, length = n, cookies = changed, gone = gone, live = live);
+            error = cutText(r.error, LABEL), redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol, length = n, cookies = changed, gone = gone,
+            live = live, promise = promiseOf(self.session));
         # An answer that cannot be sent as it is would leave the browser waiting; without this process it goes on.
         if (self.guest.tell(FromWorker.Fetched(m)).is_err()) { self.stop(); }
     }
@@ -393,17 +374,19 @@ class NetworkRole {
         match (opened) {
             Ok(line) => {
                 let protocol_ = line.protocol;
-                let note = LineOpened(number = o.number, error = "", protocol = cutText(protocol_, LABEL), cookies = changed, gone = gone);
-                self.guest.tell(FromWorker.LineOpened(note));
+                self.answerLine(o.number, "", protocol_, changed, gone);
                 self.talk(line);
             }
-            Err(why) => {
-                let note = LineOpened(number = o.number, error = if (why == "") { "It did not open." } else { cutText(why, LABEL) }, protocol = "", cookies = changed,
-                    gone = gone);
-                self.guest.tell(FromWorker.LineOpened(note));
-            }
+            Err(why) => { self.answerLine(o.number, if (why == "") { "It did not open." } else { why }, "", changed, gone); }
         }
         if (self.guest.ended() != "") { exit(exitFor(self.guest.ended())); }
+    }
+
+    ## Whether the web socket is open ("" as `error`), with all that the server has set.
+    pub safe modifier func answerLine(number: int, error: string, protocol: string, cookies: list[IpcCookie], gone: list[IpcCookie]): void {
+        let note = LineOpened(number = number, error = cutText(error, LABEL), protocol = cutText(protocol, LABEL), cookies = cookies, gone = gone,
+            promise = promiseOf(self.session));
+        self.guest.tell(FromWorker.LineOpened(note));
     }
 
     safe modifier func talk(line: WebSocketLine): void {
@@ -493,6 +476,22 @@ safe func setUp(session: NetworkSession, trust: TrustStore, m: WorkerSetup): voi
     }
 }
 
+# The promise of https in the last answer, said once; "": none.
+safe func promiseOf(session: NetworkSession): string {
+    let h = session.hsts;
+    return cutText(h.takeHeard(), 8192);
+}
+
+## The session of a network process. It keeps no promise of https, wherever one comes from: it would make https of a later http by itself, and
+## the browser process, which does not know of that address, would take the answer for a lie.
+## Each promise goes to the browser process with the next message about the request.
+pub safe func workerSession(connector: Connector, trust: TrustStore, entropy: Entropy): NetworkSession {
+    let session = NetworkSession(connector, trust, HostClock(), entropy);
+    session.setHosts(HostList(""));
+    session.hsts.keeps = false;
+    return session;
+}
+
 ## The whole life of a network process; it ends with the browser's connection. Answers the exit code.
 pub safe func runNetworkProcess(system: ProcessSystem, connector: Connector, entropy: Entropy, arguments: list[string]): int {
     # The system's certificates are read before the files are gone; nothing from outside has reached this process yet.
@@ -510,8 +509,7 @@ pub safe func runNetworkProcess(system: ProcessSystem, connector: Connector, ent
     let parent = system.parent(arguments);
     let guest = WorkerGuest(parent);
     let noting = NotingConnector(connector);
-    let session = NetworkSession(noting, trust, HostClock(), entropy);
-    session.setHosts(HostList(""));
+    let session = workerSession(noting, trust, entropy);
     let role = NetworkRole(guest, session, system, parent, noting, entropy);
     try {
         while (true) {

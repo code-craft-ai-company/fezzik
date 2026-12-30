@@ -12,18 +12,19 @@ from debug.assert import (expect);
 from fezzik.engine.embed import (Embedder, PageOptions, RandomSource, OutgoingRequest);
 from fezzik.ipc.linux import (LinuxMemorySource, linuxPair);
 from fezzik.ipc.shared import (SharedBytes);
-from fezzik.ipc.messages import (FromWorker, LineData, WorkerGuest, WorkerHost);
+from fezzik.ipc.messages import (FromWorker, LineData, LineOpened, WorkerGuest, WorkerHost);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.net.fetch import (Hooks, NetworkSession);
 from fezzik.process.fetching import (DirectFetcher, Fetcher);
 from fezzik.net.connect import (ProxySettings);
+from fezzik.net.cors import (corsCheck);
 from fezzik.net.host_machine import (HostClock);
 from fezzik.net.host_posix import (SystemEntropy);
 from fezzik.tls.certs import (TrustStore);
 from fezzik.engine.loading import (Partition);
-from fezzik.net.types import (Header, InterceptAction, LoadObserver, QuietObserver, Request, RequestInterceptor, Response);
+from fezzik.net.types import (Header, InterceptAction, LoadObserver, QuietObserver, Request, RequestInterceptor, Response, networkError);
 from fezzik.process.network_pool import (NetSettings, PoolFetcher);
-from fezzik.process.network_role import (LentCookies, WorkerLoad, runNetworkProcess);
+from fezzik.process.network_role import (LentCookies, NetworkRole, NotingConnector, WorkerLoad, runNetworkProcess, workerSession);
 from fezzik.process.frame_rules import (cleanRules, rulesIn, rulesOfWindow, rulesText);
 from fezzik.process.allowed import (HostRules);
 from fezzik.process.convert import (MOST_REQUEST, withRect);
@@ -1379,21 +1380,37 @@ class PlayedSystem implements ProcessSystem {
         }
     }
     ## The same of any process, which then is the last one for `say` and `redirects`.
-    pub safe modifier func askedOfAny(): Fetch? {
-        var found: Fetch? = None;
+    pub safe modifier func askedOfAny(what: HeardFetch): bool {
+        let into = what;
+        # `url` has a name below: handed on without one, no message of this type is freed any more, in the whole program.
+        var found = false;
         var rest: list[PlayedHelper] = [];
         var it: list[PlayedHelper] = [];
         for (h in self.all) {
             let g = h.guest;
-            if (found != None) {
+            if (found) {
                 rest.push(h);
                 continue;
             }
             match (g.receive()) {
-                Some(got) => { match (got.message) { ToWorker.Fetch(f) => { found = Some(f); } _ => {} } }
+                Some(got) => {
+                    match (got.message) {
+                        ToWorker.Fetch(f) => {
+                            let url = f.url;
+                            into.take(f.number, url);
+                            found = true;
+                        }
+                        ToWorker.OpenLine(o) => {
+                            let url = o.url;
+                            into.take(o.number, url);
+                            found = true;
+                        }
+                        _ => {}
+                    }
+                }
                 None => {}
             }
-            if (found != None) { it.push(h); } else { rest.push(h); }
+            if (found) { it.push(h); } else { rest.push(h); }
         }
         for (h in it) { rest.push(h); }
         self.all = rest;
@@ -1416,11 +1433,17 @@ class PlayedSystem implements ProcessSystem {
         }
         return None;
     }
-    pub safe func say(number: int, url: string): void {
+    pub safe func say(number: int, url: string, error: string = "", promise: string = ""): void {
         let g = self.all[self.all.length() - 1].guest;
-        let note = Fetched(number = number, status = 200, statusText = "OK", url = url, headers = [], kind = "basic", error = "", redirected = false, fromCache = false,
+        let note = Fetched(number = number, status = if (error == "") { 200 } else { 0 }, statusText = "OK", url = url, headers = [],
+            kind = if (error == "") { "basic" } else { "error" }, error = error, promise = promise, redirected = false, fromCache = false,
             protocol = "", length = 0, cookies = [], gone = [], live = false);
         g.tell(FromWorker.Fetched(note));
+    }
+    pub safe func noSocket(number: int, promise: string): void {
+        let g = self.all[self.all.length() - 1].guest;
+        let note = LineOpened(number = number, error = "It did not open.", protocol = "", cookies = [], gone = [], promise = promise);
+        g.tell(FromWorker.LineOpened(note));
     }
     pub safe func redirects(number: int, method: string, url: string, promise: string = ""): void {
         let g = self.all[self.all.length() - 1].guest;
@@ -1466,23 +1489,77 @@ safe func test_address_of_an_answer() {
     s.close();
 }
 
+# An answer to `asked` that promises https, as a session takes it.
+safe func promising(session: NetworkSession, asked: Request, status: int): void {
+    let url = parseUrl(asked.url, None)!;
+    let answer = Response(status = status, url = asked.url, headers = [Header(name = "Strict-Transport-Security", value = "max-age=1000")]);
+    let held = session;
+    held.learn(asked, url, answer, false);
+}
+
 # A redirect that promises https: the network process tells it with the next hop, once, and keeps nothing itself.
 safe func test_promise_told_with_a_redirect() {
     let (a, b) = linuxPair().unwrap();
-    let session = NetworkSession(TinyConnector(), TrustStore(), HostClock(), SystemEntropy());
+    let session = workerSession(TinyConnector(), TrustStore(), SystemEntropy());
     let load = WorkerLoad(WorkerGuest(b), 1, LentCookies(session.cookies), session);
-    let now = HostClock().unixMillis();
-    let said = Response(status = 301, url = "https://b.example/x", headers = [Header(name = "Strict-Transport-Security", value = "max-age=1000")]);
-    session.hsts.note("b.example", "max-age=1000", now);
-    load.hopAnswered(Request(url = "https://b.example/x"), said);
-    expect(!session.hsts.covers("b.example", now), "promise 1");
+    promising(session, Request(url = "https://b.example/x"), 301);
+    expect(!session.hsts.covers("b.example", HostClock().unixMillis()), "promise 1");
     let next = Request(url = "https://b.example/z");
     expect(load.hop(next).promise == "max-age=1000", "promise 2");
     expect(load.hop(next).promise == "", "promise 3");
     # By http it counts for nothing.
-    session.hsts.note("b.example", "max-age=1000", now);
-    load.hopAnswered(Request(url = "http://b.example/x"), said);
-    expect(session.hsts.covers("b.example", now) and load.hop(next).promise == "", "promise 4");
+    promising(session, Request(url = "http://b.example/x"), 301);
+    expect(load.hop(next).promise == "", "promise 4");
+    a.close();
+    b.close();
+}
+
+# The next message of a network process to the browser.
+safe func saidOf(host: WorkerHost): FromWorker? {
+    let from_ = host;
+    let end_ = clockMs() + 5000;
+    while (clockMs() < end_) {
+        match (from_.receive()) {
+            Some(got) => { return Some(got.message); }
+            None => {}
+        }
+    }
+    return None;
+}
+# The network process tells the promise of an answer that the page may not read, and keeps nothing itself.
+safe func test_promise_told_with_a_refused_answer() {
+    let (a, b) = linuxPair().unwrap();
+    let session = workerSession(TinyConnector(), TrustStore(), SystemEntropy());
+    let role = NetworkRole(WorkerGuest(b), session, testProcesses(), b, NotingConnector(TinyConnector()), SystemEntropy());
+    let host = WorkerHost(a);
+    let asked = Request(url = "https://b.example/x", mode = "cors", origin = "https://a.example");
+    let why = corsCheck(asked, Response(status = 200, url = asked.url), false);
+    promising(session, asked, 200);
+    expect(why != "" and !session.hsts.covers("b.example", HostClock().unixMillis()), "refused 1");
+    for (promise in ["max-age=1000", ""]) {
+        role.tell(1, networkError(why), false);
+        match (saidOf(host)) {
+            Some(m) => { match (m) { FromWorker.Fetched(f) => { expect(f.kind == "error" and f.promise == promise, "refused 2: " + f.promise); } _ => { expect(false, "refused 3"); } } }
+            None => { expect(false, "refused 4"); }
+        }
+    }
+    a.close();
+    b.close();
+}
+# And that of a web socket, open or not.
+safe func test_promise_told_with_a_web_socket() {
+    let (a, b) = linuxPair().unwrap();
+    let session = workerSession(TinyConnector(), TrustStore(), SystemEntropy());
+    let role = NetworkRole(WorkerGuest(b), session, testProcesses(), b, NotingConnector(TinyConnector()), SystemEntropy());
+    let host = WorkerHost(a);
+    for (status in [101, 200]) {
+        promising(session, Request(url = "https://b.example/line", mode = "websocket", origin = "https://a.example"), status);
+        role.answerLine(1, if (status == 101) { "" } else { "no" }, "", [], []);
+        match (saidOf(host)) {
+            Some(m) => { match (m) { FromWorker.LineOpened(l) => { expect(l.promise == "max-age=1000", "line 1: " + l.promise); } _ => { expect(false, "line 2"); } } }
+            None => { expect(false, "line 3"); }
+        }
+    }
     a.close();
     b.close();
 }
@@ -1509,12 +1586,7 @@ safe func test_promise_kept_of_a_redirect() {
     s.web.openSecure();
     let got = HeardFetch();
     let heard = func(): bool {
-        safe {
-            match (played.askedOfAny()) {
-                Some(f) => { got.take(f.number, f.url); }
-                None => {}
-            }
-        }
+        safe { played.askedOfAny(got); }
         return got.url != "";
     };
     let w = s.window("http://a.example/first");
@@ -1536,6 +1608,38 @@ safe func test_promise_kept_of_a_redirect() {
         expect(got.url == then, "promise kept 3a: " + got.url);
         played.say(got.number, then);
         expect(until(s.engine, 5000, func(): bool { return isAt(w, then); }), "promise kept 4: " + w.page.url());
+    }
+    s.close();
+}
+
+# So it keeps that of an answer which the page may not read, and that of a web socket.
+safe func test_promise_kept_of_other_answers() {
+    let played = PlayedSystem();
+    let hosts = ["a.example", "b.example", "c.example"];
+    let s = Setup(8, false, PoolFetcher(played, NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 2), hosts);
+    s.web.open();
+    s.web.openSecure();
+    let got = HeardFetch();
+    let heard = func(): bool {
+        safe { played.askedOfAny(got); }
+        return got.url != "";
+    };
+    let w = s.window("http://a.example/first");
+    expect(until(s.engine, 5000, heard), "other promise 0");
+    played.say(got.number, got.url);
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://a.example/first"); }), "other promise 1: " + w.page.url());
+    for ((order, host) in [("fetch", "b.example"), ("keyedline", "c.example")]) {
+        got.take(0, "");
+        let place = "https://" + host + "/x";
+        w.page.evaluate(0, order + " " + place + " http://a.example", func(r: Result[string, string]): void {});
+        expect(until(s.engine, 5000, heard) and got.url == place, "other promise 2 " + order + ": " + got.url);
+        if (order == "fetch") { played.say(got.number, place, "Not for this page.", "max-age=1000"); } else { played.noSocket(got.number, "max-age=1000"); }
+        until(s.engine, 100, func(): bool { return false; });
+        got.take(0, "");
+        w.page.navigate("http://" + host + "/later");
+        expect(until(s.engine, 5000, heard) and got.url == "https://" + host + "/later", "other promise 3 " + order + ": " + got.url);
+        played.say(got.number, got.url);
+        expect(until(s.engine, 5000, func(): bool { return isAt(w, "https://" + host + "/later"); }), "other promise 4 " + order + ": " + w.page.url());
     }
     s.close();
 }
