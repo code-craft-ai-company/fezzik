@@ -131,6 +131,9 @@ answers a number or a text. Give a method that takes such a value often a name t
 or put the value into an object of a final class (`Held`). Both compilers do this, and the loss grows with the size of the value.
 `tools/same_names.py --all` lists such places; without `--all` it fails for the interfaces that were cured, and runs before each publication.
 
+A closure that is kept uses no `bytes` of the function around it: compilers do not count it. Give it a `Held`, a `Packed` or a number.
+`tools/byte_closures.py` finds such places.
+
 With the bootstrap compiler a function that returns the list it got from `split` loses that list at each call. Push its items into a list of the
 function's own and return that one, or call `split` where the items are used.
 
