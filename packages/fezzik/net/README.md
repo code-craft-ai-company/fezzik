@@ -6,7 +6,7 @@ A load waits until its answer is there; the observer sees the progress and can c
 
 ## The loader: `fezzik.net.loader`
 
-    interface SchemeHandler { func load(request: Request): Response; }
+    interface SchemeHandler { func loadScheme(request: Request): Response; }
     class Loader(session: NetworkSession)
         registerScheme(scheme: string, handler: SchemeHandler)     such as "app"; also replaces a built-in one
         setInterceptor(interceptor: RequestInterceptor)

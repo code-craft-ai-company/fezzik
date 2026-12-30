@@ -17,8 +17,8 @@ URLs and what belongs to them. Needs `fezzik.encoding`.
 
 `fezzik.url.data` — `parseDataUrl(u: Url): DataUrl?` (`mime: string`, `body: bytes`).
 
-`fezzik.url.mime` — `struct MimeType` (`main`, `sub`, `parameters`; `essence()`, `parameter(name)`, `asText()`, `isHtml()`, `isXml()`,
-`isJson()`, `isScript()`, `isImage()`, `isFont()`), `parseMimeType(text)`, `extractMimeType(headers)`,
+`fezzik.url.mime` — `struct MimeType` (`main`, `sub`, `parameters`; `essence()`, `parameterNamed(name)`, `asText()`, `isHtmlType()`, `isXml()`,
+`isJson()`, `isScript()`, `isImageType()`, `isFont()`), `parseMimeType(text)`, `extractMimeType(headers)`,
 `sniffMimeType(data, contentType: string?, noSniff): MimeType`, `sniffImage(data)`, `sniffAudioOrVideo(data)`, `sniffFont(data)`,
 `sniffTextOrBinary(data)`.
 
