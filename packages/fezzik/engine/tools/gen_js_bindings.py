@@ -39,6 +39,8 @@ PACKAGES = ENGINE.parent
 
 LOUP_TYPE = {"bool": "bool", "bool?": "bool?", "int": "int", "uint": "int", "big": "int", "num": "float", "anynum": "float", "str": "string",
              "str?": "string?", "nstr": "string", "any": "int", "obj": "int", "fn": "int", "void": "void"}
+# The methods on nodes that answer a text or null and change nothing: no reactions run after them, as nothing holds the string that they made.
+READS = ("Node_lookupPrefix", "Node_lookupNamespaceURI", "Element_getAttributeNS")
 SLOT_KIND = {"any": 0, "str": 1, "str?": 2, "bool": 3, "int": 4, "uint": 5, "num": 6, "anynum": 7}
 REFLECT = {"str": 0, "str?": 1, "nstr": 2, "bool": 3, "int": 4, "uint": 5, "nonneg": 6, "positive": 7, "url": 8, "enum": 9, "enum?": 10,
            "span": 11, "rowspan": 12}
@@ -221,6 +223,11 @@ class Generator:
         return re.sub(r"\bSLOT_(\w+)", lambda m: f"SLOT_{m[1]}" if any(m[1].startswith(j.name + "_") for j in self.order)
                       else str(self.slot(i, m[1])), text)
 
+    def answer(self, type_):
+        """What a method in Loup answers, and how that is given: a native build loses the text of a `string?` that an overridden method answers, so
+        it makes the script's value itself, a string or NULL."""
+        return ("int", "any") if type_ == "str?" else (self.loup_type(type_), type_)
+
     def need(self, text):
         line = f"    pub abstract safe func {text};"
         if line not in self.abstract:
@@ -235,10 +242,12 @@ class Generator:
             fail(f"line {number}: {line}")
         how, type_, name, put, getter, setter = m.groups()
         declared, passed = self.own_arguments(i)
+        type_given = type_
         if getter is None:
-            self.need(f"{i.name}_{name}({declared}): {self.loup_type(type_)}")
+            answered, type_given = self.answer(type_)
+            self.need(f"{i.name}_{name}({declared}): {answered}")
             getter = f"self.{i.name}_{name}({passed})"
-        g = self.arm(i, [f"return {self.give(type_, self.expression(i, getter))};"])
+        g = self.arm(i, [f"return {self.give(type_given, self.expression(i, getter))};"])
         s = -1
         if how in ("rw", "ownrw"):
             code = self.read("v", type_, "m.st[a]")
@@ -297,17 +306,23 @@ class Generator:
                 break
         params, tail = rest[:end], rest[end + 1:].strip()
         declared, names, code, needed = self.parameters(params)
+        reads = False
         if tail:
             call = self.expression(i, tail.lstrip("= "))
         else:
             own_declared, own_passed = self.own_arguments(i)
             d = ([] if static else [own_declared]) + declared
             p = ([] if static else [own_passed]) + names
-            self.need(f"{i.name}_{name}({', '.join(d)}): {self.loup_type(type_)}")
+            answered, given = self.answer(type_)
+            reads = f"{i.name}_{name}" in READS
+            if given != type_ and i.node and not static and not reads:
+                fail(f"{i.name}.{name} answers str?: write its result as an expression, or name it in READS when it changes nothing")
+            type_ = given
+            self.need(f"{i.name}_{name}({', '.join(d)}): {answered}")
             call = f"self.{i.name}_{name}({', '.join(p)})"
         if needed:
             code.insert(0, f"if (n < {needed}) {{ return self.tooFew({needed}, n); }}")
-        after = ["self.host.runReactions();"] if i.node and not static else []
+        after = ["self.host.runReactions();"] if i.node and not static and not reads else []
         if type_ == "void":
             code += [call if call.startswith("if ") else call + ";"] + after + ["return UNDEF;"]
         elif after:
