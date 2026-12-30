@@ -4,7 +4,7 @@
 # its order for later.
 
 from fezzik.base.bytes import (copiedBytes);
-from fezzik.ipc.messages import (FromPage, IpcPart, Pong, RedirectAnswer, SiteGuest, StreamTaken, ToPage, ToPageArrival);
+from fezzik.ipc.messages import (DropRequest, FromPage, IpcPart, Pong, RedirectAnswer, SiteGuest, StreamClose, StreamTaken, encodeFromPage, ToPage, ToPageArrival);
 from fezzik.compress.packed import (Packed, packed, bytesOfPacked);
 from fezzik.ipc.transport import (MemorySource, Transport);
 from .convert import (MOST_BODY_SENT, MOST_REQUEST);
@@ -14,6 +14,18 @@ from system.time import (monotonicNs);
 const PART: int = 1048576;
 # So many bytes may wait in the connection before more is sent.
 const MOST_AHEAD: int = 4194304;
+# So many requests are under way at the same time.
+const MOST_BESIDE: int = 12;
+# With so many given up whose end the browser has not said yet, no other goes out: only so many questions may be open.
+const MOST_UNWANTED: int = 256;
+
+# The stream that an answer names; 0: none.
+func streamIn(m: ToPage): int {
+    return match m {
+        ToPage.IpcResponse(r) => r.stream,
+        _ => 0,
+    };
+}
 
 pub func pieceOf(data: bytes, from_: int, to: int): bytes {
     var out: list[int] = [];
@@ -97,6 +109,16 @@ func cachePlaceOf(got: ToPageArrival): string {
     }
 }
 
+# A request that is under way beside the script.
+class BesideOne {
+    pub let judge: RedirectJudge;
+    pub let weight: int;
+    pub func constructor(judge: RedirectJudge, weight: int) {
+        self.judge = judge;
+        self.weight = weight;
+    }
+}
+
 pub class PageLink {
     let end_: SiteGuest;
     let transport: Transport;
@@ -104,6 +126,12 @@ pub class PageLink {
     var kept: list[ToPageArrival];
     var at: int;
     var judge: RedirectJudge?;
+    # Of the requests that are under way beside the script: their policies, and the bytes of their bodies.
+    var beside: dict[int, BesideOne];
+    # Those that nobody wants any more, until their answers have come.
+    var unwanted: dict[int, bool];
+    # Something came for one of them: the pages are to look.
+    var hasNews: bool;
     ## The browser's number of the page whose request comes next.
     pub var asker: int?;
     # The place that this process is forgetting, "" for none: see MessageBackend.dropValue.
@@ -134,6 +162,9 @@ pub class PageLink {
         self.kept = [];
         self.at = 0;
         self.judge = None;
+        self.beside = {};
+        self.unwanted = {};
+        self.hasNews = false;
         self.asker = None;
         self.tops = {};
         self.forgetting = "";
@@ -149,8 +180,81 @@ pub class PageLink {
         self.waits = 0;
     }
 
-    ## Who is asked about redirects while a request is on its way.
+    ## Who is asked about redirects of the request that `ask` waits for.
     pub safe modifier func setJudge(judge: RedirectJudge?): void { self.judge = judge; }
+
+    ## Whether a message is within the limits of all that is in it: to be asked before the bytes of its body go out.
+    pub func canSay(m: FromPage): bool { return encodeFromPage(m).is_ok(); }
+    ## Whether the page has to `look` before more can go out.
+    pub func isCrowded(): bool { return self.unwanted.length() >= MOST_UNWANTED; }
+    ## Whether one more request may go out beside those that are under way, with a body of `length`: the others wait here, where it is cheap.
+    pub func hasRoom(length: int): bool {
+        if (self.isCrowded()) { return false; }
+        var n = length;
+        for (b in self.beside.values()) { n = n + b.weight; }
+        return self.beside.length() == 0 or (self.beside.length() < MOST_BESIDE and n <= MOST_REQUEST);
+    }
+    ## Asks without waiting: the number for `isThere`, `answerOf` and `drop`; 0 when it cannot be asked.
+    pub safe modifier func begin(m: FromPage, length: int, judge: RedirectJudge): int {
+        match (self.end_.ask(m)) {
+            Ok(id) => {
+                self.beside[id] = BesideOne(judge, length);
+                return id;
+            }
+            Err(e) => {
+                self.over();
+                return 0;
+            }
+        }
+    }
+    pub safe modifier func isThere(id: int): bool {
+        if (self.early.containsKey(id)) { return true; }
+        self.look();
+        return self.early.containsKey(id);
+    }
+    ## Waits when it is not there.
+    pub safe modifier func answerOf(id: int): ToPage {
+        let since = monotonicNs();
+        self.waits = self.waits + 1;
+        try { return self.answerTo(id); } finally {
+            self.waited(since);
+            self.beside.remove(id);
+        }
+    }
+    ## Nobody wants the answer any more.
+    pub safe modifier func drop(id: int): void {
+        self.beside.remove(id);
+        self.unwanted[id] = true;
+        match (self.early.get(id)) {
+            Some(m) => {
+                self.early.remove(id);
+                self.keep(id, m);
+            }
+            None => { self.tell(FromPage.DropRequest(DropRequest(ask = id))); }
+        }
+    }
+    # An answer that nobody waits for at this moment.
+    safe modifier func keep(id: int, m: ToPage): void {
+        let stream = streamIn(m);
+        if (!self.unwanted.containsKey(id)) {
+            if (stream > 0) { let some = self.inbox(stream); }
+            self.early[id] = m;
+            self.hasNews = true;
+            return;
+        }
+        self.unwanted.remove(id);
+        # A request may have waited for that alone.
+        if (self.unwanted.length() == MOST_UNWANTED - 1) { self.hasNews = true; }
+        self.bodies.remove(id);
+        if (stream == 0) { return; }
+        self.forget(stream);
+        self.tell(FromPage.StreamClose(StreamClose(stream = stream, code = 1001, reason = "", now = true)));
+    }
+    pub safe modifier func takeNews(): bool {
+        let some = self.hasNews;
+        self.hasNews = false;
+        return some;
+    }
 
     pub safe modifier func setSettler(f: fn(int): void): void { self.settler = f; }
     pub safe modifier func setForgetting(prefix: string): void { self.forgetting = prefix; }
@@ -196,8 +300,12 @@ pub class PageLink {
     pub safe modifier func setAsker(page: int?): void { self.asker = page; }
 
     pub safe modifier func setStreams(on: bool): void { self.streams = on; }
-    ## Comes right after the answer that named the stream, before anything of it can have been read.
+    ## Made when the answer that names the stream comes, before anything of it can have been read.
     pub safe modifier func inbox(number: int): Inbox {
+        match (self.inboxes.get(number)) {
+            Some(there) => { return there; }
+            None => {}
+        }
         let b = Inbox(number);
         self.inboxes[number] = b;
         return b;
@@ -212,7 +320,7 @@ pub class PageLink {
         let some = self.end_.wait(0);
         for (i in 0..64) {
             match (self.end_.receive()) {
-                Some(got) => { if (got.isAnswer) { self.early[got.id] = got.message; } else if (!self.served(got)) { self.kept.push(got); } }
+                Some(got) => { if (got.isAnswer) { self.keep(got.id, got.message); } else if (!self.served(got)) { self.kept.push(got); } }
                 None => {
                     self.over();
                     return;
@@ -310,7 +418,7 @@ pub class PageLink {
             match (self.end_.receive()) {
                 Some(got) => {
                     if (got.isAnswer) {
-                        if (got.id != id) { self.early[got.id] = got.message; } else {
+                        if (got.id != id) { self.keep(got.id, got.message); } else {
                             self.body = self.bodies.get(id) ?? Packed();
                             self.bodies.remove(id);
                             return got.message;
@@ -337,6 +445,15 @@ pub class PageLink {
         return bytesOfPacked(b);
     }
 
+    # Whose policy says whether this request may go on to that address; None: nobody's, for it is not under way, or the address is not on the web.
+    func judgeOf(ask: int, url: string): RedirectJudge? {
+        if (self.unwanted.containsKey(ask) or (!url.startsWith("http://") and !url.startsWith("https://"))) { return None; }
+        return match self.beside.get(ask) {
+            Some(b) => Some(b.judge),
+            None => self.judge,
+        };
+    }
+
     # What has to be answered even while something else is waited for.
     safe modifier func served(got: ToPageArrival): bool {
         match (got.message) {
@@ -347,7 +464,7 @@ pub class PageLink {
             ToPage.AskRedirect(m) => {
                 let method = m.method;
                 let url = m.url;
-                let why = match self.judge {
+                let why = match self.judgeOf(m.ask, url) {
                     Some(j) => j.judge(url, method),
                     None => "No request of this page is on its way.",
                 };
@@ -357,7 +474,7 @@ pub class PageLink {
             }
             ToPage.Portion(m) => {
                 let data = m.data;
-                self.gather(m.ask, data);
+                if (!self.unwanted.containsKey(m.ask)) { self.gather(m.ask, data); }
                 return true;
             }
             ToPage.StreamData(m) => {
@@ -402,7 +519,7 @@ pub class PageLink {
         }
         while (true) {
             match (self.end_.receive()) {
-                Some(got) => { if (!got.isAnswer and !self.served(got)) { return Some(got); } }
+                Some(got) => { if (got.isAnswer) { self.keep(got.id, got.message); } else if (!self.served(got)) { return Some(got); } }
                 None => {
                     self.over();
                     return None;
@@ -414,7 +531,7 @@ pub class PageLink {
 
     ## Waits for a message, at most `ms`, -1 for ever.
     pub safe modifier func wait(ms: int): void {
-        if (self.at < self.kept.length()) { return; }
+        if (self.hasNews or self.at < self.kept.length()) { return; }
         let some = self.end_.wait(ms);
     }
 }

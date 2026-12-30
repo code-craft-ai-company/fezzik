@@ -76,12 +76,16 @@ documents each page has, from the answers that it delivered itself. By that it c
 - the history: 500 entries, and all of the page that is there; the oldest go. While the user is on the way to another address, the page cannot send the tab elsewhere; of what the page itself wants one navigation is on
   its way at a time;
 - the clipboard: one copy shortly after input in the page that is shown, and one paste shortly after the key for it. For a menu call `paste(text)`;
+- 12 requests at a time, beside the script; a document waits for its answer alone. What the engine gives up is given up in the browser process, too. Where a
+  server sends a request on, the page's policy is asked: a script that runs for 10 s without looking at its network loses that request;
 - what it takes: answers go through the socket in pieces, and a process that does not read gets no more of them. 256 MB may lie in the browser for one process
   and 512 MB for all, a request's body has at most 32 MB (64 MB under way for a process, 128 MB for all), an answer 128 MB, and 16 streams are open for all
-  pages of a site (`RemoteSettings.limits`). One that asks on without reading is ended, and so is one that holds more memory than
-  `RemoteSettings.memory` (4 GB, with what is swapped out and the tables of its pages); the browser looks once a second, and twenty times when a process is at half of that or
-  grows fast, and on Linux the system gives it no more than half as much again, or just that where `/proc` hides other processes; a network process may hold `NetSettings.memory` (1 GB). 256 requests of a process may be
-  under way. When all hold too much together, the largest process of the site that holds most goes. Of shared memory a page gets its pictures, which are used again at other sizes, and at most 256 MB of fonts, the same for all.
+  pages of a site (`RemoteSettings.limits`). An answer that does not fit beside those that the page has not read yet fails. One that asks on without reading
+  is ended, and so is one that holds more memory than `RemoteSettings.memory` (4 GB, with what is swapped out and the tables of its pages); the browser looks
+  once a second, and twenty times when a process is at half of that or grows fast, and on Linux the system gives it no more than half as much again, or just
+  that where `/proc` hides other processes; a network process may hold `NetSettings.memory` (1 GB). 256 requests of a process may be under way. When all hold
+  too much together, the largest process of the site that holds most goes. Of shared memory a page gets its pictures, which are used again at other sizes, and
+  at most 256 MB of fonts, the same for all.
 
 A process that breaks a rule of the messages, dies, or says nothing for 30 s ends alone. Its tabs show an error page with a link to reload, at most three times a
 minute by themselves. A network process has no files, and works for the servers of one

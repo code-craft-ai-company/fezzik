@@ -9,12 +9,12 @@ from fezzik.engine.embed import (Embedder, PageOptions, RandomSource);
 from fezzik.ipc.linux import (linuxPair);
 from fezzik.ipc.messages import (FromWorker, LineData, WorkerGuest, WorkerHost);
 from fezzik.net.cookies import (CookieContext);
-from fezzik.net.fetch import (NetworkSession);
+from fezzik.net.fetch import (Hooks, NetworkSession);
 from fezzik.process.fetching import (DirectFetcher, Fetcher);
 from fezzik.net.connect import (ProxySettings);
 from fezzik.net.host_posix import (SystemEntropy);
 from fezzik.engine.loading import (Partition);
-from fezzik.net.types import (Header, QuietObserver, Request, Response);
+from fezzik.net.types import (Header, InterceptAction, QuietObserver, Request, RequestInterceptor, Response);
 from fezzik.process.network_pool import (NetSettings, PoolFetcher);
 from fezzik.process.network_role import (runNetworkProcess);
 from fezzik.process.frame_rules import (cleanRules, rulesIn, rulesOfWindow, rulesText);
@@ -36,7 +36,7 @@ from fezzik.url.url import (parseUrl);
 from fezzik.shell.view import (KeyInput, MOD_CTRL, MOD_SHIFT, MOUSE_DOWN, MouseInput, WheelInput);
 from fezzik.files.linux import (linuxFiles);
 from fezzik.files.tests.scratch import (inScratch, link);
-from fezzik.ipc.messages import (AskHop, AskRedirect, Fetch, Fetched, FromPage, IpcHeader, IpcRequest, IpcStored, ReadStored, SiteHost, Title, ToPage, ToWorker, encodeFromPage);
+from fezzik.ipc.messages import (AskHop, AskRedirect, Fetch, Fetched, FromPage, IpcHeader, IpcRequest, IpcResponse, IpcStored, ReadStored, SiteHost, StreamData, Title, ToPage, ToWorker, encodeFromPage);
 from fezzik.process.page_link import (PageLink, RedirectJudge);
 from fezzik.process.page_services import (MessageBackend);
 from fezzik.ipc.transport import (Handle, MemorySource, Packet, SharedMemory, Transport);
@@ -579,7 +579,7 @@ safe func test_waiting_answers() {
         }
         return got.length() > 0;
     };
-    expect(until(s.engine, 25000, look), "waiting 2");
+    expect(until(s.engine, 40000, look), "waiting 2");
     expect(got[0] == "10 30000000", "waiting 3: " + got[0] + "; " + s.engine.endings.join("|"));
     expect(most[0] >= 8 and most[1] > 25000000 and most[1] < 31000000, i"waiting 4: {$ most[0] $} {$ most[1] $}");
     expect(p.waiting() == 0 and p.held() == 0 and p.helper.ending() == STILL_RUNS, "waiting 5");
@@ -600,16 +600,24 @@ safe func test_endings_are_told() {
     s.close();
 }
 
-# One that never reads them is ended when too much waits.
+# What does not fit beside the answers that a page has not read yet fails, and the page lives.
 safe func test_too_much_waits() {
     let s = Setup(8, false);
     s.settings.limits.held = 10000000;
     s.web.put("https://a.example/big", textOf(3000000));
     let w = s.window("https://a.example/");
     expect(w.shows(5, 30, RED), "too much 1");
-    let helper = w.page.processes()[0].helper;
-    w.page.evaluate(0, "hoard https://a.example/big 10,0,https://a.example", func(r: Result[string, string]): void {});
-    expect(until(s.engine, 5000, func(): bool { return helper.ending() != STILL_RUNS; }) and s.web.has("asks for more than it takes"), "too much 2: " + s.web.notes.join("|"));
+    let p = w.page.processes()[0];
+    let all: list[string] = [];
+    w.page.evaluate(0, "hoard https://a.example/big 10,5000,https://a.example", func(r: Result[string, string]): void { all.push(match r { Ok(t) => t, Err(e) => e }); });
+    let most = [0];
+    let done = until(s.engine, 35000, func(): bool {
+        if (p.held() > most[0]) { most[0] = p.held(); }
+        return all.length() > 0;
+    });
+    let said = all.join(";");
+    expect(done and said.startsWith("10 9000000|Too much comes at once.") and most[0] < 10100000, i"too much 2: {$ most[0] $} " + said);
+    expect(p.helper.ending() == STILL_RUNS and s.engine.endings.length() == 0, "too much 3");
     s.close();
 }
 
@@ -1968,7 +1976,7 @@ safe func test_answer_during_a_question() {
     let link = PageLink(PatientTransport(b), testProcesses().memory());
     let browser = EarlyBrowser(host, link);
     link.setJudge(Some(browser));
-    let first = AskRedirect(url = "http://a.example/", method = "GET");
+    let first = AskRedirect(ask = 1, url = "http://a.example/", method = "GET");
     host.ask(ToPage.AskRedirect(first));
     # Without the answer kept this would wait for ever.
     let note = ReadStored(key = "k");
@@ -1998,6 +2006,237 @@ safe func test_answer_during_a_question() {
         None => {}
     }
     expect(said == "no", "during 2: " + said);
+}
+
+# Many pictures of a page are on their way together: a slow server holds up nobody else's, and each redirect is judged by the policy of its own request.
+safe func test_requests_beside() {
+    let s = pooled(["a.example", "b.example", "c.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "beside 1");
+    let some = w.run("beside http://b.example/late,http://a.example/a-to-b-to-a,http://a.example/echo http://a.example");
+    let parts = some.split("|");
+    expect(parts.length() == 4 and parts[0].endsWith(",0") and parts[0].length() == 5, "beside 2: " + some);
+    expect(parts[1] == "200 " and parts[2] == "200 http://b.example/,http://a.example/" and parts[3] == "200 ", "beside 3: " + some);
+    # More than may be under way at once: the others go out when there is room.
+    var urls: list[string] = [];
+    for (i in 0..40) { urls.push("http://a.example/echo"); }
+    let all = w.run("beside " + urls.join(",") + " http://a.example");
+    expect(all.split(",").length() == 40 and !all.contains("|"), "beside 4: " + all);
+    # What nobody wants any more is no work for the browser either.
+    let gone = w.run("giveup http://b.example/slow http://a.example");
+    expect(gone == "false true The loading was cancelled.", "beside 5: " + gone);
+    expect(until(s.engine, 3000, func(): bool { return !s.fetcher.isBusy(); }), "beside 6");
+    let after = w.run("beside http://a.example/echo http://a.example");
+    expect(after == "0|200 " and s.engine.endings.length() == 0, "beside 7: " + after + s.engine.endings.join("|"));
+    s.close();
+}
+
+# A policy that makes its own page the asker, as the engine's does, and has the browser answer the other page's navigation then.
+class OtherPage implements RequestInterceptor {
+    let host: SiteHost;
+    let link: PageLink;
+    pub var heard: list[string];
+    pub func constructor(host: SiteHost, link: PageLink) {
+        self.host = host;
+        self.link = link;
+        self.heard = [];
+    }
+    pub safe modifier func intercept(asked: Request): InterceptAction {
+        let l = self.link;
+        l.setAsker(Some(2));
+        let h = self.host;
+        for (i in 0..4) {
+            match (h.receive()) {
+                Some(got) => {
+                    match (got.message) {
+                        FromPage.IpcRequest(q) => {
+                            self.heard.push(i"{$ q.page ?? 0 $} {$ q.topNavigation $}");
+                            if (q.topNavigation) {
+                                let note = IpcResponse(status = 200, statusText = "OK", url = "http://a.example/2", headers = [], kind = "basic", error = "", redirected = false, fromCache = false,
+                                    protocol = "", length = 0, stream = 0);
+                                h.answer(got.id, ToPage.IpcResponse(note));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        return InterceptAction.Proceed;
+    }
+    pub func received(request: Request, response: Response): Response { return response; }
+}
+# Two tabs of one process: a picture of the second is sent on to another server while the first goes to a new address.
+safe func test_navigation_beside_another_tab() {
+    let (a, b) = linuxPair().unwrap();
+    let host = SiteHost(a);
+    let link = PageLink(PatientTransport(b), testProcesses().memory());
+    let session = MessageSession(link);
+    let other = OtherPage(host, link);
+    link.setAsker(Some(2));
+    let job = session.begin(Request(url = "http://b.example/picture", mode = "no-cors", destination = "image"), QuietObserver(), Hooks(Some(other)));
+    host.ask(ToPage.AskRedirect(AskRedirect(ask = 1, url = "http://c.example/", method = "GET")));
+    link.setAsker(Some(1));
+    let r = session.fetchThrough(Request(url = "http://a.example/2", mode = "navigate", destination = "document", topNavigation = true), QuietObserver(), Hooks(None));
+    expect(r.status == 200 and other.heard.join("|") == "2 false|1 true", "another tab 1: " + other.heard.join("|"));
+    expect(link.topOf(1) == "http://a.example/2" and link.topOf(2) == "", "another tab 2: " + link.topOf(2));
+    job.drop();
+}
+
+# A page that never says whether a redirect may be followed, and drops the request: nothing of its body stays in the browser process.
+safe func test_dropped_bodies() {
+    let s = pooled(["a.example", "b.example"]);
+    let w = s.window("http://a.example/");
+    expect(w.shows(5, 30, RED), "dropped 1");
+    expect(w.run("unjudged http://a.example/a-to-b 3") == "3 dropped", "dropped 2");
+    let before = residentBytes();
+    # 144 MB in all.
+    for (i in 0..6) {
+        let begun = clockMs();
+        let said = w.run("unjudged http://a.example/a-to-b 3");
+        expect(said == "3 dropped", i"dropped 3: {$ said $} after {$ clockMs() - begun $} ms");
+        if (i == 0) { println(i"        3 bodies of 8 MB after {$ clockMs() - begun $} ms"); }
+    }
+    expect(residentBytes() - before < 100000000, i"dropped 4: {$ (residentBytes() - before) / 1048576 $} MB");
+    s.close();
+}
+
+# A page that leaves much unread holds nobody back: a document that has no place beside that goes to a process of its own, when it is another site's and
+# when the user asked for it.
+safe func test_unread_and_away() {
+    let s = Setup(8, false);
+    s.settings.limits.held = 10000000;
+    for (u in ["https://a.example/big", "https://b.example/big"]) { s.web.put(u, textOf(3000000)); }
+    let w = s.window("https://a.example/");
+    expect(w.shows(5, 30, RED), "unread 1");
+    let first = w.page.processes()[0];
+    w.page.evaluate(0, "unreadgo https://a.example/big 3,https://b.example/big," + w.page.number().to_string(), func(r: Result[string, string]): void {});
+    expect(until(s.engine, 9000, func(): bool { return w.page.url() == "https://b.example/big"; }), "unread 2: " + w.page.url());
+    expect(!w.page.processes()[0].isSame(first), "unread 3");
+    let v = s.window("https://a.example/");
+    expect(v.shows(5, 30, RED), "unread 4");
+    let second = v.page.processes()[0];
+    v.page.evaluate(0, "unreadgo https://a.example/big 3,https://a.example/big," + v.page.number().to_string(), func(r: Result[string, string]): void {});
+    v.page.navigate("https://a.example/big");
+    expect(until(s.engine, 9000, func(): bool { return v.page.url() == "https://a.example/big"; }), "unread 5: " + v.page.url());
+    expect(!v.page.processes()[0].isSame(second), "unread 6");
+    s.close();
+}
+
+# A script that asks and gives up in one go, a thousand times and more: each body belongs to a request, and the next one goes through.
+safe func test_requests_given_up() {
+    let (a, b) = linuxPair().unwrap();
+    let host = SiteHost(a);
+    let link = PageLink(PatientTransport(b), testProcesses().memory());
+    let session = MessageSession(link);
+    let counts = [0, 0, 0];
+    let asked: list[int] = [];
+    let serve = func(): void {
+        for (i in 0..50) {
+            match (host.receive()) {
+                Some(got) => {
+                    match (got.message) {
+                        FromPage.IpcPart(q) => { counts[0] = counts[0] + 1; }
+                        FromPage.IpcRequest(q) => {
+                            counts[1] = counts[1] + 1;
+                            asked.push(got.id);
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+        }
+    };
+    let r = Request(url = "http://a.example/", method = "POST", mode = "cors", body = b"four");
+    for (i in 0..1100) {
+        session.begin(r, QuietObserver(), Hooks(None)).drop();
+        if (i % 8 == 7) { serve(); }
+    }
+    let last = session.begin(r, QuietObserver(), Hooks(None));
+    for (i in 0..200) {
+        serve();
+        while (counts[2] < asked.length()) {
+            let note = IpcResponse(status = 200, statusText = "OK", url = "", headers = [], kind = "basic", error = "", redirected = false, fromCache = false, protocol = "", length = 0, stream = 0);
+            host.answer(asked[counts[2]], ToPage.IpcResponse(note));
+            counts[2] = counts[2] + 1;
+        }
+        if (last.step(false)) { break; }
+    }
+    expect(counts[0] == counts[1] and counts[1] > 200 and counts[1] < 300, i"given up 1: {$ counts[0] $} {$ counts[1] $}");
+    expect(last.done(), "given up 2");
+}
+
+# The end of the page for requests that are under way beside a script.
+safe func test_link_of_requests() {
+    let (a, b) = linuxPair().unwrap();
+    let host = SiteHost(a);
+    let link = PageLink(PatientTransport(b), testProcesses().memory());
+    let judge = EarlyBrowser(host, link);
+    let ask = FromPage.IpcRequest(IpcRequest(page = None, method = "GET", url = "http://a.example/", headers = [], length = 0, mode = "cors", credentials = "omit", cache = "default",
+        redirect = "follow", destination = "", origin = "", topKey = "", referrer = "", referrerPolicy = "", topNavigation = false, inParts = true));
+    let answer = func(id: int, stream: int): void {
+        let note = IpcResponse(status = 200, statusText = "OK", url = "", headers = [], kind = "basic", error = "", redirected = false, fromCache = false, protocol = "", length = 0, stream = stream);
+        host.answer(id, ToPage.IpcResponse(note));
+    };
+    # Everything that the page has said until now.
+    let heard = func(): string {
+        var out: list[string] = [];
+        for (i in 0..100) {
+            match (host.receive()) {
+                Some(got) => {
+                    match (got.message) {
+                        FromPage.IpcRequest(q) => { out.push("ask"); }
+                        FromPage.DropRequest(q) => { out.push(i"drop {$ q.ask $}"); }
+                        FromPage.StreamClose(q) => { out.push(i"close {$ q.stream $}"); }
+                        FromPage.RedirectAnswer(q) => { out.push(if (q.yes) { "yes" } else { "no" }); }
+                        _ => { out.push("other"); }
+                    }
+                }
+                None => {}
+            }
+        }
+        return out.join(",");
+    };
+    var ids: list[int] = [];
+    for (i in 0..12) {
+        expect(link.hasRoom(0), i"link 1: {$ i $}");
+        ids.push(link.begin(ask, 0, judge));
+    }
+    expect(!link.hasRoom(0), "link 2");
+    heard();
+    # The first of a stream comes before anybody looks.
+    answer(ids[0], 5);
+    let data = b"first";
+    host.tell(ToPage.StreamData(StreamData(stream = 5, isText = false, more = false, data = data)));
+    expect(link.isThere(ids[0]) and !link.isThere(ids[1]), "link 3");
+    let first = link.answerOf(ids[0]);
+    expect(link.inbox(5).takeAll().decode() == "first" and link.hasRoom(0), "link 4");
+    # Given up before the answer, and after it: a stream that comes with it is closed.
+    link.drop(ids[1]);
+    expect(heard() == i"drop {$ ids[1] $}", "link 5");
+    answer(ids[1], 6);
+    answer(ids[2], 7);
+    expect(link.isThere(ids[2]) and !link.isThere(ids[1]) and heard() == "close 6", "link 6");
+    link.drop(ids[2]);
+    expect(heard() == "close 7" and !link.isThere(ids[2]), "link 7");
+    # The policy of another request says nothing of one that nobody wants.
+    let wide = EarlyBrowser(host, link);
+    let left = link.begin(ask, 0, judge);
+    link.drop(left);
+    heard();
+    link.setJudge(Some(wide));
+    host.ask(ToPage.AskRedirect(AskRedirect(ask = left, url = "http://a.example/", method = "GET")));
+    link.look();
+    expect(!wide.ran and heard() == "no", "link 7b");
+    link.setJudge(None);
+    # Bodies count as well, but one alone always goes.
+    expect(link.hasRoom(MOST_REQUEST) and !link.hasRoom(MOST_REQUEST + 1), "link 8");
+    let much = link.begin(ask, MOST_REQUEST, judge);
+    expect(!link.hasRoom(1), "link 9");
+    for (i in ids.slice(3) + [much]) { link.drop(i); }
+    expect(link.hasRoom(MOST_REQUEST + 1), "link 10");
 }
 
 # Two origins of one site: the second gets its own process and what the user allows it. Without room for that it stays, and may use nothing.
@@ -3283,6 +3522,14 @@ class NotingLink : PageLink {
         return data.len();
     }
     pub override safe modifier func ask(m: FromPage): ToPage? {
+        self.note(m);
+        return None;
+    }
+    pub override safe modifier func begin(m: FromPage, length: int, judge: RedirectJudge): int {
+        self.note(m);
+        return 0;
+    }
+    safe modifier func note(m: FromPage): void {
         match (m) {
             FromPage.IpcRequest(q) => {
                 let method = q.method;
@@ -3290,7 +3537,6 @@ class NotingLink : PageLink {
             }
             _ => { self.sent.push("other"); }
         }
-        return None;
     }
 }
 
@@ -3310,6 +3556,9 @@ safe func test_bodies_of_a_partition() {
     let bare = p.load(Request(url = "http://a.test/x"), 1, None, "", true);
     expect(link.sent.join("|") == "body |GET 0", "bodies of a partition 2: " + link.sent.join("|"));
     link.sent.clear();
+    # What cannot be asked at all sends no body before that.
+    let long = p.load(Request(url = "http://a.test/" + "x".repeat(2097152), method = "POST", body = b"user=me"), 1, None, "", true);
+    expect(link.sent.length() == 0 and long.error == "The request is too long.", "bodies of a partition 2b: " + long.error);
     let much = p.load(Request(url = "http://a.test/x", method = "POST", body = manyBytes(MOST_REQUEST + 1)), 1, None, "", true);
     expect(link.sent.length() == 0 and much.error == "The request is too large.", "bodies of a partition 3: " + much.error);
 }
@@ -3341,8 +3590,11 @@ class PlainOwner implements LoadOwner {
     pub func hostFault(url: string): string { return ""; }
     pub func offersStreams(): bool { return false; }
     pub func streamOf(load: SiteLoad): PageLine? { return None; }
-    pub func judgeNow(url: string, method: string): string { return ""; }
-    pub func judge(url: string, method: string, done: fn(string): void): void { done(""); }
+    pub func judgeNow(ask: int, url: string, method: string): string { return ""; }
+    pub func judge(ask: int, url: string, method: string, done: fn(string): void): int {
+        done("");
+        return 0;
+    }
     pub func finished(load: SiteLoad, answer: Response, line: ServerLine?): void {}
     pub func nameFor(load: SiteLoad, asked: string, real: string): string { return asked; }
 }

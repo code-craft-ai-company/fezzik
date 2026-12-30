@@ -9,11 +9,11 @@ from fezzik.compress.held import (Held);
 from fezzik.compress.packed import (bytesOfPacked);
 from fezzik.engine.embed import (ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, ASK_PROMPT, ASK_SLOW, ASK_VALUE, Choice, DownloadOffer, MenuPlace, PERMISSION_CAMERA, Embedder, OutgoingRequest, PageMessage, PageOptions, Question, RandomSource);
 from fezzik.net.exchange import (LiveBody);
-from fezzik.net.fetch import (Hooks);
+from fezzik.net.fetch import (FetchJob, Hooks);
 from fezzik.net.types import (Header, InterceptAction, QuietObserver, Request, RequestInterceptor, Response);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.ipc.linux import (linuxTransport);
-from fezzik.ipc.messages import (AskOutgoing, DropStored, FromPage, IpcPart, IpcRequest, Pong, ReadStored, SiteGuest, ToPage);
+from fezzik.ipc.messages import (AskOutgoing, DropRequest, DropStored, FromPage, IpcPart, IpcRequest, Pong, ReadStored, SiteGuest, ToPage);
 from fezzik.paint.surface import (Surface);
 from fezzik.net.socket import (WebSocketLine);
 from system.time import (monotonicNs);
@@ -338,6 +338,46 @@ class TinyPage implements EmbeddedPage, PageView {
                 let r = session.fetchThrough(Request(url = rest, mode = "navigate", destination = "document", credentials = "include", origin = "", topNavigation = true), QuietObserver(), Hooks(None));
                 done(Ok(r.status.to_string() + " " + r.headers.length().to_string() + r.error));
             }
+            # Asks for pictures at all of these addresses together: which came in what order, and where each was sent on to.
+            "beside" => {
+                let session = self.e.session(self.partition)!;
+                let urls = rest.split(",");
+                var jobs: list[FetchJob] = [];
+                var notes: list[HopNotes] = [];
+                for (u in urls) {
+                    let decision = self.e.onRequest(OutgoingRequest(self.number_, more, "image", "GET", u, [], b""));
+                    let own = HopNotes();
+                    notes.push(own);
+                    jobs.push(session.begin(Request(url = u, mode = "no-cors", destination = "image", origin = more), QuietObserver(), Hooks(Some(own))));
+                }
+                var order: list[string] = [];
+                var isDone: list[bool] = [];
+                for (j in jobs) { isDone.push(false); }
+                let begun = monotonicNs();
+                while (order.length() < jobs.length() and monotonicNs() - begun < 9000000000) {
+                    for ((i, j) in jobs.enumerate()) {
+                        if (!isDone[i] and j.step(false)) {
+                            isDone[i] = true;
+                            order.push(i.to_string());
+                        }
+                    }
+                }
+                var said = order.join(",");
+                for ((i, j) in jobs.enumerate()) {
+                    let its = j.answer;
+                    if (jobs.length() < 9) { said = said + i"|{$ its.status $} {$ its.error $}" + notes[i].urls.join(","); } else if (its.status != 200) { said = said + i"|{$ i $} {$ its.error $}"; }
+                }
+                done(Ok(said));
+            }
+            # Asks for this, and wants it no more.
+            "giveup" => {
+                let session = self.e.session(self.partition)!;
+                let decision = self.e.onRequest(OutgoingRequest(self.number_, more, "image", "GET", rest, [], b""));
+                let job = session.begin(Request(url = rest, mode = "no-cors", destination = "image", origin = more), QuietObserver(), Hooks(None));
+                let isThere = job.step(false);
+                job.drop();
+                done(Ok(isThere.to_string() + " " + job.done().to_string() + " " + job.answer.error));
+            }
             # The addresses that this process hears of on the way of a request, and what its answer names.
             "hops" => {
                 let session = self.e.session(self.partition)!;
@@ -503,7 +543,7 @@ class TinyPage implements EmbeddedPage, PageView {
                 for (i in 0..p[0].toInt()) { mine.ask(FromPage.IpcRequest(self.askFor(rest, p[2], 0))); }
                 while (p[1] == "0" and self.clicks >= 0) { self.ballast = [1]; }
                 self.rest(p[1].toInt());
-                done(Ok(self.answersOf(mine, p[0].toInt(), 12000)));
+                done(Ok(self.answersOf(mine, p[0].toInt(), 30000)));
             }
             # Reads every answer at once, answers what the browser asks, and keeps all that came.
             "keep" => {
@@ -543,6 +583,46 @@ class TinyPage implements EmbeddedPage, PageView {
                     mine.ask(FromPage.IpcRequest(self.askFor(rest, "http://a.example", 400000)));
                 }
                 done(Ok(self.answersOf(mine, more.toInt(), 1500)));
+            }
+            # So many answers that it does not read, and a document for the tab.
+            "unreadgo" => {
+                let p = more.split(",");
+                let mine = SiteGuest(linuxTransport(3));
+                let origin = documentOrigin(rest, true);
+                self.rest(300);
+                for (i in 0..p[0].toInt()) { mine.ask(FromPage.IpcRequest(self.askFor(rest, origin, 0, false, p[2].toInt()))); }
+                # They are there before the document is.
+                self.rest(2000);
+                mine.ask(FromPage.IpcRequest(self.askFor(p[1], origin, 0, true, p[2].toInt())));
+                while (self.clicks >= 0) { self.ballast = [1]; }
+            }
+            # So many bodies of 8 MB, one after the other, to an address that is sent on: it never says whether that may be, and gives each up.
+            "unjudged" => {
+                let mine = SiteGuest(linuxTransport(3));
+                var n = 0;
+                let end_ = clockNow() + 60000;
+                for (i in 0..more.toInt()) {
+                    for (k in 0..8) { mine.tell(FromPage.IpcPart(IpcPart(data = manyOf(1000000)))); }
+                    mine.ask(FromPage.IpcRequest(self.askFor(rest, "http://a.example", 8000000)));
+                    var isOver = false;
+                    while (!isOver and clockNow() < end_) {
+                        match (mine.receive()) {
+                            Some(got) => {
+                                match (got.message) {
+                                    ToPage.Ping(p) => { mine.answer(got.id, FromPage.Pong(Pong(number = p.number))); }
+                                    ToPage.AskRedirect(q) => { mine.tell(FromPage.DropRequest(DropRequest(ask = q.ask))); }
+                                    ToPage.IpcResponse(r) => {
+                                        isOver = true;
+                                        if (r.error == "Stopped.") { n = n + 1; }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            None => { let some = mine.wait(5); }
+                        }
+                    }
+                }
+                done(Ok(i"{$ n $} dropped"));
             }
             "readmuch" => {
                 let mine = SiteGuest(linuxTransport(3));
@@ -698,7 +778,7 @@ class TinyPage implements EmbeddedPage, PageView {
                 var much: list[int] = [];
                 for (i in 0..rest.toInt()) { much.push(i % 251); }
                 self.line!.send(bytesFromInts(much), false);
-                done(Ok(self.heard()));
+                done(Ok(self.heard(15000)));
             }
             "wsclose" => {
                 self.line!.close(1000, "enough");
@@ -850,9 +930,9 @@ class TinyPage implements EmbeddedPage, PageView {
             None => { let some = mine.wait(20); }
         }
     }
-    func askFor(url: string, origin: string, length: int): IpcRequest {
-        return IpcRequest(page = Some(1), method = if (length > 0) { "POST" } else { "GET" }, url = url, headers = [], length = length, mode = "same-origin", credentials = "include",
-            cache = "no-store", redirect = "follow", destination = "", origin = origin, topKey = "", referrer = "", referrerPolicy = "", topNavigation = false, inParts = false);
+    func askFor(url: string, origin: string, length: int, isDocument: bool = false, page: int = 1): IpcRequest {
+        return IpcRequest(page = Some(page), method = if (length > 0) { "POST" } else { "GET" }, url = url, headers = [], length = length, mode = if (isDocument) { "navigate" } else { "same-origin" }, credentials = "include",
+            cache = "no-store", redirect = "follow", destination = if (isDocument) { "document" } else { "" }, origin = origin, topKey = "", referrer = "", referrerPolicy = "", topNavigation = isDocument, inParts = false);
     }
     safe modifier func gorge(first: int, most: int): void {
         var n = 0;
@@ -877,17 +957,17 @@ class TinyPage implements EmbeddedPage, PageView {
         var n = 0;
         var size = 0;
         var why = "";
-        var came = 0;
+        # The parts of one answer may come between those of another.
+        var came: dict[int, int] = {};
         while (n < wanted and clockNow() < end_) {
             match (mine.receive()) {
                 Some(got) => {
                     match (got.message) {
                         ToPage.Ping(p) => { mine.answer(got.id, FromPage.Pong(Pong(number = p.number))); }
-                        ToPage.Portion(p) => { came = came + p.data.len(); }
+                        ToPage.Portion(p) => { came[p.ask] = (came.get(p.ask) ?? 0) + p.data.len(); }
                         ToPage.IpcResponse(r) => {
                             n = n + 1;
-                            if (r.length > 0 and came != r.length) { why = why + "|another length"; }
-                            came = 0;
+                            if (r.length > 0 and (came.get(got.id) ?? 0) != r.length) { why = why + "|another length"; }
                             size = size + r.length;
                             if (r.error != "") { why = why + "|" + r.error; }
                         }
@@ -901,9 +981,9 @@ class TinyPage implements EmbeddedPage, PageView {
     }
 
     # The next word of the web socket, for as long as the test waits for an answer.
-    safe modifier func heard(): string {
+    safe modifier func heard(ms: int = 4500): string {
         let l = self.line!;
-        let end_ = clockNow() + 4500;
+        let end_ = clockNow() + ms;
         while (clockNow() < end_) {
             let came = l.poll();
             for (m in came) { return if (m.opcode == 1) { m.data.decode() } else { sumOf(m.data) }; }

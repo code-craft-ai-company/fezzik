@@ -124,51 +124,129 @@ pub class MessageSession : NetworkSession {
         return job;
     }
 
-    ## Waits: the browser process answers one question of a page after the other.
+    ## A document waits for its answer here: until that is there nothing else is known of the tab. Everything else is on its way beside the script.
     pub override safe modifier func begin(first: Request, observer: LoadObserver, hooks: Hooks): FetchJob {
-        let job = FetchJob(self, first, observer, hooks);
         # Its body may be lent, beside the request.
         let asked = self.whole(first);
+        let destination = first.destination;
+        if (!first.topNavigation and !DOCUMENTS.contains(destination)) { return MessageJob(self, self.link, asked, observer, hooks); }
+        let job = FetchJob(self, first, observer, hooks);
         let answer = self.fetchThrough(asked, observer, hooks);
         job.settle(answer, self.takeLive());
         return job;
     }
 
     pub override safe modifier func fetchThrough(first: Request, observer: LoadObserver, hooks: Hooks): Response {
-        let referrer = first.referrer;
-        let origin = first.origin;
-        let topKey = first.topKey;
+        # While this waits, the policy of another page may be asked, and that one is the asker then.
+        let page = self.link.asker;
         # The first address has been looked at.
         let seen = hooks.before(first);
-        if (!self.link.fitsRequest(first.body)) { return networkError("The request is too large."); }
+        if (!self.link.fitsRequest(first.body)) { return networkError(TOO_LARGE); }
+        let note = FromPage.IpcRequest(noteOf(first, page));
+        if (!self.link.canSay(note)) { return networkError(TOO_LONG); }
         self.link.setJudge(Some(HookJudge(hooks, first)));
-        if (first.topNavigation) { self.link.settleTop(self.link.asker ?? 0); }
+        if (first.topNavigation) { self.link.settleTop(page ?? 0); }
         let length = self.link.send(first.body);
-        let note = IpcRequest(page = self.link.asker, method = first.method, url = first.url, headers = headersOut(first.headers), length = length,
-            mode = first.mode, credentials = first.credentials, cache = first.cache, redirect = first.redirect, destination = first.destination,
-            origin = cutText(origin, LABEL), topKey = cutText(topKey, LABEL), referrer = cutText(referrer, LONG_URL), referrerPolicy = first.referrerPolicy,
-            topNavigation = first.topNavigation, inParts = first.inParts);
-        let answer = self.link.ask(FromPage.IpcRequest(note));
+        let answer = self.link.ask(note);
         self.link.setJudge(None);
         match (answer) {
             Some(got) => {
-                match (got) {
-                    ToPage.IpcResponse(r) => {
-                        let data = self.link.takenPacked();
-                        let headers = r.headers;
-                        if (first.topNavigation) { self.link.setTop(self.link.asker ?? 0, r.url); }
-                        if (r.stream > 0) { self.rest_ = Some(MessageBody(self.link, self.link.inbox(r.stream))); }
-                        # After the inbox: this may wait, and what comes for the stream then has to find it.
-                        if (first.topNavigation) { self.link.clearCaches(); }
-                        return Response(status = r.status, statusText = r.statusText, url = r.url, headers = headersIn(headers), body = data, kind = r.kind, error = r.error,
-                            redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol);
-                    }
-                    _ => {}
+                let response = self.responseIn(got);
+                if (first.topNavigation) {
+                    self.link.setTop(page ?? 0, response.url);
+                    # After the inbox of a stream: this may wait, and what comes for the stream then has to find it.
+                    self.link.clearCaches();
                 }
+                return response;
             }
-            None => {}
+            None => { return networkError(TOO_LONG); }
         }
-        return networkError("The request is too long.");
+    }
+
+    ## The answer that the link has just given, with its bytes. What comes in parts is what `takeLive` gives next.
+    pub safe modifier func responseIn(got: ToPage): Response {
+        match (got) {
+            ToPage.IpcResponse(r) => {
+                let data = self.link.takenPacked();
+                let headers = r.headers;
+                if (r.stream > 0) { self.rest_ = Some(MessageBody(self.link, self.link.inbox(r.stream))); }
+                return Response(status = r.status, statusText = r.statusText, url = r.url, headers = headersIn(headers), body = data, kind = r.kind, error = r.error,
+                    redirected = r.redirected, fromCache = r.fromCache, protocol = r.protocol);
+            }
+            _ => { return networkError(TOO_LONG); }
+        }
+    }
+}
+
+const DOCUMENTS: list[string] = ["document", "iframe", "frame", "embed", "object"];
+const TOO_LARGE: string = "The request is too large.";
+const TOO_LONG: string = "The request is too long.";
+
+func noteOf(first: Request, page: int?): IpcRequest {
+    let referrer = first.referrer;
+    let origin = first.origin;
+    let topKey = first.topKey;
+    return IpcRequest(page = page, method = first.method, url = first.url, headers = headersOut(first.headers), length = first.body.len(),
+        mode = first.mode, credentials = first.credentials, cache = first.cache, redirect = first.redirect, destination = first.destination,
+        origin = cutText(origin, LABEL), topKey = cutText(topKey, LABEL), referrer = cutText(referrer, LONG_URL), referrerPolicy = first.referrerPolicy,
+        topNavigation = first.topNavigation, inParts = first.inParts);
+}
+
+## A request that is on its way while the script goes on.
+pub class MessageJob : FetchJob {
+    let session_: MessageSession;
+    let link: PageLink;
+    let asked_: OneRequest;
+    let hooks_: Hooks;
+    # The page that wants it.
+    let page: int?;
+    # What the link calls it; 0: it has not gone out yet.
+    var id: int;
+
+    pub func constructor(session: MessageSession, link: PageLink, asked: Request, observer: LoadObserver, hooks: Hooks) {
+        super(session, asked, observer, hooks);
+        self.session_ = session;
+        self.link = link;
+        self.asked_ = OneRequest(asked);
+        self.hooks_ = hooks;
+        self.page = link.asker;
+        self.id = 0;
+        safe {
+            # The first address has been looked at.
+            let seen = hooks.before(asked);
+            if (!link.fitsRequest(asked.body)) { self.settle(networkError(TOO_LARGE), None); } else { self.goOut(false); }
+        }
+    }
+    safe modifier func goOut(atOnce: bool): void {
+        let first = self.asked_.value();
+        if (!atOnce and !self.link.hasRoom(first.body.len())) { return; }
+        let note = FromPage.IpcRequest(noteOf(first, self.page));
+        if (!self.link.canSay(note)) {
+            self.settle(networkError(TOO_LONG), None);
+            return;
+        }
+        let length = self.link.send(first.body);
+        self.id = self.link.begin(note, length, HookJudge(self.hooks_, first));
+        if (self.id == 0) { self.settle(networkError(TOO_LONG), None); }
+    }
+    pub override safe modifier func step(mayWait: bool): bool {
+        if (self.done()) { return true; }
+        if (self.id == 0) {
+            if (self.link.isCrowded()) { self.link.look(); }
+            self.goOut(mayWait);
+        }
+        if (self.done()) { return true; }
+        if (self.id == 0 or (!mayWait and !self.link.isThere(self.id))) { return false; }
+        let got = self.link.answerOf(self.id);
+        self.id = 0;
+        let response = self.session_.responseIn(got);
+        self.settle(response, self.session_.takeLive());
+        return true;
+    }
+    pub override safe modifier func drop(): void {
+        if (self.id > 0) { self.link.drop(self.id); }
+        self.id = 0;
+        super.drop();
     }
 }
 
