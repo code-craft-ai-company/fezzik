@@ -26,6 +26,9 @@ Then, in the browser process:
   for each.
 - Web sockets and bodies that come in parts are streams (`lines`, `page_lines`): the page reads them while the server sends, and a server waits when
   the page does not read. They need a fetcher that `offersStreams`, as `PoolFetcher` does.
+- `RemoteSettings.loup` (off), `loupMemory`, `mostLoups` (8 at a time): Loup in pages. The browser starts `fezzik-loup`, the file beside its own program, for each page process whose pages have a script
+  in Loup, and gives that process the connection (`MessageEmbedder.loup()`). It ends the program when the page's process ends or gives it up, and when it holds too much
+  memory, which does not count for the page's process; one process gets 20 at most. On Linux alone so far.
 - `linux.LinuxProcesses(keepOutput)`, `macos.MacProcesses(keepOutput)`, `windows.WindowsProcesses()`: the `ProcessSystem`. The last two refuse to start any (Not yet).
 
 ## What a page process is not believed

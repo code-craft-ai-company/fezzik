@@ -11,14 +11,14 @@ package knows neither `fezzik.dom` nor JavaScript, and touches no file, network 
   - `runScript(source, name): GuestResult`: in document order; `name` is the URL that errors show.
   - `invokeCallback(id, argument): bool`: a listener (the event's number), a custom element (the node), a timer (-1).
   - `invokeResponse(id, status, text): bool`: the answer to `PageHost.startFetch`. `invokeExport(id, text): string`: JavaScript calls Loup.
-  - `releaseCallback(id)`: a listener is gone, a timer was cleared. `heldNodes()`: node numbers that must keep their meaning.
+  - `releaseCallback(id)`: a listener is gone, a timer was cleared. `addNodes(out)` adds the node numbers that must keep their meaning.
   - `addModule(path, source): bool`: a script with `data-path`, before those that import it. `closeGuest()`: the page is over.
 - `host`: `interface Guest`, the calls of `GuestRuntime`, and `interface GuestHome`, which opens one for each document: `GuestsHere(places)` in this
   program, `LoupLine` for a program of its own.
 - `page_end`: `LoupLine(transport, clock, build)`, the page's end of a `fezzik.ipc` connection to that program; `ended()`, `closeGuest()`. The page waits while Loup runs. It believes
   nothing: a node has to be one that it has named to Loup, and whatever does not belong to a call ends the line. Then the
   page hears once that Loup has ended, and goes on without. When no answer comes in the time of a script and 10 s, `PageHost.keepsWaiting` says whether to
-  wait on. What the page does for Loup within one call has the same limit: afterwards it refuses. This module does not contain the interpreter.
+  wait on. What the page does for Loup within one call has the same limit: afterwards it refuses. A script may have 1 MB. This module does not contain the interpreter.
 - `refused`: `RefusedHome(why)`, for a program that shows its pages in its own process: no script runs, each gets the error `why`.
 - `loup_end`: `LoupHome(transport, home, program, build)`, `serveAll()`: the other end. `program/` is the program, `fezzik-loup`: descriptor 3 is its connection. Both ends tell their `build` first, and different ones go no further. It
   always enters the sandbox of a page's process first, and it ends with its connection, also while a script computes.
