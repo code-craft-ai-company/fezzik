@@ -21,7 +21,7 @@ from fezzik.engine.js_sockets import (EventLines);
 from fezzik.engine.js_worker_line import (clockMs);
 from fezzik.engine.js_worker_mail import (WorkerLine, WorkerMail, WorkerThreads);
 from fezzik.engine.js_worker_threads import (PosixWorkers);
-from fezzik.engine.js_world import (JsLanguage);
+from fezzik.engine.js_world import (JsLanguage, JsWorld);
 from fezzik.engine.faces import (DocumentFaces, RuleFace);
 from fezzik.engine.scripting import (Callback, FaceState, HostFunction, ReplyCallback, ScriptHost, ScriptLanguage, ScriptSource, ScriptWorld);
 from fezzik.engine.tasks import (Tasks);
@@ -1322,6 +1322,62 @@ safe func test_js_streams(): void {
     expectEq(said, "function 2,4|{\"a\":[1,2]} true true|TypeError|abc|twice true twice null|stop,stop|sent", "streams");
 }
 
+# The streams do what they do whatever the page made of the functions of the language.
+safe func test_js_streams_of_their_own(): void {
+    let said = run("", """
+        const log = console.log; let used = '';
+        const spoil = (o, where) => { for (const k of Object.getOwnPropertyNames(o)) if (k !== 'constructor' && k !== 'caller' && k !== 'arguments' && typeof Object.getOwnPropertyDescriptor(o, k).value === 'function') o[k] = () => { used += where + k + ','; throw 0; }; };
+        for (const [name, C] of [['Promise', Promise], ['WeakMap', WeakMap], ['Array', Array], ['Map', Map], ['TextEncoder', TextEncoder], ['TextDecoder', TextDecoder], ['AbortController', AbortController], ['EventTarget', EventTarget]]) spoil(C.prototype, name + ' ');
+        delete AbortSignal.prototype.aborted; delete AbortSignal.prototype.reason; delete AbortController.prototype.signal;
+        Object.defineProperty(Uint8Array, Symbol.hasInstance, { value: () => false }); Uint8Array.prototype.set = Reflect.apply = Array.from = window.queueMicrotask = null;
+        window.Promise = window.WeakMap = window.TextEncoder = window.TextDecoder = window.AbortController = null;
+        (async () => { try {
+            const read = async s => { let t = ''; for await (const v of s) t += v + ';'; return t; };
+            log(await read(new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue('b'); c.close(); } }).pipeThrough(new TransformStream({ transform(v, c) { c.enqueue(v + v); } }))));
+            log(await new Response(new Blob(['one ', 'two']).stream().pipeThrough(new TextDecoderStream()).pipeThrough(new TextEncoderStream())).text());
+            const [x, y] = new ReadableStream({ start(c) { c.enqueue(1); c.close(); } }).tee(); log(await read(x), await read(y));
+            const w = new WritableStream({ write(v) { if (v === 2) throw new RangeError('two'); } }).getWriter(); await w.write(1); try { await w.write(2); } catch (e) { log(e.name); }
+            log(await new Response(new Blob(['pressed']).stream().pipeThrough(new CompressionStream('gzip')).pipeThrough(new DecompressionStream('gzip'))).text());
+            log(used || 'nothing used');
+        } catch (e) { log('failed', e, used); } })();
+    """);
+    expectEq(said, "aa;bb;|one two|1; 1;|RangeError|pressed|nothing used", "streams of their own");
+}
+# A failure that nobody handles is told, but not that of a promise which the page never got.
+safe func test_js_streams_unhandled(): void {
+    let said = run("", """
+        window.onunhandledrejection = e => { console.log('unhandled', e.reason); e.preventDefault(); };
+        const bad = why => new ReadableStream({ start(c) { c.error(why); } });
+        bad('pipeTo').pipeTo(new WritableStream()); bad('read').getReader().read(); new WritableStream({ write() { throw 'write'; } }).getWriter().write(1);
+        bad('through').pipeThrough(new TransformStream()); bad('closed').getReader(); bad('tee').tee();
+        setTimeout(() => console.log('end'), 20);
+    """);
+    expectEq(said, "unhandled read|unhandled write|unhandled pipeTo|end", "failures told");
+}
+
+# Promises that never settle go with the streams that hold them.
+safe func test_js_streams_dropped(): void {
+    let r = Rig({"a": """<!DOCTYPE html><script>
+        let turn = 0;
+        const step = () => {
+            for (let i = 0; i < 500; i++) {
+                const s = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(8)); } }), d = s.getReader(); d.read(); d.read().catch(() => { });
+                new TransformStream().writable.getWriter(); new ReadableStream().getReader();
+            }
+            if (++turn < 4) setTimeout(step, 1); else console.log('dropped');
+        };
+        step();
+    </script>"""});
+    r.open("a");
+    r.wait(100.0);
+    expectEq(r.said(), "dropped", "streams made");
+    let content = r.page.top.content.unwrap();
+    let world = content.worlds[0].unwrap() as JsWorld;
+    let vm = world.vm;
+    vm.collectNow();
+    expect(vm.hostCallbacks.length() < 50, "callbacks left: " + str(vm.hostCallbacks.length()));
+}
+
 # Bodies are held eight bytes in a number: every length, every way to read them, and copies.
 safe func test_js_bodies(): void {
     let said = runFor(3000.0, "", """
@@ -1644,7 +1700,7 @@ safe func test_js_bodies_of_streams(): void {
     """ + "</script>"}, None, None, Some(NetworkSession(GatedWeb(gate), TrustStore(), FarClock(), FarChance())));
     r.page.navigate("app://x/a");
     r.wait(300.0);
-    expectEq(r.said(), "TypeError|asked", "bodies that have not come");
+    expectEq(r.said(), "cloned|asked", "bodies that have not come");
     let before = r.page.evaluate(0, "tell()");
     r.wait(20.0);
     gate.lift();
@@ -1652,7 +1708,7 @@ safe func test_js_bodies_of_streams(): void {
     let after = r.page.evaluate(0, "tell()");
     r.wait(20.0);
     let all = "blob:2text/plain breaks:RangeError buffer:2 bytes:97,98 coming:- echo:sent fails:RangeError form:v json:SyntaxError noform:TypeError plain:xy streaming:- text:ab unsent:RangeError";
-    expectEq(r.said(), "TypeError|asked|" + all + "|0|" + all.replace(":-", ":first!") + "|0", "bodies");
+    expectEq(r.said(), "cloned|asked|" + all + "|0|" + all.replace(":-", ":first!") + "|0", "bodies");
 }
 
 # forEach goes on over the pairs that were there when it began.
@@ -3033,7 +3089,7 @@ safe func test_js_compression_in_parts(): void {
       </script>"""});
     r.open("a");
     for (var i = 0; i < 40 and !r.said().contains("END") and !r.said().contains("failed "); i = i + 1) { r.wait(500.0); }
-    expectEq(r.said(), "|65||65||65|true,true|true,false|true,7,the end|failed,enough|" + "TypeError,TypeError|TypeError,TypeError|no,no|".repeat(2) + "END", "much from little");
+    expectEq(r.said(), "|65||65||65|true,true|true,false|true,7,the end|written,enough|" + "TypeError,TypeError|TypeError,TypeError|written,no|".repeat(2) + "END", "much from little");
 }
 
 # A stream's work counts as the script's, and only so many can be open.
