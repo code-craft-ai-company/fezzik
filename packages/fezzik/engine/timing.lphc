@@ -1,0 +1,219 @@
+@mode(host.native)
+
+# When a document and what it asked for came, for `performance`. Of an answer from another origin that does not send Timing-Allow-Origin
+# a page learns the address, the begin and the end, which it could measure itself.
+
+from fezzik.dom.syntax import (trimSpaces);
+from fezzik.engine.embed import (Embedder);
+from fezzik.engine.loading import (originOfUrl);
+from fezzik.engine.policy import (DocumentPolicy);
+from fezzik.engine.scripting import (Callback, LoadTime, Loads, PageTimes);
+from fezzik.engine.tasks import (Tasks);
+from fezzik.net.loader import (LoadJob);
+from fezzik.net.types import (LoadObserver, Response, headerOf);
+from fezzik.url.url import (Url);
+
+# So many loads are remembered until a script asks, and so many bytes of addresses.
+const MOST_LOADS: int = 500;
+const MOST_LOAD_BYTES: int = 1048576;
+# A head as others count it.
+const HEAD_BYTES: int = 300;
+
+## Sees when a request goes out and when the first of its answer comes.
+pub final class LoadClock implements LoadObserver {
+    let embedder: Embedder;
+    ## On the embedder's clock; -1.0 before.
+    pub let begun: float;
+    pub var asked: float = -1.0;
+    pub var answered: float = -1.0;
+    ## The bytes of the body as they came.
+    pub var came: int = 0;
+    pub func constructor(embedder: Embedder) {
+        self.embedder = embedder;
+        self.begun = embedder.monotonic();
+    }
+    pub func progress(received: int, total: int): bool {
+        let c = self;
+        safe {
+            # Each request on the way begins with nothing of an unknown length.
+            if (c.asked < 0.0) { c.asked = c.embedder.monotonic(); } else if (c.answered < 0.0 and (received > 0 or total >= 0)) { c.answered = c.embedder.monotonic(); }
+            c.came = received;
+        }
+        return true;
+    }
+    ## The head is there and `progress` is not called for the rest.
+    pub safe modifier func headCame(): void { if (self.answered < 0.0) { self.answered = self.embedder.monotonic(); } }
+}
+
+## Something on its way. `end` puts it on the list; what is dropped never gets there.
+pub final class TimedLoad {
+    let log: LoadLog;
+    let url: Url;
+    let initiator: string;
+    let clock: LoadClock;
+    var isOver: bool = false;
+    pub func constructor(log: LoadLog, url: Url, initiator: string, clock: LoadClock) {
+        self.log = log;
+        self.url = url;
+        self.initiator = initiator;
+        self.clock = clock;
+    }
+    ## The answer comes in parts from here on.
+    pub safe func headCame(): void {
+        let clock = self.clock;
+        clock.headCame();
+    }
+    ## `parts`: how long the body was that was handed on as it came and is not in the answer; -1 for one that is.
+    pub safe modifier func end(answer: Response, parts: int = -1): void {
+        if (self.isOver) { return; }
+        self.isOver = true;
+        let log = self.log;
+        log.record(self.url, self.initiator, self.clock, answer, parts);
+    }
+}
+
+# A load that the document itself steps on.
+class WatchedLoad {
+    pub let job: LoadJob;
+    pub let load: TimedLoad;
+    pub func constructor(job: LoadJob, load: TimedLoad) {
+        self.job = job;
+        self.load = load;
+    }
+}
+
+# A task for all who watch: scripts do not run in the middle of a load.
+class TellWatchers implements Callback {
+    let log: LoadLog;
+    pub func constructor(log: LoadLog) { self.log = log; }
+    pub safe func call(time: float): void { self.log.tellNow(time); }
+}
+
+pub final class LoadLog {
+    let embedder: Embedder;
+    let policy: DocumentPolicy;
+    let tasks: Tasks;
+    # Of the document, on the embedder's clock.
+    var since: float;
+    var all: list[LoadTime] = [];
+    # How many went from the front of `all`.
+    var gone: int = 0;
+    var bytes: int = 0;
+    var watched: list[WatchedLoad] = [];
+    var watchers: list[Callback] = [];
+    var isTelling: bool = false;
+    pub func constructor(embedder: Embedder, policy: DocumentPolicy, tasks: Tasks, since: float) {
+        self.embedder = embedder;
+        self.policy = policy;
+        self.tasks = tasks;
+        self.since = since;
+    }
+    pub safe modifier func setSince(since: float): void { self.since = since; }
+
+    ## Whether loads of this address are told at all: what comes from nowhere takes no time.
+    pub func counts(url: Url): bool { return !["data", "blob", "about", "file", "javascript"].contains(url.scheme); }
+
+    pub safe modifier func watchJob(job: LoadJob, url: Url, initiator: string, clock: LoadClock): void {
+        let load = TimedLoad(self, url, initiator, clock);
+        self.watched.push(WatchedLoad(job, load));
+    }
+    ## To be called after steps of the document's loads.
+    pub safe modifier func look(): void {
+        if (self.watched.length() == 0) { return; }
+        var left: list[WatchedLoad] = [];
+        for (w in self.watched) {
+            if (w.job.over) {
+                let answer = w.job.answer();
+                let load = w.load;
+                load.end(answer);
+            } else { left.push(w); }
+        }
+        self.watched = left;
+    }
+    ## The document's loads were given up.
+    pub safe modifier func dropWatched(): void { self.watched = []; }
+    pub safe modifier func close(): void {
+        self.watched = [];
+        self.watchers = [];
+    }
+
+    # Whether the page may know more than begin and end. Of a redirected answer nobody knows here which origins it came by.
+    func isOpen(url: Url, answer: Response): bool {
+        if (answer.redirected or answer.kind == "opaque" or answer.kind == "error") { return false; }
+        let origin = self.policy.origin;
+        if (origin != "null" and originOfUrl(url, self.embedder) == origin) { return true; }
+        for (part in (headerOf(answer.headers, "timing-allow-origin") ?? "").split(",")) {
+            let word = trimSpaces(part);
+            if (word == "*" or (word == origin and origin != "null")) { return true; }
+        }
+        return false;
+    }
+
+    pub safe modifier func record(url: Url, initiator: string, clock: LoadClock, answer: Response, parts: int): void {
+        let now = self.embedder.monotonic();
+        let t = LoadTime();
+        t.url = url.withoutFragment();
+        t.initiator = initiator;
+        t.start = clock.begun - self.since;
+        t.end = now - self.since;
+        if (self.isOpen(url, answer)) { fill(edits: t, clock, answer, self.since, parts); }
+        self.all.push(t);
+        self.bytes = self.bytes + t.url.byteLength();
+        while (self.all.length() > MOST_LOADS or self.bytes > MOST_LOAD_BYTES) {
+            self.bytes = self.bytes - self.all[0].url.byteLength();
+            self.all = self.all.slice(1);
+            self.gone = self.gone + 1;
+        }
+        self.tell();
+    }
+
+    ## Those after the first `after`.
+    pub func from_(after: int): Loads {
+        let out = Loads();
+        let first = if (after > self.gone) { after - self.gone } else { 0 };
+        safe {
+            for (var i = first; i < self.all.length(); i = i + 1) { out.all.push(self.all[i]); }
+            out.next = self.gone + self.all.length();
+        }
+        return out;
+    }
+
+    ## `watcher` is called from a task when there is more.
+    pub safe modifier func addWatcher(watcher: Callback): void { self.watchers.push(watcher); }
+    pub safe modifier func tell(): void {
+        if (self.isTelling or self.watchers.length() == 0) { return; }
+        self.isTelling = true;
+        let t = self.tasks;
+        t.queueTask(TellWatchers(self));
+    }
+    pub safe modifier func tellNow(time: float): void {
+        self.isTelling = false;
+        let all = self.watchers;
+        for (w in all) { w.call(time); }
+    }
+}
+
+# What the server did, on the clock that began at `since`.
+safe func fill(edits t: LoadTime, clock: LoadClock, answer: Response, since: float, parts: int): void {
+    t.requestStart = (if (clock.asked < 0.0) { clock.begun } else { clock.asked }) - since;
+    t.responseStart = if (clock.answered < 0.0) { t.end } else { clock.answered - since };
+    t.status = answer.status;
+    t.protocol = answer.protocol;
+    t.bytes = if (parts >= 0) { parts } else { answer.body.length() };
+    t.encodedBytes = if (clock.came > 0) { clock.came } else { t.bytes };
+    t.sentBytes = if (answer.fromCache) { 0 } else { t.encodedBytes + HEAD_BYTES };
+}
+
+## Of a document's own answer.
+pub safe func fillPage(edits p: PageTimes, clock: LoadClock, end: float, answer: Response): void {
+    let t = LoadTime();
+    t.end = end - clock.begun;
+    fill(edits: t, clock, answer, clock.begun, -1);
+    # The clock saw the first server on the way, which may be another site's: when that one answered is not told.
+    if (answer.redirected) {
+        t.requestStart = t.end;
+        t.responseStart = t.end;
+    }
+    let to = p;
+    to.load = t;
+}

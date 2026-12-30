@@ -22,7 +22,8 @@ from fezzik.engine.embed import (ASK_FILES, ASK_VALUE, Choice, DownloadOffer, Em
 from fezzik.engine.loading import (Partition, fileOf, originOfUrl, randomOf);
 from fezzik.engine.policy import (Asker, DocumentPolicy, OPAQUE_KEY, byDocument, byTheUser, isSameOrigin);
 from fezzik.engine.rendering import (Bar);
-from fezzik.engine.scripting import (ScriptHost, ScriptLanguage, ScriptSource);
+from fezzik.engine.scripting import (PageTimes, ScriptHost, ScriptLanguage, ScriptSource);
+from fezzik.engine.timing import (LoadClock, TimedLoad, fillPage);
 from fezzik.engine.tools_text import (escapeHtml);
 from fezzik.net.loader import (LoadJob);
 from fezzik.net.types import (Header, Request, Response, headerOf, isError);
@@ -140,11 +141,13 @@ class Arrival {
     pub let how: Navigation;
     pub let url: Url;
     pub let since: float;
-    pub func constructor(load: LoadJob, how: Navigation, url: Url, since: float) {
+    pub let clock: LoadClock;
+    pub func constructor(load: LoadJob, how: Navigation, url: Url, clock: LoadClock) {
         self.load = load;
         self.how = how;
         self.url = url;
-        self.since = since;
+        self.since = clock.begun;
+        self.clock = clock;
     }
 }
 
@@ -185,6 +188,9 @@ pub class Frame implements ContentOwner {
     var touched: float;
     # A document that is on its way.
     var arriving: Arrival?;
+    # When the document that is shown next was asked for.
+    var coming: PageTimes? = None;
+    var comingSince: float = 0.0;
     var downloads: list[Download];
     # A <meta refresh>: when, and where to.
     var refreshAt: float;
@@ -924,13 +930,16 @@ pub class Frame implements ContentOwner {
             Some(p) => { r.referrerPolicy = p.referrerPolicy; }
             None => {}
         }
-        self.arriving = Some(Arrival(self.partition().begin(r, self.owner().number(), policy, "", true), n, url, e.monotonic()));
+        let clock = LoadClock(e);
+        self.arriving = Some(Arrival(self.partition().begin(r, self.owner().number(), policy, "", true, clock), n, url, clock));
     }
 
     safe modifier func arrived(a: Arrival): void {
+        let e = self.owner().embedder();
         let n = a.how;
         let url = a.url;
         let answer = a.load.answer();
+        self.tellParent(a, answer);
         if (isError(answer)) {
             self.fail(n, url, answer.error);
             return;
@@ -946,7 +955,29 @@ pub class Frame implements ContentOwner {
             self.fail(n, final_, "The page does not want to be shown inside another.");
             return;
         }
+        let times = PageTimes();
+        fillPage(edits: times, a.clock, e.monotonic(), answer);
+        self.coming = Some(times);
+        self.comingSince = a.since;
         self.put(final_, answer, n);
+        self.coming = None;
+    }
+
+    # The document around this one hears when what it asked for came, whatever that was.
+    safe modifier func tellParent(a: Arrival, answer: Response): void {
+        match (self.parent) {
+            Some(p) => {
+                match (p.content) {
+                    Some(c) => {
+                        if (a.how.asker.document != c.number or !c.log.counts(a.url)) { return; }
+                        let t = TimedLoad(c.log, a.url, "iframe", a.clock);
+                        t.end(answer);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
     }
 
     # The key of the page in the tab, `own` when that is this frame.
@@ -1174,14 +1205,32 @@ pub class Frame implements ContentOwner {
             }
         }
         policy.setTopKey(if (key != "" and key != OPAQUE_KEY) { key } else if (policy.origin != "null") { policy.origin } else { self.newKey() });
+        let e = self.owner().embedder();
+        var times = PageTimes();
+        var since = e.monotonic();
+        match (self.coming) {
+            Some(x) => {
+                times = x;
+                since = self.comingSince;
+            }
+            None => {}
+        }
+        self.coming = None;
+        times.url = url.href();
+        times.kind = if (n.reload) { "reload" } else if (n.how == HISTORY_KEEP) { "back_forward" } else { "navigate" };
         match (self.content) {
             Some(old) => {
+                let from_ = e.monotonic();
                 try {
                     self.owner().leaving(true);
                     if (old.events.isHeard("pagehide")) { let a = old.events.fire(WINDOW, "pagehide", false, false); }
                     if (old.events.isHeard("unload")) { let b = old.events.fire(WINDOW, "unload", false, false); }
                 } finally {
                     self.owner().leaving(false);
+                }
+                if (isSameOrigin(old.policy.origin, policy.origin)) {
+                    times.unloadStart = from_ - since;
+                    times.unloadEnd = e.monotonic() - since;
                 }
                 # Its last scripts may have taken the frame out, or closed the page.
                 if (self.isOut() or self.owner().isGone()) { return; }
@@ -1201,6 +1250,7 @@ pub class Frame implements ContentOwner {
         self.shotKey = "";
         let c = Content(self, policy, mime, n.referrer, headerOf(headers, "last-modified") ?? "", self.owner().systemFonts(), self.width, self.height, self.scale,
             self.dark);
+        c.cameBy(times, since);
         self.content = Some(c);
         if (self.parent != None) { c.rendering.transparent = true; }
         self.owner().committed(self, n.how, n.entry);

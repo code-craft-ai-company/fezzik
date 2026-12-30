@@ -10,7 +10,7 @@ from fezzik.css.tokens import (tokenize, trimTokens);
 from fezzik.dom.events import (WINDOW);
 from fezzik.dom.syntax import (asciiLower);
 from fezzik.dom.view import (Box);
-from fezzik.engine.js_base import (NumberMap);
+from fezzik.engine.js_base import (NumberMap, JsBase);
 from fezzik.engine.js_compression_source import (compressionSource);
 from fezzik.engine.js_copy import (typedNames);
 from fezzik.engine.js_events import (HostCallback);
@@ -19,16 +19,22 @@ from fezzik.engine.js_kept_source import (KEPT, keptSource);
 from fezzik.engine.js_motion_source import (motionSource);
 from fezzik.engine.js_style import (cssName);
 from fezzik.engine.js_tables import (IF_BroadcastChannel, IF_DOMRect, IF_DOMRectReadOnly, IF_Element, IF_PerformanceEntry, IF_VisualViewport,
-    SLOT_BroadcastChannel_name, SLOT_DOMRectReadOnly_x, SLOT_PerformanceEntry_entryType, SLOT_PerformanceEntry_name, SLOT_PerformanceEntry_startTime);
+    SLOT_BroadcastChannel_name, SLOT_DOMRectReadOnly_x, SLOT_PerformanceEntry_entryType, SLOT_PerformanceEntry_name, SLOT_PerformanceEntry_startTime,
+    IF_PerformanceNavigationTiming, IF_PerformanceResourceTiming, SLOT_PerformanceEntry_duration, SLOT_PerformanceResourceTiming_connectEnd,
+    SLOT_PerformanceResourceTiming_connectStart, SLOT_PerformanceResourceTiming_decodedBodySize, SLOT_PerformanceResourceTiming_domainLookupEnd,
+    SLOT_PerformanceResourceTiming_domainLookupStart, SLOT_PerformanceResourceTiming_encodedBodySize, SLOT_PerformanceResourceTiming_fetchStart,
+    SLOT_PerformanceResourceTiming_initiatorType, SLOT_PerformanceResourceTiming_nextHopProtocol, SLOT_PerformanceResourceTiming_requestStart,
+    SLOT_PerformanceResourceTiming_responseEnd, SLOT_PerformanceResourceTiming_responseStart, SLOT_PerformanceResourceTiming_responseStatus,
+    SLOT_PerformanceResourceTiming_transferSize);
 from fezzik.engine.js_svg_source import (svgSource);
 from fezzik.engine.js_timing_source import (timingSource);
 from fezzik.engine.js_window import (TimerNumber);
 from fezzik.engine.js_workers import (JsWorkers);
-from fezzik.engine.scripting import (MotionTiming, ScriptHost);
+from fezzik.engine.scripting import (MotionTiming, ScriptHost, LoadTime, PageTimes);
 from fezzik.js.engine import (HOST_LOOK, JsLimits);
 from fezzik.js.machine import (constructIn);
 from fezzik.js.objects import (A_CONF, A_HIDDEN, D3, O_PROMISE, O_TYPED);
-from fezzik.js.value import (NULL, TRUE, UNDEF, isObj, ofBool, ofFloat, ofInt);
+from fezzik.js.value import (NULL, TRUE, UNDEF, isObj, ofBool, ofFloat, ofInt, ofNum);
 from fezzik.svg.geometry import (PathWalk);
 from fezzik.style.declared import (understandsValue);
 from fezzik.style.keyframes import (ease, easingOf);
@@ -55,6 +61,12 @@ func classesOf(name: string): list[string] {
 }
 
 pub abstract class JsExtras : JsWorkers {
+    var loadsSeen: int = 0;
+    var isWatching: bool = false;
+    var navigationTold: bool = false;
+    # How many loads `performance` keeps, and may keep.
+    var resources: int = 0;
+    var mostResources: int = 250;
     var inflating: dict[int, InflateStream] = {};
     var deflating: dict[int, DeflateStream] = {};
     # The open BroadcastChannels, by their targets.
@@ -184,7 +196,17 @@ pub abstract class JsExtras : JsWorkers {
         if (name == "timing") {
             self.offer(o, "nameOf", 1, func(a: int, n: int): int { return w.slot(w.objectArgument(vm.st[a], IF_PerformanceEntry, false), SLOT_PerformanceEntry_name); });
             self.offer(o, "timeOf", 1, func(a: int, n: int): int { return w.slot(w.objectArgument(vm.st[a], IF_PerformanceEntry, false), SLOT_PerformanceEntry_startTime); });
-            self.offer(o, "entries", 1, func(a: int, n: int): int { return w.entriesOf(None, Some(vm.toText(vm.st[a]))); });
+            # A document's own is told when it is complete.
+            self.offer(o, "entries", 1, func(a: int, n: int): int {
+                let kind = vm.toText(vm.st[a]);
+                w.newEntries();
+                if (kind == "navigation" and w.pageTime(7) <= 0.0) { return vm.newArray(0); }
+                return w.entriesOf(None, Some(kind));
+            });
+            self.offer(o, "watch", 0, func(a: int, n: int): int {
+                w.hearLoads();
+                return UNDEF;
+            });
         }
         if (name == "svg") { self.offerShapes(o); }
         if (name == "compression") { self.offerCompression(o); }
@@ -549,8 +571,124 @@ pub abstract class JsExtras : JsWorkers {
         return served;
     }
 
+    # ---------------------------------------------------------------- times of loads
+
+    pub override safe func pageTime(which: int): float {
+        let p = self.host.pageTimes();
+        return match (which) {
+            0 => responseTime(p, false),
+            1 => responseTime(p, true),
+            2 => p.interactive,
+            3 => p.contentStart,
+            4 => p.contentEnd,
+            5 => p.complete,
+            6 => p.loadStart,
+            7 => p.loadEnd,
+            8 => p.unloadStart,
+            _ => p.unloadEnd
+        };
+    }
+    ## Milliseconds since 1970, whole; 0 for what has not happened.
+    pub override safe func epochTime(which: int): float {
+        let v = self.pageTime(which);
+        return if (v <= 0.0) { 0.0 } else { ((v + self.host.timeOrigin()) as int) as float };
+    }
+    pub override safe func navigationKind(): int {
+        let p = self.host.pageTimes();
+        return match (p.kind) { "reload" => 1, "back_forward" => 2, _ => 0 };
+    }
+
+    ## Makes the entries of what was loaded since the last look.
+    pub override safe func newEntries(): void {
+        let m = self;
+        let p = self.host.pageTimes();
+        var page = self.hidden(self.window, "navigation");
+        if (!isObj(page)) {
+            page = self.newObject(IF_PerformanceNavigationTiming);
+            self.setHidden(self.window, "navigation", page);
+            self.setSlotText(page, SLOT_PerformanceEntry_name, p.url);
+            self.setSlotText(page, SLOT_PerformanceEntry_entryType, "navigation");
+            self.setSlotText(page, SLOT_PerformanceResourceTiming_initiatorType, "navigation");
+            match (p.load) {
+                Some(l) => { self.fillLoad(page, l, 0.0); }
+                None => {}
+            }
+            self.vm.push(self.entries(), page);
+        }
+        if (p.loadEnd > 0.0 and !self.navigationTold) {
+            m.navigationTold = true;
+            self.putSlot(page, SLOT_PerformanceEntry_duration, ofFloat(p.loadEnd));
+            self.entryAdded(page);
+        }
+        let found = self.host.loads(self.loadsSeen);
+        m.loadsSeen = found.next;
+        for (x in found.all) { self.addLoad(x); }
+    }
+    safe func fillLoad(o: int, x: LoadTime, start: float): void {
+        self.putSlot(o, SLOT_PerformanceResourceTiming_fetchStart, ofFloat(start));
+        self.putSlot(o, SLOT_PerformanceResourceTiming_responseEnd, ofFloat(x.end));
+        # 0 for what a page may not know.
+        if (x.responseStart <= 0.0) { return; }
+        for (at in [SLOT_PerformanceResourceTiming_domainLookupStart, SLOT_PerformanceResourceTiming_domainLookupEnd, SLOT_PerformanceResourceTiming_connectStart,
+            SLOT_PerformanceResourceTiming_connectEnd]) { self.putSlot(o, at, ofFloat(start)); }
+        self.putSlot(o, SLOT_PerformanceResourceTiming_requestStart, ofFloat(x.requestStart));
+        self.putSlot(o, SLOT_PerformanceResourceTiming_responseStart, ofFloat(x.responseStart));
+        self.putSlot(o, SLOT_PerformanceResourceTiming_responseStatus, ofInt(x.status));
+        self.putSlot(o, SLOT_PerformanceResourceTiming_transferSize, ofNum(x.sentBytes));
+        self.putSlot(o, SLOT_PerformanceResourceTiming_encodedBodySize, ofNum(x.encodedBytes));
+        self.putSlot(o, SLOT_PerformanceResourceTiming_decodedBodySize, ofNum(x.bytes));
+        self.setSlotText(o, SLOT_PerformanceResourceTiming_nextHopProtocol, x.protocol);
+    }
+    safe func addLoad(x: LoadTime): void {
+        let o = self.newObject(IF_PerformanceResourceTiming);
+        self.vm.keepTemp(o);
+        (self as JsBase).setSlotText(o, SLOT_PerformanceEntry_name, x.url);
+        self.setSlotText(o, SLOT_PerformanceEntry_entryType, "resource");
+        self.putSlot(o, SLOT_PerformanceEntry_startTime, ofFloat(x.start));
+        self.putSlot(o, SLOT_PerformanceEntry_duration, ofFloat(x.end - x.start));
+        self.setSlotText(o, SLOT_PerformanceResourceTiming_initiatorType, x.initiator);
+        self.fillLoad(o, x, x.start);
+        let m = self;
+        if (self.resources < self.mostResources) {
+            m.resources = m.resources + 1;
+            self.vm.push(self.entries(), o);
+        }
+        self.entryAdded(o);
+    }
+    pub override safe func Performance_clearResourceTimings(t: int, o: int): void {
+        self.newEntries();
+        self.dropEntries("resource", None);
+        let m = self;
+        m.resources = 0;
+    }
+    pub override safe func Performance_setResourceTimingBufferSize(t: int, o: int, size: int): void {
+        self.newEntries();
+        let m = self;
+        m.mostResources = size;
+    }
+    # From now on observers hear of loads as they come.
+    safe func hearLoads(): void {
+        if (self.isWatching) { return; }
+        let w = self;
+        w.isWatching = true;
+        self.host.watchLoads(HostCallback(func(time: float): void {
+            let act = func(): int {
+                w.newEntries();
+                return UNDEF;
+            };
+            let r = w.enter(act);
+        }));
+    }
     pub override safe func entryAdded(o: int): void {
         let timing = self.hidden(self.window, "part timing");
         if (isObj(timing)) { let r = self.callNamed(timing, "added", [o, self.slot(o, SLOT_PerformanceEntry_entryType)]); }
+    }
+}
+
+# When the answer that brought the document began or ended to come; what was not loaded came at once.
+func responseTime(p: PageTimes, whole: bool): float {
+    match (p.load) {
+        Some(l) => { return if (whole) { l.end } else { l.responseStart }; }
+        None => { return 0.0; }
     }
 }
