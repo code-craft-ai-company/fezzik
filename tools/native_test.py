@@ -6,6 +6,8 @@ A test file (tests/*_test.lpscr) is a script, which Loup's test runner always in
 program whose main calls every test_* function (those whose name holds the name part) and catches what it throws. Exit 0: all passed;
 1: a test failed; 2: the program did not build, or it died.
 
+A test file with a line "# Runs as a script only: <reason>" is left out, and the output names it. Any other that does not build is an error.
+
 A package whose tests start this program again as a helper has `func childRole()` in a test file, which does the work of its arguments and
 exits. The program runs tests only with the argument --tests, which this script gives it; without it, it calls every childRole and ends, whatever
 tests were chosen. When it has more than MOST_PROCESSES at a time, all of them are ended.
@@ -122,7 +124,11 @@ def main():
     imports, calls, roles = [], [], []
     for f in sorted(tests.iterdir()):
         if f.is_file() and f.name.endswith("_test.lpscr"):
-            text = re.sub(r"@mode\(host\.scripted\)", "@mode(host.native)", f.read_text(), count=1)
+            text = f.read_text()
+            if said := re.search(r"^# Runs as a script only: (.+)$", text, re.M):
+                print("Left out: %s: %s Run it with `loup test --file %s`." % (f.name, said.group(1), f.relative_to(ROOT)))
+                continue
+            text = re.sub(r"@mode\(host\.scripted\)", "@mode(host.native)", text, count=1)
             module = f.name[: -len(".lpscr")]
             names = [n for n in re.findall(r"^(?:safe )?func (test_\w+)\(\)", text, re.M) if part in n]
             if pkg == "engine" and re.search(r"^from debug\.assert import \(.*\bexpectEq\b", text, re.M):
