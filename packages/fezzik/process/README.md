@@ -132,7 +132,7 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
 - Frames get no processes of their own.
 - A file (`Content-Disposition: attachment`) from another origin of the same site goes to the process of the page that asked for it.
 - `document.domain = ...` changes nothing and throws nothing.
-- An opener is lost when its window goes to another site; scroll positions do not survive a change of process.
+- An opener is lost when its window goes to another site.
 - 1.2 MB over a web socket and back take about 1 s: bytes are copied one by one (loup#2291).
 - Audio and Loup's grants do not reach a sandboxed page.
 - A reader gets the lines of a text exactly, and within a line places as if every letter were as wide as the others; after a scroll all places are
