@@ -73,7 +73,7 @@ documents each page has, from the answers that it delivered itself. By that it c
 - questions: 8 of a page wait at a time. That a script does not end, the browser says in its own words. Each is answered once, under a number of the browser's;
 - the steps of a page's own part of the history: the page names them by numbers that rise, 1000 at most, and the browser keeps the address of each. It goes over
   those that a frame made by itself when the user goes back or forward, and gives up the ones that the engine gave up;
-- the history: while the user is on the way to another address, the page cannot send the tab elsewhere; of what the page itself wants one navigation is on
+- the history: 500 entries, and all of the page that is there; the oldest go. While the user is on the way to another address, the page cannot send the tab elsewhere; of what the page itself wants one navigation is on
   its way at a time;
 - the clipboard: one copy shortly after input in the page that is shown, and one paste shortly after the key for it. For a menu call `paste(text)`;
 - what it takes: answers go through the socket in pieces, and a process that does not read gets no more of them. 256 MB may lie in the browser for one process
