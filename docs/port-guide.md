@@ -211,6 +211,7 @@ Tests are `.lpscr`; `tools/native_test.py` compiles them.
 
 Every class, struct, enum and interface has a name of its own in the whole program; `tools/type_names.py` finds those that do not.
 No field has the name of a field of a parent class; `tools/fields.py` finds those that do, and runs before each publication.
+Every method of `Embedder` stands in `WatchedEmbedder` too; `tools/watched.py` finds those that do not.
 
 ## Building fast
 

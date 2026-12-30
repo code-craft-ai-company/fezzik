@@ -33,7 +33,7 @@ platform for desktop applications. It has no way to the host but the `Embedder` 
 - `zone`: `TimeZone` from the system's zone files (`zone_posix`) or Windows (`zone_windows`), for scripts and the embedder.
 - For an embedder with several engines for one user: `storageArea`, `historyLength`, `onHistoryGo`; `page.historyAt()`.
 - An exception in a page's work closes that page only (`Embedder.onFault`); it then says so, and `reload` begins anew. What the embedder's own
-  methods throw goes on to the caller.
+  methods throw goes on to the caller. A script of another page of the same site that called into the closed one ends too; its page stays.
 - `content` (a document and its loading), `frame` (going from one to another, input), `rendering` (styles, layout, list, picture; each only when what
   it is made from changed), `controls`, `animations`, `pictures`, `decodings` (the pictures of all pages
   that are being decoded, 4 ms for each round of the pages), `storage`, `tasks`, `find`.
