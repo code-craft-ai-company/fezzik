@@ -28,6 +28,10 @@
 16. A call `g(…)` that answers an option, or `Some([…])`, within an `if` with None that is the argument of a call or, for a text or struct, what `match` looks at or
    what `let v = ` without a type gets. A `let v: string? = ` takes a text; `let v = ` a struct or object.
 17. `g(…) == Some(…)`, and `if (v != None) { return v; }`, for a text. A `match`, and `v.is_some()`.
+18. A function that answers a tuple with a struct in it, or with a list, dict or option of structs, or with a list of tuples of numbers. A class or
+   struct with these as fields.
+19. A local `dict[K, S]` with a struct S, or a call that answers one, that is put into a field or anything else, given away, named again or used in a
+   closure. Fill the dict where it stays, or return it from a function.
 
 usage: tools/losses.py [ROOT]; ends with 1 if there is any. LOUP_DIR is the Loup checkout. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
@@ -544,6 +548,41 @@ for f, t in files.items():
         for r in re.finditer(r"\breturn (\w+(?:\.\w+)*);", t[a:b]):
             if "." in r[1] or re.search(r"\b(?:let|var) %s(?:: [^=;]*)? = \w+(?:\.\w+)+;" % r[1], t[a:b]):
                 found.append((f, t[:a + r.start()].count("\n") + 1, f"`{m[1]}` answers a list of structs that stands in a field"))
+
+
+def boxed(kind):
+    """The part of a tuple that stays: a struct, or what holds structs or tuples of numbers."""
+    kind = re.sub(r"^Option\[(.*)\]$", r"\1", kind.strip().rstrip("?"))
+    g = re.match(r"(?:list\[|dict\[\w+, )(.*)\]$", kind)
+    inner = set(re.findall(r"\w+", g[1] if g else kind))
+    return bool(inner & all_structs) or bool(g) and kind.startswith("list[(") and inner <= PLAIN
+
+
+DICT = r"dict\[\w+, (\w+)\]"
+dicts = {m[1] for t in files.values() for m in re.finditer(r"\bfunc (\w+)\([^{};]*\): %s \{" % DICT, t) if m[2] in all_structs}
+for f, t in files.items():
+    for m in re.finditer(r"\bfunc (\w+)\(", t):
+        rest = end(t, m.start(), "(", ")")
+        g = re.match(r"\s*: ?(?:Option\[|Result\[)?(?=\()", t[rest:])
+        if g and any(boxed(p) for p in parts(t[rest + g.end():end(t, rest + g.end(), "(", ")")][1:-1])):
+            found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers a tuple with structs, or with a list of tuples of numbers"))
+    for m in re.finditer(r"\b(?:let|var) (\w+)(?:: %s)? = ([^;]*);" % DICT, t):
+        by = re.search(r"(\w+)$", called(m[3] + "_", len(m[3]) - 1)) if m[3].endswith(")") else None
+        # A field is no local: before it only its class is open.
+        if not (m[2] in all_structs or by and by[1] in dicts) or re.search(r"\n    (?:pub )?$", t[:m.start()]):
+            continue
+        rest = t[m.end():block_end(t, m.end())]
+        for r in re.finditer(r"(?<![\w.])%s\b(?!\s*[\w\[.(:]| =)" % m[1], rest):
+            if not re.search(r"\breturn $|\bin $", rest[:r.start()]):
+                found.append((f, t[:m.end() + r.start()].count("\n") + 1, f"`{m[1]}`, a dict of structs, does not stay where it was filled"))
+        for r in re.finditer(r"\bfunc ?\(", rest):
+            body = rest.index("{", end(rest, r.start(), "(", ")"))
+            if re.search(r"(?<![\w.])%s\b" % m[1], rest[body:end(rest, body, "{", "}")]):
+                found.append((f, t[:m.end() + r.start()].count("\n") + 1, f"`{m[1]}`, a dict of structs, used in a closure"))
+    for m in re.finditer(r"(?<!func )\b(%s)\(" % "|".join(sorted(dicts) or ["_none"]), t):
+        close = end(t, m.start(), "(", ")")
+        if re.match(r"\s*[,)]", t[close:]) and called(t, m.start()) not in ("", "if", "while", "match", "for"):
+            found.append((f, t[:m.start()].count("\n") + 1, f"the dict of structs that `{m[1]}` answers, given away at once"))
 for f, line, what in sorted(set(found)):
     print(f"{os.path.relpath(f, ROOT)}:{line}: {what}")
 sys.exit(1 if found else 0)
