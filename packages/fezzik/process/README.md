@@ -83,7 +83,7 @@ documents each page has, from the answers that it delivered itself. By that it c
 - 12 requests at a time, beside the script; a document waits for its answer alone. What the engine gives up is given up in the browser process, too. Where a
   server sends a request on, the page's policy is asked: a script that runs for 10 s without looking at its network loses that request;
 - what it takes: answers go through the socket in pieces, and a process that does not read gets no more of them. 256 MB may lie in the browser for one process
-  and 512 MB for all, a request's body has at most 32 MB (64 MB under way for a process, 128 MB for all), an answer 128 MB, and 16 streams are open for all
+  and 512 MB for all, a request's body has at most 64 MB (as much under way for a process, 128 MB for all), an answer 128 MB, and 16 streams are open for all
   pages of a site (`RemoteSettings.limits`). An answer that does not fit beside those that the page has not read yet fails. One that asks on without reading
   is ended, and so is one that holds more memory than `RemoteSettings.memory` (4 GB, with what is swapped out and the tables of its pages); the browser looks
   once a second, and twenty times when a process is at half of that or grows fast, and on Linux the system gives it no more than half as much again, or just
@@ -136,7 +136,8 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
 - A reader gets the lines of a text exactly, and within a line places as if every letter were as wide as the others; after a scroll all places are
   told anew within some tenths of a second.
 - Two processes of one origin cannot have its IndexedDB at the same time. Later the browser process is to own the databases, and page processes ask it.
-- Uploads of a page beyond 32 MB, and what it stores or downloads by itself beyond 64 MB, fail. An embedder that looks at requests gets their bodies as
-  `bytes`, which take eight times their size in a native build for that moment. https promises (HSTS) are forgotten when the browser ends. A network process keeps its HTTP cache to itself.
+- Uploads of a page beyond 64 MB fail, and so does one value beyond that in IndexedDB or a cache. A longer file that the page makes itself comes in
+  parts (`Embedder.savePart`), 2 GB for all that a process saves at a time; when the browser itself ends abruptly, a `.part` file stays. With
+  `DirectFetcher` the body of a request takes eight times its size in a native build for a moment. https promises (HSTS) are forgotten when the browser ends. A network process keeps its HTTP cache to itself.
 
 Sources: the HTML Standard (origins, sites, navigation), RFC 6265bis (cookies), Fetch (CORS, response tainting).
