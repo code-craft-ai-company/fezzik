@@ -14,7 +14,8 @@ import re
 import sys
 
 # Interfaces, or single methods of them, that much goes through: they were given names of their own and are to keep them.
-CURED = {"Folder", "PartFile", "ScriptSocket", "SocketListener", "StorageArea", "ScriptHost.baseUrl"}
+CURED = {"Folder", "PartFile", "ScriptSocket", "SocketListener", "StorageArea", "ScriptHost.baseUrl", "CacheStorage.answersUnder", "ScriptWorld.addHeld",
+         "ScriptWorld.dropNodes"}
 # Their methods that are called once for a socket or a file, with a short text.
 ONCE = {"PartFile.finish", "ScriptSocket.close", "SocketListener.closed", "SocketListener.opened"}
 

@@ -84,7 +84,7 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `for (l in d.values())` where the values are lists (bootstrap) | `for (k in d.keys()) { for (x in d[k]) { … } }` |
 | `let v = if (c) { textOrNone() } else { other() }` (bootstrap) | a method that puts the text into a field and answers a bool |
 | `match (word()) { "a" => … }` on a string | `let w = word(); match (w) { … }` |
-| `return if (c) { None } else { Some(t) }`, either way round, where `t` is a new text, or any list, tuple or bytes: `t` (loup#2595). Clean: objects, numbers, a text straight from a field or list | `if (c) { return None; } return Some(t);`; a list or tuple that a call makes goes into a local first |
+| `return if (c) { None } else { Some(t) }`, either way round, where `t` is a text, list, tuple or bytes: `t` (loup#2595). Clean: objects, numbers | `if (c) { return None; } return Some(t);`; a list or tuple that a call makes goes into a local first |
 | `f(p.items)`, `o.f(p.body)`, `C(p.items)`, a list, dict or bytes, where that is the last use of a `p` that came out of a `Result` or an enum (`unwrap()`, `Ok(p) =>`, `Err(p) =>`, `E.V(p) =>`), also `p.x.items` (bootstrap) | a name first: `let items = p.items; f(items);`. Clean: texts, tuples, objects, what comes out of an Option |
 | `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
 | `s.byteAt(i)`, `s.scalars()` where `s` is not a parameter or a field (bootstrap, loup#2187) | `byteIn(s, i)`, `scalarsIn(s)` of `fezzik.base.bytes` |
@@ -105,6 +105,7 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `self.o!` on a field that is an Option of such a struct (loup#2837); such a struct assigned to a `T?` field (loup#4680) | `match (self.o) { Some(s) => … }`; `self.o = Some(s);` |
 | `f() == g()` on new objects | `let a = f(); a == b` |
 | `for (x in d.get(k) ?? [])` where `k` is missing | `let l = d.get(k) ?? []; for (x in l) { … }` |
+| `func g(): list[R] { return f(); }` with a struct R, also `let l = f(); return l;`: the structs in it | fill a list of your own from it and return that |
 | a list parameter handed on to a method of an interface: `func f(c: Cb, l: list[R]) { c.call(l); }` | call `c.call` where the list was made |
 | a function that calls an `extern` itself: the texts, lists and objects in it (bootstrap, loup#2124) | a function of its own around the `extern`, `func sys_close(fd: int32): int32 { return raw_close(fd); }`. No `extern` of any file may be called `sys_…`: in a program with both, the compiler calls the `extern` in place of the function of that name (loup#4684), and of two `extern`s of one name it takes one for both |
 | a struct, list, dict, bytes, tuple or enum answered through an interface, also in an Option or a Result (loup#2161, loup#1477): each call | an object of a final class that holds it, or an `edits` list that the method fills. Texts are clean |

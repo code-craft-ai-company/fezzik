@@ -28,8 +28,8 @@ pub final class CacheEntries {
 }
 
 pub interface CacheStorage {
-    ## The answers under a key.
-    func get(key: string): Option[CacheEntries];
+    ## The answers under a key. The name is one that no other class has: a native build does not free the key otherwise.
+    func answersUnder(key: string): Option[CacheEntries];
     ## An empty place for answers of `size` bytes in all, in place of what was there; None when that is too much.
     func place(key: string, size: int): Option[CacheEntries];
     func remove(key: string): void;
@@ -101,7 +101,7 @@ pub class MemoryStorage implements CacheStorage {
 
     pub func bytesHeld(): int { return self.held; }
 
-    pub safe func get(key: string): Option[CacheEntries] {
+    pub safe func answersUnder(key: string): Option[CacheEntries] {
         match self.kept.get(key) {
             Some(found) => {
                 self.touch(key, found);
@@ -246,27 +246,26 @@ func dateOf(headers: list[Header], name: string, default_: int): int {
 }
 
 ## For how many seconds the answer is good.
-pub func freshSeconds(e: CacheEntry): int {
-    let h = e.response.headers;
+pub func freshSeconds(e: CacheEntry): int { return freshFor(e.response.headers, e.response.status, e.answered); }
+# A function of its own: a native build does not free the structs of a list that gets a name out of an object's field and is handed on.
+func freshFor(h: list[Header], status: int, answered: int): int {
+    var n = 0;
     match directive(h, "max-age") {
-        Some(v) => {
-            let n = wholeNumber(v);
-            return if (n < 0) { 0 } else { n };
-        },
+        Some(v) => { n = wholeNumber(v); },
         None => {
-            let date = dateOf(h, "date", e.answered / 1000);
+            let date = dateOf(h, "date", answered / 1000);
             if (hasHeader(h, "expires")) {
-                let n = dateOf(h, "expires", 0) - date;
-                return if (n < 0) { 0 } else { n };
+                n = dateOf(h, "expires", 0) - date;
+            } else {
+                let changed = dateOf(h, "last-modified", 0);
+                if (changed > 0 and changed <= date and guessable(status)) {
+                    n = (date - changed) / 10;
+                    if (n > 86400) { n = 86400; }
+                }
             }
-            let changed = dateOf(h, "last-modified", 0);
-            if (changed <= 0 or changed > date or not guessable(e.response.status)) {
-                return 0;
-            }
-            let guess = (date - changed) / 10;
-            return if (guess > 86400) { 86400 } else { guess };
         },
     }
+    return if (n < 0) { 0 } else { n };
 }
 
 func guessable(status: int): bool {
@@ -288,6 +287,9 @@ safe func fromCache(kept: CacheEntry): Response {
     hit.fromCache = true;
     return hit;
 }
+
+# Headers of a 304 that say nothing of the answer that is kept.
+const NOT_RENEWED: list[string] = ["content-length", "content-encoding", "content-type", "transfer-encoding", "content-range", "set-cookie"];
 
 pub class HttpCache {
     let storage: CacheStorage;
@@ -324,7 +326,7 @@ pub class HttpCache {
     }
 
     func entriesFor(request: Request): CacheEntries {
-        match self.storage.get(self.keyOf(request)) {
+        match self.storage.answersUnder(self.keyOf(request)) {
             Some(found) => { return found; },
             None => { return CacheEntries(); },
         }
@@ -363,13 +365,12 @@ pub class HttpCache {
         if (request.cache == "force-cache" or request.cache == "only-if-cached") {
             return CacheAnswer.Fresh(response = fromCache(e));
         }
-        let h = e.response.headers;
-        let must = request.cache == "no-cache" or has(h, "no-cache") or has(request.headers, "no-cache");
+        let must = request.cache == "no-cache" or has(e.response.headers, "no-cache") or has(request.headers, "no-cache");
         if (not must and ageSeconds(e, now) < freshSeconds(e)) {
             return CacheAnswer.Fresh(response = fromCache(e));
         }
         var ask: list[Header] = [];
-        match headerOf(h, "etag") {
+        match headerOf(e.response.headers, "etag") {
             Some(tag) => {
                 ask.push(Header(name = "If-None-Match", value = tag));
             },
@@ -377,7 +378,7 @@ pub class HttpCache {
                 let nothing = 0;
             },
         }
-        match headerOf(h, "last-modified") {
+        match headerOf(e.response.headers, "last-modified") {
             Some(date) => {
                 ask.push(Header(name = "If-Modified-Since", value = date));
             },
@@ -393,18 +394,17 @@ pub class HttpCache {
 
     ## Keeps the answer when it may.
     pub func store(request: Request, response: Response, asked: int, now: int): void {
-        let h = response.headers;
         if (request.method != "GET" and request.method != "HEAD" and request.method != "OPTIONS" and response.status >= 200
             and response.status < 400) {
             # The request may have changed what the URL holds.
             self.storage.remove(self.keyOf(request));
             return;
         }
-        if (not self.takesPart(request) or response.status < 200 or response.status == 206 or response.status == 304 or has(h, "no-store")) {
+        if (not self.takesPart(request) or response.status < 200 or response.status == 206 or response.status == 304 or has(response.headers, "no-store")) {
             return;
         }
         var vary: list[Header] = [];
-        for (v in headerValues(h, "vary")) {
+        for (v in headerValues(response.headers, "vary")) {
             for (name in splitList(v)) {
                 if (name == "*") {
                     return;
@@ -412,13 +412,13 @@ pub class HttpCache {
                 vary.push(Header(name = name, value = headerOf(request.headers, name) ?? ""));
             }
         }
-        let kept = Response(status = response.status, statusText = response.statusText, url = response.url, headers = withoutHeader(h, "set-cookie"),
+        let kept = Response(status = response.status, statusText = response.statusText, url = response.url, headers = withoutHeader(response.headers, "set-cookie"),
             kind = response.kind, error = response.error, redirected = response.redirected, fromCache = response.fromCache, protocol = response.protocol);
         let bare = CacheEntry(vary = vary, response = kept, body = Packed(), asked = asked, answered = now);
-        if (freshSeconds(bare) == 0 and not hasHeader(h, "etag") and not hasHeader(h, "last-modified")) {
+        if (freshSeconds(bare) == 0 and not hasHeader(response.headers, "etag") and not hasHeader(response.headers, "last-modified")) {
             return;
         }
-        if (not guessable(response.status) and not has(h, "max-age") and not hasHeader(h, "expires")) {
+        if (not guessable(response.status) and not has(response.headers, "max-age") and not hasHeader(response.headers, "expires")) {
             return;
         }
         let entry = CacheEntry(vary = vary, response = kept, body = response.body, asked = asked, answered = now);
@@ -444,19 +444,15 @@ pub class HttpCache {
 
     ## The server said with 304 that `entry` still holds: the answer with its new headers.
     pub safe func refresh(request: Request, entry: CacheEntry, answer: Response, asked: int, now: int): Response {
-        var headers = entry.response.headers;
+        var given: list[string] = [];
         for (h in answer.headers) {
             let name = h.name.toLowerCase();
-            if (not ["content-length", "content-encoding", "content-type", "transfer-encoding", "content-range", "set-cookie"].contains(name)) {
-                headers = withoutHeader(headers, name);
-            }
+            if (not NOT_RENEWED.contains(name)) { given.push(name); }
         }
-        for (h in answer.headers) {
-            let name = h.name.toLowerCase();
-            if (not ["content-length", "content-encoding", "content-type", "transfer-encoding", "content-range", "set-cookie"].contains(name)) {
-                headers.push(h);
-            }
-        }
+        # One list, filled here, as in `NetworkSession.dress`.
+        var headers: list[Header] = [];
+        for (h in entry.response.headers) { if (not given.contains(h.name.toLowerCase())) { headers.push(h); } }
+        for (h in answer.headers) { if (given.contains(h.name.toLowerCase())) { headers.push(h); } }
         let fresh = entry.response.copied();
         fresh.headers = headers;
         fresh.body = entry.body;
