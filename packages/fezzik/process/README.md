@@ -130,8 +130,15 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
 - Frames get no processes of their own.
 - A file (`Content-Disposition: attachment`) from another origin of the same site goes to the process of the page that asked for it.
 - `document.domain = ...` changes nothing and throws nothing.
-- An opener is lost when its window goes to another site.
+- Messages between windows whose pages are in different processes (`postMessage`) have at most 5 MB and 200,000 values each; what would make more than 16 MB
+  wait for a process is lost. `focus()` reaches only windows whose pages are in the same process, and a window
+  elsewhere cannot send the frame that opened it to another address. Of `Cross-Origin-Opener-Policy`,
+  redirects and `-Report-Only` are not looked at; `Cross-Origin-Embedder-Policy` does nothing.
+  A window that a frame opens from a page with `same-origin` has no opener, also when the frame is of the same origin. A window that has parted
+  from others may stay in one process with them.
 - 1.2 MB over a web socket and back take about 1 s: bytes are copied one by one (loup#2291).
+- `bufferedAmount` of a web socket there says only what the script sent since the last look, not what waits for the server; and a message of more than
+  16 MB ends the socket when the network process does not take it at once.
 - Audio and Loup's grants do not reach a sandboxed page.
 - A reader gets the lines of a text exactly, and within a line places as if every letter were as wide as the others; after a scroll all places are
   told anew within some tenths of a second.

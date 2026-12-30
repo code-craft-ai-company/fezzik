@@ -10,6 +10,7 @@ from fezzik.font.fontset import (FontProvider);
 from fezzik.ipc.messages import (HeardFar, OpenedByFar, AskDownload, AskNewWindow, CanvasFree, ClipboardText, Create, Dark, Decision, DownloadDecision, Evaluate, Find, Focus, FrameReady, FromPage, FromPageArrival, Go, HistoryLength, Invoked, IpcAnswer, IpcCanvas, IpcMenuPlace, IpcMessage, IpcQuestion, IpcStep, KeyEvent, LoadHtml, MouseEvent, Navigate, NewWindowDecision, Paste, Permitted, PickOption, PlaceFree, Preedit, Reload, Resize, SelectAll, Stop, StopDialogs, TextEvent, ToPage, WheelEvent);
 from fezzik.ipc.shared import (SharedPicture);
 from fezzik.ipc.transport import (MemorySource);
+from fezzik.net.opener import (OpenerPolicy, noOpenerPolicy, openerPolicy, partsWindows);
 from fezzik.net.types import (Response);
 from fezzik.paint.surface import (Surface);
 from fezzik.sandbox.profile import (pageProfile);
@@ -131,12 +132,22 @@ class TabGuest {
     pub let fault: string;
     ## A page of another site chose the address.
     pub var isForeign: bool;
+    ## Of the document that is on its way to it, and whether that parts the window from others.
+    pub var policy: OpenerPolicy?;
+    pub var isParted: bool;
+    ## The same of the document that it has, as long as the tab does not show this guest.
+    pub var own: OpenerPolicy?;
+    pub var isCut: bool;
     pub var rules: string;
     pub let since: int;
 
     pub func constructor(process: SiteProcess, page: int, low: int, isNew: bool, url: string, fault: string, isUsers: bool = false) {
         self.isUsers = isUsers;
         self.isForeign = false;
+        self.policy = None;
+        self.isParted = false;
+        self.own = None;
+        self.isCut = false;
         self.rules = "";
         self.since = nowMs();
         self.process = process;
@@ -158,6 +169,23 @@ class TabGuest {
 
     pub safe modifier func setHeld(r: WholeAnswer?): void { self.held = r; }
     pub safe modifier func setLow(low: int): void { self.low = low; }
+    pub safe modifier func setPolicy(policy: OpenerPolicy, isParted: bool): void {
+        self.policy = Some(policy);
+        self.isParted = isParted;
+    }
+    pub safe modifier func settled(isShown: bool): void {
+        if (isShown and self.policy != None) {
+            self.own = self.policy;
+            self.isCut = self.isCut or self.isParted;
+        }
+        self.policy = None;
+        self.isParted = false;
+    }
+    ## The tab has taken it.
+    pub safe modifier func taken(): void {
+        self.own = None;
+        self.isCut = false;
+    }
     pub safe modifier func setForeign(on: bool): void { self.isForeign = on; }
     pub safe modifier func setRules(rules: string): void {
         self.rules = rules;
@@ -337,6 +365,8 @@ pub class RemotePage implements EmbeddedPage, PageView {
     let number_: int;
     pub let options: PageOptions;
     var isScripts: bool;
+    # Of the document that it shows, or of the one that opened it.
+    var policy: OpenerPolicy;
     # The page whose script opened it and holds it, -1 for none, and the frame of that script, -1 for the page itself. The frame has its number only in the
     # process where it was then.
     var opener: int;
@@ -386,6 +416,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
         self.number_ = number;
         self.options = options;
         self.isScripts = false;
+        self.policy = noOpenerPolicy();
         self.opener = -1;
         self.openerFrame = -1;
         self.guest = None;
@@ -449,10 +480,11 @@ pub class RemotePage implements EmbeddedPage, PageView {
     }
 
     ## A page that a script of `process` opened: that process has made it. `maker`: the page of that script. `isHeld`: the script holds it.
-    pub safe modifier func adopt(by: SiteProcess, maker: int, isHeld: bool, frame: int): void {
+    pub safe modifier func adopt(by: SiteProcess, maker: int, isHeld: bool, frame: int, policy: OpenerPolicy): void {
         let process = by;
         process.addPage(self.number_, if (isHeld) { maker } else { -1 }, maker);
         self.isScripts = true;
+        self.policy = policy;
         if (isHeld) {
             self.opener = maker;
             self.openerFrame = frame;
@@ -501,6 +533,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
                     Some(d) => {
                         if (isUsers and held == None) { d.name(url, if (isForeign) { SENT_AGAIN } else { SENT_BY_USER }); }
                         if (site == FILE_SITE) {
+                            self.nameOpener(process);
                             d.top(url, FILE_SITE, nowMs());
                             process.meets(FILE_SITE);
                         }
@@ -512,10 +545,6 @@ pub class RemotePage implements EmbeddedPage, PageView {
                 if (!isNew and held == None and low < self.entries.length() and self.entries[low].url == url) {
                     x = self.entries[low].x;
                     y = self.entries[low].y;
-                }
-                # Its opener stays its opener wherever it goes, as long as that is there.
-                if (self.engine.isOpenerFor(self.opener, process) and process.hold(self.number_, self.opener)) {
-                    process.tell(ToPage.OpenedByFar(OpenedByFar(page = self.number_, far = self.opener, frame = self.openerFrame)));
                 }
                 let note = Navigate(page = self.number_, url = url, rules = rules, x = x, y = y);
                 process.tell(ToPage.Navigate(note));
@@ -544,6 +573,59 @@ pub class RemotePage implements EmbeddedPage, PageView {
         }
         self.away(url, low, isNew, held, false, isForeign, rules);
     }
+    # Its opener stays its opener wherever it goes, as long as that is there.
+    safe modifier func nameOpener(by: SiteProcess): void {
+        let process = by;
+        if (self.engine.isOpenerFor(self.opener, process) and process.hold(self.number_, self.opener)) {
+            process.tell(ToPage.OpenedByFar(OpenedByFar(page = self.number_, far = self.opener, frame = self.openerFrame)));
+        }
+    }
+    ## The process is about to get this answer as the page's document.
+    pub safe modifier func willShow(process: SiteProcess, answer: Response): void {
+        match (self.guestOf(process)) {
+            Some(g) => {
+                let next = openerPolicy(answer.url, answer.headers);
+                let isParted = partsWindows(self.at < 0 and g.own == None, g.own ?? self.policy, next);
+                g.setPolicy(next, isParted);
+                if (!isParted and !g.isCut and !self.isShown(process)) { self.nameOpener(process); }
+            }
+            None => {}
+        }
+    }
+    ## That document is there, or it was none to show. The address says nothing of it: another document may have the same.
+    pub safe modifier func settled(process: SiteProcess, isShown: bool): void {
+        match (self.guestOf(process)) {
+            Some(g) => {
+                g.settled(isShown);
+                if (self.isShown(process)) { self.takePolicy(g); }
+            }
+            None => {}
+        }
+    }
+    # When its document parts it from the windows that knew it, they see it as closed, and those that it opened have no opener.
+    safe modifier func takePolicy(guest: TabGuest): void {
+        let g = guest;
+        match (g.own) {
+            Some(own) => { self.policy = own; }
+            None => {}
+        }
+        let isCut = g.isCut;
+        g.taken();
+        if (!isCut) { return; }
+        self.opener = -1;
+        self.engine.windowGone(self.number_);
+        self.engine.openerGone(self.number_);
+        g.process.part(self.number_);
+    }
+    ## Whether the document that is there soon, and may have begun its scripts, has nothing to do with the windows that knew the page.
+    pub func isParting(process: SiteProcess): bool {
+        return match (self.guestOf(process)) {
+            Some(g) => g.isParted or g.isCut,
+            None => false,
+        };
+    }
+    pub safe modifier func openerGone(page: int): void { if (self.opener == page) { self.opener = -1; } }
+    pub func ownPolicy(): OpenerPolicy { return self.policy; }
     ## The process that shows it.
     pub func shownBy(): SiteProcess? {
         match (self.guest) {
@@ -778,7 +860,10 @@ pub class RemotePage implements EmbeddedPage, PageView {
                 let shown = if (g.fault != "") { g.url } else { self.believed(g, claimed, isNews) };
                 if (shown == "") { return; }
                 let url = self.kept(shown);
-                if (!self.isShown(process)) { self.commit(g); }
+                if (!self.isShown(process)) {
+                    self.commit(g);
+                    self.takePolicy(g);
+                }
                 self.wake();
                 let low = if (g.low < self.entries.length()) { g.low } else { self.entries.length() };
                 if (isNews) { self.takeSteps(g, low, url, steps); }
@@ -1030,7 +1115,7 @@ pub class RemotePage implements EmbeddedPage, PageView {
         if (g.isUsers) { self.renewed(); }
         match (old) {
             Some(o) => {
-                self.leave(o, false, true);
+                self.leave(o, false, !g.isCut);
                 self.engine.framesGone(self.number_);
             }
             None => {}
@@ -1420,6 +1505,11 @@ pub class RemotePage implements EmbeddedPage, PageView {
     ## A script of the page `from_` elsewhere, which holds this window, says something to it. What is not for a document that is there does not get to its
     ## process, and neither does what is too much.
     pub safe modifier func hear(from_: int, itsFrame: int, frame: int, data: string, origin: string, target: string): void {
+        # The document that is on its way there has nothing to do with the sender.
+        match (self.guest) {
+            Some(g) => { if (g.isParted) { return; } }
+            None => {}
+        }
         match (self.shownBy()) {
             Some(process) => {
                 let isIts = target == "*" or match (process.documents(self.number_)) {
@@ -1779,10 +1869,18 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
     }
     pub func isWatched(): bool { return self.watch.isOn(); }
     pub func hasRoom(): bool { return self.processes.length() < self.settings.most; }
-    pub safe modifier func newDocument(process: SiteProcess, page: int, isUsers: bool): void {
-        if (!isUsers) { return; }
+    pub safe modifier func newDocument(process: SiteProcess, page: int, isUsers: bool, answer: Response): void {
         match (self.pages.get(page)) {
-            Some(p) => { if (p.isShown(process)) { p.renewed(); } }
+            Some(p) => {
+                p.willShow(process, answer);
+                if (isUsers and p.isShown(process)) { p.renewed(); }
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func settled(process: SiteProcess, page: int, isShown: bool): void {
+        match (self.pages.get(page)) {
+            Some(p) => { p.settled(process, isShown); }
             None => {}
         }
     }
@@ -2047,6 +2145,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
             None => { return false; }
         }
     }
+    pub safe modifier func openerGone(page: int): void { for (p in self.pages.values()) { p.openerGone(page); } }
     pub safe modifier func framesGone(page: int): void { for (p in self.pages.values()) { p.openerMoved(page); } }
     ## Tells the processes whose scripts hold the window of this page that it is closed.
     pub safe modifier func windowGone(page: int): void {
@@ -2187,7 +2286,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
             FromPage.SendFar(q) => {
                 let url = q.url;
                 match (self.pages.get(q.far)) {
-                    Some(t) => { if (process.holds(n, q.far) and !p.isOpenedByFrameOf(q.far) and p.maySend(process, t)) { t.sendFor(process, url, q.replaces); } }
+                    Some(t) => { if (process.holds(n, q.far) and !p.isParting(process) and !p.isOpenedByFrameOf(q.far) and p.maySend(process, t)) { t.sendFor(process, url, q.replaces); } }
                     None => {}
                 }
             }
@@ -2199,14 +2298,14 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
                     Some(t) => {
                         # Its sender is a document that this process has, in the window that it says and that is shown.
                         let isTrue = match (process.documents(n)) { Some(d) => origin == "null" or d.has(origin), None => false };
-                        if (isTrue and process.holds(n, q.far) and p.isShown(process)) { t.hear(n, q.frame, q.farFrame, data, origin, target); }
+                        if (isTrue and process.holds(n, q.far) and !p.isParting(process) and p.isShown(process)) { t.hear(n, q.frame, q.farFrame, data, origin, target); }
                     }
                     None => {}
                 }
             }
             FromPage.CloseFar(q) => {
                 match (self.pages.get(q.far)) {
-                    Some(t) => { if (process.holds(n, q.far) and !p.isOpenedByFrameOf(q.far) and t.isOfScript() and p.maySend(process, t)) { e.onCloseRequest(q.far); } }
+                    Some(t) => { if (process.holds(n, q.far) and !p.isParting(process) and !p.isOpenedByFrameOf(q.far) and t.isOfScript() and p.maySend(process, t)) { e.onCloseRequest(q.far); } }
                     None => {}
                 }
             }
@@ -2373,7 +2472,8 @@ pub class RemoteEngine implements PageEngine, ProcessOwner {
                     page.goElsewhere(process, url);
                     return;
                 }
-                page.adopt(process, from_.number(), q.isHeld, q.frame);
+                # What a frame opens has the policy of its page and the origin of none: with `same-origin` nothing fits it.
+                page.adopt(process, from_.number(), q.isHeld, q.frame, if (q.frame == -1) { from_.ownPolicy() } else { OpenerPolicy(from_.ownPolicy().word, "null") });
                 page.putUnder(rules);
                 let note = NewWindowDecision(page = Some(page.number()), options = Some(optionsOut(o)));
                 if (!process.answer(id, ToPage.NewWindowDecision(note))) {
