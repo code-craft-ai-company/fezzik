@@ -135,7 +135,8 @@ a function value, and also when that arm is never taken (loup#4651). It strikes 
 a field; a message that is itself the parameter is freed, one in a field of an object that came as a parameter is not. The same strikes the whole
 struct (`M.Ask(q) => { self.ask(q); }` where `ask` does `f(q.name)`) and a message that is itself a text, when it goes to a method of an interface
 or a function value. The first is cured in `ask`: `let name = q.name;` at its top, and so on in what gets `q` from it; the second by a name in the
-arm. `tools/losses.py` finds the places.
+arm. One such place, also in a test that never runs, keeps every message of that type in the whole program. `tools/losses.py` finds the places, in
+tests too.
 
 Names of methods matter as well: a text, bytes or a list that is given to a method through an interface is not freed when any other class
 has a method of the same name (`write`, `read`, `store`) that takes a number or nothing in that place; an answer is not freed when the other method

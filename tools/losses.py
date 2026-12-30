@@ -38,12 +38,16 @@
    A name first: `let all = l;`. With structs or tuples in the list nothing helps: the function that answers it is named.
 22. A function that answers a list or dict of structs, and not the same local on every way out: `return [];` or `return g(…);` beside `return out;`.
 
+Of tests and tools only form 11 is looked for, in a second pass with the names of all files: one such place, in a test that never runs too, keeps all
+messages of that type in the whole program.
+
 usage: tools/losses.py [ROOT]; ends with 1 if there is any. LOUP_DIR is the Loup checkout. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
 """
 import glob
 import os
 import re
+import subprocess
 import sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -97,11 +101,15 @@ def called(t, x):
     return ""
 
 
+# With TESTS this is the second pass, which the last lines start: over all files, for form 11 in tests and tools.
+TESTS = "--tests" in sys.argv
 files = {}
-for part in ("packages/fezzik", "app/src"):
+for part in ("packages/fezzik", "app/src") + (("app/tests",) if TESTS else ()):
     for f in sorted(glob.glob(f"{ROOT}/{part}/**/*.l*", recursive=True)):
-        if f.endswith((".lphc", ".loup")) and "/tests/" not in f and "/tools/" not in f:
+        if f.endswith((".lphc", ".loup") + ((".lpscr",) if TESTS else ())) and (TESTS or "/tests/" not in f and "/tools/" not in f):
             files[f] = masked(open(f, encoding="utf-8").read())
+if not files:
+    sys.exit("no files in " + ROOT)
 PLAIN = {"int", "float", "bool", "byte", "int32", "uint32", "int64", "uint64", "uint8", "float32"}
 names, structs, all_structs = set(), set(), set()
 for t in files.values():
@@ -125,6 +133,8 @@ for f, t in files.items():
 parents = {c: (up, own) for (_, c), (up, _, own) in classes.items()}
 
 found = []
+# Of form 11.
+handed = []
 for (f, c), (up, body, own) in classes.items():
     old = set()
     while up in parents:
@@ -366,6 +376,12 @@ def outside(t, x, to):
     return of[-2] != "self" and (not kind or kind in names)
 
 
+def harmless(t, x, to):
+    """Whether the text at x keeps no message: `to` is a list's own `push`, or what checks in a test, or the text is the end of a new one."""
+    of = to.split(".")
+    return to == "expect" or t[:x].rstrip().endswith("+") or len(of) > 1 and of[-1] == "push" and bool(re.search(r"\b%s: ?list\[" % re.escape(of[-2]), t))
+
+
 def runs_on(name, kind, t, a, b, seen=frozenset()):
     """The first call between a and b that gets the text `name`, or a text of the struct `name`, and hands it to what form 11 names."""
     for r in re.finditer(r"(?<![\w.])%s(?:\.((?:\w+\.)*\w+))?(?=\s*[,)])" % re.escape(name), t[a:b]):
@@ -374,7 +390,7 @@ def runs_on(name, kind, t, a, b, seen=frozenset()):
             of = fields.get(of, {}).get(p) if of in structs else None
         to = called(t, x)
         by = to.split(".")[-1]
-        if not by or by[:1].isupper() or of != "string" and of not in structs:
+        if not by or by[:1].isupper() or harmless(t, x, to) or of != "string" and of not in structs:
             continue
         value = by in held or by not in functions and re.search(r"\b%s(: ?fn\(| = func ?\()" % by, t)
         if of == "string" and (seen and may_write(by, r[1].split(".")[-1]) or value if r[1] else value or outside(t, x, to)):
@@ -423,7 +439,7 @@ for f, t in files.items():
             for own in [name] + (re.findall(r"\blet (\w+) = %s;" % re.escape(name), t[a:b]) if kind in structs else []):
                 x = runs_on(own, kind, t, a, b)
                 if x:
-                    found.append((f, t[:x[0]].count("\n") + 1, f"`{x[2]}` given to `{x[1]}`, " + ("where a text of it has no name of its own" if kind in structs else "a text without a name of its own")))
+                    handed.append((f, t[:x[0]].count("\n") + 1, f"`{x[2]}` given to `{x[1]}`, " + ("where a text of it has no name of its own" if kind in structs else "a text without a name of its own")))
     for n, (name, kinds, a, b, _) in enumerate(given):
         for r in re.finditer(r"(?<![\w.])%s((?:\.\w+)+)(?=\s*[,)])" % re.escape(name), t[a:b]):
             x, to = a + r.start(), called(t, a + r.start())
@@ -433,9 +449,9 @@ for f, t in files.items():
                         kind = fields.get(kind, {}).get("")
                     kind = fields[kind][p] if kind else None
                 last, by = r[1].split(".")[-1], to.split(".")[-1]
-                if kind in ("string", "string?") and by and not by[:1].isupper() and (n < matched or "." in name):
+                if kind in ("string", "string?") and by and not by[:1].isupper() and not harmless(t, x, to) and (n < matched or "." in name):
                     if may_write(by, last) or by not in calls and re.search(r"\b%s(: ?fn\(| = func ?\()" % by, t):
-                        found.append((f, t[:x].count("\n") + 1, f"the text `{name}{r[1]}` given to `{to}` without a name of its own"))
+                        handed.append((f, t[:x].count("\n") + 1, f"the text `{name}{r[1]}` given to `{to}` without a name of its own"))
                 rest = t[a + r.end():min(b, end("{" + t[a + r.end():], 0, "{", "}") + a + r.end() - 1)]
                 if kind and re.match(r"list\[|dict\[|bytes$", kind) and to not in ("", "if", "while", "match", "for", "Ok") and not re.search(r"(?<![\w.])%s\b" % re.escape(name), rest):
                     found.append((f, t[:x].count("\n") + 1, f"`{name}{r[1]}` given to `{to}` as the last use of `{name}`"))
@@ -646,6 +662,11 @@ for f, t in files.items():
             inside = inside[:c.start()] + inside[end(inside, inside.index("{", end(inside, c.start(), "(", ")")), "{", "}"):]
         if len({x.strip() for x in re.findall(r"\breturn ([^;]*);", inside)}) > 1:
             found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers a list or dict of structs, on some ways out another than on others"))
+if TESTS:
+    found = [x if "/tests/" in x[0] or "/tools/" in x[0] else x[:2] + (x[2] + " (in a program with the tests)",) for x in handed]
+else:
+    found += handed
 for f, line, what in sorted(set(found)):
-    print(f"{os.path.relpath(f, ROOT)}:{line}: {what}")
-sys.exit(1 if found else 0)
+    print(f"{os.path.relpath(f, ROOT)}:{line}: {what}", flush=True)
+second = 0 if TESTS else subprocess.run([sys.executable, __file__, ROOT, "--tests"]).returncode
+sys.exit(1 if found or second else 0)
