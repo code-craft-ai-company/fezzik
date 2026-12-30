@@ -50,7 +50,7 @@ native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `test
 - Drag and drop, smooth scrolling, touch, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
 - On macOS and Windows `confirm` and `prompt` count as declined, since the window's loop cannot run inside of itself there.
 - Media are loaded whole, without range requests. `HostEmbedder` has no sound device. No reader but Linux's sees the tree yet.
-- XHTML is read as HTML. `frame-src` of a frame that redirects itself, COOP/COEP.
+- XHTML is read as HTML. `frame-src` of a frame that redirects itself, COEP, `Cross-Origin-Opener-Policy-Report-Only`.
 - Windows that know each other (`windows`): scripts see one of another page as one of another origin, also when it has the same: `postMessage`, `location`,
   `close`, `focus`, `closed` and `opener` work, its document is out of reach.
 
