@@ -23,6 +23,11 @@
 12. A function that answers a list of structs with a text, bytes or list in them, and does it with a field, or with a name for one:
    `let out = self.items; self.items = []; return out;`. Push them into a list of the function's own.
 13. A text in a `var` that a closure writes with `nonlocal`. Push it into a list.
+14. `return match …` whose arms are None and `Some(t)`, or an option of a function's, for the `t` of 4. Each arm returns for itself.
+15. `var v: string? = None; … v = …;` and then `match (v)` or `v ?? …`. A text and a bool, or a function that answers the option.
+16. A call `g(…)` that answers an option, or `Some([…])`, within an `if` with None that is the argument of a call or, for a text or struct, what `match` looks at or
+   what `let v = ` without a type gets. A `let v: string? = ` takes a text; `let v = ` a struct or object.
+17. `g(…) == Some(…)`, and `if (v != None) { return v; }`, for a text. A `match`, and `v.is_some()`.
 
 usage: tools/losses.py [ROOT]; ends with 1 if there is any. LOUP_DIR is the Loup checkout. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
@@ -211,6 +216,58 @@ for t in files.values():
         g = re.match(r"\s*: ?(?:(\w+)\?|Option\[(\w+)\])\s*[{;]", t[end(t, m.start(), "(", ")"):])
         if g:
             options.setdefault(m[1], []).append(g[1] or g[2])
+
+
+def answers_heavy(call):
+    """What option the function called last in `call` answers: "text", "struct", "object" or ""."""
+    g = re.search(r"(\w+)$", called(call + "_", len(call.rstrip()) - 1)) if call.endswith(")") else None
+    kinds = set(options.get(g[1], [])) if g and g[1] != "get" else set()
+    return "text" if kinds & {"string", "bytes"} else "struct" if kinds & all_structs else "object" if kinds - PLAIN - {None} else ""
+
+
+def block_end(t, x):
+    d = 0
+    while x < len(t) and d >= 0:
+        d += (t[x] == "{") - (t[x] == "}")
+        x += 1
+    return x
+
+
+for f, t in files.items():
+    def at(x, what):
+        found.append((f, t[:x].count("\n") + 1, what))
+    heads = [(m.start(), end(t, m.end() - 1, "(", ")")) for m in re.finditer(r"\bfunc \w+(?:\[[^\]]*\])?\(", t)]
+    kind_at = lambda x: next((re.sub(r"\?$|^Option\[|\]$", "", k[1].strip()) for a, b in reversed(heads) if a < x
+                              for k in [re.match(r": ([^{};\n]*(?:\?|\]))\s*\{", t[b:])] if k), "")
+    for m in re.finditer(r"\breturn match\b[^{]*\{", t):
+        kind = kind_at(m.start())
+        block = t[m.end():end(t, m.end() - 1, "{", "}") - 1]
+        arms = [a.split("=>", 1)[1].strip() for a in parts(block) if "=>" in a]
+        if "None" in arms and (re.match(r"string$|bytes$|list\[|dict\[|\(", kind) or kind in all_structs):
+            if any(a != "None" and not a.startswith("if ") and not re.fullmatch(r"Some\(\s*\)", a) for a in arms):
+                at(m.start(), "`return match` with an option that is made in an arm")
+    for m in re.finditer(r"\bvar (\w+): (?:string\?|Option\[string\]) = None;", t):
+        rest = t[m.end():block_end(t, m.end())]
+        if re.search(r"\bmatch \(?%s\b|(?<![\w.])%s \?\?" % (m[1], m[1]), rest):
+            at(m.start(), f"the `var` `{m[1]}`, an option of a text, is taken apart")
+    for m in re.finditer(r"(\bmatch \(|\blet \w+ = |\w\((?:[^;{}]*, )?)if ?(?=\()", t):
+        one = end(t, m.end(), "(", ")")
+        if not re.match(r"\s*\{", t[one:]):
+            continue
+        two = end(t, one, "{", "}")
+        three = re.match(r"\s*else\s*(?=\{)", t[two:])
+        if three:
+            arms = [t[one:two].strip(" {}\n"), t[two + three.end():end(t, two + three.end(), "{", "}")].strip(" {}\n")]
+            other = next((a for a in arms if a != "None"), "") if "None" in arms else ""
+            what = "text" if other.startswith("Some([") else answers_heavy(other)
+            if what == "text" or what == "struct" and not m[1].startswith("let") or what == "object" and not m[1].startswith(("let", "match")):
+                at(m.start(), "an `if` with None that hands on the option of a call")
+    for m in re.finditer(r"\) [!=]= Some\(", t):
+        if answers_heavy(t[t.rfind("\n", 0, m.start()) + 1:m.start() + 1]) == "text":
+            at(m.start(), "the option that a call answers is compared with a `Some(…)`")
+    for m in re.finditer(r"\bif \((\w+) != None\) \{\s*return \1;", t):
+        if kind_at(m.start()) == "string":
+            at(m.start(), f"`{m[1]} != None` and then `return {m[1]};`")
 
 
 def optional(t, x, value):

@@ -213,6 +213,11 @@ class Generator:
         return f"self.wrap({x})" if self.is_node(type_) else x
 
     def arm(self, i, lines):
+        # Who takes null for the empty text names the text, `uriText`, and needs no option: a native build loses the text of `uri ?? ""`.
+        for k in range(len(lines) - 1, -1, -1):
+            v = re.match(r"var (\w+): string\? = None;", lines[k])
+            if v and not any(re.search(rf"\b{v[1]}\b", x) for x in lines[k + 2:]):
+                del lines[k:k + 2]
         n = self.next
         self.next += 1
         self.arms.setdefault(i.name, []).append((n, lines))

@@ -86,6 +86,11 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `match (word()) { "a" => … }` on a string | `let w = word(); match (w) { … }` |
 | `return if (c) { None } else { Some(t) }`, either way round, where `t` is a text, list, dict, tuple, struct or bytes, or an arm that hands on such an option: `t` (loup#2595). Clean: objects, numbers | `if (c) { return None; } return Some(t);`; a list or tuple that a call makes goes into a local first |
 | `var out = ""; f(func(): int { nonlocal out; out = g(); … });`: the text that `out` holds at the end. Clean: numbers, lists, objects | `let out: list[string] = []; … out.push(g());` |
+| `return match x { A(c) => Some(c.t), _ => None }`, also with a new text or an option that a call answers | `match (x) { A(c) => { return Some(c.t); } _ => { return None; } }` |
+| `var v: string? = None; … v = Some(t);`, and then `match (v)` or `v ?? ""`. Clean: `v` handed on or returned, a list, an object | a text and a bool, or a function that answers the option |
+| `match (if (c) { None } else { g() })`, `f(if (c) { None } else { g() })`, `let v = if (c) { None } else { g() };`, where `g` answers an option of a text (the first two also of a struct, the second also of an object) | `let v: string? = if …` for a text, `let v = if …` for a struct or object, then `match (v)`, `f(v)` |
+| `f(Some(l))` and `f(g())` with an option of a list or bytes, and `let v = if (c) { None } else { Some([…]) }`. Clean: `let v = g(); f(v)` | a name first for what `g` answers; no option where an empty list says the same |
+| `g(x) == Some(t)` with an option of a text; `if (v != None) { return v; }` | `match (g(x))`; `if (v.is_some()) { return v; }` |
 | `f(p.items)`, `o.f(p.body)`, `C(p.items)`, a list, dict or bytes, where that is the last use of a `p` that came out of a `Result` or an enum (`unwrap()`, `Ok(p) =>`, `Err(p) =>`, `E.V(p) =>`), also `p.x.items` (bootstrap) | a name first: `let items = p.items; f(items);`. Clean: texts, tuples, objects, what comes out of an Option |
 | `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
 | `s.byteAt(i)`, `s.scalars()` where `s` is not a parameter or a field (bootstrap, loup#2187) | `byteIn(s, i)`, `scalarsIn(s)` of `fezzik.base.bytes` |
