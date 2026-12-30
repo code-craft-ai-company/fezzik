@@ -14,7 +14,7 @@ belongs. Loup source only, over the systems' own calls (`extern native`): it run
 - `FileStore`, a `StorageBackend`: `loadValue`, `keepValue`, `dropValue`, `valueKeys`; `takeFaults()` tells what went wrong since the last call; `close()`.
 - `PartFile`: `path()`, `append(data)`, `finish(name)`, `cancel()`. The file is `NAME.part` until `finish`; "" stands for the name it was begun with. Neither step
   ever writes over a file: `FAULT_EXISTS` then, and `finish` can be called again with another name.
-- `saveDownload(files, path, data)`: all of that at once, for `Embedder.saveFile`. `DiskLook(files)`: the `FileLook` for `Downloads.freePath`.
+- `saveDownload(files, path, data)`: all of that at once, a megabyte at a time, for `Embedder.savePacked`. `DiskLook(files)`: the `FileLook` for `Downloads.freePath`.
 
 `fezzik.files.places` — `Places {data, cache, downloads}`, and the rules of each system as pure functions.
 `fezzik.files.fault` — `FileFault {kind, code, doing}`, `text()`, `FAULT_*`.

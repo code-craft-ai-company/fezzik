@@ -37,7 +37,7 @@ version wrote is not written over. What the user makes it forget goes from both 
 3. `onUrl`: `history.visit`, but not for a reload, a step back or an error; `onTitle`: `history.setTitle`. While the user types: `suggest`.
 4. `onPermission` must answer at once: allow only on `SITE_ALLOWED`. On `SITE_UNKNOWN` or `SITE_ASKED` refuse, ask the user, and keep `answer` or `dismissed` for the next time.
    Map the engine's `PERMISSION_*` numbers to names of your own and never change those.
-5. `onDownload`: `freePath(folder, suggestedName, look)`, `start`, and give the path to the engine. `saveFile`: create the file so that it fails if there is one, then `sawStart`, `finish` or
+5. `onDownload`: `freePath(folder, suggestedName, look)`, `start`, and give the path to the engine. `savePacked`: create the file so that it fails if there is one, then `sawStart`, `finish` or
    `fail`. Ask before opening one with `runs`. Mark the file as from the internet as the system wants it (`Zone.Identifier`, `com.apple.quarantine`).
 6. Every few seconds: `open_.update(...)`, `save()`. At the end `open_.close()` and `save()`.
 7. When the user clears data: `clearTime` or `clearSite` here, and the cookies, the cache and `StorageRoot.clearOrigin` there.
