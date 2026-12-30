@@ -51,7 +51,7 @@ documents each page has, from the answers that it delivered itself. By that it c
   Fetch allows for it;
 - shared connections and cached answers: a request goes by the origin of the page in the tab (`Request.topKey`), which has to be one that the browser
   delivered. A page without an origin names itself; the browser puts its own number for that process and tab before the name, so it is nobody else's;
-- redirects: of the way that servers send a request on, the page's process hears origins only, for its policy; of a redirect that nobody follows it
+- redirects: of the way that servers send a request on, the page's process hears origins only, for its policy; the address of a sheet after it is made up (`moved`); of a redirect that nobody follows it
   hears neither address nor headers. An address has at most 64 KB, the headers of a request 256 KB;
 - the application's own scheme: a process gets what `Embedder.serve` answers for addresses of its own origin, and otherwise only an answer that
   allows it by `Access-Control-Allow-Origin`. This goes for scripts, styles, pictures and frames alike;
@@ -124,9 +124,7 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
 
 ## Not yet
 
-- In a style sheet of another site that was redirected, an address that starts with `/` resolves against the server that the page asked for, not the last
-  one; so does every
-  address when the page asked its own server, and what a script of another site imports by a relative address after a redirect. Other relative addresses of a sheet are right (`moved`).
+- What a script of another site imports by a relative address after a redirect starts at the address that the page asked for, not at the last one.
 - macOS and Windows have only been type-checked, so no helper starts there: `ProcessSystem.refusal()` says why, and `start` answers with it. A program asks it first
   and shows its pages in its own process then. To try them: `MacProcesses(keepOutput, isTrial = true)`, `WindowsProcesses(isTrial = true)`. Windows polls every 4 ms.
 - Frames get no processes of their own.
