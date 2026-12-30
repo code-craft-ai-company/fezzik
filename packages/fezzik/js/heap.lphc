@@ -63,10 +63,12 @@ const MOST_MARKS: int = 16777216;
 # SPARE_ERROR of them are for the error that a script hears of.
 const SPARE: int = 262144;
 const SPARE_ERROR: int = 100000;
+# How many of these a small cell gets at once when half of them are in use.
+const FEW_LENT: int = 2048;
 # The free runs from EXACT words on are in lists by size, eight for each doubling.
 const RUN_CLASSES: int = 152;
 const MOST_TEMPS: int = 16777216;
-# Kept free below it, for the error that says so.
+# Behind the usual ones and given by the system already: for the error that says that there are no more.
 const SPARE_TEMPS: int = 65536;
 
 ## The kind of the embedder's objects: O_HOST in objects.lphc.
@@ -91,10 +93,20 @@ pub abstract class Heap {
     var mostRun: int = -1;
     var cur: int = 0;
     var curEnd: int = 0;
-    let temps: Words = Words(MOST_TEMPS);
+    pub let temps: Words = Words(MOST_TEMPS);
     var tempTop: int = 0;
     # How many temps there may be before `moreTemps`.
     var tempLimit: int = 0;
+    # The system refused words, and has not given as many as were wanted since.
+    var tight: bool = false;
+    # While `tight`: the most words until the next collection. Small after a refusal, eight times as many after each collection.
+    var wait: int = 1 << 40;
+    # The collection that came because the system had no more words for the heap.
+    var lastTry: int = -1;
+    # How many collections there had been at the last refusal.
+    var refused: int = -10;
+    # Where the spare ones begin that are in use; 0 when none are.
+    var spareFrom: int = 0;
     ## The last collection had to keep many cells only because the host might hold them: another is due once nothing runs.
     pub var heldBack: bool = false;
     ## Words allocated since the last collection, and how many make one due.
@@ -124,6 +136,8 @@ pub abstract class Heap {
     pub abstract func finalizeCell(a: int): void;
     ## Raises the script's error for a full heap.
     pub abstract func heapFull(): void;
+    ## Raises the same error while the heap itself is not at its limit.
+    pub abstract func noMemory(): void;
     ## Marks what a HOST_OBJECT holds beyond its own words.
     pub abstract func traceHost(a: int): void;
     ## Marks closed realms that are still in use; whether there was one that was not marked.
@@ -224,18 +238,32 @@ pub abstract class Heap {
         let usual = MOST_TEMPS - SPARE_TEMPS;
         if (t < usual) {
             let to = if (t * 2 < usual) { t * 2 } else { usual };
-            if (!m.temps.reach(to)) { throw JsStop("out of memory"); }
-            safe { m.tempLimit = to; }
+            if (self.spareFrom == 0 and m.temps.reachWith(to, SPARE_TEMPS)) {
+                safe { m.tempLimit = to; }
+                return;
+            }
+        }
+        # No more, or the system refuses them. SPARE_TEMPS are there still: the first half lasts until the next safe point, where a collection
+        # lets go of most temps; the second is for the error object. Then there are no more.
+        if (self.spareFrom == 0) {
+            if (!m.temps.reach(t + SPARE_TEMPS)) { throw JsStop("out of memory"); }
+            safe {
+                m.spareFrom = t;
+                m.tempLimit = t + SPARE_TEMPS / 2;
+                m.due = 0;
+            }
             return;
         }
-        # The last ones are for the error object; without a collection after it there are no more.
-        if (t >= MOST_TEMPS or !m.temps.reach(MOST_TEMPS)) { throw JsStop("out of memory"); }
+        if (self.tempLimit == self.spareFrom + SPARE_TEMPS) { throw JsStop("out of memory"); }
         safe {
-            m.tempLimit = MOST_TEMPS;
+            m.tempLimit = m.spareFrom + SPARE_TEMPS;
             m.due = 0;
         }
-        self.heapFull();
+        self.noMemory();
     }
+
+    ## Whether the system has refused memory since the last collection.
+    pub func wasRefused(): bool { return self.spareFrom != 0 or self.usualLimit != 0; }
 
     func release(a: int, n: int): void {
         if (n <= 0) { return; }
@@ -254,7 +282,6 @@ pub abstract class Heap {
         }
     }
 
-    # A region of at least n words for `cur`.
     # Makes a free run with room for n words the current one. Looks at a few of the class of n, and takes any of a greater one.
     func findRun(n: int): bool {
         let m = self;
@@ -295,6 +322,7 @@ pub abstract class Heap {
         }
     }
 
+    # A region of at least n words for `cur`.
     func refill(n: int): int {
         let m = self;
         if (n >= EXACT and self.curEnd == self.mem.size and self.curEnd > 0 and self.mostRun < 0) { return self.extend(self.cur, n); }
@@ -330,7 +358,19 @@ pub abstract class Heap {
             to = start + n;
             if (to > self.limitWords) { self.full(); }
         }
-        if (!m.mem.reachWith(to, SPARE) and !m.mem.reachWith(start + n, SPARE)) { self.scarce(start + n); }
+        let had = self.mem.opened;
+        if (m.mem.reachWith(to, SPARE)) {
+            if (self.mem.opened > had) { safe { m.tight = false; } }
+        } else {
+            # Only a few more words, or none: a collection is due before the last of them are used.
+            if (!self.tight) {
+                safe {
+                    m.tight = true;
+                    m.due = 0;
+                }
+            }
+            if (!m.mem.reachWith(start + n, SPARE)) { self.scarce(start + n); }
+        }
         safe {
             m.cur = start;
             m.curEnd = m.mem.size;
@@ -341,6 +381,11 @@ pub abstract class Heap {
     # Raises the script's error, unless there is no more for the error either.
     func full(): void {
         if (self.limitWords >= self.mem.most()) { throw JsStop("out of memory"); }
+        let m = self;
+        safe {
+            m.wait = 8192;
+            m.refused = m.collections;
+        }
         self.heapFull();
     }
 
@@ -350,10 +395,26 @@ pub abstract class Heap {
         if (self.usualLimit == 0) {
             safe {
                 m.usualLimit = m.limitWords;
+                m.tight = true;
                 m.due = 0;
                 if (m.limitWords > m.mem.opened - SPARE_ERROR) { m.limitWords = m.mem.opened - SPARE_ERROR; }
             }
-            if (n > self.limitWords) { self.full(); }
+            if (n > self.limitWords) {
+                # The script may have dropped much since the last collection: one comes first, and only what is asked for after it is refused.
+                # The spare ones may be in use in part, by cells that the script held at the last collection. Small cells get some of what is
+                # left all the same, but for the last quarter.
+                let small = n - self.mem.size < FEW_LENT;
+                let kept = if (small) { SPARE_ERROR / 4 } else { SPARE_ERROR / 2 };
+                # Soon after a refusal the script may have dropped things since the collection, too: small cells are not refused then.
+                let soon = small and self.collections <= self.refused + 4;
+                if ((!soon and self.collections == self.lastTry) or n > self.mem.opened - kept) { self.full(); }
+                safe { m.lastTry = self.collections + 1; }
+                if (n > self.mem.opened - SPARE_ERROR / 2) {
+                    if (!m.mem.reach(n + FEW_LENT)) { throw JsStop("out of memory"); }
+                    m.mem.cut(n + FEW_LENT);
+                    return;
+                }
+            }
         }
         if (n > self.mem.opened or !m.mem.reach(n)) { throw JsStop("out of memory"); }
     }
@@ -504,7 +565,10 @@ pub abstract class Heap {
         if (self.tempTop > keep) { safe { m.tempTop = keep; } }
         safe {
             m.heldBack = keep > 2000;
-            if (m.tempLimit == MOST_TEMPS and m.tempTop < MOST_TEMPS - SPARE_TEMPS) { m.tempLimit = MOST_TEMPS - SPARE_TEMPS; }
+            if (m.tempTop < m.spareFrom) {
+                m.tempLimit = m.spareFrom;
+                m.spareFrom = 0;
+            }
         }
         if (self.curEnd > self.cur) { m.mem[self.cur] = self.curEnd - self.cur; }
         safe {
@@ -588,7 +652,20 @@ pub abstract class Heap {
             }
             a = a + n;
         }
-        if (run != 0) { self.release(run, end - run); }
+        if (run != 0) {
+            var to = end;
+            if (self.usualLimit != 0) {
+                # What was lent for the errors is kept for the next ones: whoever wants a cell beyond the limit has to ask. (Not less than up
+                # to the limit: below it nothing is refused, and each cell would ask, and collect.)
+                let usual = self.mem.opened - SPARE_ERROR;
+                let least = if (run > usual) { run } else { usual };
+                if (least < end and least > 0) {
+                    to = least;
+                    m.mem.cut(to);
+                }
+            }
+            self.release(run, to - run);
+        }
         safe {
             m.liveWords = live;
             m.fresh = 0;
@@ -600,6 +677,19 @@ pub abstract class Heap {
                 m.usualLimit = 0;
             }
             if (m.due > m.limitWords / 4) { m.due = m.limitWords / 4; }
+        }
+        if (self.tight) {
+            # There are no more words than these. The next collection comes before they are used up, for a large cell cannot wait for the next
+            # safe point. After a refusal it comes at once: only then does the script drop what it held, and what is free until then may be
+            # small pieces. Never so soon that the collections would cost much more than the words made between them.
+            let room = (self.mem.opened - SPARE_ERROR - live) / 2;
+            let least = live / 16 + 8192;
+            var soon = if (room > least) { room } else { least };
+            if (soon > self.wait) { soon = self.wait; }
+            safe {
+                if (m.due > soon) { m.due = soon; }
+                if (m.wait < (1 << 40)) { m.wait = m.wait * 8; }
+            }
         }
     }
 

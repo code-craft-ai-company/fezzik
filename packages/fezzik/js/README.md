@@ -69,7 +69,8 @@ These run in a host function or in `attempt_`; what a script throws passes throu
 `listOf(iterable)`, `iterate(iterable, f)`, `key(name)`, `get(o, key)`, `put(o, key, v)`, `create(o, key, v)`, `ownKeys(o)`, `call(f, this, args)`, `isCallable(v)`,
 `throwType(message)`, `throwRange(message)`, `throwError(I_…, message)`, `throwValue(v)`, `show(v)`. An index `i` as a key is `indexKey(i)`.
 
-How long a value lives: everything made or returned since the last `runJobs()` that was called outside of all scripts is safe. What must live longer needs
+How long a value lives: everything made or returned since the last `runJobs()` that was called outside of all scripts is safe; when memory is
+short, of what a call made only its answer once it has ended. What must live longer needs
 a `Root`, a tracer, or to be reachable from the global object. A host function's values are safe until it returns; one that only a script or a table of yours had, and that
 a script may drop meanwhile, needs `keepTemp(v)` first (what `get`, `call` and `ownKeys` answer has it, and so have the object and value of a setter, the function, `this` and
 arguments of `call`, and both of `resolvePromise`). In a loop over a list of pairs the later pairs are yours to keep. A host object lives while a script or a tracer reaches it: mark the wrappers that must keep their identity.
@@ -119,9 +120,8 @@ Their results for this version are not here yet: the runs of LibJS's tests and o
 
 ## Known
 
-- When the system refuses the heap more memory, a script usually gets a RangeError, "Out of memory"; when the refusal
-  meets the list of values held between two collections, the script is stopped instead and cannot catch it. Loup's own lists and texts have no such answer: a process that is refused
-  memory for one of them ends. An embedder that limits the memory of a process should give pages processes of their own.
+- When the system refuses the heap more memory, a script gets a RangeError, "Out of memory", which it can catch, as often as it lets go of
+  what it had; one that keeps everything and goes on asking is stopped in the end. Loup's own lists and texts have no such answer: a process that is refused memory for one of them ends. An embedder that limits the memory of a process should give pages processes of their own.
 
 ## Not yet
 
