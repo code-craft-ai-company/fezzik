@@ -17,11 +17,13 @@ from fezzik.net.cookies import (CookieContext);
 from fezzik.net.fetch import (Hooks, NetworkSession);
 from fezzik.process.fetching import (DirectFetcher, Fetcher);
 from fezzik.net.connect import (ProxySettings);
+from fezzik.net.host_machine import (HostClock);
 from fezzik.net.host_posix import (SystemEntropy);
+from fezzik.tls.certs import (TrustStore);
 from fezzik.engine.loading import (Partition);
 from fezzik.net.types import (Header, InterceptAction, LoadObserver, QuietObserver, Request, RequestInterceptor, Response);
 from fezzik.process.network_pool import (NetSettings, PoolFetcher);
-from fezzik.process.network_role import (runNetworkProcess);
+from fezzik.process.network_role import (LentCookies, WorkerLoad, runNetworkProcess);
 from fezzik.process.frame_rules import (cleanRules, rulesIn, rulesOfWindow, rulesText);
 from fezzik.process.allowed import (HostRules);
 from fezzik.process.convert import (MOST_REQUEST, withRect);
@@ -1376,6 +1378,27 @@ class PlayedSystem implements ProcessSystem {
             None => { return None; }
         }
     }
+    ## The same of any process, which then is the last one for `say` and `redirects`.
+    pub safe modifier func askedOfAny(): Fetch? {
+        var found: Fetch? = None;
+        var rest: list[PlayedHelper] = [];
+        var it: list[PlayedHelper] = [];
+        for (h in self.all) {
+            let g = h.guest;
+            if (found != None) {
+                rest.push(h);
+                continue;
+            }
+            match (g.receive()) {
+                Some(got) => { match (got.message) { ToWorker.Fetch(f) => { found = Some(f); } _ => {} } }
+                None => {}
+            }
+            if (found != None) { it.push(h); } else { rest.push(h); }
+        }
+        for (h in it) { rest.push(h); }
+        self.all = rest;
+        return found;
+    }
     ## Whose page any of the processes is told that a request is for; None: nothing came.
     pub safe func keyOf(): string? {
         for (h in self.all) {
@@ -1399,9 +1422,9 @@ class PlayedSystem implements ProcessSystem {
             protocol = "", length = 0, cookies = [], gone = [], live = false);
         g.tell(FromWorker.Fetched(note));
     }
-    pub safe func redirects(number: int, method: string, url: string): void {
+    pub safe func redirects(number: int, method: string, url: string, promise: string = ""): void {
         let g = self.all[self.all.length() - 1].guest;
-        let note = AskHop(number = number, promise = "", method = method, url = url, headers = [IpcHeader(name = "X-Put-In", value = "1")], cookies = [], gone = []);
+        let note = AskHop(number = number, promise = promise, method = method, url = url, headers = [IpcHeader(name = "X-Put-In", value = "1")], cookies = [], gone = []);
         g.ask(FromWorker.AskHop(note));
     }
 }
@@ -1440,6 +1463,80 @@ safe func test_address_of_an_answer() {
     let last = played.all.length() - 1;
     played.redirects(numbers[0], "DELETE", "http://a.example/z");
     expect(until(s.engine, 5000, func(): bool { return s.web.has("failed http://a.example/y"); }) and played.all[last].isKilled, "answer 7: " + s.web.notes.join("|"));
+    s.close();
+}
+
+# A redirect that promises https: the network process tells it with the next hop, once, and keeps nothing itself.
+safe func test_promise_told_with_a_redirect() {
+    let (a, b) = linuxPair().unwrap();
+    let session = NetworkSession(TinyConnector(), TrustStore(), HostClock(), SystemEntropy());
+    let load = WorkerLoad(WorkerGuest(b), 1, LentCookies(session.cookies), session);
+    let now = HostClock().unixMillis();
+    let said = Response(status = 301, url = "https://b.example/x", headers = [Header(name = "Strict-Transport-Security", value = "max-age=1000")]);
+    session.hsts.note("b.example", "max-age=1000", now);
+    load.hopAnswered(Request(url = "https://b.example/x"), said);
+    expect(!session.hsts.covers("b.example", now), "promise 1");
+    let next = Request(url = "https://b.example/z");
+    expect(load.hop(next).promise == "max-age=1000", "promise 2");
+    expect(load.hop(next).promise == "", "promise 3");
+    # By http it counts for nothing.
+    session.hsts.note("b.example", "max-age=1000", now);
+    load.hopAnswered(Request(url = "http://b.example/x"), said);
+    expect(session.hsts.covers("b.example", now) and load.hop(next).promise == "", "promise 4");
+    a.close();
+    b.close();
+}
+
+# The last request that a played network process has heard.
+class HeardFetch {
+    pub var number: int;
+    pub var url: string;
+    pub func constructor() {
+        self.number = 0;
+        self.url = "";
+    }
+    pub safe modifier func take(number: int, url: string): void {
+        self.number = number;
+        self.url = url;
+    }
+}
+
+# The browser process keeps the promise of a redirect, and asks that host by https from then on. One that came by http it does not keep.
+safe func test_promise_kept_of_a_redirect() {
+    let played = PlayedSystem();
+    let s = Setup(8, false, PoolFetcher(played, NetSettings(userAgent = "T", languages = "en", proxy = ProxySettings()), 2), ["a.example", "b.example"]);
+    s.web.open();
+    s.web.openSecure();
+    let got = HeardFetch();
+    let heard = func(): bool {
+        safe {
+            match (played.askedOfAny()) {
+                Some(f) => { got.take(f.number, f.url); }
+                None => {}
+            }
+        }
+        return got.url != "";
+    };
+    let w = s.window("http://a.example/first");
+    expect(until(s.engine, 5000, heard), "promise kept 0");
+    played.say(got.number, got.url);
+    expect(until(s.engine, 5000, func(): bool { return isAt(w, "http://a.example/first"); }), "promise kept 0a: " + w.page.url());
+    for ((from_, then) in [("http://a.example/x", "http://a.example/later"), ("https://b.example/x", "https://b.example/later")]) {
+        got.take(0, "");
+        w.page.navigate(from_);
+        expect(until(s.engine, 5000, heard) and got.url == from_, "promise kept 1: " + from_);
+        let site = from_.substring(0, from_.length() - 1);
+        played.redirects(got.number, "GET", site + "z", "max-age=1000");
+        until(s.engine, 100, func(): bool { return false; });
+        played.say(got.number, site + "z");
+        expect(until(s.engine, 5000, func(): bool { return isAt(w, site + "z"); }), "promise kept 2: " + w.page.url());
+        got.take(0, "");
+        w.page.navigate(then.replace("https:", "http:"));
+        expect(until(s.engine, 5000, heard), "promise kept 3: " + then);
+        expect(got.url == then, "promise kept 3a: " + got.url);
+        played.say(got.number, then);
+        expect(until(s.engine, 5000, func(): bool { return isAt(w, then); }), "promise kept 4: " + w.page.url());
+    }
     s.close();
 }
 
@@ -2356,7 +2453,6 @@ class OtherPage implements RequestInterceptor {
         }
         return InterceptAction.Proceed;
     }
-    pub func received(request: Request, response: Response): Response { return response; }
 }
 # A page whose picture comes before its address, and which draws nothing after that: the window has it all the same.
 safe func test_one_picture() {

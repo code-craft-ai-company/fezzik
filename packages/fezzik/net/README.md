@@ -32,8 +32,7 @@ A load waits until its answer is there; the observer sees the progress and can c
     interface LoadObserver { func progress(received: int, total: int): bool; }        false cancels; total is -1 when unknown
     interface RequestInterceptor {
         func intercept(request: Request): InterceptAction;                   every request, and every hop of a redirect
-        func received(request: Request, response: Response): Response;       the answer, before the caller sees it
-        func changesAnswers(): bool { return false; }                        `received` is only asked when this says true
+        func hopAnswered(request: Request, response: Response): void {}      the answer to it, before the caller sees it
     }
     enum InterceptAction { Proceed, Change(request: Request), Answer(response: Response), Refuse(reason: string) }
 
