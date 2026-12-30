@@ -2,13 +2,14 @@
 
 # The process of a site's pages: enters its sandbox, makes its engine, and from then on does what the browser process says.
 
-from fezzik.ipc.messages import (Address, Settled, Evaluated, FrameReady, FromPage, IpcCaret, IpcFound, IpcRect, IpcStep, MOUSE_MOVE, ToPage, ToPageArrival);
+from fezzik.ipc.messages import (AccessState, Address, Settled, Evaluated, FrameReady, FromPage, IpcCaret, IpcFound, IpcRect, IpcStep, MOUSE_MOVE, ToPage, ToPageArrival);
 from fezzik.ipc.shared import (SharedPicture);
 from fezzik.paint.surface import (Surface);
 from fezzik.sandbox.profile import (PAGE_MEMORY, pageProfile);
 from fezzik.shell.view import (PaintWork, KeyInput, MouseInput, PxRect, WheelInput, pxRect);
 from system.time import (monotonicNs);
 from .convert import (LONG_URL, cutText, isSameSteps, optionsIn);
+from .page_access import (AccessTeller);
 from .page_embedder import (MessageEmbedder, PageNumbers);
 from .page_link import (PageLink);
 from .port import (EmbeddedPage, EngineMaker, PageEngine);
@@ -74,6 +75,9 @@ class GuestPage {
     var document: int;
     # What the browser takes it for: a new page loads until it hears otherwise.
     var loads: bool;
+    # For a reader, and the browser's question about it: 0 for none.
+    var teller: AccessTeller?;
+    var readerAsk: int;
     # It was told to load something, or a script opened it.
     var isBegun: bool;
 
@@ -96,6 +100,8 @@ class GuestPage {
         self.document = 0;
         self.loads = true;
         self.isBegun = false;
+        self.teller = None;
+        self.readerAsk = 0;
     }
 
     pub safe modifier func setLoads(loading: bool): void { self.loads = loading; }
@@ -136,6 +142,10 @@ class GuestPage {
                 v.paint(edits: self.surface, edits: work);
                 let rects = work.drawn;
                 if (rects.length() == 0) { return; }
+                match (self.teller) {
+                    Some(t) => { t.stir(); }
+                    None => {}
+                }
                 self.bare = false;
                 for (c in self.canvases) { c.changed(rects); }
                 one.update(self.surface);
@@ -154,6 +164,7 @@ class GuestPage {
         self.wish = self.page.view().tick(now);
         if (self.page.isClosed()) { return; }
         self.paint();
+        self.tellReader(now);
         self.settle(false);
         self.tellPlace();
         # An engine says nothing of a load that began and ended while it worked, nor of a window that loads nothing.
@@ -171,6 +182,38 @@ class GuestPage {
             self.link.tell(FromPage.IpcCaret(note));
         }
     }
+
+    ## The browser wants to know what is new for a reader: it hears of it when the page has worked.
+    pub safe modifier func askedByReader(id: int): void {
+        # A reader that came again: nobody waits for the first answer, but it must not stay open.
+        if (self.readerAsk != 0) { self.link.answer(self.readerAsk, nothingToRead()); }
+        self.readerAsk = id;
+        if (self.teller == None) { self.teller = Some(AccessTeller(self.page)); }
+    }
+    safe modifier func tellReader(now: int): void {
+        if (self.readerAsk == 0) { return; }
+        let id = self.readerAsk;
+        self.readerAsk = 0;
+        match (self.teller) {
+            Some(t) => {
+                let state = t.next(now);
+                if (!self.link.answer(id, FromPage.AccessState(state))) {
+                    t.forget();
+                    self.link.answer(id, nothingToRead());
+                }
+            }
+            None => { self.link.answer(id, nothingToRead()); }
+        }
+    }
+    pub safe modifier func readerGone(): void {
+        let old = self.teller;
+        self.teller = None;
+        match (old) {
+            Some(t) => { t.close(); }
+            None => {}
+        }
+    }
+    pub func reader(): AccessTeller? { return self.teller; }
 
     # Tells what has become of an answer for the tab: a file, or a type that is not shown, leaves the document that is there.
     ## `isLast`: the tab goes on to something else.
@@ -234,7 +277,15 @@ class GuestPage {
     pub safe modifier func over(): void {
         for (c in self.canvases) { c.picture.close(); }
         self.canvases = [];
+        if (self.readerAsk != 0) { self.link.answer(self.readerAsk, nothingToRead()); }
+        self.readerAsk = 0;
     }
+}
+
+# Of a page without a tree.
+func nothingToRead(): FromPage {
+    let none = AccessState(isMore = false, root = 0, focus = 0, loaded = [], nodes = [], places = [], lines = [], relations = []);
+    return FromPage.AccessState(none);
 }
 
 class PageRole implements PageNumbers {
@@ -428,6 +479,7 @@ class PageRole implements PageNumbers {
             }
             ToPage.Find(m) => { self.link.answer(got.id, FromPage.IpcFound(IpcFound(count = 0))); }
             ToPage.IpcCanvas(m) => { m.picture.close(); }
+            ToPage.AskAccess(m) => { self.link.answer(got.id, nothingToRead()); }
             _ => {}
         }
     }
@@ -492,6 +544,20 @@ class PageRole implements PageNumbers {
                 page.find(text, m.forward, func(n: int): void { safe { let sent = link.answer(id, FromPage.IpcFound(IpcFound(count = n))); } });
             }
             ToPage.SelectAll(m) => { page.selectAll(); }
+            ToPage.AskAccess(m) => { p.askedByReader(got.id); }
+            ToPage.AccessOff(m) => { p.readerGone(); }
+            ToPage.AccessAct(m) => {
+                match (p.reader()) {
+                    Some(t) => { t.act(m); }
+                    None => {}
+                }
+            }
+            ToPage.AccessSelect(m) => {
+                match (p.reader()) {
+                    Some(t) => { t.select(m); }
+                    None => {}
+                }
+            }
             ToPage.Paste(m) => { let text = m.text; page.paste(text); }
             _ => {}
         }
@@ -525,6 +591,10 @@ func pageOf(m: ToPage): int {
         ToPage.Find(x) => x.page,
         ToPage.SelectAll(x) => x.page,
         ToPage.Paste(x) => x.page,
+        ToPage.AskAccess(x) => x.page,
+        ToPage.AccessOff(x) => x.page,
+        ToPage.AccessAct(x) => x.page,
+        ToPage.AccessSelect(x) => x.page,
         _ => -1,
     };
 }

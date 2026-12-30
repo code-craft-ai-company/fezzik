@@ -1,0 +1,510 @@
+@mode(host.native)
+
+# A page's accessibility tree in its own process, and what of it the browser process has not heard yet. The engine fills it as it would the
+# window's; here every node that is another now is written out, and every place, line and relation is looked at in turn, a few ms at a time.
+
+from fezzik.access.node import (AccessNode, AccessRect, AccessRequest, EV_ANNOUNCE, EV_FOCUS, EV_LIVE, EV_LOADED, EV_LOST, Relation, TextLook, rectAround);
+from fezzik.access.points import (pointsOf);
+from fezzik.access.roles import (ROLE_WINDOW, isEntryRole);
+from fezzik.access.tree import (AccessTree);
+from fezzik.dom.syntax import (parseNumber);
+from fezzik.ipc.messages import (AccessAct, AccessSelect, AccessState, IpcNode, IpcNodeExtra, IpcNodeLines, IpcNodeMore, IpcNodePlace, IpcNodeRelations, IpcRect, IpcRelation, IpcTextLine,
+    IpcTextLook);
+from system.time import (monotonicNs);
+from .convert import (LABEL, cutText);
+from .port import (EmbeddedPage);
+
+pub const LONG_NAME: int = 65536;
+pub const LONG_VALUE: int = 262144;
+## Nodes of a page, how deep they lie in each other, the bytes of all their texts, and all lines and ends of relations: no more of it is told.
+## A copy in the browser and all of it told once more stay below what a process may leave there.
+pub const MOST_TOLD: int = 50000;
+pub const MOST_DEEP: int = 1000;
+pub const MOST_SAID: int = 16777216;
+pub const MOST_LINES: int = 100000;
+pub const MOST_TARGETS: int = 100000;
+## What these weigh in memory, about, beside their texts.
+pub const NODE_BYTES: int = 400;
+pub const NAME_BYTES: int = 8;
+pub const LINE_BYTES: int = 100;
+pub const PLACE_BYTES: int = 80;
+# In one message.
+const NODES_AT_ONCE: int = 500;
+const BYTES_AT_ONCE: int = 1048576;
+# A node that is told without its texts has less than so many bytes of them.
+const UNSAID: int = 32;
+const PLACES_AT_ONCE: int = 500;
+# Lines, and ends of relations.
+const PARTS_AT_ONCE: int = 4000;
+# So long one answer looks for places.
+const LOOK_NS: int = 4000000;
+# Without a sign that something moved, all places are looked at this often.
+const SELDOM_MS: int = 2000;
+# Past this, lines of a text are taken to be as long as each other.
+const MOST_MEASURED: int = 2000000;
+
+func within(n: int, low: int, high: int): int { return if (n < low) { low } else if (n > high) { high } else { n }; }
+func counted(n: int): int { return within(n, -1, 2147483647); }
+func rectOut(r: AccessRect): IpcRect {
+    return IpcRect(x = within(r.x, -1048576, 1048576), y = within(r.y, -1048576, 1048576), w = within(r.w, 0, 1048576), h = within(r.h, 0, 1048576));
+}
+
+## Rectangles as `textPlaces` gives them, those beside each other as one.
+pub func linesOf(rects: list[AccessRect]): list[AccessRect] {
+    var out: list[AccessRect] = [];
+    for (r in rects) {
+        let last = out.length() - 1;
+        if (last >= 0) {
+            let l = out[last];
+            let middle = r.y + r.h // 2;
+            if (middle >= l.y and middle < l.y + l.h) {
+                out[last] = rectAround(l, r);
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    return out;
+}
+
+# What the browser has been told of a node.
+class ToldNode {
+    pub var children: list[int];
+    pub var bytes_: int;
+    pub var isPlaced: bool;
+    pub var rect: AccessRect?;
+    # Of its text, which had so many code points: its lines, from the top left of the node.
+    pub var shape: list[AccessRect];
+    pub var points: int;
+    pub var relations: list[Relation];
+    # How many lines and ends of relations the browser has of it.
+    pub var lines: int;
+    pub var targets: int;
+    pub func constructor() {
+        self.lines = 0;
+        self.targets = 0;
+        self.children = [];
+        self.bytes_ = 0;
+        self.isPlaced = false;
+        self.rect = None;
+        self.shape = [];
+        self.points = -1;
+        self.relations = [];
+    }
+    pub safe modifier func holds(children: list[int], bytes_: int): void {
+        self.children = children;
+        self.bytes_ = bytes_;
+        # Its text may be another: the lines are looked at anew.
+        self.points = -1;
+    }
+    pub safe modifier func stands(rect: AccessRect?): void {
+        self.isPlaced = true;
+        self.rect = rect;
+    }
+    pub safe modifier func shaped(shape: list[AccessRect], points: int): void {
+        self.shape = shape;
+        self.points = points;
+    }
+    pub safe modifier func relates(all: list[Relation]): void { self.relations = all; }
+    pub safe modifier func counts(lines: int, targets: int): void {
+        self.lines = lines;
+        self.targets = targets;
+    }
+}
+
+pub class AccessTeller {
+    let page: EmbeddedPage;
+    let mostSaid: int;
+    let tree: AccessTree;
+    var told: dict[int, ToldNode];
+    var root: int;
+    var version: int;
+    # Written out and not yet sent.
+    var nodes: list[IpcNode];
+    var at: int;
+    var loaded: list[int];
+    # All nodes as they stand in the page, and how far the look at their places has come.
+    var order: list[int];
+    var looked: int;
+    var lookedAt: int;
+    var isStirred: bool;
+    # Whether this look asks for relations too, and whether the next has to.
+    var isRelating: bool;
+    var isUnrelated: bool;
+    # What the browser has of all nodes together.
+    var lineCount_: int;
+    # Lines and ends that went out so far.
+    var sent: int;
+    var targetCount: int;
+
+    pub func constructor(page: EmbeddedPage, mostSaid: int = MOST_SAID) {
+        self.page = page;
+        self.mostSaid = mostSaid;
+        self.tree = AccessTree(ROLE_WINDOW, "");
+        self.told = {};
+        self.root = -1;
+        self.version = -1;
+        self.nodes = [];
+        self.at = 0;
+        self.loaded = [];
+        self.order = [];
+        self.looked = 0;
+        self.lookedAt = 0;
+        self.isStirred = true;
+        self.isRelating = false;
+        self.isUnrelated = true;
+        self.lineCount_ = 0;
+        self.targetCount = 0;
+        self.sent = 0;
+    }
+
+    ## What was told last has not come there: all is told anew.
+    pub safe modifier func forget(): void {
+        self.told = {};
+        self.version = -1;
+        self.nodes = [];
+        self.at = 0;
+    }
+
+    ## The page has painted something: nodes may stand elsewhere.
+    pub safe modifier func stir(): void { self.isStirred = true; }
+
+    ## Whether every place has been looked at since something moved.
+    pub func isDone(): bool { return self.looked >= self.order.length() and !self.isStirred; }
+
+    pub safe modifier func close(): void { let none = self.page.access(None, 0, 0); }
+
+    ## A node that the page does not have any more by now is not found.
+    pub safe modifier func act(m: AccessAct): void {
+        self.follow();
+        let text = m.text;
+        let number = m.number;
+        let done = self.tree.perform(m.node, AccessRequest(action = m.action, text = text, number = parseNumber(number) ?? 0.0, start = m.start, end = m.end));
+    }
+    pub safe modifier func select(m: AccessSelect): void {
+        self.follow();
+        let done = self.tree.selectAcross(m.first, m.start, m.last, m.end);
+    }
+
+    ## What is new since the last time.
+    pub safe modifier func next(now: int): AccessState {
+        if (self.at == self.nodes.length()) {
+            self.nodes = [];
+            self.at = 0;
+            self.look();
+        }
+        var some: list[IpcNode] = [];
+        var weight = 0;
+        while (self.at < self.nodes.length() and some.length() < NODES_AT_ONCE and weight < BYTES_AT_ONCE) {
+            let n = self.nodes[self.at];
+            some.push(n);
+            weight = weight + textsOf(n) + n.children.length() * NAME_BYTES;
+            self.at = self.at + 1;
+        }
+        let isMore = self.at < self.nodes.length();
+        var places: list[IpcNodePlace] = [];
+        var lines: list[IpcNodeLines] = [];
+        var relations: list[IpcNodeRelations] = [];
+        var loaded: list[int] = [];
+        if (!isMore) {
+            loaded = self.loaded;
+            self.loaded = [];
+            self.measure(now, edits: places, edits: lines, edits: relations);
+        }
+        return AccessState(isMore = isMore, root = if (self.root < 0) { 0 } else { self.root }, focus = if (self.tree.focus < 0) { 0 } else { self.tree.focus }, loaded = loaded, nodes = some,
+            places = places, lines = lines, relations = relations);
+    }
+
+    # Lets the engine bring the tree in step.
+    safe modifier func follow(): void {
+        let t = self.tree;
+        let root = self.page.access(Some(t), 0, 0);
+        if (root != self.root) {
+            self.root = root;
+            self.told = {};
+            t.setChildren(t.root, if (root >= 0) { [root] } else { [] });
+        }
+        let gone = t.settle();
+    }
+
+    # Writes out what is another than it was.
+    safe modifier func look(): void {
+        self.follow();
+        let t = self.tree;
+        let root = self.root;
+        var changed: dict[int, bool] = {};
+        var isAll = false;
+        for (e in t.takeEvents()) {
+            if (e.kind == EV_LOST) { isAll = true; } else if (e.kind == EV_LOADED) {
+                if (self.loaded.length() < 1000) { self.loaded.push(e.id); }
+            } else if (e.kind != EV_FOCUS and e.kind != EV_LIVE and e.kind != EV_ANNOUNCE) { changed[e.id] = true; }
+        }
+        if (t.version == self.version) { return; }
+        self.version = t.version;
+        self.isStirred = true;
+        self.isUnrelated = true;
+        var now: dict[int, ToldNode] = {};
+        var order: list[int] = [];
+        var bytes_ = 0;
+        var named = 0;
+        var lines = 0;
+        var targets = 0;
+        var work: list[(int, int)] = if (root >= 0) { [(root, 0)] } else { [] };
+        while (work.length() > 0) {
+            let (id, deep) = work.pop();
+            match (t.node(id)) {
+                Some(n) => {
+                    var kids: list[int] = [];
+                    if (deep < MOST_DEEP) { for (c in n.children) { if (named < MOST_TOLD - 1 and t.parentOf(c) == id) {
+                        kids.push(c);
+                        named = named + 1;
+                    } } }
+                    let was = self.told.get(id);
+                    let one = was ?? ToldNode();
+                    let isSaid = bytes_ < self.mostSaid;
+                    # One that was told in full may stand past the limit now.
+                    if (was == None or isAll or changed.containsKey(id) or one.children != kids or (!isSaid and one.bytes_ >= UNSAID)) {
+                        let made = nodeOut(n, kids, isSaid);
+                        self.nodes.push(made);
+                        one.holds(kids, textsOf(made));
+                    }
+                    bytes_ = bytes_ + one.bytes_;
+                    lines = lines + one.lines;
+                    targets = targets + one.targets;
+                    now[id] = one;
+                    order.push(id);
+                    for (var i = kids.length() - 1; i >= 0; i = i - 1) { work.push((kids[i], deep + 1)); }
+                }
+                None => {}
+            }
+            if (order.length() >= MOST_TOLD) { break; }
+        }
+        self.lineCount_ = lines;
+        self.targetCount = targets;
+        self.told = now;
+        self.order = order;
+        self.looked = 0;
+    }
+
+    # Goes on with the look at places, lines and relations.
+    safe modifier func measure(now: int, edits places: list[IpcNodePlace], edits lines: list[IpcNodeLines], edits relations: list[IpcNodeRelations]): void {
+        if (self.looked >= self.order.length()) {
+            if (!self.isStirred and now - self.lookedAt < SELDOM_MS) { return; }
+            self.looked = 0;
+        }
+        if (self.looked == 0) {
+            self.lookedAt = now;
+            self.isStirred = false;
+            self.isRelating = self.isUnrelated;
+            self.isUnrelated = false;
+        }
+        let begun = monotonicNs();
+        let before = self.sent;
+        while (self.sent - before < PARTS_AT_ONCE and self.looked < self.order.length() and places.length() < PLACES_AT_ONCE and lines.length() < PLACES_AT_ONCE and relations.length() < PLACES_AT_ONCE
+            and monotonicNs() - begun < LOOK_NS) {
+            let id = self.order[self.looked];
+            self.looked = self.looked + 1;
+            match (self.told.get(id)) {
+                Some(one) => {
+                    self.place(id, one, edits: places, edits: lines);
+                    if (self.isRelating) { self.relate(id, one, edits: relations); }
+                }
+                None => {}
+            }
+        }
+    }
+
+    safe modifier func place(id: int, told: ToldNode, edits places: list[IpcNodePlace], edits lines: list[IpcNodeLines]): void {
+        let one = told;
+        match (self.tree.node(id)) {
+            Some(n) => {
+                let said = if (n.isText()) { n.text } else if (isEntryRole(n.role)) { n.value } else { "" };
+                let count = if (said == "") { 0 } else { pointsOf(said).length() };
+                let rects = if (count > 0) { linesOf(self.tree.textPlaces(id, 0, count)) } else { [] };
+                var rect: AccessRect? = None;
+                if (n.isText()) {
+                    for (r in rects) {
+                        rect = match (rect) {
+                            Some(a) => Some(rectAround(a, r)),
+                            None => Some(r),
+                        };
+                    }
+                } else {
+                    rect = self.tree.placeOf(id);
+                }
+                if (!one.isPlaced or rect != one.rect) {
+                    one.stands(rect);
+                    places.push(IpcNodePlace(id = id, place = match (rect) {
+                        Some(r) => Some(rectOut(r)),
+                        None => None,
+                    }));
+                }
+                match (rect) {
+                    Some(r) => {
+                        var shape: list[AccessRect] = [];
+                        for (l in rects) { shape.push(AccessRect(x = l.x - r.x, y = l.y - r.y, w = l.w, h = l.h)); }
+                        if (shape == one.shape and (count == one.points or count == 0)) { return; }
+                        one.shaped(shape, count);
+                        let starts = self.starts(id, said, count, shape.length());
+                        var out: list[IpcTextLine] = [];
+                        # Past what may be told, a text is one place.
+                        let left = MOST_LINES - self.lineCount_ + one.lines;
+                        let some = if (left < 1) { 0 } else if (shape.length() > left or shape.length() > 10000) { 1 } else { shape.length() };
+                        if (some == 1 and shape.length() > 1) {
+                            out.push(IpcTextLine(start = 0, place = IpcRect(x = 0, y = 0, w = within(r.w, 0, 1048576), h = within(r.h, 0, 1048576))));
+                        } else {
+                            for (i in 0..some) { out.push(IpcTextLine(start = starts[i], place = rectOut(shape[i]))); }
+                        }
+                        self.lineCount_ = self.lineCount_ + out.length() - one.lines;
+                        self.sent = self.sent + out.length();
+                        one.counts(out.length(), one.targets);
+                        lines.push(IpcNodeLines(id = id, lines = out));
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    func lineCount(id: int, a: int, b: int): int { return linesOf(self.tree.textPlaces(id, a, b)).length(); }
+
+    # The code points with which `lines` lines of a text of `count` begin.
+    func starts(id: int, said: string, count: int, lines: int): list[int] {
+        var out: list[int] = [0];
+        if (lines <= 1) { return out; }
+        if (said.contains("\n")) {
+            var broken: list[int] = [0];
+            for ((i, p) in pointsOf(said).enumerate()) { if (p == 10 and i + 1 < count) { broken.push(i + 1); } }
+            if (broken.length() == lines) { return broken; }
+        }
+        if (lines * count > MOST_MEASURED) {
+            for (i in 1..lines) { out.push(i * count // lines); }
+            return out;
+        }
+        var from_ = 0;
+        for (i in 1..lines) {
+            # The text up to `high` reaches into the next line, up to `low` it does not.
+            var step = count // lines + 1;
+            var low = from_;
+            var high = from_ + step;
+            while (high < count and self.lineCount(id, from_, high) < 2) {
+                low = high;
+                step = step * 2;
+                high = high + step;
+            }
+            if (high > count) { high = count; }
+            while (high - low > 1) {
+                let middle = (low + high) // 2;
+                if (self.lineCount(id, from_, middle) < 2) { low = middle; } else { high = middle; }
+            }
+            from_ = if (high - 1 > from_) { high - 1 } else { from_ };
+            out.push(from_);
+        }
+        return out;
+    }
+
+    safe modifier func relate(id: int, told: ToldNode, edits relations: list[IpcNodeRelations]): void {
+        let one = told;
+        let all = self.tree.relationsOf(id);
+        if (all == one.relations) { return; }
+        one.relates(all);
+        var out: list[IpcRelation] = [];
+        var count = 0;
+        let left = MOST_TARGETS - self.targetCount + one.targets;
+        for (r in all) {
+            var targets: list[int] = [];
+            for (t in r.targets) {
+                if (targets.length() < 1000 and count < left) {
+                    targets.push(t);
+                    count = count + 1;
+                }
+            }
+            if (out.length() < 13 and targets.length() > 0) { out.push(IpcRelation(kind = r.kind, targets = targets)); }
+        }
+        self.targetCount = self.targetCount + count - one.targets;
+        self.sent = self.sent + count;
+        one.counts(one.lines, count);
+        relations.push(IpcNodeRelations(id = id, all = out));
+    }
+}
+
+## What a node takes in memory, about.
+pub func weightOf(n: IpcNode): int { return NODE_BYTES + n.children.length() * NAME_BYTES + textsOf(n); }
+
+func lookOut(l: TextLook): IpcTextLook? {
+    let family = l.family;
+    return Some(IpcTextLook(family = cutText(family, 1024), size = within(l.size, 0, 1000000000), weight = within(l.weight, 0, 100000), italic = l.italic, color = l.color & 4294967295,
+        background = l.background & 4294967295, decoration = l.decoration & 255));
+}
+
+## The bytes of all that a node says.
+pub func textsOf(n: IpcNode): int {
+    let name = n.name;
+    let value = n.value;
+    let text = n.text;
+    var out = name.byteLength() + value.byteLength() + text.byteLength();
+    match (n.look) {
+        Some(l) => {
+            let family = l.family;
+            out = out + family.byteLength();
+        }
+        None => {}
+    }
+    match (n.more) {
+        Some(m) => { out = out + textsOfMore(m); }
+        None => {}
+    }
+    return out;
+}
+func textsOfMore(m: IpcNodeMore): int {
+    let a = m.description;
+    let b = m.roleText;
+    let c = m.verb;
+    let d = m.number;
+    let e = m.least;
+    let f = m.most;
+    let g = m.step;
+    let h = m.relevant;
+    let i = m.url;
+    let j = m.language;
+    let k = m.shortcut;
+    let l = m.placeholder;
+    var out = a.byteLength() + b.byteLength() + c.byteLength() + d.byteLength() + e.byteLength() + f.byteLength() + g.byteLength() + h.byteLength() + i.byteLength() + j.byteLength()
+        + k.byteLength() + l.byteLength();
+    for (x in m.extra) {
+        let name = x.name;
+        let value = x.value;
+        out = out + 100 + name.byteLength() + value.byteLength();
+    }
+    return out;
+}
+
+func isPlain(n: AccessNode): bool {
+    return n.description == "" and n.roleText == "" and n.verb == "press" and !n.hasNumber and n.level == 0 and n.place == 0 and n.places == 0 and n.rowSpan == 1 and n.columnSpan == 1
+        and n.row == 0 and n.column == 0 and n.rows == 0 and n.columns == 0 and n.live == -1 and !n.isWhole and n.relevant == "" and n.url == "" and n.language == ""
+        and n.shortcut == "" and n.placeholder == "" and n.extra.length() == 0;
+}
+
+func nodeOut(n: AccessNode, children: list[int], isSaid: bool): IpcNode {
+    var more: IpcNodeMore? = None;
+    if (!isPlain(n)) {
+        var extra: list[IpcNodeExtra] = [];
+        for ((name, value) in n.extra) { if (isSaid and extra.length() < 32) { extra.push(IpcNodeExtra(name = cutText(name, LABEL), value = cutText(value, LABEL))); } }
+        more = Some(IpcNodeMore(description = if (isSaid) { cutText(n.description, LONG_NAME) } else { "" }, roleText = if (isSaid) { cutText(n.roleText, LABEL) } else { "" }, verb = if (isSaid) { cutText(n.verb, LABEL) } else { "press" },
+            hasNumber = isSaid and n.hasNumber, number = if (isSaid) { n.number.to_string() } else { "0" }, least = if (isSaid) { n.least.to_string() } else { "0" }, most = if (isSaid) { n.most.to_string() } else { "0" },
+            step = if (isSaid) { n.step.to_string() } else { "0" }, level = within(n.level, 0, 2147483647),
+            place = counted(n.place), places = counted(n.places), rowSpan = within(n.rowSpan, 1, 65534), columnSpan = within(n.columnSpan, 1, 1000), row = counted(n.row),
+            column = counted(n.column), rows = counted(n.rows), columns = counted(n.columns), live = within(n.live, -1, 2), isWhole = n.isWhole, relevant = if (isSaid) { cutText(n.relevant, LABEL) } else { "" },
+            # An address that is cut leads elsewhere.
+            url = if (isSaid and n.url.byteLength() <= LONG_NAME) { n.url } else { "" }, language = if (isSaid) { cutText(n.language, LABEL) } else { "" }, shortcut = if (isSaid) { cutText(n.shortcut, LABEL) } else { "" },
+            placeholder = if (isSaid) { cutText(n.placeholder, LONG_NAME) } else { "" }, extra = extra));
+    }
+    let look = match (n.look) {
+        Some(l) => if (isSaid) { lookOut(l) } else { None },
+        None => None,
+    };
+    return IpcNode(id = n.id, role = n.role, name = if (isSaid) { cutText(n.name, LONG_NAME) } else { "" }, value = if (isSaid) { cutText(n.value, LONG_VALUE) } else { "" },
+        text = if (isSaid) { cutText(n.text, LONG_VALUE) } else { "" }, states = n.states & 268435455, actions = n.actions & 8191, caret = counted(n.caret),
+        selectionStart = counted(n.selectionStart), selectionEnd = counted(n.selectionEnd), isBlock = n.isBlock, children = children, look = look, more = more);
+}

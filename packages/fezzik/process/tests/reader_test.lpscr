@@ -1,0 +1,542 @@
+@mode(host.scripted)
+
+# A page's tree for a reader: from its own process into the window's. Here both ends are in one, with the messages written and read in between.
+
+from debug.assert import (expect);
+from fezzik.access.dump import (dumpOf);
+from fezzik.access.node import (ACT_FOCUS, ACT_PRESS, AccessNode, AccessRect, AccessRequest, EV_LIVE, ST_ACTIVE, ST_BUSY);
+from fezzik.access.roles import (ROLE_BUTTON, ROLE_LIST, ROLE_TEXT, ROLE_WEBPAGE, ROLE_WINDOW);
+from fezzik.access.tree import (AccessTree);
+from fezzik.ipc.messages import (AccessState, FromPage, IpcNode, IpcNodeExtra, IpcNodeLines, IpcNodeMore, IpcNodePlace, IpcNodeRelations, IpcRect, IpcRelation, IpcTextLine, ToPage, decodeFromPage,
+    encodeFromPage);
+from fezzik.process.access_mirror import (AccessMirror, AccessWay, ReaderPace);
+from fezzik.process.page_access import (AccessTeller);
+from fezzik.process.port import (EmbeddedPage);
+from fezzik.shell.view import (PageView);
+from system.time import (monotonicNs);
+from .read_doc import (ReadDoc);
+
+# Only what a reader needs.
+class ReadPage implements EmbeddedPage {
+    var doc: ReadDoc;
+    pub func constructor(doc: ReadDoc) { self.doc = doc; }
+    ## Another document takes the place of the one that is there.
+    pub safe modifier func shows(next: ReadDoc): void {
+        let none = self.doc.access(None, true);
+        self.doc = next;
+    }
+    pub override safe modifier func access(tree: AccessTree?, x: int, y: int): int { return self.doc.access(tree, true); }
+    pub func number(): int { return 1; }
+    pub func view(): PageView { throw Exception("none"); }
+    pub func navigate(url: string): bool { return false; }
+    pub func navigateFor(opener: int, url: string): bool { return false; }
+    pub func navigateUnder(url: string, rules: string): bool { return false; }
+    pub func loadHtml(text: string, baseUrl: string): void {}
+    pub func reload(): void {}
+    pub func stop(): void {}
+    pub func go(delta: int): void {}
+    pub func back(): void {}
+    pub func forward(): void {}
+    pub func url(): string { return ""; }
+    pub func title(): string { return ""; }
+    pub func isLoading(): bool { return false; }
+    pub func hasContent(): bool { return true; }
+    pub func canGoBack(): bool { return false; }
+    pub func canGoForward(): bool { return false; }
+    pub func historyLength(): int { return 1; }
+    pub func historyAt(): int { return 0; }
+    pub func stepNumber(i: int): int { return 0; }
+    pub func isStepUnasked(i: int): bool { return false; }
+    pub func pixelRatio(): float { return 1.0; }
+    pub func setDark(on: bool): void {}
+    pub func answer(id: int, values: list[string]): void {}
+    pub func stopDialogs(): void {}
+    pub func pickOption(node: int, index: int): void {}
+    pub func send(channel: string, data: string): void {}
+    pub func evaluate(language: int, text: string, done: fn(Result[string, string]): void): void {}
+    pub func find(text: string, forward: bool, done: fn(int): void): void {}
+    pub func selectAll(): void {}
+    pub func paste(text: string): void {}
+    pub func isClosed(): bool { return false; }
+    pub func close(): void {}
+}
+
+class HeldAnswer {
+    pub let done: fn(Result[FromPage, string]): void;
+    pub func constructor(done: fn(Result[FromPage, string]): void) { self.done = done; }
+}
+
+# The other process: a real one, or whatever a test says.
+class ShortWay implements AccessWay {
+    pub var teller: AccessTeller?;
+    var open: list[HeldAnswer];
+    pub var asked: int;
+    pub var lies: list[string];
+    pub var holds: int;
+    # The most that lay there.
+    pub var most: int;
+    pub var isOff: bool;
+    pub func constructor(teller: AccessTeller?) {
+        self.teller = teller;
+        self.open = [];
+        self.asked = 0;
+        self.lies = [];
+        self.holds = 0;
+        self.most = 0;
+        self.isOff = false;
+    }
+    pub safe modifier func ask(m: ToPage, done: fn(Result[FromPage, string]): void): int {
+        self.asked = self.asked + 1;
+        self.open.push(HeldAnswer(done));
+        return self.asked;
+    }
+    pub safe modifier func tell(m: ToPage): bool {
+        match (m) {
+            ToPage.AccessAct(a) => { self.teller!.act(a); }
+            ToPage.AccessSelect(a) => { self.teller!.select(a); }
+            ToPage.AccessOff(a) => { self.isOff = true; }
+            _ => {}
+        }
+        return true;
+    }
+    pub safe modifier func lied(what: string): void { self.lies.push(what); }
+    pub safe modifier func readerHolds(page: int, bytes_: int): void {
+        self.holds = bytes_;
+        if (bytes_ > self.most) { self.most = bytes_; }
+    }
+    ## Answers all that is asked, and what is asked then.
+    pub safe modifier func serve(now: int): void {
+        while (self.open.length() > 0) {
+            let state = self.teller!.next(now);
+            self.give(state);
+        }
+    }
+    pub safe modifier func give(state: AccessState): void {
+        let first = self.open.remove(0);
+        let packet = encodeFromPage(FromPage.AccessState(state)).unwrap();
+        let back = decodeFromPage(packet).unwrap();
+        let done = first.done;
+        done(Ok(back));
+    }
+}
+
+class ActLog {
+    pub let all: list[int];
+    # The page is not shown any more.
+    pub var isDeaf: bool;
+    pub func constructor() {
+        self.all = [];
+        self.isDeaf = false;
+    }
+    pub safe modifier func add(action: int): void { self.all.push(action); }
+}
+
+# A window with one page.
+class ReadWindow {
+    pub let tree: AccessTree;
+    pub let way: ShortWay;
+    pub let mirror: AccessMirror;
+    pub let log: ActLog;
+    pub var node: int;
+    pub var now: int;
+    pub safe func constructor(way: ShortWay) {
+        let t = AccessTree(ROLE_WINDOW, "Window");
+        let log = ActLog();
+        self.tree = t;
+        self.way = way;
+        self.log = log;
+        let pace = ReaderPace();
+        self.mirror = AccessMirror(edits: t, way, 1, pace, func(action: int): bool {
+            safe { log.add(action); }
+            return !log.isDeaf;
+        });
+        self.node = -1;
+        self.now = 10000;
+    }
+    ## As the application does it for each window. Several times, as the places come after the nodes.
+    pub safe modifier func step(isFocused: bool = true): void {
+        let before = self.way.asked;
+        # It rests in between, and what is new comes with the second answer at the latest.
+        let end_ = monotonicNs() + 300000000000;
+        var i = -1;
+        while (monotonicNs() < end_) {
+            i = i + 1;
+            if (self.way.teller == None and i > 8) { break; }
+            if (self.way.asked > before + 2 and self.way.teller!.isDone() and !self.mirror.isReady()) { break; }
+            let node = self.mirror.update(100, 40, 300, 200, isFocused);
+            if (node != self.node) {
+                self.node = node;
+                self.tree.setChildren(self.tree.root, if (node >= 0) { [node] } else { [] });
+            }
+            let gone = self.tree.settle();
+            if (self.way.teller != None) { self.way.serve(self.now); }
+            self.now = self.now + 400;
+        }
+    }
+    pub safe modifier func gets(state: AccessState): void {
+        let end_ = monotonicNs() + 20000000000;
+        while (monotonicNs() < end_) {
+            if (self.way.asked > 0 and self.mirror.isWaiting()) { break; }
+            self.node = self.mirror.update(100, 40, 300, 200, true);
+        }
+        # In messages as an honest page sends them.
+        var at = 0;
+        while (state.nodes.length() - at > 500) {
+            self.way.give(claims(state.root, state.nodes.slice(at, at + 500), state.focus, [], [], [], true));
+            at = at + 500;
+        }
+        self.way.give(if (at == 0) { state } else { claims(state.root, state.nodes.slice(at), state.focus, state.places, state.lines, state.relations) });
+        # It rests in between.
+        while (monotonicNs() < end_) {
+            self.node = self.mirror.update(100, 40, 300, 200, true);
+            if (!self.mirror.isReady()) { break; }
+        }
+        self.tree.setChildren(self.tree.root, if (self.node >= 0) { [self.node] } else { [] });
+        let gone = self.tree.settle();
+    }
+    pub func dump(): string { return dumpOf(self.tree, self.node); }
+}
+
+func openPage(doc: ReadDoc): ReadWindow { return ReadWindow(ShortWay(Some(AccessTeller(ReadPage(doc))))); }
+
+let PAGE: string = """<title>A page</title><body><h1 id=h>Head line that takes three lines</h1><ul id=l><li>one<li id=two>two</ul>
+<label id=lab for=name>Name</label><input id=name value="a longer text of a field"><input type=password value=secret>
+<table><tr><th>a<th>b<tr><td colspan=2>c</table><button id=b aria-describedby=h>Go</button><input type=range min=1 max=9 step=0.5 value=2.5><input type=number value=3><div role=spinbutton aria-valuenow=-2.5e-300>x</div>
+<div id=live aria-live=polite></div><p lang=de><a href=https://b.example/ title=there>A link</a> and <b>bold</b> text</p>""";
+
+func idsUnder(tree: AccessTree, top: int): list[int] {
+    var out: list[int] = [];
+    var work: list[int] = [top];
+    while (work.length() > 0) {
+        let id = work.pop();
+        out.push(id);
+        for (var i = tree.node(id)!.children.length() - 1; i >= 0; i = i - 1) { work.push(tree.node(id)!.children[i]); }
+    }
+    return out;
+}
+
+func rectText(r: AccessRect?, dx: int, dy: int): string {
+    return match (r) {
+        Some(a) => i"{$ a.x - dx $} {$ a.y - dy $} {$ a.w $} {$ a.h $}",
+        None => "none",
+    };
+}
+
+# The part of it that is seen, if any is.
+func inPage(r: AccessRect?): AccessRect? {
+    match (r) {
+        Some(a) => {
+            let top = if (a.y > 0) { a.y } else { 0 };
+            let bottom = if (a.y + a.h < 200) { a.y + a.h } else { 200 };
+            let right = if (a.x + a.w < 300) { a.x + a.w } else { 300 };
+            return if (top < bottom and a.x < right) { Some(AccessRect(x = a.x, y = top, w = right - a.x, h = bottom - top)) } else { r };
+        }
+        None => { return None; }
+    }
+}
+
+# All that may be asked of the two trees is the same, but for the page's place in its window.
+safe func isAlike(w: ReadWindow, own: AccessTree, root: int): string {
+    let a = dumpOf(own, root);
+    let b = w.dump();
+    if (a != b) { return "the page has\n" + a + "\nthe window\n" + b; }
+    let mine = idsUnder(own, root);
+    let theirs = idsUnder(w.tree, w.node);
+    for ((i, id) in mine.enumerate()) {
+        let n = own.node(id)!;
+        let m = w.tree.node(theirs[i])!;
+        let there = i"node {$ i $} " + n.name + n.text;
+        if (rectText(inPage(own.placeOf(id)), 0, 0) != rectText(w.tree.placeOf(m.id), 100, 40)) { return there + ": its place"; }
+        if (n.url != m.url or n.language != m.language or n.columnSpan != m.columnSpan or n.actions != m.actions or n.least != m.least or n.most != m.most or n.step != m.step
+            or n.live != m.live or n.verb != m.verb or n.extra != m.extra or n.isBlock != m.isBlock or n.caret != m.caret) { return there + ": the rest"; }
+        let all = (n.text + n.value).length();
+        for (k in 0..all) {
+            let p = own.textPlaces(id, k, k + 1);
+            let q = w.tree.textPlaces(m.id, k, k + 1);
+            if (p.length() != q.length()) { return there + i": letter {$ k $}, {$ p.length() $} and {$ q.length() $} places"; }
+            for (j in 0..p.length()) { if (rectText(Some(p[j]), 0, 0) != rectText(Some(q[j]), 100, 40)) { return there + i": the place of letter {$ k $}"; } }
+        }
+        let r = own.relationsOf(id);
+        let s = w.tree.relationsOf(m.id);
+        if (r.length() != s.length()) { return there + ": its relations"; }
+        for (j in 0..r.length()) {
+            if (r[j].kind != s[j].kind or r[j].targets.length() != s[j].targets.length()) { return there + ": a relation"; }
+            for (k in 0..r[j].targets.length()) { if (mine.indexOf(r[j].targets[k]) != theirs.indexOf(s[j].targets[k])) { return there + ": the end of a relation"; } }
+        }
+    }
+    return "";
+}
+
+safe func alikeNow(w: ReadWindow, doc: ReadDoc, html: string, change: fn(ReadDoc): void): string {
+    # The same page once more, without a process between.
+    let other = ReadDoc(html);
+    let t = AccessTree(ROLE_WINDOW, "");
+    let first = other.access(Some(t), true);
+    t.setChildren(t.root, [first]);
+    change(other);
+    let root = other.access(Some(t), true);
+    let gone = t.settle();
+    return isAlike(w, t, root);
+}
+
+safe func test_same_tree() {
+    let doc = ReadDoc(PAGE);
+    let w = openPage(doc);
+    w.step();
+    let none = func(d: ReadDoc): void {};
+    let first = alikeNow(w, doc, PAGE, none);
+    expect(first == "", "same 1: " + first);
+    expect(!w.dump().contains("secret") and w.dump().contains("protected"), "same 2");
+    # What changes comes after, and nothing else.
+    let change = func(d: ReadDoc): void {
+        safe {
+            let e = d;
+            e.set("two", "aria-label", "second");
+            e.add("l", "li", "three");
+            e.drop("h");
+            e.set("b", "aria-disabled", "true");
+            d.source.scroll(35);
+        }
+    };
+    change(doc);
+    w.step();
+    let second = alikeNow(w, doc, PAGE, change);
+    expect(second == "", "same 3: " + second);
+    # A move alone, without a sign from the page, is seen a little later.
+    let further = func(d: ReadDoc): void {
+        change(d);
+        safe { d.source.scroll(70); }
+    };
+    doc.source.scroll(70);
+    w.step();
+    let third = alikeNow(w, doc, PAGE, further);
+    expect(third == "", "same 4: " + third);
+    let size = w.tree.size();
+    expect(w.way.holds > 0, "same 5");
+    w.mirror.close();
+    expect(w.tree.size() == 1 and w.way.isOff and w.way.holds == 0, i"same 6: {$ size $} {$ w.tree.size() $}");
+}
+
+safe func test_live_words() {
+    let doc = ReadDoc(PAGE);
+    let w = openPage(doc);
+    w.step();
+    let old = w.tree.takeEvents();
+    var words: list[string] = [];
+    for (e in old) { if (e.kind == EV_LIVE) { words.push(e.text); } }
+    expect(words.length() == 0, "live 1: " + words.join("|"));
+    doc.add("live", "p", "Saved");
+    w.step();
+    for (e in w.tree.takeEvents()) { if (e.kind == EV_LIVE) { words.push(e.text); } }
+    expect(words.join("|") == "Saved", "live 2: " + words.join("|"));
+    # A page that is still being read does not speak.
+    let v = ReadWindow(ShortWay(None));
+    v.gets(claims(1, [claim(1, ROLE_WEBPAGE, [2]), region(2, [])]));
+    v.gets(claims(1, [region(2, [3]), claim(3, ROLE_TEXT, [], "One")]));
+    var said = 0;
+    for (e in v.tree.takeEvents()) { if (e.kind == EV_LIVE) { said = said + 1; } }
+    expect(said == 1, i"live 3: {$ said $}");
+    v.gets(claims(1, [claim(1, ROLE_WEBPAGE, [2], "", ST_BUSY), region(2, [3, 4]), claim(4, ROLE_TEXT, [], "Two")]));
+    for (e in v.tree.takeEvents()) { if (e.kind == EV_LIVE) { said = said + 1; } }
+    expect(said == 1 and v.tree.size() == 5, i"live 4: {$ said $}");
+}
+
+func region(id: int, children: list[int]): IpcNode {
+    let more = IpcNodeMore(description = "", roleText = "", verb = "", hasNumber = false, number = "0", least = "0", most = "0", step = "0", level = 0, place = 0, places = 0, rowSpan = 1,
+        columnSpan = 1, row = 0, column = 0, rows = 0, columns = 0, live = 1, isWhole = false, relevant = "", url = "", language = "", shortcut = "", placeholder = "", extra = []);
+    return IpcNode(id = id, role = ROLE_LIST, name = "", value = "", text = "", states = 0, actions = 0, caret = -1, selectionStart = -1, selectionEnd = -1, isBlock = true, children = children,
+        look = None, more = Some(more));
+}
+
+safe func test_many_nodes() {
+    # More than one message of them, and more than one look at their places.
+    let html = "<title>Many</title><ul>" + "<li>an item of it".repeat(3000) + "</ul>";
+    let doc = ReadDoc(html);
+    let w = openPage(doc);
+    w.step();
+    let ids = idsUnder(w.tree, w.node);
+    expect(ids.length() > 6000, i"many 1: {$ ids.length() $}");
+    let last = w.tree.node(ids[ids.length() - 1])!;
+    expect(last.text == "an item of it" and w.tree.placeOf(last.id) != None and w.tree.textPlaces(last.id, 0, 13).length() > 0, i"many 2: {$ last.text $} {$ w.tree.placeOf(last.id) != None $} {$ w.tree.textPlaces(last.id, 0, 13).length() $}");
+}
+
+safe func test_reader_acts() {
+    let doc = ReadDoc(PAGE);
+    let page = ReadPage(doc);
+    let w = ReadWindow(ShortWay(Some(AccessTeller(page))));
+    w.step();
+    var button = -1;
+    var texts: list[int] = [];
+    for (id in idsUnder(w.tree, w.node)) {
+        let n = w.tree.node(id)!;
+        if (n.role == ROLE_BUTTON) { button = id; }
+        if (n.isText()) { texts.push(id); }
+    }
+    expect(w.tree.perform(button, AccessRequest(action = ACT_PRESS)) and w.log.all.length() == 1 and w.log.all[0] == ACT_PRESS, "acts 1");
+    expect(doc.source.done.join("|").startsWith("1  0"), "acts 2: " + doc.source.done.join("|"));
+    expect(w.tree.selectAcross(texts[0], 2, texts[1], 1) and doc.source.done.length() == 2 and doc.source.done[1] == "select 2 1", "acts 3: " + doc.source.done.join("|"));
+    # What it cannot do does not go out.
+    expect(!w.tree.perform(texts[0], AccessRequest(action = ACT_PRESS)) and doc.source.done.length() == 2, "acts 4");
+    w.log.isDeaf = true;
+    expect(!w.tree.perform(button, AccessRequest(action = ACT_PRESS)) and !w.tree.selectAcross(texts[0], 2, texts[1], 1) and doc.source.done.length() == 2, "acts 8");
+    w.log.isDeaf = false;
+    # A press that comes when its button is gone, or another document is there: nothing gets it.
+    doc.drop("b");
+    let late = w.tree.perform(button, AccessRequest(action = ACT_PRESS));
+    expect(doc.source.done.length() == 2, "acts 5: " + doc.source.done.join("|"));
+    doc.add("l", "button", "Go");
+    w.step();
+    var other = -1;
+    for (id in idsUnder(w.tree, w.node)) { if (w.tree.node(id)!.role == ROLE_BUTTON) { other = id; } }
+    expect(other != button and w.tree.perform(other, AccessRequest(action = ACT_PRESS)) and doc.source.done.length() == 3, "acts 6");
+    let next = ReadDoc(PAGE);
+    page.shows(next);
+    let later = w.tree.perform(other, AccessRequest(action = ACT_PRESS));
+    expect(doc.source.done.length() == 3 and next.source.done.length() == 0, "acts 7");
+}
+
+safe func test_focus_of_the_window() {
+    let doc = ReadDoc(PAGE);
+    let w = openPage(doc);
+    w.step(false);
+    expect(w.tree.focus == -1, "focus 1");
+    w.step(true);
+    expect(w.tree.focus == w.node, i"focus 2: {$ w.tree.focus $}");
+}
+
+# ---------------------------------------------------------------- what no honest page says
+
+func claim(id: int, role: int, children: list[int], text: string = "", states: int = 0): IpcNode {
+    return IpcNode(id = id, role = role, name = "n" + id.to_string(), value = "", text = text, states = states, actions = 1, caret = 99, selectionStart = 5, selectionEnd = 2, isBlock = true, children = children,
+        look = None, more = None);
+}
+func claims(root: int, nodes: list[IpcNode], focus: int = 0, places: list[IpcNodePlace] = [], lines: list[IpcNodeLines] = [], relations: list[IpcNodeRelations] = [], isMore: bool = false): AccessState {
+    return AccessState(isMore = isMore, root = root, focus = focus, loaded = [], nodes = nodes, places = places, lines = lines, relations = relations);
+}
+
+safe func test_false_trees() {
+    let w = ReadWindow(ShortWay(None));
+    # Rings, a node under two others, some that are not there, one that hangs nowhere, and itself as its child.
+    w.gets(claims(7, [claim(7, ROLE_WEBPAGE, [8, 9, 7, 55]), claim(8, ROLE_LIST, [9, 7, 10]), claim(9, ROLE_LIST, [8, 10, 9]), claim(10, ROLE_LIST, [7]), claim(11, ROLE_LIST, [])]));
+    expect(w.dump() == "webpage \"n7\" focus\n  list \"n8\"\n    list \"n10\"\n  list \"n9\"", "false 1:\n" + w.dump());
+    expect(w.tree.size() == 5 and w.way.lies.length() == 0, i"false 2: {$ w.tree.size() $}");
+    # Another order, and one that goes to another parent.
+    w.gets(claims(7, [claim(7, ROLE_WEBPAGE, [9, 8]), claim(9, ROLE_LIST, [10]), claim(8, ROLE_LIST, [])]));
+    expect(w.dump() == "webpage \"n7\" focus\n  list \"n9\"\n    list \"n10\"\n  list \"n8\"", "false 3:\n" + w.dump());
+    # Parents and children change places.
+    w.gets(claims(7, [claim(7, ROLE_WEBPAGE, [10]), claim(10, ROLE_LIST, [9]), claim(9, ROLE_LIST, [8])]));
+    expect(w.dump() == "webpage \"n7\" focus\n  list \"n10\"\n    list \"n9\"\n      list \"n8\"" and w.tree.size() == 5, "false 4:\n" + w.dump());
+    # Numbers of nodes that are not its own, places outside of the page, a text without lines, an active window.
+    let far = Some(IpcRect(x = -1000, y = -1000, w = 5000, h = 5000));
+    let line = IpcTextLine(start = 50, place = IpcRect(x = 0, y = 0, w = 10, h = 10));
+    w.gets(claims(7, [claim(8, ROLE_LIST, [], "", ST_ACTIVE)], 1, [IpcNodePlace(id = 7, place = Some(IpcRect(x = 5, y = 5, w = 10, h = 10))), IpcNodePlace(id = 10, place = far), IpcNodePlace(id = 1, place = far)],
+        [IpcNodeLines(id = 10, lines = [line, line, line])], [IpcNodeRelations(id = 10, all = [IpcRelation(kind = 1, targets = [1, 2, 8, 99])])]));
+    let root = w.tree.node(w.node)!;
+    let ten = root.children[0];
+    expect(rectText(w.tree.placeOf(w.node), 0, 0) == "100 40 300 200" and w.tree.focus == w.node, "false 5: " + rectText(w.tree.placeOf(w.node), 0, 0));
+    expect(w.tree.nodeAt(w.node, 50, 20) == -1 and w.tree.nodeAt(w.node, 150, 60) == ten, "false 6");
+    expect(w.tree.textPlaces(ten, 0, 100).length() == 0 and w.tree.relationsOf(ten).length() == 1 and w.tree.relationsOf(ten)[0].targets.length() == 1, "false 7");
+    let eight = w.tree.relationsOf(ten)[0].targets[0];
+    expect(!w.tree.node(eight)!.has(ST_ACTIVE) and w.tree.node(eight)!.caret == 0 and w.tree.node(eight)!.selectionStart == -1, "false 8");
+    # Another root: nothing of before is left.
+    w.gets(claims(8, [claim(8, ROLE_WEBPAGE, [10])]));
+    expect(w.dump() == "webpage \"n8\" focus" and w.tree.size() == 2, "false 9:\n" + w.dump());
+    w.gets(claims(0, []));
+    expect(w.node == -1 and w.tree.size() == 1 and w.way.lies.length() == 0, "false 10");
+}
+
+# What was told in full and is past the limit now is told again without its texts.
+safe func test_text_before_text() {
+    let doc = ReadDoc("<title>Log</title><div id=top></div><div id=l><p>" + "a".repeat(9000) + "</p><p>" + "b".repeat(9000) + "</p></div>");
+    let w = ReadWindow(ShortWay(Some(AccessTeller(ReadPage(doc), 10000))));
+    w.step();
+    let texts = func(): string {
+        var out: list[string] = [];
+        for (id in idsUnder(w.tree, w.node)) {
+            let n = w.tree.node(id)!;
+            if (n.isText()) { out.push(n.text.slice(0, 1) + n.text.length().to_string()); }
+        }
+        return out.join(" ");
+    };
+    expect(texts() == "a9000 b9000", "before 1: " + texts());
+    doc.add("top", "p", "c".repeat(12000));
+    w.step();
+    expect(texts() == "c12000 0 0", "before 2: " + texts());
+}
+
+# Another page in the same process: nothing of the one before is left when the first part of the next is there.
+safe func test_next_page_alone() {
+    let w = ReadWindow(ShortWay(None));
+    w.gets(claims(7, [claim(7, ROLE_WEBPAGE, [8]), claim(8, ROLE_LIST, [], "x".repeat(200000))]));
+    expect(w.way.holds > 200000 and w.tree.size() == 3, "next 1");
+    let end_ = monotonicNs() + 20000000000;
+    while (monotonicNs() < end_) {
+        if (w.mirror.isWaiting()) { break; }
+        w.node = w.mirror.update(100, 40, 300, 200, true);
+    }
+    w.way.give(claims(9, [claim(9, ROLE_WEBPAGE, [])], 0, [], [], [], true));
+    expect(w.way.holds < 10000 and w.tree.size() == 1, i"next 2: {$ w.way.holds $} {$ w.tree.size() $}");
+}
+
+safe func test_labels_and_lines_count() {
+    let u = ReadWindow(ShortWay(None));
+    u.node = u.mirror.update(0, 0, 10, 10, true);
+    let w = "c".repeat(4096);
+    var extra: list[IpcNodeExtra] = [];
+    for (i in 0..32) { extra.push(IpcNodeExtra(name = w, value = w)); }
+    let more = IpcNodeMore(description = "", roleText = w, verb = w, hasNumber = false, number = "0", least = "0", most = "0", step = "0", level = 0, place = 0, places = 0, rowSpan = 1,
+        columnSpan = 1, row = 0, column = 0, rows = 0, columns = 0, live = -1, isWhole = false, relevant = w, url = "", language = w, shortcut = w, placeholder = "", extra = extra);
+    let one = claim(5, ROLE_LIST, []);
+    let heavy = IpcNode(id = 5, role = ROLE_LIST, name = "", value = "", text = "", states = 0, actions = 1, caret = -1, selectionStart = -1, selectionEnd = -1, isBlock = true, children = [],
+        look = None, more = Some(more));
+    for (i in 0..10) { u.way.give(claims(1, [heavy], 0, [], [], [], true)); }
+    expect(u.way.holds > 10 * 280000, i"count 1: {$ u.way.holds $}");
+    let v = ReadWindow(ShortWay(None));
+    v.node = v.mirror.update(0, 0, 10, 10, true);
+    var all: list[IpcTextLine] = [];
+    for (i in 0..10000) { all.push(IpcTextLine(start = i, place = IpcRect(x = 0, y = 0, w = 1, h = 1))); }
+    v.way.give(claims(1, [], 0, [], [IpcNodeLines(id = 5, lines = all)], [], true));
+    expect(v.way.holds > 900000 and v.way.lies.length() == 0, i"count 2: {$ v.way.holds $}");
+    for (i in 0..50) { if (v.way.lies.length() == 0) { v.way.give(claims(1, [], 0, [], [IpcNodeLines(id = 5, lines = all)], [], true)); } }
+    expect(v.way.lies.length() == 1, "count 3");
+    # The same child named over and over.
+    let x = ReadWindow(ShortWay(None));
+    x.node = x.mirror.update(0, 0, 10, 10, true);
+    var names: list[int] = [];
+    for (i in 0..30000) { names.push(9); }
+    x.way.give(claims(1, [claim(5, ROLE_LIST, names)], 0, [], [], [], true));
+    expect(x.way.lies.length() == 0, "count 4");
+    x.way.give(claims(1, [claim(6, ROLE_LIST, names)], 0, [], [], [], true));
+    expect(x.way.lies.length() == 1, "count 5");
+}
+
+safe func test_deep_and_large() {
+    let w = ReadWindow(ShortWay(None));
+    var chain: list[IpcNode] = [claim(1, ROLE_WEBPAGE, [2])];
+    for (i in 2..3000) { chain.push(claim(i, ROLE_LIST, [i + 1])); }
+    w.gets(claims(1, chain));
+    expect(w.tree.size() == 1002, i"deep 1: {$ w.tree.size() $}");
+    # A window inside of the page, and a root that is no page.
+    w.gets(claims(1, [claim(2, ROLE_WINDOW, [])]));
+    expect(w.way.lies.length() == 1, "deep 2");
+    let v = ReadWindow(ShortWay(None));
+    v.gets(claims(1, [claim(1, ROLE_BUTTON, [])]));
+    expect(v.way.lies.length() == 1 and v.tree.size() == 1, "deep 3");
+    # A round without an end.
+    let u = ReadWindow(ShortWay(None));
+    let long = claim(5, ROLE_LIST, [], "x".repeat(250000));
+    var n = 0;
+    u.node = u.mirror.update(0, 0, 10, 10, true);
+    while (u.way.lies.length() == 0 and n < 1000) {
+        u.way.give(claims(1, [long], 0, [], [], [], true));
+        n = n + 1;
+    }
+    expect(n > 200 and n < 500 and u.way.holds > 60000000, i"large 1: {$ n $} {$ u.way.holds $}");
+    # The same with nothing in it.
+    let e = ReadWindow(ShortWay(None));
+    e.node = e.mirror.update(0, 0, 10, 10, true);
+    for (i in 0..2000) { e.way.give(claims(1, [], 0, [], [], [], true)); }
+    expect(e.way.lies.length() == 0, "large 2");
+    e.way.give(claims(1, [], 0, [], [], [], true));
+    expect(e.way.lies.length() == 1, "large 3");
+}

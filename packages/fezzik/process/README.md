@@ -76,6 +76,10 @@ documents each page has, from the answers that it delivered itself. By that it c
 - the history: 500 entries, and all of the page that is there; the oldest go. While the user is on the way to another address, the page cannot send the tab elsewhere; of what the page itself wants one navigation is on
   its way at a time;
 - the clipboard: one copy shortly after input in the page that is shown, and one paste shortly after the key for it. For a menu call `paste(text)`;
+- the accessibility tree (`EmbeddedPage.access`), only of the page that a window shows and only while a reader is there: the browser asks for what is new and
+  answers the reader from its own copy at once. It builds that from the root, each node once, under its own numbers, at most 50 000 of them and 1000 deep,
+  with 16 MB of text; the place of the page and whether it has the keyboard it knows itself. What came it puts in in two steps and rests four times as long after each, for
+  all windows together. What a reader does goes back by the node's number and counts as an act of the user (`page_access`, `access_mirror`);
 - 12 requests at a time, beside the script; a document waits for its answer alone. What the engine gives up is given up in the browser process, too. Where a
   server sends a request on, the page's policy is asked: a script that runs for 10 s without looking at its network loses that request;
 - what it takes: answers go through the socket in pieces, and a process that does not read gets no more of them. 256 MB may lie in the browser for one process
@@ -131,7 +135,9 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
 - An opener is lost when its window goes to another site; `location.replace` to another site adds an entry; scroll positions and form contents do not
   survive a change of process.
 - 1.2 MB over a web socket and back take about 1 s: bytes are copied one by one (loup#2291).
-- Audio, the accessibility tree and Loup's grants do not reach a sandboxed page.
+- Audio and Loup's grants do not reach a sandboxed page.
+- A reader gets the lines of a text exactly, and within a line places as if every letter were as wide as the others; after a scroll all places are
+  told anew within some tenths of a second.
 - Two processes of one origin cannot have its IndexedDB at the same time. Later the browser process is to own the databases, and page processes ask it.
 - Uploads of a page beyond 32 MB, and what it stores or downloads by itself beyond 64 MB, fail. An embedder that looks at requests gets their bodies as
   `bytes`, which take eight times their size in a native build for that moment. https promises (HSTS) are forgotten when the browser ends. A network process keeps its HTTP cache to itself.

@@ -32,10 +32,11 @@ def size(word, line):
 
 
 class Type:
-    """`least` and `most` bytes on the wire, `handles` at most; `loup` is its name in Loup, `sample` a value for the tests."""
+    """`least` and `most` bytes on the wire, `handles` at most; `loup` is its name in Loup, `sample` a value for the tests;
+    `objects`: it is a class in Loup or holds one."""
 
-    def __init__(self, kind, loup, least, most, sample, handles=0, **more):
-        self.kind, self.loup, self.least, self.most, self.sample, self.handles = kind, loup, least, most, sample, handles
+    def __init__(self, kind, loup, least, most, sample, handles=0, objects=False, **more):
+        self.kind, self.loup, self.least, self.most, self.sample, self.handles, self.objects = kind, loup, least, most, sample, handles, objects
         self.__dict__.update(more)
 
 
@@ -65,12 +66,12 @@ class Schema:
             n, of = size(rest[0], line), self.type(rest[2:], line)
             if of.handles:
                 fail(line, "a list cannot hold handles")
-            return Type("list", f"list[{of.loup}]", 4, 4 + n * of.most, f"[{of.sample}]", of=of, count=n)
+            return Type("list", f"list[{of.loup}]", 4, 4 + n * of.most, f"[{of.sample}]", 0, of.objects, of=of, count=n)
         if head == "maybe":
             of = self.type(rest, line)
             if of.kind == "maybe":
                 fail(line, "maybe twice")
-            return Type("maybe", of.loup + "?", 1, 1 + of.most, f"Some({of.sample})", of.handles, of=of)
+            return Type("maybe", of.loup + "?", 1, 1 + of.most, f"Some({of.sample})", of.handles, of.objects, of=of)
         count = {"bool": 0, "int": 2, "px": 0, "text": 1, "data": 1, "shared": 1, "picture": 0, "channel": 0}.get(head, 0)
         if len(rest) != count:
             fail(line, f"{head} takes {count} words")
@@ -125,12 +126,12 @@ class Schema:
                         fail(number, "the values of an enum have to follow each other")
                     self.enums.append((m[1], values))
                     self.types[m[1]] = self.int_type(numbers[0], numbers[-1], number)
-                elif m := re.fullmatch(r"struct (\w+)", line):
-                    self.claim(m[1], number)
+                elif m := re.fullmatch(r"(struct|object) (\w+)", line):
+                    self.claim(m[2], number)
                     fields = []
-                    self.structs.append((m[1], fields, note, None))
-                    self.open = (m[1], number)
-                    self.types[m[1]] = Type("struct", m[1], 0, 0, "", fields=fields, name=m[1])
+                    self.structs.append((m[2], fields, note, m[1] == "object"))
+                    self.open = (m[2], number)
+                    self.types[m[2]] = Type("struct", m[2], 0, 0, "", 0, m[1] == "object", fields=fields, name=m[2])
                 elif m := re.fullmatch(r"connection (\w+): (\w+) -> (\w+)", line):
                     self.connections.append((m[1], m[2], m[3]))
                 elif m := re.fullmatch(r"connection (\w+): (\w+) <-> (\w+)", line):
@@ -155,6 +156,7 @@ class Schema:
                     me.least += t.least
                     me.most += t.most
                     me.handles += t.handles
+                    me.objects = me.objects or t.objects or t.handles > 0
                     me.sample = f"{me.name}({', '.join(f'{n} = {u.sample}' for n, u, _ in fields)})"
             else:
                 m = re.fullmatch(r"(\w+)(?: asks (\w+))?", line)
@@ -241,9 +243,9 @@ def comment(note, pad):
     return [f"{pad}## {n}" for n in note]
 
 
-def declare(name, fields, note):
+def declare(name, fields, note, is_object=False):
     # A struct cannot hold a class.
-    out = [*comment(note, ""), f"pub {'class' if any(t.handles for _, t, _ in fields) else 'struct'} {name} {{"]
+    out = [*comment(note, ""), f"pub {'class' if is_object or any(t.handles or t.objects for _, t, _ in fields) else 'struct'} {name} {{"]
     for n, t, more in fields:
         out += [*comment(more, "    "), f"    pub let {n}: {t.loup};"]
     return out + ["}", ""]
@@ -281,8 +283,8 @@ def generate(s):
         out += [f"pub const {upper(name)}_{upper(v)}: int = {n};" for v, n in values] + [""]
     every = [t for _, fields, _, _ in s.structs for _, t, _ in fields] + [t for ms in s.directions.values() for _, fields, _ in ms for _, t, _ in fields]
     in_options = {t.of.name for t in every if t.kind == "maybe" and t.of.kind == "struct"}
-    for name, fields, note, _ in s.structs:
-        out += declare(name, fields, note) + writer(name, fields, name in in_options)
+    for name, fields, note, is_object in s.structs:
+        out += declare(name, fields, note, is_object) + writer(name, fields, name in in_options)
         out += [f"safe func read{name}(edits r: IpcReader): {name} {{"]
         for n, t, _ in fields:
             out += read_value(t, n + "_", 1)

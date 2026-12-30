@@ -13,6 +13,11 @@ from .roles import (isInlineRole, ROLE_WINDOW);
 # More than these wait for nobody: what is lost is told with EV_LOST.
 const MOST_EVENTS: int = 20000;
 const MOST_READ: int = 20000;
+# The bytes that one place in a live region says at once, and all regions together in one round.
+const LONG_WORD: int = 65536;
+const MOST_WORDS: int = 262144;
+# The nodes that are looked at for that in one round.
+const MOST_VISITS: int = 200000;
 
 final class Nobody implements AccessOwner {
     pub func constructor() {}
@@ -22,6 +27,9 @@ final class HeldOwner {
     pub let owner: AccessOwner;
     pub func constructor(owner: AccessOwner) { self.owner = owner; }
 }
+
+# The first characters of a text, at most so many bytes of them.
+func startOf(s: string, most: int): string { return s.slice(0, most // 4); }
 
 pub class AccessTree {
     var nodes: dict[int, AccessNode];
@@ -41,9 +49,15 @@ pub class AccessTree {
     # Live regions with something new, and what: "" for the whole region.
     var liveIds: list[int];
     var liveTexts: list[string];
+    var liveBytes: int;
+    ## The nodes that the last `settle` looked at for its live regions.
+    pub var visits: int;
     var quiet: bool;
-    # Places that `put` has yet to fill, and children that came since `settle`.
+    # Places for children that were named before they came: whether `put` has yet to fill them, and how many are open. A filled one stays until none is
+    # open or many are filled: to take one out of a large table takes as long as the table is.
     var fresh: dict[int, bool];
+    var openPlaces: int;
+    # Children that came since `settle`.
     var newcomers: list[int];
 
     ## `role` is that of the root: ROLE_APPLICATION for a program with several windows, else ROLE_WINDOW.
@@ -59,8 +73,11 @@ pub class AccessTree {
         self.orphans = [];
         self.liveIds = [];
         self.liveTexts = [];
+        self.liveBytes = 0;
+        self.visits = 0;
         self.quiet = false;
         self.fresh = {};
+        self.openPlaces = 0;
         self.newcomers = [];
         let top = AccessNode(1, role);
         safe { top.name = name; }
@@ -128,8 +145,9 @@ pub class AccessTree {
             Some(old) => {
                 n.parent = old.parent;
                 self.nodes[id] = n;
-                if (self.fresh.containsKey(id)) {
-                    self.fresh.remove(id);
+                if (self.fresh.get(id) ?? false) {
+                    self.fresh[id] = false;
+                    self.openPlaces = self.openPlaces - 1;
                     for (c in n.children) { self.adopt(c, id); }
                     return;
                 }
@@ -148,12 +166,15 @@ pub class AccessTree {
                 child.parent = p;
                 self.nodes[c] = child;
                 self.fresh[c] = true;
+                self.openPlaces = self.openPlaces + 1;
             }
         }
     }
 
     safe modifier func compare(old: AccessNode, n: AccessNode): void {
         let id = n.id;
+        # Whoever listens reads all anew, and nothing speaks: what is different here is of no use.
+        if (self.quiet and self.events.length() == 1 and self.events[0].kind == EV_LOST) { return; }
         if (old.role != n.role) { self.tell(AccessEvent(kind = EV_ROLE, id = id)); }
         if (old.name != n.name) { self.tell(AccessEvent(kind = EV_NAME, id = id)); }
         if (old.description != n.description) { self.tell(AccessEvent(kind = EV_DESCRIPTION, id = id)); }
@@ -257,12 +278,21 @@ pub class AccessTree {
             }
         }
         self.orphans = [];
+        self.tidyPlaces();
         if (gone.length() > 0) { dropGone(edits: self.nodes, GoneNumbers(gone)); }
         if (self.focus >= 0 and !self.nodes.containsKey(self.focus)) { self.focus = -1; }
-        for (c in self.newcomers) { if (self.nodes.containsKey(c)) { self.liveChange(c, self.readOut(c)); } }
+        self.visits = 0;
+        if (!self.quiet) { self.hear(self.newcomers); }
         self.newcomers = [];
         self.speak();
         return gone;
+    }
+
+    safe modifier func tidyPlaces(): void {
+        if (self.fresh.length() == 0 or (self.openPlaces > 0 and self.fresh.length() < 2 * self.openPlaces + 1000)) { return; }
+        var open: dict[int, bool] = {};
+        if (self.openPlaces > 0) { for (id in self.fresh.keys()) { if (self.fresh.get(id) ?? false) { open[id] = true; } } }
+        self.fresh = open;
     }
 
     ## Takes a node that its caller hung somewhere out again.
@@ -314,9 +344,51 @@ pub class AccessTree {
 
     # ---------------------------------------------------------------- live regions
 
+    # New nodes under live regions: what they say. One that lies in another new one of the same region is said with that.
+    safe modifier func hear(all: list[int]): void {
+        if (all.length() == 0) { return; }
+        var isNew: dict[int, bool] = {};
+        for (c in all) { isNew[c] = true; }
+        # Of a node: whether a live region is around it, or is it, and whether between the two one is new.
+        var known: dict[int, (bool, bool)] = {};
+        for (c in all) {
+            if (self.liveBytes >= MOST_WORDS or self.visits >= MOST_VISITS) { break; }
+            var path: list[int] = [];
+            var at = c;
+            while (at >= 0 and !known.containsKey(at)) {
+                match (self.nodes.get(at)) {
+                    Some(n) => {
+                        path.push(at);
+                        at = n.parent;
+                    }
+                    None => { at = -1; }
+                }
+            }
+            for (var i = path.length() - 1; i >= 0; i = i - 1) {
+                let id = path[i];
+                match (self.nodes.get(id)) {
+                    Some(n) => {
+                        let (isIn, isUnder) = known.get(n.parent) ?? (false, false);
+                        let isRegion = n.live != LIVE_NONE;
+                        known[id] = (isIn or isRegion, isNew.containsKey(id) or (isUnder and !isRegion));
+                    }
+                    None => {}
+                }
+            }
+            match (self.nodes.get(c)) {
+                Some(n) => {
+                    let (isIn, isUnder) = known.get(n.parent) ?? (false, false);
+                    if (n.live == LIVE_NONE and (!isIn or isUnder)) { continue; }
+                    self.liveChange(c, self.wordsOf(c));
+                }
+                None => {}
+            }
+        }
+    }
+
     # Something under a node says `text` now: notes it for the live region around it.
     safe modifier func liveChange(id: int, text: string): void {
-        if (self.quiet or text == "") { return; }
+        if (self.quiet or text == "" or self.liveBytes >= MOST_WORDS) { return; }
         var at = id;
         var whole = false;
         var steps = 0;
@@ -328,7 +400,9 @@ pub class AccessTree {
                         if (n.live < LIVE_POLITE or n.has(ST_BUSY)) { return; }
                         if (n.relevant != "") { if (!n.relevant.contains("additions") and !n.relevant.contains("text") and !n.relevant.contains("all")) { return; } }
                         self.liveIds.push(at);
-                        self.liveTexts.push(if (whole) { "" } else { text });
+                        let some = if (text.byteLength() > LONG_WORD) { startOf(text, LONG_WORD) } else { text };
+                        self.liveTexts.push(if (whole) { "" } else { some });
+                        self.liveBytes = self.liveBytes + 16 + (if (whole) { 0 } else { some.byteLength() });
                         return;
                     }
                     at = n.parent;
@@ -345,21 +419,34 @@ pub class AccessTree {
         let texts = self.liveTexts;
         self.liveIds = [];
         self.liveTexts = [];
-        var done: dict[int, bool] = {};
+        self.liveBytes = 0;
+        var said_ = 0;
+        # By region, in the order in which they come.
+        var places: dict[int, int] = {};
+        var regions: list[int] = [];
+        var all: list[list[string]] = [];
         for (i in 0..ids.length()) {
             let id = ids[i];
-            if (done.containsKey(id)) { continue; }
-            done[id] = true;
+            if (!places.containsKey(id)) {
+                places[id] = regions.length();
+                regions.push(id);
+                all.push([]);
+            }
+            all[places[id]].push(texts[i]);
+        }
+        for (i in 0..regions.length()) {
+            if (said_ >= MOST_WORDS) { break; }
+            let id = regions[i];
             var parts: list[string] = [];
             var whole = false;
-            for (var k = i; k < ids.length(); k = k + 1) {
-                if (ids[k] != id) { continue; }
-                if (texts[k] == "") { whole = true; }
-                if (parts.length() < 100) { parts.push(texts[k]); }
+            for (t in all[i]) {
+                if (t == "") { whole = true; }
+                if (parts.length() < 100) { parts.push(t); }
             }
             match (self.nodes.get(id)) {
                 Some(n) => {
-                    let said = if (whole) { self.readOut(id) } else { parts.join(" ") };
+                    let said = if (whole) { self.wordsOf(id) } else { parts.join(" ") };
+                    said_ = said_ + said.byteLength();
                     if (said != "") { self.tell(AccessEvent(kind = EV_LIVE, id = id, other = n.live, text = said)); }
                 }
                 None => {}
@@ -367,22 +454,40 @@ pub class AccessTree {
         }
     }
 
-    ## All that a node and those under it say.
+    ## All that a node and those under it say, up to about `most` bytes.
     pub func readOut(top: int): string {
+        var some = [MOST_READ];
+        return self.wordsUnder(top, 1073741824, edits: some);
+    }
+    safe modifier func wordsOf(top: int): string {
+        var some = [MOST_VISITS - self.visits];
+        let out = self.wordsUnder(top, LONG_WORD, edits: some);
+        self.visits = MOST_VISITS - some[0];
+        return out;
+    }
+    # `may`: how many nodes may still be looked at.
+    func wordsUnder(top: int, most: int, edits may: list[int]): string {
+        var left = most;
         var parts: list[string] = [];
         var work: list[int] = [top];
         var seen = 0;
-        while (work.length() > 0 and seen < MOST_READ) {
+        while (work.length() > 0 and seen < MOST_READ and left > 0 and may[0] > 0) {
+            may[0] = may[0] - 1;
             let id = work.pop();
             seen = seen + 1;
             match (self.nodes.get(id)) {
                 Some(n) => {
                     if (n.children.length() == 0) {
-                        let said = spoken(n);
+                        let whole = spoken(n);
+                        let said = if (whole.byteLength() > left) { startOf(whole, left) } else { whole };
+                        left = left - said.byteLength();
                         if (said != "") { parts.push(said); }
                         if (n.value != "" and !n.has(ST_PROTECTED)) {
                             parts.push(" ");
-                            parts.push(n.value);
+                            let value = n.value;
+                            let some = if (value.byteLength() > left) { startOf(value, if (left > 0) { left } else { 0 }) } else { value };
+                            left = left - some.byteLength();
+                            parts.push(some);
                         }
                     }
                     if (!isInlineRole(n.role)) { parts.push(" "); }

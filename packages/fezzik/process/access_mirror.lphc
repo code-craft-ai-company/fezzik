@@ -1,0 +1,720 @@
+@mode(host.native)
+
+# The nodes of a page in another process, in the tree of its window. The page process tells what changes, a reader is answered from here at once: nothing
+# waits for a page. What the process says is a claim. Whatever it is, here it becomes a tree of nodes of its own page, with numbers of this process, inside
+# the page's part of the window.
+
+from fezzik.access.node import (AccessNode, AccessOwner, AccessRect, AccessRequest, Relation, ACT_SELECT_TEXT, ST_ACTIVE, ST_BUSY, TextLook);
+from fezzik.access.points import (pointsOf);
+from fezzik.access.roles import (ROLE_WEBPAGE, ROLE_WINDOW);
+from fezzik.access.tree import (AccessTree);
+from fezzik.dom.syntax import (parseNumber);
+from fezzik.ipc.messages import (AccessAct, AccessOff, AccessSelect, AccessState, AskAccess, FromPage, IpcNode, IpcNodeMore, IpcRelation,
+    IpcTextLine, IpcTextLook, ToPage);
+from system.time import (monotonicNs);
+from .convert import (WHOLE_TEXT, cutText);
+from .page_access import (LINE_BYTES, MOST_DEEP, MOST_LINES, MOST_SAID, MOST_TARGETS, MOST_TOLD, NAME_BYTES, NODE_BYTES, PLACE_BYTES, weightOf);
+
+# A round of changes comes in so many messages at most.
+const MOST_ROUND: int = 2000;
+# What the nodes of a page weigh at most: the last one that an honest process tells in full may go past the limit of the texts.
+const MOST_WEIGHT: int = MOST_SAID + 4194304 + MOST_TOLD * (NODE_BYTES + NAME_BYTES);
+# With more nodes than this in one round, live regions do not speak.
+const MANY: int = 2000;
+# After a round that took so long to put in, it rests for this many times that.
+const REST: int = 4;
+
+## The process of the page, as far as this needs it.
+pub interface AccessWay {
+    func ask(m: ToPage, done: fn(Result[FromPage, string]): void): int;
+    func tell(m: ToPage): bool;
+    ## So many bytes lie here for that page's reader.
+    func readerHolds(page: int, bytes_: int): void;
+    ## It has said what no honest process says.
+    func lied(what: string): void;
+}
+
+## How long all pages together rest: what they send for a reader is put in by the one thread that serves the windows.
+pub class ReaderPace {
+    pub var restsUntil: int;
+    pub func constructor() { self.restsUntil = 0; }
+    ## A round began to be put in at `begun`, ns, and is in now.
+    pub safe modifier func worked(begun: int): void {
+        let done = monotonicNs();
+        self.restsUntil = done + (done - begun) * REST;
+    }
+    pub func isResting(): bool { return monotonicNs() < self.restsUntil; }
+}
+
+# Of a node of the page: what is in the tree, and what has come of it with the round that is under way. One object for all of it, for a page has many.
+class MirrorNode {
+    ## The page's number.
+    pub let number: int;
+    ## In the tree.
+    pub let id: int;
+    pub var children: list[int];
+    pub var weight: int;
+    pub var rect: AccessRect?;
+    pub var lines: list[IpcTextLine];
+    pub var relations: list[IpcRelation];
+    pub var targets: int;
+    ## What the round says it is now; None: nothing of it.
+    pub var made: AccessNode?;
+    pub var newNames: list[int];
+    pub var newWeight: int;
+    ## While the tree is built: the build that has seen it, how deep it lies, and the numbers of its children, in the tree as well.
+    pub var seenBy: int;
+    pub var deep: int;
+    pub var good: list[int];
+    pub var under: list[int];
+    pub func constructor(number: int, id: int) {
+        self.number = number;
+        self.id = id;
+        self.children = [];
+        self.weight = 0;
+        self.rect = None;
+        self.lines = [];
+        self.relations = [];
+        self.targets = 0;
+        self.made = None;
+        self.newNames = [];
+        self.newWeight = 0;
+        self.seenBy = 0;
+        self.deep = 0;
+        self.good = [];
+        self.under = [];
+    }
+    pub safe modifier func comes(made: AccessNode, names: list[int], weight: int): void {
+        self.made = Some(made);
+        self.newNames = names;
+        self.newWeight = weight;
+    }
+    ## What came is in the tree, or is not wanted.
+    pub safe modifier func rests(): void {
+        self.made = None;
+        self.newNames = [];
+    }
+    pub safe modifier func seen(by: int, deep: int): void {
+        self.seenBy = by;
+        self.deep = deep;
+    }
+    pub safe modifier func leads(good: list[int], under: list[int]): void {
+        self.good = good;
+        self.under = under;
+    }
+    ## It has them now, and weighs that.
+    pub safe modifier func settles(): void {
+        self.children = self.good;
+        self.good = [];
+        self.under = [];
+        if (self.made != None) { self.weight = self.newWeight; }
+        self.rests();
+    }
+    pub safe modifier func stands(rect: AccessRect?): void { self.rect = rect; }
+    pub safe modifier func written(lines: list[IpcTextLine]): void { self.lines = lines; }
+    pub safe modifier func relates(all: list[IpcRelation]): void {
+        self.relations = all;
+        self.targets = endsOf(all);
+    }
+}
+
+# The ends of all relations of a node; one without an end counts as one.
+func endsOf(all: list[IpcRelation]): int {
+    var n = 0;
+    for (r in all) { n = n + 1 + r.targets.length(); }
+    return n;
+}
+
+pub class AccessMirror implements AccessOwner {
+    let tree: AccessTree;
+    let way: AccessWay;
+    let page: int;
+    # The user does something through the reader: which ACT_*. False: it goes nowhere, for the page is not what is shown any more.
+    var acted: fn(int): bool;
+    var owner: int;
+    # By the page's numbers, and back.
+    var known: dict[int, MirrorNode];
+    var numbers: dict[int, int];
+    var root: int;
+    var focus: int;
+    # What has come of a round, and whether it is all there.
+    var parts: int;
+    var coming: int;
+    var comingFocus: int;
+    var fresh: dict[int, MirrorNode];
+    var loaded: list[int];
+    var weight: int;
+    # And how much of it there is: nodes, all their children, places, lines, ends of relations.
+    var newNodes: int;
+    var newNames: int;
+    var newPlaces: int;
+    var newLines: int;
+    var newEnds: int;
+    # What is in the tree of the last two.
+    var lines: int;
+    var ends: int;
+    var builds: int;
+    # What the first step has found, from the root down.
+    var isWalked: bool;
+    var order: list[MirrorNode];
+    var orderWeight: int;
+    var isWhole: bool;
+    var isAsked: bool;
+    var isClosed: bool;
+    let pace: ReaderPace;
+    # What the nodes in the tree weigh.
+    var bytes_: int;
+    # The page's part of the window.
+    var x: int;
+    var y: int;
+    var w: int;
+    var h: int;
+
+    pub safe func constructor(edits tree: AccessTree, way: AccessWay, page: int, pace: ReaderPace, acted: fn(int): bool) {
+        self.tree = tree;
+        self.way = way;
+        self.page = page;
+        self.acted = acted;
+        self.owner = -1;
+        self.known = {};
+        self.numbers = {};
+        self.root = 0;
+        self.focus = 0;
+        self.parts = 0;
+        self.coming = 0;
+        self.comingFocus = 0;
+        self.fresh = {};
+        self.loaded = [];
+        self.builds = 0;
+        self.isWalked = false;
+        self.order = [];
+        self.orderWeight = 0;
+        self.weight = 0;
+        self.newNodes = 0;
+        self.newNames = 0;
+        self.newPlaces = 0;
+        self.newLines = 0;
+        self.newEnds = 0;
+        self.lines = 0;
+        self.ends = 0;
+        self.isWhole = false;
+        self.isAsked = false;
+        self.isClosed = false;
+        self.pace = pace;
+        self.bytes_ = 0;
+        self.x = 0;
+        self.y = 0;
+        self.w = 0;
+        self.h = 0;
+        self.owner = tree.addOwner(self);
+    }
+
+    ## Puts in what has come, asks for what comes next, and answers the page's node in the tree, -1 for none.
+    pub safe modifier func update(x: int, y: int, w: int, h: int, isFocused: bool): int {
+        self.x = x;
+        self.y = y;
+        self.w = w;
+        self.h = h;
+        if (self.isWhole and !self.pace.isResting()) {
+            let begun = monotonicNs();
+            self.putIn();
+            self.pace.worked(begun);
+            self.weigh();
+        }
+        if (!self.isAsked and !self.isWhole and !self.isClosed and !self.pace.isResting()) { self.ask(); }
+        match (self.known.get(self.root)) {
+            Some(r) => {
+                # Only while the keyboard goes to the page: else its word would take a reader away from the browser's own controls.
+                if (isFocused) {
+                    let at = match (self.known.get(self.focus)) {
+                        Some(f) => f.id,
+                        None => r.id,
+                    };
+                    self.tree.setFocus(at);
+                }
+                return r.id;
+            }
+            None => { return -1; }
+        }
+    }
+
+    pub func isWaiting(): bool { return self.isAsked; }
+    ## A round lies here whole and is not in the tree yet.
+    pub func isReady(): bool { return self.isWhole; }
+
+    safe modifier func ask(): void {
+        self.isAsked = true;
+        let me = self;
+        let note = AskAccess(page = self.page);
+        self.way.ask(ToPage.AskAccess(note), func(r: Result[FromPage, string]): void {
+            match (r) {
+                Ok(m) => {
+                    match (m) {
+                        FromPage.AccessState(s) => { safe { me.take(s); } }
+                        _ => {}
+                    }
+                }
+                Err(e) => {}
+            }
+        });
+    }
+
+    ## A part of a round.
+    pub safe modifier func take(s: AccessState): void {
+        self.isAsked = false;
+        if (self.isClosed) { return; }
+        # Another page: the one before does not lie here beside it.
+        if (s.root != self.root) { self.clear(); }
+        # Nor what came of the round for one that is gone.
+        if (self.parts > 0 and s.root != self.coming) { self.drop(); }
+        self.parts = self.parts + 1;
+        self.coming = s.root;
+        self.comingFocus = s.focus;
+        self.count(s);
+        if (self.parts > MOST_ROUND or self.weight > MOST_WEIGHT + MOST_TOLD * PLACE_BYTES + MOST_LINES * LINE_BYTES * 2 or self.newNodes > MOST_TOLD or self.newNames > MOST_TOLD
+            or self.newPlaces > MOST_TOLD or self.newLines > MOST_LINES * 2 or self.newEnds > MOST_TARGETS * 2) {
+            self.drop();
+            self.way.lied("the tree for a reader is too large.");
+            return;
+        }
+        if (!self.gather(s)) {
+            self.drop();
+            self.way.lied("the tree for a reader has a window in it.");
+            return;
+        }
+        self.weigh();
+        if (self.isClosed) { return; }
+        if (s.isMore) { self.ask(); } else { self.isWhole = true; }
+    }
+
+    # What came of a round is thrown away, or has been put in.
+    safe modifier func drop(): void {
+        for (k in self.fresh.values()) { k.rests(); }
+        self.fresh = {};
+        self.order = [];
+        self.isWalked = false;
+        self.parts = 0;
+        self.loaded = [];
+        self.weight = 0;
+        self.newNodes = 0;
+        self.newNames = 0;
+        self.newPlaces = 0;
+        self.newLines = 0;
+        self.newEnds = 0;
+    }
+
+    # What is known of a node, or has come for the first time.
+    func nodeAsked(number: int): MirrorNode? {
+        match (self.known.get(number)) {
+            Some(k) => { return Some(k); }
+            None => { return self.fresh.get(number); }
+        }
+    }
+
+    # False: no honest page has such a node. Values become objects here: a round is looked through several times.
+    safe modifier func gather(s: AccessState): bool {
+        for (n in s.nodes) {
+            let number = n.id;
+            if (n.role == ROLE_WINDOW or (number == s.root and n.role != ROLE_WEBPAGE)) { return false; }
+            let one = self.nodeAsked(number) ?? MirrorNode(number, self.tree.newId());
+            let names = n.children;
+            let made = nodeIn(n, one.id, self.owner);
+            one.comes(made, names, weightOf(n));
+            self.fresh[number] = one;
+        }
+        for (p in s.places) {
+            match (self.nodeAsked(p.id)) {
+                Some(k) => {
+                    k.stands(match (p.place) {
+                        Some(r) => Some(AccessRect(x = r.x, y = r.y, w = r.w, h = r.h)),
+                        None => None,
+                    });
+                }
+                None => {}
+            }
+        }
+        # Those of nodes that are not in the tree yet are counted when they come into it.
+        for (l in s.lines) {
+            let lines = l.lines;
+            match (self.nodeAsked(l.id)) {
+                Some(k) => {
+                    if (self.known.containsKey(l.id)) { self.lines = self.lines + lines.length() - k.lines.length(); }
+                    k.written(lines);
+                }
+                None => {}
+            }
+        }
+        for (r in s.relations) {
+            let all = r.all;
+            match (self.nodeAsked(r.id)) {
+                Some(k) => {
+                    if (self.known.containsKey(r.id)) { self.ends = self.ends + endsOf(all) - k.targets; }
+                    k.relates(all);
+                }
+                None => {}
+            }
+        }
+        for (id in s.loaded) { self.loaded.push(id); }
+        return true;
+    }
+
+    safe modifier func count(s: AccessState): void {
+        var weight = 200 + s.loaded.length() * NAME_BYTES + s.places.length() * PLACE_BYTES;
+        for (n in s.nodes) {
+            weight = weight + weightOf(n);
+            self.newNames = self.newNames + n.children.length();
+        }
+        for (l in s.lines) {
+            self.newLines = self.newLines + 1 + l.lines.length();
+            weight = weight + (1 + l.lines.length()) * LINE_BYTES;
+        }
+        for (r in s.relations) {
+            let ends = 1 + endsOf(r.all);
+            self.newEnds = self.newEnds + ends;
+            weight = weight + ends * LINE_BYTES;
+        }
+        self.newNodes = self.newNodes + s.nodes.length();
+        self.newPlaces = self.newPlaces + s.places.length();
+        self.weight = self.weight + weight;
+    }
+
+    safe modifier func weigh(): void { self.way.readerHolds(self.page, self.weight + self.bytes_ + self.known.length() * PLACE_BYTES + (self.lines + self.ends) * LINE_BYTES); }
+
+    # In two steps, with a rest between them: for a large page each takes a while. The first changes nothing in the tree.
+    safe modifier func putIn(): void {
+        if (!self.isWalked and self.coming != 0) {
+            self.isWalked = true;
+            self.walk();
+            return;
+        }
+        self.isWhole = false;
+        self.isWalked = false;
+        self.root = self.coming;
+        self.focus = self.comingFocus;
+        if (self.root != 0) {
+            self.build();
+            if (self.lines > MOST_LINES * 2 or self.ends > MOST_TARGETS * 2) { self.way.lied("the tree for a reader has too many lines."); }
+        }
+        self.drop();
+    }
+
+    # From the root down: every node once, under the first that names it, and none that was not told.
+    safe modifier func walk(): void {
+        let fresh = self.fresh;
+        let before = self.known;
+        let by = self.builds + 1;
+        self.builds = by;
+        var order: list[MirrorNode] = [];
+        var weight = 0;
+        var work: list[MirrorNode] = [];
+        match (self.nodeAsked(self.coming)) {
+            Some(top) => {
+                top.seen(by, 0);
+                work.push(top);
+            }
+            None => {}
+        }
+        var found = work.length();
+        while (work.length() > 0) {
+            let one = work.pop();
+            order.push(one);
+            let isNew = one.made != None;
+            let names = if (isNew) { one.newNames } else { one.children };
+            weight = weight + (if (isNew) { one.newWeight } else { one.weight });
+            var good: list[int] = [];
+            var under: list[int] = [];
+            var kids: list[MirrorNode] = [];
+            if (one.deep < MOST_DEEP) {
+                for (c in names) {
+                    if (found >= MOST_TOLD) { break; }
+                    match (before.get(c) ?? fresh.get(c)) {
+                        Some(k) => {
+                            if (k.seenBy == by) { continue; }
+                            k.seen(by, one.deep + 1);
+                            found = found + 1;
+                            good.push(c);
+                            under.push(k.id);
+                            kids.push(k);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            one.leads(good, under);
+            for (var i = kids.length() - 1; i >= 0; i = i - 1) { work.push(kids[i]); }
+        }
+        self.order = order;
+        self.orderWeight = weight;
+    }
+    safe modifier func build(): void {
+        let t = self.tree;
+        let fresh = self.fresh;
+        let before = self.known;
+        let order = self.order;
+        self.order = [];
+        if (self.orderWeight > MOST_WEIGHT) {
+            self.way.lied("the tree for a reader is too large.");
+            return;
+        }
+        # A page that is only now being read is no news, nor is one that is all new.
+        var isQuiet = fresh.length() > MANY or !before.containsKey(self.root) or self.loaded.length() > 0;
+        match (fresh.get(self.root)) {
+            Some(n) => {
+                match (n.made) {
+                    Some(m) => { if (m.has(ST_BUSY)) { isQuiet = true; } }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        var now: dict[int, MirrorNode] = {};
+        var numbers: dict[int, int] = {};
+        self.lines = 0;
+        self.ends = 0;
+        t.setQuiet(isQuiet);
+        for (one in order) {
+            self.lines = self.lines + one.lines.length();
+            self.ends = self.ends + one.targets;
+            now[one.number] = one;
+            numbers[one.id] = one.number;
+            let under = one.under;
+            match (one.made) {
+                Some(m) => {
+                    let made = m;
+                    made.children = under;
+                    t.put(edits: made);
+                }
+                None => { if (one.children != one.good) { t.setChildren(one.id, under); } }
+            }
+            one.settles();
+        }
+        self.bytes_ = self.orderWeight;
+        self.known = now;
+        self.numbers = numbers;
+        let gone = t.settle();
+        for (id in self.loaded) {
+            match (now.get(id)) {
+                Some(k) => { t.loaded(k.id); }
+                None => {}
+            }
+        }
+        t.setQuiet(false);
+    }
+
+    safe modifier func clear(): void {
+        match (self.known.get(self.root)) {
+            Some(r) => { self.tree.remove(r.id); }
+            None => {}
+        }
+        self.known = {};
+        self.numbers = {};
+        self.bytes_ = 0;
+        self.lines = 0;
+        self.ends = 0;
+        self.root = 0;
+    }
+
+    ## The reader or the page is gone.
+    pub safe modifier func close(): void {
+        if (self.isClosed) { return; }
+        self.isClosed = true;
+        self.clear();
+        self.drop();
+        self.isWhole = false;
+        self.tree.dropOwner(self.owner);
+        self.acted = func(action: int): bool { return false; };
+        self.way.readerHolds(self.page, 0);
+        self.way.tell(ToPage.AccessOff(AccessOff(page = self.page)));
+    }
+
+    # ---------------------------------------------------------------- AccessOwner
+
+    func nodeOf(id: int): MirrorNode? {
+        match (self.numbers.get(id)) {
+            Some(n) => { return self.known.get(n); }
+            None => { return None; }
+        }
+    }
+
+    ## The tree has looked whether the node can do it. The page learns of it as soon as it has time.
+    pub override func perform(id: int, r: AccessRequest): bool {
+        match (self.numbers.get(id)) {
+            Some(n) => {
+                let text = r.text;
+                let act = self.acted;
+                if (!act(r.action)) { return false; }
+                let note = AccessAct(page = self.page, node = n, action = r.action, text = cutText(text, WHOLE_TEXT), number = r.number.to_string(), start = placeIn(r.start), end = placeIn(r.end));
+                safe { return self.way.tell(ToPage.AccessAct(note)); }
+            }
+            None => { return false; }
+        }
+    }
+    pub override func selectAcross(from_: int, start: int, to: int, end: int): bool {
+        let a = self.numbers.get(from_) ?? 0;
+        let b = self.numbers.get(to) ?? 0;
+        if (a == 0 or b == 0) { return false; }
+        let act = self.acted;
+        if (!act(ACT_SELECT_TEXT)) { return false; }
+        let note = AccessSelect(page = self.page, first = a, start = placeIn(start), last = b, end = placeIn(end));
+        safe { return self.way.tell(ToPage.AccessSelect(note)); }
+    }
+    ## Of a node that is seen in part, the part that lies in the page: a reader that moves the mouse to it stays in the page.
+    pub override func placeOf(id: int): AccessRect? {
+        # Where the page is this process knows itself, and what is looked for at a point is looked for in there.
+        if ((self.numbers.get(id) ?? 0) == self.root) { return Some(AccessRect(x = self.x, y = self.y, w = self.w, h = self.h)); }
+        match (self.nodeOf(id)) {
+            Some(k) => {
+                match (k.rect) {
+                    Some(r) => {
+                        let left = if (r.x > 0) { r.x } else { 0 };
+                        let top = if (r.y > 0) { r.y } else { 0 };
+                        let right = if (r.x + r.w < self.w) { r.x + r.w } else { self.w };
+                        let bottom = if (r.y + r.h < self.h) { r.y + r.h } else { self.h };
+                        if (left < right and top < bottom) { return Some(AccessRect(x = self.x + left, y = self.y + top, w = right - left, h = bottom - top)); }
+                        return Some(AccessRect(x = self.x + r.x, y = self.y + r.y, w = r.w, h = r.h));
+                    }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+    ## Whole lines are where they are; within one, every code point is taken to be as wide as the others.
+    pub override func textPlaces(id: int, start: int, end: int): list[AccessRect] {
+        var out: list[AccessRect] = [];
+        match (self.nodeOf(id)) {
+            Some(k) => {
+                let count = self.pointsIn(id);
+                let at = k.rect ?? AccessRect(x = 0, y = 0, w = 0, h = 0);
+                if (k.rect == None) { return out; }
+                for ((i, l) in k.lines.enumerate()) {
+                    let a = l.start;
+                    let b = if (i + 1 < k.lines.length()) { k.lines[i + 1].start } else { count };
+                    let from_ = if (start > a) { start } else { a };
+                    let to = if (end < b) { end } else { b };
+                    if (from_ >= to) { continue; }
+                    let r = l.place;
+                    let left = r.w * (from_ - a) // (b - a);
+                    let right = r.w * (to - a) // (b - a);
+                    out.push(AccessRect(x = self.x + at.x + r.x + left, y = self.y + at.y + r.y, w = right - left, h = r.h));
+                }
+            }
+            None => {}
+        }
+        return out;
+    }
+    func pointsIn(id: int): int {
+        match (self.tree.node(id)) {
+            Some(n) => { return pointsOf(if (n.isText()) { n.text } else { n.value }).length(); }
+            None => { return 0; }
+        }
+    }
+    pub override func relationsOf(id: int): list[Relation] {
+        var out: list[Relation] = [];
+        match (self.nodeOf(id)) {
+            Some(k) => {
+                for (r in k.relations) {
+                    var targets: list[int] = [];
+                    for (t in r.targets) {
+                        match (self.known.get(t)) {
+                            Some(other) => { targets.push(other.id); }
+                            None => {}
+                        }
+                    }
+                    if (targets.length() > 0) { out.push(Relation(kind = r.kind, targets = targets)); }
+                }
+            }
+            None => {}
+        }
+        return out;
+    }
+}
+
+func placeIn(n: int): int { return if (n < 0) { 0 } else if (n > 2147483647) { 2147483647 } else { n }; }
+
+func numberIn(s: string): float {
+    let n = parseNumber(s) ?? 0.0;
+    # Neither endless nor no number at all.
+    return if (n - n == 0.0) { n } else { 0.0 };
+}
+
+func nodeIn(n: IpcNode, id: int, owner: int): AccessNode {
+    let made = AccessNode(id, n.role);
+    let name = n.name;
+    let value = n.value;
+    let text = n.text;
+    safe {
+        made.owner = owner;
+        made.name = name;
+        made.value = value;
+        made.text = text;
+        # Of windows alone.
+        made.states = n.states & (268435455 ^ ST_ACTIVE);
+        made.actions = n.actions;
+        made.isBlock = n.isBlock;
+        if (n.caret >= 0 or n.selectionStart >= 0) {
+            let most = pointsOf(if (made.isText()) { text } else { value }).length();
+            made.caret = if (n.caret > most) { most } else { n.caret };
+            if (n.selectionStart >= 0 and n.selectionStart <= n.selectionEnd and n.selectionEnd <= most) {
+                made.selectionStart = n.selectionStart;
+                made.selectionEnd = n.selectionEnd;
+            }
+        }
+        match (n.look) {
+            Some(l) => {
+                let family = l.family;
+                made.look = Some(TextLook(family = family, size = l.size, weight = l.weight, italic = l.italic, color = l.color, background = l.background, decoration = l.decoration));
+            }
+            None => {}
+        }
+        match (n.more) {
+            Some(m) => { moreIn(edits: made, m); }
+            None => {}
+        }
+    }
+    return made;
+}
+
+safe func moreIn(edits made: AccessNode, m: IpcNodeMore): void {
+    let description = m.description;
+    let roleText = m.roleText;
+    let verb = m.verb;
+    let number = m.number;
+    let least = m.least;
+    let most = m.most;
+    let step = m.step;
+    let relevant = m.relevant;
+    let url = m.url;
+    let language = m.language;
+    let shortcut = m.shortcut;
+    let placeholder = m.placeholder;
+    made.description = description;
+    made.roleText = roleText;
+    made.verb = verb;
+    made.hasNumber = m.hasNumber;
+    made.number = numberIn(number);
+    made.least = numberIn(least);
+    made.most = numberIn(most);
+    made.step = numberIn(step);
+    made.level = m.level;
+    made.place = m.place;
+    made.places = m.places;
+    made.rowSpan = m.rowSpan;
+    made.columnSpan = m.columnSpan;
+    made.row = m.row;
+    made.column = m.column;
+    made.rows = m.rows;
+    made.columns = m.columns;
+    made.live = m.live;
+    made.isWhole = m.isWhole;
+    made.relevant = relevant;
+    made.url = url;
+    made.language = language;
+    made.shortcut = shortcut;
+    made.placeholder = placeholder;
+    for (e in m.extra) {
+        let name = e.name;
+        let value = e.value;
+        made.extra.push((name, value));
+    }
+}
