@@ -2,13 +2,14 @@
 
 # The process of a site's pages: enters its sandbox, makes its engine, and from then on does what the browser process says.
 
-from fezzik.ipc.messages import (AccessState, Address, Scrolled, Settled, Evaluated, FrameReady, FromPage, IpcCaret, IpcFound, IpcRect, IpcStep, MOUSE_MOVE, ToPage, ToPageArrival);
+from fezzik.engine.windows import (FarWindows);
+from fezzik.ipc.messages import (CloseFar, PostFar, SendFar, AccessState, Address, Scrolled, Settled, Evaluated, FrameReady, FromPage, IpcCaret, IpcFound, IpcRect, IpcStep, MOUSE_MOVE, ToPage, ToPageArrival);
 from fezzik.ipc.shared import (SharedPicture);
 from fezzik.paint.surface import (Surface);
 from fezzik.sandbox.profile import (PAGE_MEMORY, pageProfile);
 from fezzik.shell.view import (PaintWork, KeyInput, MouseInput, PxRect, WheelInput, pxRect);
 from system.time import (monotonicNs);
-from .convert import (LONG_URL, cutText, isSameSteps, optionsIn, withRect);
+from .convert import (LABEL, LONG_URL, WHOLE_TEXT, cutText, isSameSteps, optionsIn, withRect);
 from .page_access import (AccessTeller);
 from .page_embedder import (MessageEmbedder, PageNumbers);
 from .page_link import (PageLink);
@@ -290,6 +291,38 @@ class GuestPage {
     }
 }
 
+# What scripts do to windows whose pages are in other processes.
+class FarMessages implements FarWindows {
+    let link: PageLink;
+    let role: PageRole;
+    pub func constructor(link: PageLink, role: PageRole) {
+        self.link = link;
+        self.role = role;
+    }
+    pub safe func sendWindowAway(by: int, byFrame: int, far: int, farFrame: int, address: string, referrer: string, replaces: bool): void {
+        # A frame there cannot be sent yet, and the tab around it is not what was asked for.
+        if (farFrame != -1) { return; }
+        let page = self.role.outer(by);
+        let to = self.role.outerFar(far);
+        if (page > 0 and to > 0) { self.link.tell(FromPage.SendFar(SendFar(page = page, far = to, url = cutText(address, LONG_URL), replaces = replaces))); }
+    }
+    pub safe func closeFarWindow(by: int, byFrame: int, far: int): void {
+        let page = self.role.outer(by);
+        let to = self.role.outerFar(far);
+        if (page > 0 and to > 0) { self.link.tell(FromPage.CloseFar(CloseFar(page = page, far = to))); }
+    }
+    pub safe func postToFar(by: int, byFrame: int, far: int, farFrame: int, data: string, origin: string, targetOrigin: string): bool {
+        if (data.byteLength() > WHOLE_TEXT) { return false; }
+        let page = self.role.outer(by);
+        let to = self.role.outerFar(far);
+        if (page > 0 and to > 0 and origin.byteLength() <= LABEL and targetOrigin.byteLength() <= LABEL) {
+            let note = PostFar(page = page, frame = byFrame, far = to, farFrame = farFrame, data = data, origin = origin, targetOrigin = targetOrigin);
+            self.link.tell(FromPage.PostFar(note));
+        }
+        return true;
+    }
+}
+
 # Of a page without a tree.
 func nothingToRead(): FromPage {
     let none = AccessState(isMore = false, root = 0, focus = 0, loaded = [], nodes = [], places = [], lines = [], relations = []);
@@ -303,6 +336,8 @@ class PageRole implements PageNumbers {
     # By the browser's numbers.
     var pages: dict[int, GuestPage];
     var numbers: dict[int, int];
+    # Pages that have left, by the engine's numbers: the browser's.
+    var gone: dict[int, int];
     # What has come, and how much of it has been taken up.
     var rest: list[ToPageArrival];
     var at: int;
@@ -313,11 +348,18 @@ class PageRole implements PageNumbers {
         self.engine = engine;
         self.pages = {};
         self.numbers = {};
+        self.gone = {};
         self.rest = [];
         self.at = 0;
     }
 
     pub func outer(page: int): int { return self.numbers.get(page) ?? -1; }
+    # A window elsewhere that was never here has the browser's number, below 0.
+    pub func outerFar(page: int): int { return if (page < 0) { -page } else { self.gone.get(page) ?? -1 }; }
+    func innerFar(outer: int): int {
+        for ((inner, outer_) in self.gone.entries()) { if (outer_ == outer) { return inner; } }
+        return -outer;
+    }
 
     safe modifier func add(outer: int, page: EmbeddedPage): void {
         self.numbers[page.number()] = outer;
@@ -439,6 +481,12 @@ class PageRole implements PageNumbers {
             None => { return ""; }
         }
     }
+    pub func askingFrame(page: int, url: string): int {
+        match (self.found(self.outer(page))) {
+            Some(p) => { return p.page.askingFrame(url); }
+            None => { return -1; }
+        }
+    }
     pub func isHeldBy(page: int, url: string): bool {
         match (self.found(self.outer(page))) {
             Some(p) => { return p.page.isHeldFor(url); }
@@ -465,6 +513,15 @@ class PageRole implements PageNumbers {
             ToPage.PlaceCleared(m) => {
                 let prefix = m.prefix;
                 self.link.clearPlace(got.id, prefix);
+                return;
+            }
+            ToPage.FarGone(m) => {
+                for ((inner, outer_) in self.gone.entries()) {
+                    if (outer_ != m.page) { continue; }
+                    self.gone.remove(inner);
+                    self.engine.farWindowGone(inner);
+                }
+                self.engine.farWindowGone(-m.page);
                 return;
             }
             _ => {}
@@ -499,6 +556,19 @@ class PageRole implements PageNumbers {
         match (got.message) {
             ToPage.Close(m) => {
                 page.close();
+                if (page.isClosed()) { self.drop(p); }
+            }
+            ToPage.OpenedByFar(m) => { self.engine.openedByFar(page.number(), self.innerFar(m.far), m.frame); }
+            ToPage.HeardFar(m) => {
+                let data = m.data;
+                let origin = m.origin;
+                let target = m.targetOrigin;
+                self.engine.heardFromFar(page.number(), m.frame, self.innerFar(m.far), m.farFrame, data, origin, target);
+            }
+            ToPage.WentFar(m) => {
+                let inner = page.number();
+                self.gone[inner] = p.number;
+                self.engine.pageWentFar(inner);
                 if (page.isClosed()) { self.drop(p); }
             }
             ToPage.Navigate(m) => {
@@ -578,6 +648,9 @@ class PageRole implements PageNumbers {
 func pageOf(m: ToPage): int {
     return match m {
         ToPage.Close(x) => x.page,
+        ToPage.WentFar(x) => x.page,
+        ToPage.OpenedByFar(x) => x.page,
+        ToPage.HeardFar(x) => x.page,
         ToPage.Navigate(x) => x.page,
         ToPage.LoadHtml(x) => x.page,
         ToPage.Reload(x) => x.page,
@@ -625,7 +698,9 @@ pub safe func runPageProcess(system: ProcessSystem, maker: EngineMaker, argument
     }
     let link = PageLink(system.parent(arguments), system.memory());
     let embedder = MessageEmbedder(link);
-    let role = PageRole(link, maker.make(embedder), embedder);
+    let engine = maker.make(embedder);
+    let role = PageRole(link, engine, embedder);
+    engine.reachFar(FarMessages(link, role));
     embedder.setNumbers(role);
     link.setClearer(func(prefix: string): void { safe { role.clearedPlace(prefix); } });
     link.setSettler(func(page: int): void {

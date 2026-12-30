@@ -10,12 +10,13 @@ from fezzik.compress.held import (Held);
 from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
 from fezzik.engine.clone import (bytesOf);
 from fezzik.engine.embed import (ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, ASK_PROMPT, ASK_SLOW, ASK_VALUE, Choice, DownloadOffer, MenuPlace, PERMISSION_CAMERA, Embedder, OutgoingRequest, PageMessage, PageOptions, Question, RandomSource);
+from fezzik.engine.windows import (FarWindows);
 from fezzik.net.exchange import (LiveBody);
 from fezzik.net.fetch import (FetchJob, Hooks);
 from fezzik.net.types import (Header, InterceptAction, QuietObserver, Request, RequestInterceptor, Response);
 from fezzik.net.cookies import (CookieContext);
 from fezzik.ipc.linux import (linuxTransport);
-from fezzik.ipc.messages import (AskOutgoing, DropRequest, DropStored, FromPage, IpcPart, IpcRequest, Pong, ReadStored, SiteGuest, ToPage);
+from fezzik.ipc.messages import (CloseFar, PostFar, SendFar, AskOutgoing, DropRequest, DropStored, FromPage, IpcPart, IpcRequest, Pong, ReadStored, SiteGuest, ToPage);
 from fezzik.paint.surface import (Surface);
 from fezzik.net.socket import (WebSocketLine);
 from system.time import (monotonicNs);
@@ -96,6 +97,7 @@ class TinyPage implements EmbeddedPage, PageView {
     var clicks: int;
     var scroll: int;
     var begins: int;
+    var asker: int;
     var typed: string;
     var dirty: bool;
     var closed: bool;
@@ -134,6 +136,7 @@ class TinyPage implements EmbeddedPage, PageView {
         self.at = -1;
         self.size = (0, 0);
         self.clicks = 0;
+        self.asker = -1;
         self.begins = 0;
         self.scroll = 0;
         self.typed = "";
@@ -242,6 +245,7 @@ class TinyPage implements EmbeddedPage, PageView {
     }
     pub override func rulesFor(url: string): string { return self.framed; }
     pub override func document(): int { return self.shown; }
+    pub override func askingFrame(url: string): int { return self.asker; }
     pub override func isHeldFor(url: string): bool { return !self.isLoose; }
     pub safe modifier func navigateFor(opener: int, url: string): bool { return self.navigate(url); }
     pub safe modifier func loadHtml(text: string, baseUrl: string): void {
@@ -545,7 +549,9 @@ class TinyPage implements EmbeddedPage, PageView {
             "cachenames" => { done(Ok(self.cacheOf(rest).names().join(","))); }
             "rules" => { done(Ok(self.rules)); }
             "maygo" => { done(Ok(self.e.onNavigate(self.number_, rest, true).to_string())); }
+            # Opened by the page, or by a frame in it: "url frame".
             "window" => {
+                self.asker = if (more == "frame") { 0 } else { -1 };
                 match (self.e.onNewWindow(self.number_, rest, "")) {
                     Some(options) => {
                         let p = self.owner.newPage(options);
@@ -554,6 +560,46 @@ class TinyPage implements EmbeddedPage, PageView {
                     }
                     None => { done(Ok("false")); }
                 }
+            }
+            # The windows whose pages have left; the last of them goes to an address, or in place of the one that it shows, or is closed.
+            "far" => { done(Ok(self.owner.far.length().to_string())); }
+            "fargo" => {
+                let to = self.owner.far[self.owner.far.length() - 1];
+                self.owner.windows!.sendWindowAway(self.number_, -1, to, -1, rest, "", more == "replace");
+                done(Ok(""));
+            }
+            # A message to the opener, to the last that left, or to who spoke last: "to,origin,target text".
+            "farpost" => {
+                let w = rest.split(",");
+                let to = if (w[0] == "opener") { self.owner.openers.get(self.number_) ?? 0 } else if (w[0] == "last") { self.owner.from_ } else { self.owner.far[self.owner.far.length() - 1] };
+                let text = if (more.startsWith("*")) { "x".repeat(more.slice(1).toInt()) } else { more };
+                done(Ok(self.owner.windows!.postToFar(self.number_, -1, to, -1, text, w[1], w[2]).to_string()));
+            }
+            "heard" => {
+                let all = self.owner.heard.join("|");
+                self.owner.heard = [];
+                done(Ok(all));
+            }
+            # The window of a page here wants to be in front, by the engine's number.
+            "front" => {
+                self.e.onFrontRequest(rest.toInt());
+                done(Ok(""));
+            }
+            "farclose" => {
+                self.owner.windows!.closeFarWindow(self.number_, -1, self.owner.far[self.owner.far.length() - 1]);
+                done(Ok(""));
+            }
+            # Says that this page holds the window of another, which it does not: "far url".
+            "fakefar" => {
+                let mine = SiteGuest(linuxTransport(3));
+                mine.tell(FromPage.SendFar(SendFar(page = more.toInt(), far = rest.split(",")[0].toInt(), url = rest.split(",")[1], replaces = false)));
+                mine.tell(FromPage.CloseFar(CloseFar(page = more.toInt(), far = rest.split(",")[0].toInt())));
+                done(Ok(""));
+            }
+            "fakepost" => {
+                let mine = SiteGuest(linuxTransport(3));
+                mine.tell(FromPage.PostFar(PostFar(page = more.toInt(), frame = -1, far = rest.toInt(), farFrame = -1, data = "no", origin = "http://b.example", targetOrigin = "*")));
+                done(Ok(""));
             }
             # Past the honest end of the connection: asks and asks, and reads nothing.
             "greedy" => {
@@ -1111,6 +1157,13 @@ class TinyEngine implements PageEngine {
     pub var freed: string;
     # An origin, "" for none, and what came of asking for its caches.
     var eager: string;
+    # Pages that left for another process, and who reaches their windows.
+    pub var far: list[int];
+    pub var windows: FarWindows?;
+    # By page: the number of the opener, if that is elsewhere. And what windows elsewhere have said.
+    pub var openers: dict[int, int];
+    pub var heard: list[string];
+    pub var from_: int;
     pub var tries: list[string];
     var roots: dict[string, StorageRoot];
     pub func constructor(e: Embedder) {
@@ -1121,9 +1174,29 @@ class TinyEngine implements PageEngine {
         self.cleared = "";
         self.freed = "";
         self.eager = "";
+        self.far = [];
+        self.windows = None;
+        self.openers = {};
+        self.heard = [];
+        self.from_ = 0;
         self.tries = [];
         self.roots = {};
     }
+    pub override safe modifier func pageWentFar(page: int): void {
+        self.far.push(page);
+        self.pages[page].close();
+    }
+    pub override safe modifier func farWindowGone(page: int): void {
+        var left: list[int] = [];
+        for (f in self.far) { if (f != page) { left.push(f); } }
+        self.far = left;
+    }
+    pub override safe modifier func openedByFar(page: int, far: int, frame: int): void { self.openers[page] = far; }
+    pub override safe modifier func heardFromFar(page: int, frame: int, far: int, farFrame: int, data: string, origin: string, targetOrigin: string): void {
+        self.from_ = far;
+        self.heard.push(i"{$ frame $} {$ farFrame $} {$ if (data.length() > 20) { data.length().to_string() } else { data } $} {$ origin $} {$ targetOrigin $}");
+    }
+    pub override safe modifier func reachFar(windows: FarWindows): void { self.windows = Some(windows); }
     pub safe modifier func setEager(origin: string): void { self.eager = origin; }
     pub override safe modifier func freedPlace(prefix: string): void {
         self.freed = prefix;

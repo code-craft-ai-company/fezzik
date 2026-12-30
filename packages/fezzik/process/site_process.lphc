@@ -7,7 +7,7 @@ from fezzik.compress.held import (Held);
 from fezzik.dom.syntax import (asciiLower, trimSpaces);
 from fezzik.engine.embed import (Embedder, OutgoingRequest, RandomSource, RequestDecision);
 from fezzik.files.pages import (pageMayRead);
-from fezzik.ipc.messages import (AREA_ACT_CLEAR, AREA_ACT_COUNT, AREA_ACT_GET, AREA_ACT_NAME, AREA_ACT_REMOVE, AREA_ACT_SET, AreaAnswer, AskArea, AskOutgoing, AskRedirect, Close,
+from fezzik.ipc.messages import (FarGone, WentFar, AREA_ACT_CLEAR, AREA_ACT_COUNT, AREA_ACT_GET, AREA_ACT_NAME, AREA_ACT_REMOVE, AREA_ACT_SET, AreaAnswer, AskArea, AskOutgoing, AskRedirect, Close,
     Decision, DownloadDecision, Faces, FileData, FromPage, FromPageArrival, IpcHeader, IpcRequest, IpcResponse, Invoked, IpcStored, NewWindowDecision, OpenSocket, OutgoingAnswer, Permitted, Ping, PlaceCleared, PlaceFree, Portion, RandomData, SchemeKind, ScriptCookies, Serve, Served, SiteHost, SocketOpened, StreamData, StreamOver,
     StoredNames, ToPage, VERDICT_ANSWER, VERDICT_PROCEED, VERDICT_REFUSE, ZoneNamed, ZoneOffset);
 from fezzik.compress.packed import (bytesOfPacked, packed, Packed);
@@ -51,6 +51,11 @@ const CROWDED: string = "Too much comes at once.";
 const STAYS: int = 0;
 const LEAVES: int = 1;
 const NO_PLACE: int = 2;
+# Windows elsewhere that the scripts of a process hold.
+const MOST_FAR: int = 100;
+# Of messages from windows elsewhere, with what else waits for the process. Well below what its connection keeps, past which it is ended: a page of
+# another site must not bring that about, and the browser's own words need their room.
+const MOST_HEARD: int = 16777216;
 ## Of a web socket.
 const MOST_MESSAGE: int = 33554432;
 ## So much lies in the queue of the connection before the outbox waits; and a piece.
@@ -143,6 +148,16 @@ class SiteStream implements PageLine {
     }
 }
 
+# A window whose page is in another process, and those here that hold it: the first page of them.
+class FarTie {
+    pub let page: int;
+    pub let tie: int;
+    pub func constructor(page: int, tie: int) {
+        self.page = page;
+        self.tie = tie;
+    }
+}
+
 pub class SiteProcess implements LoadOwner, AccessWay {
     pub let serial: int;
     pub let helper: StartedHelper;
@@ -162,6 +177,8 @@ pub class SiteProcess implements LoadOwner, AccessWay {
     # Those that did not say that they are done: a late word of one is refused and no lie.
     var past: list[Documents];
     var tidiedAt: int;
+    # Windows elsewhere that scripts here hold.
+    var far: list[FarTie];
     # The first page of those that know each other, by page: a page that a script opened, and its opener.
     var ties: dict[int, int];
     # Places that were taken from it.
@@ -229,6 +246,7 @@ pub class SiteProcess implements LoadOwner, AccessWay {
         self.past = [];
         self.tidiedAt = 0;
         self.ties = {};
+        self.far = [];
         self.without = {};
         self.untold = {};
         self.early = {};
@@ -369,16 +387,23 @@ pub class SiteProcess implements LoadOwner, AccessWay {
         self.pages[page] = d;
         self.ties[page] = tie;
     }
+    ## Whether scripts of one of the two pages can hold the window of the other.
+    pub func arePeers(page: int, other: int): bool {
+        return self.pages.containsKey(page) and self.pages.containsKey(other) and (self.ties.get(page) ?? page) == (self.ties.get(other) ?? other);
+    }
     # Whether no other page here can know this one.
     func isByItself(page: int): bool {
         let tie = self.ties.get(page) ?? page;
         for (p in self.pages.keys()) { if (p != page and (self.ties.get(p) ?? p) == tie) { return false; } }
         return true;
     }
-    ## The page is closed; without pages the process ends.
-    pub safe modifier func removePage(page: int): void {
+    ## The page is closed; without pages the process ends. `isMoved`: it goes on in another process, and those here that know it keep its window.
+    pub safe modifier func removePage(page: int, isMoved: bool = false): void {
         if (!self.pages.containsKey(page)) { return; }
-        self.tell(ToPage.Close(Close(page = page)));
+        let tie = self.ties.get(page) ?? page;
+        if (isMoved and !self.isByItself(page) and self.tied(tie, page)) {
+            self.tell(ToPage.WentFar(WentFar(page = page)));
+        } else { self.tell(ToPage.Close(Close(page = page))); }
         let d = self.pages[page];
         self.leftAt = nowMs();
         d.leave(self.leftAt);
@@ -387,6 +412,45 @@ pub class SiteProcess implements LoadOwner, AccessWay {
         self.ties.remove(page);
         self.moved.forget(page);
         self.dropStreams(page);
+        # Nobody is left who holds those that went.
+        for (t in self.ties.values()) { if (t == tie) { return; } }
+        var left: list[FarTie] = [];
+        var gone: list[int] = [];
+        for (f in self.far) { if (f.tie == tie) { gone.push(f.page); } else { left.push(f); } }
+        self.far = left;
+        for (f in gone) { if (!self.isFar(f)) { self.tell(ToPage.FarGone(FarGone(page = f))); } }
+    }
+    func isFar(page: int): bool {
+        for (f in self.far) { if (f.page == page) { return true; } }
+        return false;
+    }
+    # Whether those of this tie hold the window from now on.
+    safe modifier func tied(tie: int, page: int): bool {
+        for (f in self.far) { if (f.page == page and f.tie == tie) { return true; } }
+        if (self.far.length() >= MOST_FAR) { return false; }
+        self.far.push(FarTie(page, tie));
+        return true;
+    }
+    ## The window of a page that has left is closed.
+    pub safe modifier func farGone(page: int): void {
+        if (!self.isFar(page)) { return; }
+        var left: list[FarTie] = [];
+        for (f in self.far) { if (f.page != page) { left.push(f); } }
+        self.far = left;
+        self.tell(ToPage.FarGone(FarGone(page = page)));
+    }
+    ## Scripts of `page` hold the window of `far` from now on, whose page is elsewhere. false: they hold too many.
+    pub safe modifier func hold(page: int, far: int): bool {
+        return self.pages.containsKey(page) and self.tied(self.ties.get(page) ?? page, far);
+    }
+    ## Whether it takes a message of so many bytes for its scripts: a process that does not read lets no more of them wait than this.
+    pub func hearsMore(n: int): bool { return !self.ended and self.helper.channel().unsent() + self.outbox.bytes_ + n <= MOST_HEARD; }
+    ## Whether scripts of `page` can hold the window of `far`, whose page has left.
+    pub func holds(page: int, far: int): bool {
+        if (!self.pages.containsKey(page)) { return false; }
+        let tie = self.ties.get(page) ?? page;
+        for (f in self.far) { if (f.page == far and f.tie == tie) { return true; } }
+        return false;
     }
     func allDocuments(): list[Documents] {
         var out: list[Documents] = [];
@@ -1556,6 +1620,10 @@ pub func pageIn(m: FromPage): int {
         FromPage.Copy(x) => x.page,
         FromPage.Invalid(x) => x.page,
         FromPage.CloseRequest(x) => x.page,
+        FromPage.FrontRequest(x) => x.page,
+        FromPage.SendFar(x) => x.page,
+        FromPage.CloseFar(x) => x.page,
+        FromPage.PostFar(x) => x.page,
         FromPage.Closed(x) => x.page,
         FromPage.HistoryGo(x) => x.page,
         FromPage.IpcQuestion(x) => x.page,
