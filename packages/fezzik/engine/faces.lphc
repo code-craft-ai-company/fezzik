@@ -1,0 +1,374 @@
+@mode(host.native)
+
+# The web fonts of a document: the faces of its style sheets, each loaded once text uses its family or a script asks for it, and the faces
+# that its scripts made.
+
+from fezzik.base.units import (wholeOf);
+from fezzik.css.rules import (NamedRule, RuleIndex);
+from fezzik.css.sheet import (Declaration, declarationText);
+from fezzik.dom.syntax import (asciiLower, parseNumber, splitSpaces, trimSpaces);
+from fezzik.engine.scripting import (Callback, FaceState, FaceStates);
+from fezzik.engine.tasks import (Tasks);
+from fezzik.font.fontset import (FaceEntry, FontSet);
+from fezzik.url.url import (Url, parseUrl);
+
+## The states of a face, as `FaceState.state` has them.
+pub const FACE_IDLE: int = 0;
+pub const FACE_LOADING: int = 1;
+pub const FACE_THERE: int = 2;
+pub const FACE_FAILED: int = 3;
+# How many faces the scripts of a document may have at a time, and its sheets, and how many scripts may make in all: each takes font numbers that are not used again.
+const MOST_FACES: int = 4096;
+const MOST_EVER: int = 100000;
+# What the faces of a document hold, those of its sheets too: the files unpacked, as a small WOFF2 file can hold a large font.
+const MOST_BYTES: int = 268435456;
+# A family's name, and the text of the ranges and their number: longer ones are no face.
+const MOST_NAME: int = 1000;
+const MOST_RANGE_BYTES: int = 20000;
+const MOST_RANGES: int = 1000;
+# What is kept of the rules: their text and the addresses of their sources. Of one rule so many sources are tried.
+const MOST_KEPT: int = 67108864;
+const MOST_SOURCES: int = 100;
+const URL_BYTES: int = 300;
+# A longer base address counts as none.
+const MOST_BASE: int = 8192;
+
+pub final class RuleFace {
+    pub let state: FaceState;
+    ## One after the other is tried.
+    pub let urls: list[Url];
+    ## Of its text and addresses, bytes.
+    pub let size: int;
+    ## Its rule is still in a sheet.
+    pub var isThere: bool = true;
+    pub var entry: FaceEntry? = None;
+    pub func constructor(state: FaceState, urls: list[Url], size: int) {
+        self.state = state;
+        self.urls = urls;
+        self.size = size;
+    }
+}
+
+# A task for all who watch: scripts do not run in the middle of a load.
+class TellFaces implements Callback {
+    let faces: DocumentFaces;
+    pub func constructor(faces: DocumentFaces) { self.faces = faces; }
+    pub safe func call(time: float): void { self.faces.facesNow(time); }
+}
+
+pub final class DocumentFaces {
+    let fonts: FontSet;
+    let tasks: Tasks;
+    # The rules that `ofRules` was read from.
+    var index: RuleIndex? = None;
+    var ofRules: list[RuleFace] = [];
+    var made: dict[int, FaceEntry] = {};
+    # Of all that have an entry in `fonts`.
+    var bytes: int = 0;
+    var last: int = 0;
+    var watchers: list[Callback] = [];
+    var isTelling: bool = false;
+    pub func constructor(fonts: FontSet, tasks: Tasks) {
+        self.fonts = fonts;
+        self.tasks = tasks;
+    }
+    pub safe modifier func close(): void { self.watchers = []; }
+
+    ## Takes over the rules of the sheets. A face whose rule says the same as before stays as it is.
+    pub safe modifier func readRules(index: RuleIndex): void {
+        match (self.index) {
+            Some(known) => { if (known == index) { return; } }
+            None => {}
+        }
+        self.index = Some(index);
+        if (index.fontFaces.length() == 0 and self.ofRules.length() == 0) { return; }
+        var known: dict[string, RuleFace] = {};
+        for (f in self.ofRules) {
+            f.isThere = false;
+            known[f.state.key] = f;
+        }
+        var all: list[RuleFace] = [];
+        var news = false;
+        var kept = 0;
+        for (r in index.fontFaces) {
+            if (all.length() >= MOST_FACES) { break; }
+            let state = stateOf(r);
+            match (known.get(state.key)) {
+                Some(f) => {
+                    if (!f.isThere and kept + f.size <= MOST_KEPT) {
+                        kept = kept + f.size;
+                        f.isThere = true;
+                        all.push(f);
+                    }
+                }
+                None => {
+                    if (state.family == "" or !fits(state.family, state.ranges)) { continue; }
+                    let urls = urlsOf(r);
+                    var size = state.key.byteLength();
+                    for (u in urls) { size = size + u.href().byteLength() + URL_BYTES; }
+                    if (urls.length() == 0 or kept + size > MOST_KEPT) { continue; }
+                    kept = kept + size;
+                    self.last = self.last + 1;
+                    state.rule = self.last;
+                    let f = RuleFace(state, urls, size);
+                    known[state.key] = f;
+                    all.push(f);
+                    news = true;
+                }
+            }
+        }
+        let before = self.ofRules;
+        self.ofRules = all;
+        for (f in before) {
+            if (f.isThere) { continue; }
+            news = true;
+            match (f.entry) {
+                Some(e) => {
+                    self.bytes = self.bytes - e.bytesHeld();
+                    self.fonts.removeEntry(e);
+                }
+                None => {}
+            }
+        }
+        if (news) { self.tell(); }
+    }
+    ## Whether a face waits for its family to be used.
+    pub func hasIdle(): bool {
+        for (f in self.ofRules) { if (f.state.state == FACE_IDLE) { return true; } }
+        return false;
+    }
+    ## The idle faces of those families (lower case), which are to be loaded from now on.
+    pub safe modifier func startUsed(used: dict[string, bool]): list[RuleFace] {
+        var out: list[RuleFace] = [];
+        for (f in self.ofRules) {
+            if (f.state.state != FACE_IDLE or !used.containsKey(asciiLower(f.state.family))) { continue; }
+            f.state.state = FACE_LOADING;
+            out.push(f);
+        }
+        if (out.length() > 0) { self.tell(); }
+        return out;
+    }
+    ## The same for one of them, by its number.
+    pub safe modifier func startRule(rule: int): list[RuleFace] {
+        var out: list[RuleFace] = [];
+        for (f in self.ofRules) {
+            if (f.state.rule != rule or f.state.state != FACE_IDLE) { continue; }
+            f.state.state = FACE_LOADING;
+            out.push(f);
+        }
+        if (out.length() > 0) { self.tell(); }
+        return out;
+    }
+    ## The file of a face came.
+    pub safe modifier func takeFile(face: RuleFace, file: bytes): Result[bool, string] {
+        let s = face.state;
+        let (low, high) = weightsOf(s.weight);
+        match (self.fonts.addFile(file, s.family, low, high, slantOf(s.style), rangesOf(s.ranges))) {
+            Ok(e) => {
+                if (!self.takesUp(e)) { return Err("the fonts of the document are too large"); }
+                let f = face;
+                f.entry = Some(e);
+                self.settle(face, FACE_THERE);
+                return Ok(true);
+            }
+            Err(why) => { return Err(why); }
+        }
+    }
+    pub safe modifier func settle(face: RuleFace, state: int): void {
+        let s = face.state;
+        s.state = state;
+        self.tell();
+    }
+    pub func states(): FaceStates {
+        let out = FaceStates();
+        safe { for (f in self.ofRules) { out.all.push(f.state); } }
+        return out;
+    }
+
+    # Counts a new entry, or takes it out again when there is no room.
+    safe modifier func takesUp(e: FaceEntry): bool {
+        let size = e.bytesHeld();
+        if (self.bytes + size > MOST_BYTES) {
+            self.fonts.removeEntry(e);
+            return false;
+        }
+        self.bytes = self.bytes + size;
+        return true;
+    }
+
+    ## A script's own face: its number, or -1 when the file is no font or there are too many.
+    pub safe modifier func addMade(family: string, style: string, weight: string, ranges: string, file: bytes): int {
+        if (self.made.len() >= MOST_FACES or self.last >= MOST_EVER or !fits(family, ranges)) { return -1; }
+        let (low, high) = weightsOf(weight);
+        match (self.fonts.addFile(file, family, low, high, slantOf(style), rangesOf(ranges))) {
+            Ok(e) => {
+                if (!self.takesUp(e)) { return -1; }
+                self.last = self.last + 1;
+                self.made[self.last] = e;
+                return self.last;
+            }
+            Err(why) => { return -1; }
+        }
+    }
+    pub safe modifier func dropMade(number: int): void {
+        match (self.made.get(number)) {
+            Some(e) => {
+                self.bytes = self.bytes - e.bytesHeld();
+                self.fonts.removeEntry(e);
+                self.made.remove(number);
+            }
+            None => {}
+        }
+    }
+
+    ## `watcher` is called from a task when `states` has changed.
+    pub safe modifier func addWatcher(watcher: Callback): void { self.watchers.push(watcher); }
+    safe modifier func tell(): void {
+        if (self.isTelling or self.watchers.length() == 0) { return; }
+        self.isTelling = true;
+        let t = self.tasks;
+        t.queueTask(TellFaces(self));
+    }
+    pub safe modifier func facesNow(time: float): void {
+        self.isTelling = false;
+        let all = self.watchers;
+        for (w in all) { w.call(time); }
+    }
+}
+
+func fits(family: string, ranges: string): bool {
+    return family.byteLength() <= MOST_NAME and ranges.byteLength() <= MOST_RANGE_BYTES and ranges.split(",").length() <= MOST_RANGES;
+}
+
+safe func stateOf(r: NamedRule): FaceState {
+    let s = FaceState();
+    var src = "";
+    for (d in r.rule.declarations) {
+        let text = declared(d);
+        match (d.name) {
+            "font-family" => { s.family = unquoted(text); }
+            "font-weight" => { s.weight = text; }
+            "font-style" => { s.style = text; }
+            "unicode-range" => { s.ranges = text; }
+            "src" => { src = text; }
+            _ => {}
+        }
+    }
+    s.key = [s.family, s.style, s.weight, s.ranges, baseOf(r), src].join("\n");
+    return s;
+}
+func baseOf(r: NamedRule): string {
+    let base = r.sheet.baseUrl;
+    return if (base.byteLength() <= MOST_BASE) { base } else { "" };
+}
+func urlsOf(r: NamedRule): list[Url] {
+    var out: list[Url] = [];
+    let at = baseOf(r);
+    let base = parseUrl(at, None);
+    for (d in r.rule.declarations) {
+        if (d.name != "src") { continue; }
+        out = [];
+        for (u in sourcesOf(declared(d))) {
+            if (out.length() >= MOST_SOURCES) { break; }
+            match (parseUrl(u, base)) {
+                Some(full) => { out.push(full); }
+                None => {}
+            }
+        }
+    }
+    return out;
+}
+
+func weightOf(word: string): int {
+    let v = if (word == "bold") { 700 } else if (word == "normal") { 400 } else { wholeOf(parseNumber(word) ?? 400.0) };
+    return if (v < 1) { 1 } else if (v > 1000) { 1000 } else { v };
+}
+# The least and the most: a variable font has all between them.
+func weightsOf(text: string): (int, int) {
+    let words = splitSpaces(asciiLower(text));
+    let a = if (words.length() > 0) { weightOf(words[0]) } else { 400 };
+    let b = if (words.length() > 1) { weightOf(words[1]) } else { a };
+    return if (a <= b) { (a, b) } else { (b, a) };
+}
+func slantOf(text: string): int {
+    let t = asciiLower(trimSpaces(text));
+    return if (t.startsWith("italic")) { 1 } else if (t.startsWith("oblique")) { 2 } else { 0 };
+}
+
+pub func unquoted(s: string): string {
+    let t = trimSpaces(s);
+    if (t.length() > 1 and ((t.startsWith("\"") and t.endsWith("\"")) or (t.startsWith("'") and t.endsWith("'")))) { return t.slice(1, t.length() - 1); }
+    return t;
+}
+
+func declared(d: Declaration): string {
+    let text = declarationText(d);
+    # Without the semicolon that it ends with.
+    return trimSpaces(text.slice(text.indexOf(":") + 1, text.length() - 1));
+}
+
+# The addresses in the `src` of a @font-face that are no format unknown here.
+func sourcesOf(text: string): list[string] {
+    var out: list[string] = [];
+    for (part in splitSources(text)) {
+        let at = part.indexOf("url(");
+        if (at < 0 or part.contains("embedded-opentype") or part.contains("format(\"svg\")")) { continue; }
+        let rest = part.slice(at + 4);
+        let quote = rest.slice(0, 1);
+        if (quote == "\"" or quote == "'") {
+            let end = rest.slice(1).indexOf(quote);
+            if (end >= 0) { out.push(rest.slice(1, end + 1)); }
+        } else {
+            let end = rest.indexOf(")");
+            if (end >= 0) { out.push(trimSpaces(rest.slice(0, end))); }
+        }
+    }
+    return out;
+}
+
+# Splits at commas, but not those in a data: address or in brackets and quotes.
+pub func splitSources(text: string): list[string] {
+    var out: list[string] = [];
+    var part: list[string] = [];
+    var open = 0;
+    let all = text.split(",");
+    for ((i, piece) in all.enumerate()) {
+        part.push(piece);
+        open = open + piece.split("(").length() - piece.split(")").length();
+        if (open > 0) { continue; }
+        let joined = part.join(",");
+        let word = trimSpaces(joined);
+        # "data:image/png;base64,AAAA 2x": the first comma belongs to the address.
+        if (word.startsWith("data:") and part.length() < 2) { continue; }
+        out.push(joined);
+        part = [];
+        open = 0;
+    }
+    if (part.length() > 0) { out.push(part.join(",")); }
+    return out;
+}
+
+func rangesOf(text: string): list[(int, int)] {
+    var out: list[(int, int)] = [];
+    for (part in text.split(",")) {
+        let t = asciiLower(trimSpaces(part));
+        if (!t.startsWith("u+")) { continue; }
+        let ends = t.slice(2).split("-");
+        let low = hexNumber(ends[0].replace("?", "0"));
+        let high = hexNumber((if (ends.length() > 1) { ends[1] } else { ends[0] }).replace("?", "f"));
+        if (low >= 0 and high >= low) { out.push((low, high)); }
+    }
+    return out;
+}
+
+func hexNumber(s: string): int {
+    if (s == "" or s.byteLength() > 6) { return -1; }
+    var v = 0;
+    for (i in 0..s.byteLength()) {
+        let c = s.byteAt(i) as int;
+        let d = if (c >= 48 and c <= 57) { c - 48 } else if (c >= 97 and c <= 102) { c - 87 } else { -1 };
+        if (d < 0) { return -1; }
+        v = v * 16 + d;
+    }
+    return v;
+}

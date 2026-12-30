@@ -8,9 +8,8 @@ from fezzik.base.bytes import (byteIn);
 from fezzik.base.bitmap import (Bitmap);
 from fezzik.base.glyphs import (FontSource);
 from fezzik.base.table import (GoneNumbers, dropGone);
-from fezzik.base.units import (wholeOf);
 from fezzik.css.media import (mediaMatches, parseMediaList);
-from fezzik.css.sheet import (CssRule, Declaration, ORIGIN_AUTHOR, RULE_IMPORT, Sheets, StyleSheet, declarationText, parseStyleSheet);
+from fezzik.css.sheet import (CssRule, ORIGIN_AUTHOR, RULE_IMPORT, Sheets, StyleSheet, parseStyleSheet);
 from fezzik.css.tokens import (tokenize);
 from fezzik.dom.custom import (CustomElements, customElementsFor);
 from fezzik.dom.document import (Document, DomHook, MovedChildren, S_CONNECTED, S_PARSING, S_SCRIPT_DONE, S_TARGET);
@@ -25,6 +24,7 @@ from fezzik.encoding.decode import (decodeText, decodeTextOf, encodingFromLabel,
 from fezzik.engine.controls import (Controls, PictureAddress);
 from fezzik.engine.embed import (Embedder, LOG_ERROR, LOG_WARNING, PageOptions, SCRIPT_JAVASCRIPT);
 from fezzik.font.fontset import (FontSet);
+from fezzik.engine.faces import (DocumentFaces, FACE_FAILED, RuleFace, splitSources, unquoted);
 from fezzik.engine.layout_view import (LayoutView);
 from fezzik.engine.loading import (Partition, originOfUrl);
 from fezzik.engine.media import (MEDIA_MUTE, MEDIA_NOTHING, MEDIA_PLAY, MEDIA_SEEK, MediaItem, mediaHit);
@@ -148,21 +148,13 @@ class ScriptJob {
 }
 
 class FontJob {
-    pub let family: string;
-    pub let weight: int;
-    pub let slant: int;
-    pub let ranges: list[(int, int)];
-    ## One after the other is tried, from `at` on.
-    pub let urls: list[Url];
+    pub let face: RuleFace;
+    ## Which of the face's addresses it is at.
     pub var at: int;
     pub var load: LoadJob?;
 
-    pub func constructor(family: string, weight: int, slant: int, ranges: list[(int, int)], urls: list[Url]) {
-        self.family = family;
-        self.weight = weight;
-        self.slant = slant;
-        self.ranges = ranges;
-        self.urls = urls;
+    pub func constructor(face: RuleFace) {
+        self.face = face;
         self.at = 0;
         self.load = None;
     }
@@ -254,6 +246,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
     var newsAt: float;
     var eager: bool;
     pub let fonts: FontSet;
+    pub let faces: DocumentFaces;
     pub let rendering: Rendering;
     pub let mime: string;
     pub let referrer: string;
@@ -331,7 +324,6 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
     # Those of pictures whose pixels were let go and are to be shown again.
     var comeback: list[Decoding];
     var mediaJobs: list[MediaJob];
-    var knownFonts: dict[string, bool];
     var pictureUrls: dict[int, string];
     # Elements that wait for a load or error event of their picture. Like the next two a set: a script may name the same one very often.
     var waitingImages: dict[int, bool];
@@ -375,6 +367,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         self.timeOrigin = owner.embedder().now();
         self.clockStart = owner.embedder().monotonic();
         self.log = LoadLog(owner.embedder(), policy, self.tasks, self.clockStart);
+        self.faces = DocumentFaces(self.fonts, self.tasks);
         self.closed = false;
         self.stopped = false;
         self.parser = None;
@@ -424,7 +417,6 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         self.loads = [];
         self.newsAt = 0.0;
         self.eager = false;
-        self.knownFonts = {};
         self.pictureUrls = {};
         self.waitingImages = {};
         self.nextSweep = 0.0;
@@ -472,6 +464,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         self.closed = true;
         self.stopped = true;
         self.log.close();
+        self.faces.close();
         # Whatever throws here, the threads and lines of the others end; the last exception goes on.
         var broken: BaseException? = None;
         try {
@@ -1457,7 +1450,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         }
         for (i in 0..self.fontJobs.length()) {
             let job = self.fontJobs[i];
-            if (job.load == None) { job.setLoad(self.begin(job.urls[job.at], "font", None, "", true, "css")); } else if (isOver(job.load)) {
+            if (job.load == None) { job.setLoad(self.begin(job.face.urls[job.at], "font", None, "", true, "css")); } else if (isOver(job.load)) {
                 if (self.takeFont(job)) { self.fontJobs = self.fontJobs.slice(0, i) + self.fontJobs.slice(i + 1); }
                 return true;
             }
@@ -1697,55 +1690,32 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
 
     ## Finds the web fonts that are in use.
     pub safe modifier func stylesMade(): void {
-        let rules = self.rendering.engine.rules();
-        let faces = rules.fontFaces;
-        if (faces.length() == 0) { return; }
+        let faces = self.faces;
+        faces.readRules(self.rendering.engine.rules());
+        if (!faces.hasIdle()) { return; }
         var used: dict[string, bool] = {};
         match (self.rendering.freshStyles()) {
             Some(m) => { for (s in m.styles) { for (f in s.fontFamilies) { used[f] = true; } } }
             None => {}
         }
-        for (f in faces) {
-            var family = "";
-            var urls: list[Url] = [];
-            let where_ = f.sheet.baseUrl;
-            var weight = -1;
-            var slant = 0;
-            var ranges: list[(int, int)] = [];
-            for (d in f.rule.declarations) {
-                let text = declared(d);
-                match (d.name) {
-                    "font-family" => { family = asciiLower(unquote(text)); }
-                    "font-weight" => { weight = if (text.startsWith("bold")) { 700 } else if (text.startsWith("normal")) { 400 } else { wholeOf(parseNumber(splitSpaces(text)[0]) ?? 400.0) }; }
-                    "font-style" => { slant = if (text.startsWith("italic")) { 1 } else if (text.startsWith("oblique")) { 2 } else { 0 }; }
-                    "unicode-range" => { ranges = rangesOf(text); }
-                    "src" => {
-                        for (u in sourcesOf(text)) {
-                            match (parseUrl(u, parseUrl(where_, None))) {
-                                Some(full) => { urls.push(full); }
-                                None => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if (family == "" or urls.length() == 0 or !used.containsKey(family)) { continue; }
-            let key = family + " " + weight.to_string() + " " + slant.to_string() + " " + urls[0].href();
-            if (self.knownFonts.containsKey(key)) { continue; }
-            self.knownFonts[key] = true;
-            self.fontJobs.push(FontJob(family, if (weight < 0) { 400 } else { weight }, slant, ranges, urls));
-        }
+        for (f in faces.startUsed(used)) { self.fontJobs.push(FontJob(f)); }
+    }
+    pub safe modifier func startFace(rule: int): void {
+        let faces = self.faces;
+        for (f in faces.startRule(rule)) { self.fontJobs.push(FontJob(f)); }
     }
 
     # Whether the job is over: the font is there, or no address is left.
     safe modifier func takeFont(given: FontJob): bool {
         let job = given;
-        let url = job.urls[job.at];
+        let face = job.face;
+        if (!face.isThere) { return true; }
+        let faces = self.faces;
+        let url = face.urls[job.at];
         let answer = self.taken(url, job.load.unwrap());
         if (!isError(answer) and answer.status < 400) {
             let file = bytesOfPacked(answer.body);
-            match (self.fonts.add(file, job.family, job.weight, job.slant, job.ranges)) {
+            match (faces.takeFile(face, file)) {
                 Ok(done) => {
                     self.rendering.layoutChanged();
                     return true;
@@ -1756,7 +1726,9 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
             }
         }
         job.next();
-        return job.at >= job.urls.length();
+        if (job.at < face.urls.length()) { return false; }
+        faces.settle(face, FACE_FAILED);
+        return true;
     }
 
     # ---------------------------------------------------------------- pictures
@@ -2152,7 +2124,7 @@ func isMediaName(name: string): bool { return name == "video" or name == "audio"
 # The encoding that a Content-Type or an attribute names, "" for none.
 func labelOf(contentType: string, attribute: string): string {
     let at = contentType.indexOf("charset=");
-    if (at >= 0) { return encodingFromLabel(unquote(contentType.slice(at + 8).split(";")[0])) ?? ""; }
+    if (at >= 0) { return encodingFromLabel(unquoted(contentType.slice(at + 8).split(";")[0])) ?? ""; }
     return if (attribute == "") { "" } else { encodingFromLabel(attribute) ?? "" };
 }
 
@@ -2160,83 +2132,6 @@ func cssCharset(data: bytes, other: string): string {
     let head = decodeText(data.slice(0, if (data.length() < 100) { data.length() } else { 100 }), "windows-1252");
     if (!head.startsWith("@charset \"")) { return other; }
     return encodingFromLabel(head.slice(10).split("\"")[0]) ?? other;
-}
-
-func unquote(s: string): string {
-    let t = trimSpaces(s);
-    if (t.length() > 1 and ((t.startsWith("\"") and t.endsWith("\"")) or (t.startsWith("'") and t.endsWith("'")))) { return t.slice(1, t.length() - 1); }
-    return t;
-}
-
-func declared(d: Declaration): string {
-    let text = declarationText(d);
-    return trimSpaces(text.slice(text.indexOf(":") + 1));
-}
-
-# The addresses in the `src` of a @font-face that are no format unknown here.
-func sourcesOf(text: string): list[string] {
-    var out: list[string] = [];
-    for (part in splitSources(text)) {
-        let at = part.indexOf("url(");
-        if (at < 0 or part.contains("embedded-opentype") or part.contains("format(\"svg\")")) { continue; }
-        let rest = part.slice(at + 4);
-        let quote = rest.slice(0, 1);
-        if (quote == "\"" or quote == "'") {
-            let end = rest.slice(1).indexOf(quote);
-            if (end >= 0) { out.push(rest.slice(1, end + 1)); }
-        } else {
-            let end = rest.indexOf(")");
-            if (end >= 0) { out.push(trimSpaces(rest.slice(0, end))); }
-        }
-    }
-    return out;
-}
-
-# Splits at commas, but not those in a data: address or in brackets and quotes.
-func splitSources(text: string): list[string] {
-    var out: list[string] = [];
-    var part: list[string] = [];
-    var open = 0;
-    let all = text.split(",");
-    for ((i, piece) in all.enumerate()) {
-        part.push(piece);
-        open = open + piece.split("(").length() - piece.split(")").length();
-        if (open > 0) { continue; }
-        let joined = part.join(",");
-        let word = trimSpaces(joined);
-        # "data:image/png;base64,AAAA 2x": the first comma belongs to the address.
-        if (word.startsWith("data:") and part.length() < 2) { continue; }
-        out.push(joined);
-        part = [];
-        open = 0;
-    }
-    if (part.length() > 0) { out.push(part.join(",")); }
-    return out;
-}
-
-func rangesOf(text: string): list[(int, int)] {
-    var out: list[(int, int)] = [];
-    for (part in text.split(",")) {
-        let t = asciiLower(trimSpaces(part));
-        if (!t.startsWith("u+")) { continue; }
-        let ends = t.slice(2).split("-");
-        let low = hexNumber(ends[0].replace("?", "0"));
-        let high = hexNumber((if (ends.length() > 1) { ends[1] } else { ends[0] }).replace("?", "f"));
-        if (low >= 0 and high >= low) { out.push((low, high)); }
-    }
-    return out;
-}
-
-func hexNumber(s: string): int {
-    if (s == "" or s.byteLength() > 6) { return -1; }
-    var v = 0;
-    for (i in 0..s.byteLength()) {
-        let c = s.byteAt(i) as int;
-        let d = if (c >= 48 and c <= 57) { c - 48 } else if (c >= 97 and c <= 102) { c - 87 } else { -1 };
-        if (d < 0) { return -1; }
-        v = v * 16 + d;
-    }
-    return v;
 }
 
 # The languages that the page's options allow.
