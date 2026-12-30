@@ -53,5 +53,6 @@ native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `test
 - XHTML is read as HTML. `frame-src` of a frame that redirects itself, COEP, `Cross-Origin-Opener-Policy-Report-Only`.
 - Windows that know each other (`windows`): scripts see one of another page as one of another origin, also when it has the same: `postMessage`, `location`,
   `close`, `focus`, `closed` and `opener` work, its document is out of reach.
+  A message to a window of another engine may have 5 MB and 200,000 values.
 
 Sources: the HTML, CSSOM View and CSP standards, and Ladybird's LibWeb for the order of steps (BSD-2-Clause).
