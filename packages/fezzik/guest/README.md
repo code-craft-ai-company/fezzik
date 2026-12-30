@@ -10,14 +10,23 @@ package knows neither `fezzik.dom` nor JavaScript, and touches no file, network 
 - `runtime`: `GuestRuntime(host, grants, limits = GuestLimits(), store = None)`, one for each page.
   - `runScript(source, name): GuestResult`: in document order; `name` is the URL that errors show.
   - `invokeCallback(id, argument): bool`: a listener (the event's number), a custom element (the node), a timer (-1).
-  - `invokeResponse(id, status, text): bool`: the answer to `PageHost.fetch`. `invokeExport(id, text): string`: JavaScript calls Loup.
+  - `invokeResponse(id, status, text): bool`: the answer to `PageHost.startFetch`. `invokeExport(id, text): string`: JavaScript calls Loup.
   - `releaseCallback(id)`: a listener is gone, a timer was cleared. `heldNodes()`: node numbers that must keep their meaning.
-  - `addModule(path, source): bool`: a script with `data-path`, before those that import it. `close()`: the page is over.
+  - `addModule(path, source): bool`: a script with `data-path`, before those that import it. `closeGuest()`: the page is over.
+- `host`: `interface Guest`, the calls of `GuestRuntime`, and `interface GuestHome`, which opens one for each document: `GuestsHere(places)` in this
+  program, `LoupLine` for a program of its own.
+- `page_end`: `LoupLine(transport, clock, build)`, the page's end of a `fezzik.ipc` connection to that program; `ended()`, `closeGuest()`. The page waits while Loup runs. It believes
+  nothing: a node has to be one that it has named to Loup, and whatever does not belong to a call ends the line. Then the
+  page hears once that Loup has ended, and goes on without. When no answer comes in the time of a script and 10 s, `PageHost.keepsWaiting` says whether to
+  wait on. What the page does for Loup within one call has the same limit: afterwards it refuses. This module does not contain the interpreter.
+- `refused`: `RefusedHome(why)`, for a program that shows its pages in its own process: no script runs, each gets the error `why`.
+- `loup_end`: `LoupHome(transport, home, program, build)`, `serveAll()`: the other end. `program/` is the program, `fezzik-loup`: descriptor 3 is its connection. Both ends tell their `build` first, and different ones go no further. It
+  always enters the sandbox of a page's process first, and it ends with its connection, also while a script computes.
 - `web_host`: `WebPage`: Loup's `WebHost` over a `PageHost`. `GuestLimits(time, depth, nesting, cells)`: 10000 ms, 200 calls
   deep, 500 for nested text, 20 million values. See "Stack".
 - `guard`, `wrap`: what a page's program may reach, and how its text is made ready.
 
-Errors go once to `PageHost.reportError`, with the script's own lines and columns, and are in the `GuestResult`; the page goes on. `grants` are
+Errors go once to `PageHost.reportFault`, with the script's own lines and columns, and are in the `GuestResult`; the page goes on. `grants` are
 Loup's permission names (`fs`, `net`, `proc`, `entropy`, …), none for a page of the web. A page may be entered again while a `PageHost` call runs.
 
 How it works: a text in no file compiles in Loup only as a library, which drops the statements of the top level, so `wrap` puts each into a
@@ -36,7 +45,8 @@ that reason the text may be nested only half as deep for each script that waits.
 asks for more, and there text at the limit ends the process: a worker with Loup has to ask for 8 MB, or to get a `GuestLimits` with smaller numbers. A
 build with `LOUP_NATIVE_CODEGEN_OPT=0` needs `ulimit -s 524288`.
 
-Test: `tools/check` runs `tests/cases.lphc` on Stage0's interpreter (5 to 10 minutes, nearly all of it compiling Loup's compiler), `tools/check test`
+Test: `tests/line_test.lpscr` runs both ends of the line with a stand-in for Loup, in seconds; `tests/native/main.lphc --line` runs the cases over a line.
+`tools/check` runs `tests/cases.lphc` on Stage0's interpreter (5 to 10 minutes, nearly all of it compiling Loup's compiler), `tools/check test`
 the same from the test file (Stage0's test runner cannot run Loup's compiler itself: "unsupported instruction: FfiBoundaryCheck"), `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
 code generator. It runs the 31 scripts of the cases in 2.3 s of processor time, compiling included, with 274 MB at most.
 
@@ -52,7 +62,7 @@ the script gets a ValueError with the reason.
   `currentTarget` and `relatedTarget`; of an element `tag`, `parent`, `children`, `closest`, `matches`, `contains`, `connected`, `insertBefore`,
   the selection, the scroll position, `innerExtent`, `contentExtent` and the capture of a pointer.
 - `await` at the top level of a script. `runtime.compile`, `runtime.debug`. `runtime.ui().stdout` with the grant `ui` writes to the process.
-- A page's own modules need a `ModuleStore` that writes files; without one their import is an error.
+- A page's own modules need a `ModuleStore` that writes files; without one, and over a line, their import is an error.
 - The helpers of ui.web for dragging and slots are written after loup-web.js and have no test. Nor has ui.web itself.
 - Directives nested in a template are not counted by the limit for nested text.
 - Threads and workers for a page's code: refused.

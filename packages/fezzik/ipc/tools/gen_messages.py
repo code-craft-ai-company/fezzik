@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Writes messages.lphc and tests/samples.lphc from messages.txt.
+"""Writes messages.lphc and tests/samples.lphc from messages.txt, and the same of loup_messages.txt.
 
   tools/gen_messages.py           write them
-  tools/gen_messages.py --check   end with 1 when they are not what messages.txt gives
+  tools/gen_messages.py --check   end with 1 when they are not what the files give
 """
 
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -12,10 +13,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 MOST_BODY = 16 * 1024 * 1024
 HANDLES = ("shared", "picture", "channel")
+source_name = ""
 
 
 def fail(line, text):
-    sys.exit(f"messages.txt:{line}: {text}")
+    sys.exit(f"{source_name}:{line}: {text}")
 
 
 def upper(name):
@@ -131,6 +133,8 @@ class Schema:
                     self.types[m[1]] = Type("struct", m[1], 0, 0, "", fields=fields, name=m[1])
                 elif m := re.fullmatch(r"connection (\w+): (\w+) -> (\w+)", line):
                     self.connections.append((m[1], m[2], m[3]))
+                elif m := re.fullmatch(r"connection (\w+): (\w+) <-> (\w+)", line):
+                    self.connections.append((None, m[2], m[3]))
                 elif m := re.fullmatch(r"to (\w+)", line):
                     self.claim(m[1], number)
                     direction = self.directions[m[1]] = []
@@ -270,7 +274,7 @@ def wrap(head, parts, tail, pad):
 
 
 def generate(s):
-    out = ["@mode(host.native)", "", "# Written by tools/gen_messages.py from messages.txt. Do not change it by hand.", "",
+    out = ["@mode(host.native)", "", f"# Written by tools/gen_messages.py from {source_name}. Do not change it by hand.", "",
            "from .endpoint import (Direction, Endpoint);", "from .shared import (SharedBytes, SharedPicture);",
            "from .transport import (Packet, Transport);", "from .wire import (IpcReader, IpcWriter);", ""]
     for name, values in s.enums:
@@ -321,8 +325,13 @@ def generate(s):
         out += wrap("let answers = [", ["false"] + ["true" if m in answers else "false" for m in number], "];", "    ")
         out += ["    return Direction(names = names, limits = limits, handles = handles, asks = asks, answers = answers);", "}", ""]
     for name, host, guest in s.connections:
+        if not name:
+            continue
         for role, sends, gets in (("Host", host, guest), ("Guest", guest, host)):
             out += end(name, role, sends, gets)
+    if any(not name for name, _, _ in s.connections):
+        form = hashlib.sha256("\n".join(out).encode()).hexdigest()[:16]
+        out += ["## Changes with everything above: ends in two programs that differ in it do not understand each other.", f'pub const {upper(Path(source_name).stem)}_FORM: string = "{form}";']
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -433,8 +442,8 @@ def samples(s):
     """A filled-in message of each kind, in lists by direction."""
     kinds = [n for n, *_ in s.structs]
     messages = [m for d in s.directions.values() for m, _, _ in d]
-    out = ["@mode(host.native)", "", "# Written by tools/gen_messages.py from messages.txt: one filled-in message of each kind, for the tests.", ""]
-    out += wrap("from fezzik.ipc.messages import (", sorted(kinds + messages + list(s.directions)), ");", "")
+    out = ["@mode(host.native)", "", f"# Written by tools/gen_messages.py from {source_name}: one filled-in message of each kind, for the tests.", ""]
+    out += wrap(f"from fezzik.ipc.{Path(source_name).stem} import (", sorted(kinds + messages + list(s.directions)), ");", "")
     out += ["from fezzik.ipc.local import (localPair);", "from fezzik.ipc.shared import (SharedBytes, SharedPicture, newPicture, shareBytes);",
             "from fezzik.ipc.transport import (MemorySource, Transport);", "",
             'func someBytes(source: MemorySource): SharedBytes { return shareBytes(source, b"abc")!; }',
@@ -449,9 +458,13 @@ def samples(s):
 
 
 def main():
-    s = Schema((HERE / "messages.txt").read_text())
+    global source_name
     stale = False
-    for path, text in ((HERE / "messages.lphc", generate(s)), (HERE / "tests" / "samples.lphc", samples(s))):
+    made = []
+    for source_name, code, tests in (("messages.txt", "messages.lphc", "samples.lphc"), ("loup_messages.txt", "loup_messages.lphc", "loup_samples.lphc")):
+        s = Schema((HERE / source_name).read_text())
+        made += [(HERE / code, generate(s)), (HERE / "tests" / tests, samples(s))]
+    for path, text in made:
         if sys.argv[1:] == ["--check"]:
             if not path.is_file() or path.read_text() != text:
                 print(f"{path} is stale: run tools/gen_messages.py")
