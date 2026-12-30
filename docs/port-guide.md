@@ -129,6 +129,7 @@ Names of methods matter as well: a text, bytes or a list that is given to a meth
 has a method of the same name (`write`, `read`, `store`) that takes a number or nothing in that place; an answer is not freed when the other method
 answers a number or a text. Give a method that takes such a value often a name that no other class has, as `keepValue` of `StorageBackend`,
 or put the value into an object of a final class (`Held`). Both compilers do this, and the loss grows with the size of the value.
+`tools/same_names.py --all` lists such places; without `--all` it fails for the interfaces that were cured, and runs before each publication.
 
 With the bootstrap compiler a function that returns the list it got from `split` loses that list at each call. Push its items into a list of the
 function's own and return that one, or call `split` where the items are used.
