@@ -8,7 +8,7 @@ Shuts a helper process in, so that a hostile page that takes it over is meant to
 |---|---|
 | page | use its memory, clocks, random numbers, and the channel it was started with; it can receive descriptors |
 | decoder | the same, and it receives no descriptors through a message |
-| network | also: internet sockets (never to listen), and the files that the profile names |
+| network | also: internet sockets (TCP and UDP, never to listen; the options that Fezzik and the C library set), and the files that the profile names |
 
 `fezzik.sandbox.linux`, `.macos`, `.windows`
 
@@ -37,8 +37,8 @@ On Windows `startSandboxed(profile, arguments, channel): Result[WindowsHelper, s
 | macOS | Seatbelt, nothing allowed by default; no limit on memory; a page process has a main stack of 8 MB | |
 | Windows | an AppContainer of its own without capabilities, and without the rights that all apps have (page, decoder); nothing of the environment but `SystemRoot`; a job of one process, with 6 GB of memory (page; its starter sets less) or 4 GB (decoder); no child processes; a page process has a main stack of 8 MB, by the program's header | no new code; strict handle checks; no extensions; libraries of this machine only |
 
-**Checked:** Linux x86-64, kernel 6.18, as root with and without capabilities. `tools/hostile` tries 46 things in each profile: files, sockets, processes, tracing,
-devices, memory that runs. It first does those that are harmless without a sandbox, to show that they work there. The refusals of the system
+**Checked:** Linux x86-64, kernel 6.18, as root with and without capabilities. `tools/hostile` tries 49 things in each profile: files, sockets, processes, tracing,
+devices, memory that runs. It first does those that are harmless without a sandbox, to show that they work there (as root). The refusals of the system
 were tried too, with `strace` faults: without Landlock, filter, capabilities call or closed descriptors the answer is an error, as it should be.
 arm64: the filter's rules by `tests/`, not on a machine. **macOS and Windows have never run**: they are type-checked, no more, and
 `fezzik.process` starts no helper there.
