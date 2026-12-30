@@ -4,7 +4,7 @@ from debug.assert import (expect, expectEq);
 from fezzik.compress.held import (Held);
 from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
 from fezzik.net.cache import (CacheAnswer, HttpCache, MemoryStorage);
-from fezzik.net.connect import (Connection, Connector, Dialing, ProxySettings, proxyFor);
+from fezzik.net.connect import (Channel, Connection, Connector, Dialing, ProxySettings, proxyFor);
 from fezzik.net.cookies import (CookieContext, CookieJar);
 from fezzik.net.csp import (parseCsp);
 from fezzik.net.dates import (parseDate);
@@ -19,8 +19,10 @@ from fezzik.net.http2 import (Http2Client);
 from fezzik.net.loader import (LoadJob, Loader, SchemeHandler);
 from fezzik.net.types import (Header, InterceptAction, LoadObserver, QuietObserver, Request, RequestInterceptor, Response, getRequest, headerOf, makeResponse, SentBody);
 from fezzik.net.sha1 import (sha1);
+from fezzik.net.socket import (UnsentTogether, WebSocketLine);
 from fezzik.net.websocket import (WS_CLOSE, WS_TEXT, WebSocketParser, openingProblem, openingRequest, writeFrame);
 from fezzik.tls.certs import (TrustStore);
+from fezzik.tls.client import (TlsClient);
 from fezzik.tls.host import (Clock, Entropy);
 from fezzik.tls.names import (ipBytes);
 from fezzik.tls.wire import (hexText, utf8Bytes);
@@ -218,6 +220,119 @@ safe func test_websocket(): void {
     let q = WebSocketParser(1000);
     q.feed(bytesFromInts(hex("8181000000")));
     expectEq(q.failure, 1002, "");
+}
+
+# Takes nothing, and says that a thousand times as much waits.
+class DeafConnection implements Connection {
+    pub var waiting: int = 0;
+    pub var isOpen: bool = true;
+    let clock: SlowClock;
+    pub func constructor(clock: SlowClock) { self.clock = clock; }
+    ## It would wait here.
+    pub var raws: int = 0;
+    pub var brings: bytes = b"";
+    pub func receive(): Held { return Held(self.brings); }
+    pub safe modifier func sendRaw(data: Held): void { self.raws = self.raws + 1; }
+    pub var times: int = 1000;
+    pub var frames: int = 0;
+    ## So much the server reads before each look.
+    pub var eats: int = 0;
+    pub override safe modifier func sendLater(data: Held): void {
+        self.waiting = self.waiting + data.data.length() * self.times;
+        self.frames = self.frames + 1;
+    }
+    pub override safe func stillUnsent(ms: int): int {
+        if (self.eats > 0) {
+            self.clock.pass(1);
+            let me = self;
+            me.waiting = if (me.waiting > me.eats) { me.waiting - me.eats } else { 0 };
+        } else { self.clock.pass(ms); }
+        return self.waiting;
+    }
+    pub override func ready(): int { return if (self.brings.length() > 0) { 1 } else { 0 }; }
+    pub safe modifier func close(): void { self.isOpen = false; }
+}
+
+# A server that takes nothing: what waits for it has a limit, for one socket and for all.
+safe func test_socketRoom(): void {
+    let clock = SlowClock();
+    let together = UnsentTogether(clock);
+    let c = DeafConnection(clock);
+    let l = WebSocketLine(Channel(c, None, false, ""), TestEntropy(), "", together);
+    let data = bytesFromInts([7 for i in 0..5000]);
+    for (i in 1..5) {
+        l.send(data, false);
+        expect(!l.over and l.unsentBytes() == i * 5000, i"message {$ i $}");
+    }
+    let begun = clock.unixMillis();
+    l.send(data, false);
+    let first = clock.unixMillis();
+    expect(l.over and !c.isOpen and l.code == 1006 and !l.clean, "full");
+    expectEq([l.unsentBytes(), together.total], [25000, 0], "what never leaves is counted, and gives its room back");
+    l.send(data, false);
+    expectEq(l.unsentBytes(), 30000, "after the end");
+    let all = [DeafConnection(clock) for i in 0..5];
+    let lines = [WebSocketLine(Channel(x, None, false, ""), TestEntropy(), "", together) for x in all];
+    for (x in lines) { for (i in 0..3) { x.send(data, false); } }
+    expectEq([x.over for x in lines], [false, false, false, false, true], "all together");
+    let second = clock.unixMillis();
+    expect(first - begun >= 1000 and first - begun < 1200 and second - first < 200, i"one wait for all: {$ first - begun $} {$ second - first $}");
+    all[0].waiting = 0;
+    let none = lines[0].poll();
+    expectEq(lines[0].unsentBytes(), 0, "the server took it");
+    lines[0].send(data, false);
+    expect(!lines[0].over, "there is room again");
+    let small = WebSocketLine(Channel(DeafConnection(clock), None, false, ""), TestEntropy(), "", together);
+    small.send(bytesFromInts([7]), false);
+    expect(!small.over, "one that sends little goes on whatever waits in the others");
+}
+
+# A server that reads slowly keeps its socket.
+safe func test_socketSlow(): void {
+    let clock = SlowClock();
+    let c = DeafConnection(clock);
+    let l = WebSocketLine(Channel(c, None, false, ""), TestEntropy(), "", UnsentTogether(clock));
+    let data = bytesFromInts([7 for i in 0..12000]);
+    l.send(data, false);
+    c.eats = 100000;
+    l.send(data, false);
+    expect(!l.over and c.waiting > 12000000, i"it reads: {$ c.waiting $}");
+}
+
+# An encrypted line to such a server neither answers it nor ends in a way that waits.
+safe func test_socketEndsAtOnce(): void {
+    for (isTold in [false, true]) {
+        let c = DeafConnection(SlowClock());
+        let t = Channel(c, Some(TlsClient("example.test", [], TrustStore(), SlowClock(), TestEntropy())), false, "");
+        if (isTold) {
+            c.brings = b"This is not TLS.";
+            expect(t.receiveReady().is_some(), "it has failed");
+        }
+        t.close();
+        expect(!c.isOpen, "closed");
+        expect(c.raws == 0 and c.frames > 0, i"{$ c.raws $} {$ c.frames $}");
+    }
+}
+
+# Of many pings the first is answered, and the last when the server has read that answer.
+safe func test_socketPings(): void {
+    let clock = SlowClock();
+    let c = DeafConnection(clock);
+    c.times = 1;
+    let l = WebSocketLine(Channel(c, None, false, ""), TestEntropy(), "", UnsentTogether(clock));
+    let ping = bytesFromInts([137, 0]);
+    for (i in 0..500) { l.take(ping); }
+    let none = l.poll();
+    expectEq([c.frames, c.waiting], [1, 6], "one waits");
+    l.send(bytesFromInts([7]), false);
+    c.waiting = 7;
+    let more = l.poll();
+    expectEq([c.frames, c.waiting], [3, 13], "the first is gone");
+    l.take(ping);
+    c.waiting = 0;
+    let last = l.poll();
+    expectEq([c.frames, c.waiting, l.unsentBytes()], [4, 6, 0], "and the next");
+    expect(!l.over, "");
 }
 
 class TestClock implements Clock {

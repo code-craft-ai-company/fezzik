@@ -53,7 +53,7 @@ A load waits until its answer is there; the observer sees the progress and can c
         takeLive(): Option[LiveBody]             after a request with `inParts` and `cache` "no-store": the rest of its body, by `take()`
 
     interface Connector { connect(host, port): Connection; canDial(): bool; dial(host, port, rule): Dialing }      `fezzik.net.connect`; IoError on failure
-    interface Connection { receive(): Held; send(data: bytes): void; close(): void; ready(): int; descriptor(): int }
+    interface Connection { receive(): Held; sendRaw(data: Held): void; close(): void; ready(): int; descriptor(): int; sendLater(data: Held): void; stillUnsent(ms: int): int }
 
 `systemSession(): NetworkSession`, with the machine's sockets, clock, entropy, root certificates and proxy variables, comes from
 `fezzik.net.host_session` for interpreted programs, `fezzik.net.host_posix` for native ones on Linux and macOS, and `fezzik.net.host_windows`

@@ -1,14 +1,53 @@
 @mode(host.native)
 
-# An open WebSocket over a channel. It never waits for the server: whoever holds it calls `poll` now and then. Sending waits until the
-# system has taken the bytes.
+# An open WebSocket over a channel. It never waits for the server: whoever holds it calls `poll` now and then, which also sends on what the
+# system did not take at once.
 
 from fezzik.compress.held import (Held);
 from fezzik.net.connect import (Channel);
 from fezzik.net.websocket import (WS_BINARY, WS_CLOSE, WS_PING, WS_PONG, WS_TEXT, WebSocketParser, WsMessage, closePayload, writeFrame);
-from fezzik.tls.host import (Entropy);
+from fezzik.tls.host import (Clock, Entropy);
 
 const MAX_MESSAGE: int = 134217728;
+
+## So many bytes may wait for the server of one web socket, or a single message that is longer; and so many
+## for those of all sockets of a session together.
+pub const MOST_UNSENT_BY_SOCKET: int = 16777216;
+pub const MOST_UNSENT_BY_SOCKETS: int = 67108864;
+## So much of one socket may wait whatever waits in the others: a site that fills them all does not end those of other sites.
+pub const ALWAYS_ITS_OWN: int = 262144;
+pub const SERVER_TAKES_NOTHING: string = "The server does not take what the page sends.";
+# When there is no more room the servers get time to make some, and nothing else happens in the program: so many ms in all, for all
+# sockets of a session together, in each minute.
+const PATIENCE: int = 1000;
+const PATIENCE_STEP: int = 100;
+const MINUTE: int = 60000;
+
+## What waits in all sockets of a session.
+pub final class UnsentTogether {
+    pub var total: int;
+    let clock: Clock;
+    var began: int;
+    var spent: int;
+    pub func constructor(clock: Clock) {
+        self.total = 0;
+        self.clock = clock;
+        self.began = 0;
+        self.spent = 0;
+    }
+    pub safe modifier func change(by: int): void { self.total = self.total + by; }
+    pub func millis(): int { return self.clock.unixMillis(); }
+    ## How long servers may still be waited for.
+    pub safe modifier func patience(): int {
+        let now = self.millis();
+        if (now < self.began or now - self.began >= MINUTE) {
+            self.began = now;
+            self.spent = 0;
+        }
+        return if (self.spent < PATIENCE) { PATIENCE - self.spent } else { 0 };
+    }
+    pub safe modifier func waited(ms: int): void { if (ms > 0) { self.spent = self.spent + ms; } }
+}
 
 pub class WebSocketLine {
     let channel: Channel;
@@ -24,8 +63,26 @@ pub class WebSocketLine {
     pub var code: int;
     pub var reason: string;
     pub var clean: bool;
+    let together: UnsentTogether;
+    # What of it is this one's.
+    var counted: int;
+    # Bytes of the messages that were given since nothing waited, and those that will never leave.
+    var given: int;
+    var lost: int;
+    # Bytes of all frames so far, and how many they were behind the last pong.
+    var framed: int;
+    var pongEnd: int;
+    # The answer to the latest ping, when the pong before it still waits: a server that reads none gets no more (RFC 6455, 5.5.3).
+    var nextPong: Held?;
 
-    pub func constructor(channel: Channel, entropy: Entropy, protocol: string) {
+    pub func constructor(channel: Channel, entropy: Entropy, protocol: string, together: UnsentTogether) {
+        self.together = together;
+        self.counted = 0;
+        self.given = 0;
+        self.lost = 0;
+        self.framed = 0;
+        self.pongEnd = 0;
+        self.nextPong = None;
         self.channel = channel;
         self.entropy = entropy;
         self.protocol = protocol;
@@ -41,11 +98,84 @@ pub class WebSocketLine {
     safe modifier func frame(opcode: int, data: bytes): bool {
         let mask = self.entropy.random(4);
         let c = self.channel;
-        return c.sendOver(Held(writeFrame(opcode, data, mask)));
+        let whole = Held(writeFrame(opcode, data, mask));
+        self.framed = self.framed + whole.data.length();
+        let sent = c.sendSoon(whole);
+        let left = self.look(0);
+        return sent;
     }
 
-    pub safe modifier func send(data: bytes, isText: bool): void {
+    # How many bytes wait, after `ms` at the most.
+    safe modifier func look(ms: int): int {
+        let n = if (self.over) { 0 } else { self.channel.stillUnsent(ms) };
+        self.together.change(n - self.counted);
+        self.counted = n;
+        if (n == 0) { self.given = 0; }
+        return n;
+    }
+
+    safe modifier func pong(data: Held): void {
+        if (self.look(0) > self.framed - self.pongEnd) {
+            self.nextPong = Some(data);
+            return;
+        }
+        self.nextPong = None;
+        let sent = self.frame(WS_PONG, data.data);
+        self.pongEnd = self.framed;
+    }
+    safe modifier func pongAgain(): void {
         if (self.over or self.saidBye) { return; }
+        let next = self.nextPong;
+        match (next) {
+            Some(data) => { self.pong(data); }
+            None => {}
+        }
+    }
+
+    # A message may be longer than a limit when nothing waits before it.
+    func fits(n: int): bool {
+        let waiting = self.counted;
+        let all = self.together.total;
+        if (waiting > 0 and waiting + n > MOST_UNSENT_BY_SOCKET) { return false; }
+        return waiting + n <= ALWAYS_ITS_OWN or all == 0 or all + n <= MOST_UNSENT_BY_SOCKETS;
+    }
+
+    # Whether `n` bytes more may wait. While the server takes some it goes on, as long as there is patience left.
+    safe modifier func hasRoom(n: int): bool {
+        var waiting = self.look(0);
+        if (self.fits(n)) { return true; }
+        let since = self.together.millis();
+        let most = self.together.patience();
+        var passed = 0;
+        # Looks without progress: the end when the clock stands still.
+        var idle = 0;
+        while (passed < most and idle < 100) {
+            let next = self.look(if (most - passed < PATIENCE_STEP) { most - passed } else { PATIENCE_STEP });
+            if (self.fits(n)) { break; }
+            idle = if (next < waiting) { 0 } else { idle + 1 };
+            waiting = next;
+            passed = self.together.millis() - since;
+        }
+        self.together.waited(self.together.millis() - since);
+        return self.fits(n);
+    }
+
+    ## Bytes of the messages that the system has not taken; those that will never leave stay in it.
+    pub func unsentBytes(): int { return self.lost + (if (self.given < self.counted) { self.given } else { self.counted }); }
+
+    ## Ends the line when there is no more room for what the server does not take.
+    pub safe modifier func send(data: bytes, isText: bool): void {
+        let n = data.length();
+        if (self.over or self.saidBye) {
+            self.lost = self.lost + n;
+            return;
+        }
+        if (!self.hasRoom(n)) {
+            self.end(1006, SERVER_TAKES_NOTHING, false);
+            self.lost = self.lost + n;
+            return;
+        }
+        self.given = self.given + n;
         if (!self.frame(if (isText) { WS_TEXT } else { WS_BINARY }, data)) { self.end(1006, "", false); }
     }
 
@@ -65,7 +195,9 @@ pub class WebSocketLine {
 
     safe modifier func end(code: int, reason: string, clean: bool): void {
         if (self.over) { return; }
+        self.lost = self.unsentBytes();
         self.over = true;
+        let none = self.look(0);
         self.code = code;
         self.reason = reason;
         self.clean = clean;
@@ -77,7 +209,7 @@ pub class WebSocketLine {
         if (data.length() == 0) { return; }
         for (m in self.parser.feed(data)) {
             if (m.opcode == WS_PING) {
-                if (!self.saidBye) { let sent = self.frame(WS_PONG, m.data); }
+                if (!self.saidBye) { self.pong(Held(m.data)); }
             } else if (m.opcode == WS_CLOSE) {
                 if (!self.saidBye) {
                     self.saidBye = true;
@@ -107,6 +239,8 @@ pub class WebSocketLine {
                 None => { break; }
             }
         }
+        let left = self.look(0);
+        self.pongAgain();
         # Item by item: a native build loses the texts of a list of structs that is answered out of a field.
         var out: list[WsMessage] = [];
         for (m in self.waiting) { out.push(m); }
