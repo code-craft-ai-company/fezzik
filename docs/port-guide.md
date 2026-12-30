@@ -84,7 +84,8 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `for (l in d.values())` where the values are lists (bootstrap) | `for (k in d.keys()) { for (x in d[k]) { … } }` |
 | `let v = if (c) { textOrNone() } else { other() }` (bootstrap) | a method that puts the text into a field and answers a bool |
 | `match (word()) { "a" => … }` on a string | `let w = word(); match (w) { … }` |
-| `return if (c) { None } else { Some(t) }`, either way round, where `t` is a text, list, tuple or bytes: `t` (loup#2595). Clean: objects, numbers | `if (c) { return None; } return Some(t);`; a list or tuple that a call makes goes into a local first |
+| `return if (c) { None } else { Some(t) }`, either way round, where `t` is a text, list, dict, tuple, struct or bytes, or an arm that hands on such an option: `t` (loup#2595). Clean: objects, numbers | `if (c) { return None; } return Some(t);`; a list or tuple that a call makes goes into a local first |
+| `var out = ""; f(func(): int { nonlocal out; out = g(); … });`: the text that `out` holds at the end. Clean: numbers, lists, objects | `let out: list[string] = []; … out.push(g());` |
 | `f(p.items)`, `o.f(p.body)`, `C(p.items)`, a list, dict or bytes, where that is the last use of a `p` that came out of a `Result` or an enum (`unwrap()`, `Ok(p) =>`, `Err(p) =>`, `E.V(p) =>`), also `p.x.items` (bootstrap) | a name first: `let items = p.items; f(items);`. Clean: texts, tuples, objects, what comes out of an Option |
 | `return if (c) { out } else { [] }` | `if (not c) { out = []; } return out;` |
 | `s.byteAt(i)`, `s.scalars()` where `s` is not a parameter or a field (bootstrap, loup#2187) | `byteIn(s, i)`, `scalarsIn(s)` of `fezzik.base.bytes` |

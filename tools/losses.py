@@ -5,7 +5,8 @@
    whose values are of an interface or a function type.
 2. A closure made inside of a closure and given straight to a method.
 3. A comprehension.
-4. `return if (c) { None } else { Some(t) }`, either way round, where `t` is a new text, or any list, dict, tuple or bytes.
+4. `return if (c) { None } else { Some(t) }`, either way round and with more arms, or an arm that hands on an option, where `t` is a text, list, dict, tuple, bytes or struct: a new one,
+   an element, a field, a parameter or a local. Not a text that stands there itself, and not a number or an object.
 5. A closure given straight to a method of an object that stands in an inherited field.
 6. `f(p.items)`, a list, dict or bytes, as the last use of a `p` that came out of a `Result` or an enum.
 7. In a class with a struct in a field `s` that holds a text, list or object: `self.s.x = …`, `self.s.x.push(…)`, `f(self.s.x)`
@@ -21,6 +22,7 @@
    A message that is itself a parameter (not a field of one) is freed, and not looked at for these two.
 12. A function that answers a list of structs with a text, bytes or list in them, and does it with a field, or with a name for one:
    `let out = self.items; self.items = []; return out;`. Push them into a list of the function's own.
+13. A text in a `var` that a closure writes with `nonlocal`. Push it into a list.
 
 usage: tools/losses.py [ROOT]; ends with 1 if there is any. LOUP_DIR is the Loup checkout. It reads the text alone: a dict that is a field is
 looked for by its name in its own file and in those that import from it and declare no other of that name.
@@ -87,10 +89,11 @@ for part in ("packages/fezzik", "app/src"):
         if f.endswith((".lphc", ".loup")) and "/tests/" not in f and "/tools/" not in f:
             files[f] = masked(open(f, encoding="utf-8").read())
 PLAIN = {"int", "float", "bool", "byte", "int32", "uint32", "int64", "uint64", "uint8", "float32"}
-names, structs = set(), set()
+names, structs, all_structs = set(), set(), set()
 for t in files.values():
     names |= {m[1] for m in re.finditer(r"^(?:pub )?interface (\w+)", t, re.M)}
     for m in re.finditer(r"^(?:pub )?struct (\w+)", t, re.M):
+        all_structs.add(m[1])
         if set(re.findall(r":\s*(\w+)", t[m.end():end(t, m.end(), "{", "}")])) - PLAIN:
             structs.add(m[1])
 
@@ -146,19 +149,30 @@ for f, t in files.items():
             if x not in seen and "." in called(t, x):
                 found.append((f, t[:x].count("\n") + 1, f"a closure in a closure, given to `{called(t, x)}`"))
             seen.add(x)
-    kind = ""
-    for m in re.finditer(r"\): ([^{};\n]*)\? \{|\): [^{};\n]* \{|\breturn if ?\(", t):
-        if m[0][0] == ")":
-            long = re.match(r"\): Option\[(.*)\] \{$", m[0])
-            kind = long[1] if long else m[1] or ""
-            continue
-        first = end(t, m.start(), "(", ")")
-        middle = end(t, first, "{", "}")
-        one, two = t[first:middle].strip(" {}"), t[middle:end(t, middle, "{", "}")].replace("else", "", 1).strip(" {}")
-        some = one if two == "None" else two if one == "None" else ""
-        if some.startswith("Some(") and re.match(r"string$|bytes$|list\[|dict\[|\(", kind):
-            if kind != "string" or some.endswith("))") or re.fullmatch(r"Some\(\w+\)", some):
-                found.append((f, t[:m.start()].count("\n") + 1, f"`{some}` in an `if` that is a value"))
+    for m in re.finditer(r"\bnonlocal ([\w, ]+);", t):
+        for name in m[1].split(", "):
+            said = re.findall(r'\bvar %s(: ?string\b| = "| = |:)' % name, t[:m.start()])
+            if said and re.match(r': ?string| = "', said[-1]):
+                found.append((f, t[:m.start()].count("\n") + 1, f"the text `{name}` is a `nonlocal`"))
+    bodies = []
+    for m in re.finditer(r"\bfunc ?\w*(?:\[[^\]]*\])?\(", t):
+        x = end(t, m.end() - 1, "(", ")")
+        g = re.match(r": (?:Option\[([^{};]*)\]|([^{};]*)\?|[^{};]*?) ?\{", t[x:])
+        if g:
+            bodies.append((x + g.end() - 1, end(t, x + g.end() - 1, "{", "}"), g[1] or g[2] or ""))
+    for m in re.finditer(r"\breturn if ?\(", t):
+        kind = max([b for b in bodies if b[0] < m.start() < b[1]], default=(0, 0, ""))[2]
+        heavy = re.match(r"string$|bytes$|list\[|dict\[|\(", kind) or kind in all_structs
+        x, more = end(t, m.start(), "(", ")"), True
+        while heavy and more:
+            after = end(t, x, "{", "}")
+            some = t[x:after].strip(" {}\n")
+            if some != "None" and re.sub(r"\s", "", some) not in ("Some()", 'Some("")'):
+                found.append((f, t[:x].count("\n") + 1, f"`{' '.join(some.split())}` in an `if` that is a value"))
+            more = re.match(r"\s*else(?: if ?(?=\())?", t[after:])
+            if more:
+                x = after + more.end()
+                x = end(t, x, "(", ")") if t[x:x + 1] == "(" else x
 
 
 def parts(s):
@@ -449,7 +463,10 @@ for f, t in files.items():
         g = re.match(r"\s*: ?(?:string\?|Option\[string\]) ?(?=\{)", t[rest:])
         if not g:
             continue
-        said = [x.strip() for x in re.findall(r"\breturn ([^;]*);", t[rest + g.end():end(t, rest + g.end(), "{", "}")])]
+        inside = t[rest + g.end():end(t, rest + g.end(), "{", "}")]
+        for c in reversed(list(re.finditer(r"\bfunc ?\(", inside))):
+            inside = inside[:c.start()] + inside[end(inside, inside.index("{", end(inside, c.start(), "(", ")")), "{", "}"):]
+        said = [x.strip() for x in re.findall(r"\breturn ([^;]*);", inside)]
         own = [x for x in said if re.match(r"Some\((?!\s*\"\s*\"\))", x)]
         if any(x.startswith("Some(if ") for x in own):
             found.append((f, t[:m.start()].count("\n") + 1, f"`{m[1]}` answers `Some(if …)`"))
