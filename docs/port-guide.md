@@ -138,10 +138,13 @@ or a function value. The first is cured in `ask`: `let name = q.name;` at its to
 arm. One such place, also in a test that never runs, keeps every message of that type in the whole program. `tools/losses.py` finds the places, in
 tests too.
 
-Names of methods matter as well: a text, bytes or a list that is given to a method through an interface is not freed when any other class
-has a method of the same name (`write`, `read`, `store`) that takes a number or nothing in that place; an answer is not freed when the other method
-answers a number or a text. Give a method that takes such a value often a name that no other class has, as `keepValue` of `StorageBackend`,
-or put the value into an object of a final class (`Held`). Both compilers do this, and the loss grows with the size of the value.
+Names of methods matter as well: a text, bytes, list, dict, struct or tuple that is made for a call through an interface is not freed when a method of
+the same name is called elsewhere that takes something else in that place (`write`, `send`, `load`), for a text also when it takes another number of
+values. An answer is not freed when the other method answers a number, a bool, an object or an enum. A parameter that is handed on, objects, enums
+and `string?` are freed, and so is all that goes through a class. Give a method that takes or answers such a value often a name that no other class
+has, as `keepValue` of `StorageBackend`, or call it in a small function that gets the value as its parameter, as `handArguments` does. Give what
+`unwrap()` answers its type (`let d: SharedBytes = …`): without it every call on it counts as such a call. Both compilers do this, and the loss
+grows with the size of the value.
 `tools/same_names.py --all` lists such places; without `--all` it fails for the interfaces that were cured, and runs before each publication.
 
 A closure that is kept uses no `bytes` of the function around it: compilers do not count it. Give it a `Held`, a `Packed` or a number.

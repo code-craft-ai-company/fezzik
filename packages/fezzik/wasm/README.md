@@ -25,7 +25,7 @@ Core 2.0 with 128-bit vectors, extended constant expressions, tail calls, and ex
 `pages()`, `growths`. It is the memory itself: what the host writes the module sees.
 
 `fezzik.wasm.values` — `WasmValue` (`I32`, `I64`, `F32`, `F64`, `V128`, `FuncRef`, `ExternRef`, `ExnRef`), `WasmTrap {kind, message, exception, data}` with `TRAP_…`,
-`interface WasmHostFunction {call(args)}`, `hostError(message, data)`.
+`interface WasmHostFunction {callFromWasm(args)}`, `hostError(message, data)`.
 
 `fezzik.wasm.js_wasm` — `JsWasm(engine: JsEngine, limits: WasmLimits)`, one for an engine, and `install(realm)`: `validate`, `compile`, `instantiate`, `Module`, `Instance`,
 `Memory`, `Table`, `Global`, `Tag`, `Exception`, `JSTag`, `CompileError`, `LinkError`, `RuntimeError`.

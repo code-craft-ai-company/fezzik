@@ -37,7 +37,7 @@ the protocol and the rules for certificates. There is no switch that turns certi
 ## `fezzik.tls.host`
 
     interface Clock { func unixMillis(): int; }
-    interface Entropy { func random(n: int): list[int]; }
+    interface Entropy { func randomBytes(n: int): list[int]; }
 
 ## What it does
 
