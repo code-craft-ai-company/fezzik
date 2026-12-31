@@ -6,7 +6,7 @@ from fezzik.dom.syntax import (asciiLower);
 from fezzik.access.tree import (AccessTree);
 from fezzik.base.glyphs import (FontSource);
 from fezzik.base.units import (LuRect, luToFloat);
-from fezzik.dom.events import (KeyData, WINDOW);
+from fezzik.dom.events import (commandLetter, isPasteKey, KeyData, WINDOW);
 from fezzik.dom.view import (Place);
 from fezzik.engine.keepalive import (KeptRequests);
 from fezzik.engine.access import (FramesAccess);
@@ -28,7 +28,7 @@ from fezzik.engine.scripting import (Callback, MOST_POSTED, MOST_RECEIVED, NoMem
 from fezzik.engine.watched import (CallsOut);
 from fezzik.js.value import (JsStop, JsThrow);
 from fezzik.paint.surface import (Surface);
-from fezzik.shell.view import (PaintWork, KeyInput, MOD_ALT, MOD_CTRL, MOD_META, MOUSE_DOWN, MouseInput, PageView, PxRect, SCALE_ONE, WheelInput, pxRect);
+from fezzik.shell.view import (PaintWork, KeyInput, MOUSE_DOWN, MouseInput, PageView, PxRect, SCALE_ONE, WheelInput, pxRect);
 from fezzik.style.engine import (BrowserSheets);
 from fezzik.url.url import (Url, parseUrl);
 
@@ -42,6 +42,8 @@ const MOST_AROUND: int = 10;
 const MOST_FRAMES: int = 200;
 # Pastes that the user began and whose text has not come.
 const MOST_AIMS: int = 8;
+# How long after its key a page can still ask for what is pasted, ms: a listener may let the user wait.
+const PASTE_WAIT: float = 3000.0;
 const MOST_STEPS: int = 100;
 # The bytes of one state that a script gives to the history, and of all that a page keeps.
 const MOST_OF_STATE: int = 16777216;
@@ -321,11 +323,15 @@ final class PasteAim {
     pub let document: int;
     # As it was then: the document may be gone when the text comes.
     pub let origin: string;
-    pub func constructor(number: int, document: int, origin: string) {
+    pub let time: float;
+    pub func constructor(number: int, document: int, origin: string, time: float) {
         self.number = number;
         self.document = document;
         self.origin = origin;
+        self.time = time;
     }
+    ## Whether what is pasted may go into this document: the same one, or one of its origin.
+    pub func fits(c: Content): bool { return c.number == self.document or isSameOrigin(c.policy.origin, self.origin); }
 }
 
 pub class Page implements FrameOwner, PageServices, PageView {
@@ -381,6 +387,8 @@ pub class Page implements FrameOwner, PageServices, PageView {
     var aims: list[PasteAim];
     var lastAim: int;
     var keyAim: PasteAim?;
+    # The same of the key that is held down since: when it repeats, it pastes for the document in which it was pressed.
+    var heldAim: PasteAim?;
     var questions: list[AskedUser];
     # A script of the page stands in `askAndWait`. What would pull the page from under it is kept for later.
     var waiting: bool;
@@ -500,6 +508,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
         self.aims = [];
         self.lastAim = 0;
         self.keyAim = None;
+        self.heldAim = None;
         self.questions = [];
         self.waiting = false;
         self.after = [];
@@ -554,13 +563,16 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub safe modifier func menuFor(asker: Asker): void { self.menuOf = Some(asker); }
     pub safe modifier func pasteFor(document: int, origin: string): int {
         self.lastAim = self.lastAim + 1;
-        self.aims.push(PasteAim(self.lastAim, document, origin));
+        self.aims.push(PasteAim(self.lastAim, document, origin, self.embedder().monotonic()));
         if (self.aims.length() > MOST_AIMS) { self.aims.remove(0); }
         return self.lastAim;
     }
     pub safe modifier func pasteAsked(): void {
         match (self.keyAim) {
             Some(a) => {
+                # Nothing is read from the clipboard for a document that would not get it.
+                let c = self.top.focusedFrame().content;
+                if (c == None or !a.fits(c.unwrap()) or self.embedder().monotonic() > a.time + PASTE_WAIT) { return; }
                 self.keyAim = None;
                 let target = self.pasteFor(a.document, a.origin);
                 let e = self.embedder();
@@ -582,7 +594,7 @@ pub class Page implements FrameOwner, PageServices, PageView {
                 let f = self.top.focusedFrame();
                 match (f.content) {
                     Some(c) => {
-                        if (c.number != a.document and !isSameOrigin(c.policy.origin, a.origin)) { return; }
+                        if (!a.fits(c)) { return; }
                         let done = c.editor.paste(text, "");
                         f.afterInput();
                     }
@@ -1189,21 +1201,48 @@ pub class Page implements FrameOwner, PageServices, PageView {
         } catch (BaseException as x) { self.fell(x, before); } finally { self.level = before; }
     }
 
+    # What this key pastes for; None when it is no such key.
+    safe modifier func aimOf(e: KeyInput, f: Frame): PasteAim? {
+        if (!e.down) {
+            if (e.key == "Insert" or commandLetter(e.key, e.code) == "v") { self.heldAim = None; }
+            return None;
+        }
+        if (!isPasteKey(e.key, e.code, e.mods, self.options_.macKeys)) { return None; }
+        let c = f.content;
+        if (!e.repeat) {
+            self.heldAim = if (c == None) { None } else { Some(PasteAim(-1, c.unwrap().number, c.unwrap().policy.origin, self.embedder().monotonic())) };
+            return self.heldAim;
+        }
+        match (self.heldAim) {
+            Some(a) => { return Some(PasteAim(-1, a.document, a.origin, self.embedder().monotonic())); }
+            None => { return None; }
+        }
+    }
+
     pub safe modifier func key(e: KeyInput): bool {
-        if (self.isAsking() or self.closed or self.fault != "") { return true; }
+        if (self.isAsking() or self.closed or self.fault != "") {
+            # What happens to the key now is not seen here.
+            self.heldAim = None;
+            return true;
+        }
         if (e.down) { self.acts(); }
         self.showCaret();
         let before = self.enter();
         try {
             let f = self.top.focusedFrame();
-            self.keyAim = None;
-            if (e.down and asciiLower(e.key) == "v" and (e.mods & (MOD_CTRL + MOD_META)) != 0 and (e.mods & MOD_ALT) == 0) {
-                match (f.content) {
-                    Some(c) => { self.keyAim = Some(PasteAim(-1, c.number, c.policy.origin)); }
-                    None => {}
+            self.keyAim = self.aimOf(e, f);
+            if (f.key(e.down, KeyData(key = e.key, code = e.code, modifiers = e.mods, repeated = e.repeat))) { return true; }
+            # A listener has moved the focus into another frame: the paste goes along.
+            let g = self.top.focusedFrame();
+            if (self.keyAim == None or g.number == f.number or self.closed or self.isAsking()) { return false; }
+            match (g.content) {
+                Some(c) => {
+                    if (!c.input.takesPaste()) { return false; }
+                    self.pasteAsked();
+                    return self.keyAim == None;
                 }
+                None => { return false; }
             }
-            return f.key(e.down, KeyData(key = e.key, code = e.code, modifiers = e.mods, repeated = e.repeat));
         } catch (BaseException as x) { self.fell(x, before); } finally {
             self.keyAim = None;
             self.level = before;
@@ -1235,6 +1274,10 @@ pub class Page implements FrameOwner, PageServices, PageView {
 
     pub safe modifier func focus(on: bool): void {
         self.focused = on;
+        if (!on) {
+            self.keyAim = None;
+            self.heldAim = None;
+        }
         self.showCaret();
         if (self.fault != "") { return; }
         let before = self.enter();
@@ -1328,6 +1371,10 @@ pub class Page implements FrameOwner, PageServices, PageView {
     pub override safe modifier func showing(on: bool): void {
         if (self.isHidden != on) { return; }
         self.isHidden = !on;
+        if (!on) {
+            self.keyAim = None;
+            self.heldAim = None;
+        }
         self.nextFrame = 0.0;
         self.hasWork();
     }
