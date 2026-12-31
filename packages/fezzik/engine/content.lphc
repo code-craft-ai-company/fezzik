@@ -9,7 +9,7 @@ from fezzik.base.bitmap import (Bitmap);
 from fezzik.base.glyphs import (FontSource);
 from fezzik.base.table import (GoneNumbers, dropGone);
 from fezzik.css.media import (mediaMatches, parseMediaList);
-from fezzik.css.sheet import (CssRule, ORIGIN_AUTHOR, RULE_IMPORT, Sheets, StyleSheet, parseStyleSheet);
+from fezzik.css.sheet import (CssRule, ORIGIN_AUTHOR, RULE_IMPORT, Sheets, StyleSheet, TreeSheets, parseStyleSheet);
 from fezzik.css.tokens import (tokenize);
 from fezzik.dom.custom import (CustomElements, customElementsFor);
 from fezzik.dom.document import (Document, DomHook, MovedChildren, S_CONNECTED, S_PARSING, S_SCRIPT_DONE, S_TARGET);
@@ -221,6 +221,14 @@ class EmbedderMediaClock implements MediaClock {
     pub func now(): int { return (self.embedder.monotonic() * 1000.0) as int; }
 }
 
+# A sheet that equal `style` elements have together, and the last `currentSheets` that found one of them.
+class CommonSheet {
+    pub let sheet: StyleSheet;
+    pub var round: int = -1;
+    pub func constructor(sheet: StyleSheet) { self.sheet = sheet; }
+    pub safe modifier func setRound(round: int): void { self.round = round; }
+}
+
 pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner {
     pub let owner: ContentOwner;
     pub let number: int;
@@ -277,6 +285,10 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
     var surveyed: bool;
 
     var sheetOf: dict[int, StyleSheet];
+    # The sheets of `style` elements in shadow trees by their text, one for all that no script has asked for, and these elements.
+    var commonSheets: dict[string, CommonSheet] = {};
+    var commonOf: dict[int, CommonSheet] = {};
+    var commonRound: int = 0;
     # Style elements whose text is new.
     var staleStyles: dict[int, bool];
     # Styles and links that left the document; `dropSheets` takes them out of `sheetOf` and `linkUrl` in one pass.
@@ -1327,6 +1339,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         if (self.parser != None or self.closed) { return; }
         while (self.doc.firstChild(0) >= 0) { self.doc.remove(self.doc.firstChild(0)); }
         self.sheetOf = {};
+        self.commonOf = {};
         self.sheetsStale = true;
         self.written = true;
         self.interactive = false;
@@ -1566,8 +1579,12 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         self.openStyle = -1;
         self.dropSheets();
         var out: list[StyleSheet] = [];
+        var trees: list[TreeSheets] = [];
+        # Where in `trees` a root is.
+        var places: dict[int, int] = {};
+        self.commonRound = self.commonRound + 1;
         let doc = self.doc;
-        var n = doc.following(0, 0);
+        var n = doc.followingComposed(0, 0);
         while (n >= 0) {
             if (doc.tree.name[n] == "style" and doc.isElement(n)) {
                 if (doc.hasState(n, S_PARSING)) {
@@ -1575,9 +1592,13 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
                     self.sheetsStale = true;
                     self.openStyle = n;
                 } else {
-                    if ((self.staleStyles.get(n) ?? false) or !self.sheetOf.containsKey(n)) { self.readStyle(n); }
+                    if ((self.staleStyles.get(n) ?? false) or !self.sheetOf.containsKey(n)) { self.readStyle(n, true); }
+                    match (self.commonOf.get(n)) {
+                        Some(s) => { s.setRound(self.commonRound); }
+                        None => {}
+                    }
                     match (self.sheetOf.get(n)) {
-                        Some(s) => { out.push(s); }
+                        Some(s) => { self.addSheet(edits: out, edits: trees, edits: places, n, s); }
                         None => {}
                     }
                 }
@@ -1585,7 +1606,7 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
                 let rel = doc.attributeOr(n, "rel", "");
                 if (hasToken(rel, "stylesheet", true) and !hasToken(rel, "alternate", true) and !doc.hasAttribute(n, "disabled")) {
                     match (self.sheetOf.get(n)) {
-                        Some(s) => { if (self.linkUrl.containsKey(n)) { out.push(s); } }
+                        Some(s) => { if (self.linkUrl.containsKey(n)) { self.addSheet(edits: out, edits: trees, edits: places, n, s); } }
                         None => {}
                     }
                     if (!self.linkUrl.containsKey(n)) {
@@ -1607,10 +1628,33 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
                     }
                 }
             }
-            n = doc.following(n, 0);
+            n = doc.followingComposed(n, 0);
         }
         for (s in self.adopted) { out.push(s); }
-        return Sheets(all = out);
+        if (self.commonSheets.length() > 0) {
+            var kept: dict[string, CommonSheet] = {};
+            for ((key, s) in self.commonSheets.entries()) { if (s.round == self.commonRound) { kept[key] = s; } }
+            self.commonSheets = kept;
+        }
+        return Sheets(all = out, trees = trees);
+    }
+
+    # Puts a sheet to the document's, or to those of the shadow tree that its element stands in.
+    func addSheet(edits out: list[StyleSheet], edits trees: list[TreeSheets], edits places: dict[int, int], n: int, sheet: StyleSheet): void {
+        let root = self.doc.rootOf(n);
+        if (root == 0) {
+            out.push(sheet);
+            return;
+        }
+        let at = places.get(root) ?? -1;
+        if (at >= 0) {
+            var all = trees[at].all;
+            all.push(sheet);
+            trees[at] = TreeSheets(root = root, all = all);
+            return;
+        }
+        places[root] = trees.length();
+        trees.push(TreeSheets(root = root, all = [sheet]));
     }
 
     safe modifier func dropSheets(): void {
@@ -1618,11 +1662,13 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         let gone = GoneNumbers(self.goneSheets);
         self.goneSheets = [];
         dropGone(edits: self.sheetOf, gone);
+        if (self.commonOf.length() > 0) { dropGone(edits: self.commonOf, gone); }
         dropGone(edits: self.linkUrl, gone);
     }
 
-    safe modifier func readStyle(n: int): void {
+    safe modifier func readStyle(n: int, mayShare: bool): void {
         self.staleStyles[n] = false;
+        if (self.commonOf.containsKey(n)) { self.commonOf.remove(n); }
         let type_ = asciiLower(self.doc.attributeOr(n, "type", ""));
         if (type_ != "" and type_ != "text/css") {
             self.sheetOf.remove(n);
@@ -1634,7 +1680,22 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
             self.refused("an inline style sheet");
             return;
         }
-        let s = parseStyleSheet(text, self.baseOfUrls().href(), ORIGIN_AUTHOR);
+        let base = self.baseOfUrls().href();
+        if (mayShare and self.doc.rootOf(n) != 0) {
+            let media = self.doc.attributeOr(n, "media", "");
+            let key = i"{$ media.byteLength() $} {$ base.byteLength() $} " + media + base + text;
+            match (self.commonSheets.get(key)) {
+                Some(s) => { self.sheetOf[n] = s.sheet; }
+                None => {
+                    let made = parseStyleSheet(text, base, ORIGIN_AUTHOR);
+                    self.finishSheet(n, made);
+                    self.commonSheets[key] = CommonSheet(made);
+                }
+            }
+            self.commonOf[n] = self.commonSheets[key];
+            return;
+        }
+        let s = parseStyleSheet(text, base, ORIGIN_AUTHOR);
         self.finishSheet(n, s);
     }
 
@@ -1695,8 +1756,13 @@ pub class Content implements DomHook, SheetSource, PictureAddress, PictureOwner 
         if (n >= 0) { let done = self.events.fire(n, "load", false, false); }
     }
 
+    ## For a script, which may change it: so one that several elements have becomes the element's own.
     pub safe modifier func sheetOfNode(n: int): StyleSheet? {
         self.dropSheets();
+        if (self.commonOf.containsKey(n)) {
+            self.readStyle(n, false);
+            self.rendering.sheetsChanged();
+        }
         return self.sheetOf.get(n);
     }
 

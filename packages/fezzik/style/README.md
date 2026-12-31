@@ -10,10 +10,13 @@ From style sheets and a document to `fezzik.base.style.ComputedStyle`: property 
 - `styleTree(tree: HtmlTree, m: MatchContext): StyleMap` — every element's style.
 - `restyle(edits map, tree, m, node): list[int]` — again, for `node` and all in it, after a change of attributes, children or state; gives
   the nodes that now have another style. `map.setFlat(flat)` before it when the document has another `flatTree()`: nodes that are not in it
-  have no style, and the document's rules are not for shadow trees. A change that reaches siblings (`+`, `~`, `:nth-child`) wants the parent as `node`.
+  have no style. A change that reaches siblings (`+`, `~`, `:nth-child`) wants the parent as `node`.
 - `styleOne(tree, m, node, parent: ComputedStyle?): ComputedStyle` — one element, without a map.
 - `pseudo(edits map, tree, m, node, name: string): ComputedStyle?` — any other pseudo-element (`placeholder`, `selection`, `backdrop`, ...).
-- `rules(): RuleIndex` — font faces, `usesState` and the rest of `fezzik.css.rules`.
+- `setTreeSheets(list[TreeSheets]): list[int]` — the sheets of shadow trees by root; gives the roots whose rules are others now. Roots with the same
+  sheet objects share an index. An element has the rules of its own tree, by `:host` those of the tree it is the host of, and by `::slotted()` those of the
+  trees with a slot that it is in; of normal declarations the outermost tree's count most, of important ones the innermost's.
+- `rules(): RuleIndex` — the document's font faces and the rest of `fezzik.css.rules`; `usesState`, `mentions` and `keyframes` ask all trees.
 - Container queries: when `asksContainers` is true after `styleTree`, layout calls `setContainerSizes({node: (width, height)})` with the
   content boxes in layout units and restyles. Until then no size is known and those rules do not apply.
 

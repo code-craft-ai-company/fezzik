@@ -8,8 +8,8 @@ from fezzik.base.style import (ComputedStyle, DISPLAY_BLOCK, DISPLAY_FLOW_ROOT, 
 from fezzik.css.media import (ContainerCheck, MediaEnvironment, QueryUnits);
 from fezzik.css.rules import (LAYER_NONE, MatchedRule, NamedRule, RuleIndex, containerMatches);
 from fezzik.css.selector import (MatchContext, Matcher);
-from fezzik.css.sheet import (CssRule, Declaration, ORIGIN_AUTHOR, ORIGIN_USER_AGENT, StyleSheet, parseDeclarationList,
-    parseStyleSheet);
+from fezzik.css.sheet import (CssRule, Declaration, ORIGIN_AUTHOR, ORIGIN_USER_AGENT, StyleSheet, TreeSheets,
+    parseDeclarationList, parseStyleSheet);
 from fezzik.css.tokens import (isWord, tokensText);
 from fezzik.style.cascade import (Cascade, Turn);
 from fezzik.style.declared import (KnownProperties);
@@ -20,6 +20,8 @@ from loup.html.tree import (HTML_ELEMENT, HtmlTree, QUIRKS);
 
 # Style attributes and hints that are kept ready.
 const TEXT_LIMIT: int = 20000;
+# So many blocks may there be, beside twice as many as were left the last time that all of them went.
+const MOST_BLOCKS: int = 4000;
 # So many styles that no node has may there be, beside as many again as nodes have.
 const MOST_LEFT: int = 250;
 
@@ -193,21 +195,95 @@ safe func leave(edits map: StyleMap, edits changed: list[int], tree: HtmlTree, t
     }
 }
 
+# The rules of some sheets in one tree: the document's, or those of the shadow trees that have the same sheets.
+class TreeRules {
+    pub let sheets: list[StyleSheet];
+    # The versions of the sheets that the owner of the styles knows of; the index can be newer, for it is also made for a question.
+    var told: list[int] = [];
+    var versions: list[int] = [];
+    pub var index: RuleIndex;
+    # Whether `index` is of these sheets as they were at `versions`.
+    var isMade: bool = false;
+    # The blocks of its rules by their order in the index.
+    pub var blocks: dict[int, int] = {};
+    pub var inUse: bool = true;
+
+    pub func constructor(sheets: list[StyleSheet], bare: RuleIndex) {
+        self.sheets = sheets;
+        self.index = bare;
+        self.told = versionsOf(sheets);
+    }
+
+    pub func isOf(sheets: list[StyleSheet]): bool {
+        if (sheets.len() != self.sheets.len()) { return false; }
+        for ((i, s) in sheets.enumerate()) { if (s != self.sheets[i]) { return false; } }
+        return true;
+    }
+
+    pub func isStale(): bool {
+        if (!self.isMade) { return true; }
+        return !self.areAt(self.versions);
+    }
+
+    pub func isTold(): bool { return self.areAt(self.told); }
+    pub safe modifier func tell(): void { self.told = versionsOf(self.sheets); }
+
+    func areAt(versions: list[int]): bool {
+        if (versions.len() != self.sheets.len()) { return false; }
+        for ((i, s) in self.sheets.enumerate()) { if (s.version != versions[i]) { return false; } }
+        return true;
+    }
+
+    # The rules are others though the sheets are not.
+    pub safe modifier func setStale(): void {
+        self.isMade = false;
+        self.told = [-1];
+    }
+    pub safe modifier func setInUse(on: bool): void { self.inUse = on; }
+    pub safe modifier func setBlock(order: int, block: int): void { self.blocks[order] = block; }
+    pub safe modifier func forget(): void { self.blocks = {}; }
+
+    pub safe modifier func renew(environment: MediaEnvironment, bare: RuleIndex): void {
+        self.isMade = true;
+        self.versions = versionsOf(self.sheets);
+        self.blocks = {};
+        let index = RuleIndex(environment, KnownProperties(), Some(bare));
+        for (s in self.sheets) { index.addSheet(s); }
+        index.finish();
+        self.index = index;
+    }
+}
+
+# The rules that a tree has for an element.
+func versionsOf(sheets: list[StyleSheet]): list[int] {
+    var out: list[int] = [];
+    for (s in sheets) { out.push(s.version); }
+    return out;
+}
+
+final class Share {
+    pub let of: TreeRules;
+    pub let rules: list[MatchedRule];
+}
+
 pub class StyleEngine {
     let cascade: Cascade = Cascade();
     var environment: MediaEnvironment;
     var base: string = "";
-    var sheets: list[StyleSheet] = [];
-    var versions: list[int] = [];
     let own: BrowserSheets;
-    var index: RuleIndex;
-    # The browser's own rules alone.
-    var bare: RuleIndex;
+    # The browser's own rules alone, for shadow trees without sheets; its index is under all others.
+    var bare: TreeRules;
+    var main: TreeRules;
+    # Those of shadow trees: each once, and by root.
+    var trees: list[TreeRules] = [];
+    var treeOf: dict[int, TreeRules] = {};
     var stale: bool = true;
     var generation: int = 0;
-    # The blocks of rules by their order in the index, and of style attributes and hints by their text.
-    var ruleBlocks: dict[int, int] = {};
+    # The blocks of style attributes and hints by their text; those of rules are in their `TreeRules`.
     var textBlocks: dict[string, int] = {};
+    # How many blocks a pass over the whole document needed; and whether it is not known, since they were forgotten after it.
+    var keptBlocks: int = 0;
+    var unsettled: bool = true;
     var containerSizes: dict[int, (int, int)] = {};
     ## Whether an @container rule was asked: layout then gives the sizes with `setContainerSizes`, and styles are made again.
     pub var asksContainers: bool = false;
@@ -219,21 +295,23 @@ pub class StyleEngine {
             Some(b) => { self.own = b; }
             None => { self.own = BrowserSheets(); }
         }
-        self.index = RuleIndex(environment, KnownProperties());
-        self.bare = self.index;
+        self.bare = TreeRules([], RuleIndex(environment, KnownProperties()));
+        self.main = TreeRules([], self.bare.index);
+        self.main.setStale();
         self.cascade.setMedium(rootFontSize);
         self.cascade.setView(environment.width, environment.height, environment.dark);
     }
 
     ## Adds a sheet after the others. One that changes later (`touch`) is seen by itself.
     pub safe modifier func addSheet(sheet: StyleSheet): void {
-        self.sheets.push(sheet);
-        self.stale = true;
+        var all = self.main.sheets;
+        all.push(sheet);
+        self.setSheets(all);
     }
 
     pub safe modifier func removeSheet(sheet: StyleSheet): void {
         var kept: list[StyleSheet] = [];
-        for (s in self.sheets) {
+        for (s in self.main.sheets) {
             if (s != sheet) { kept.push(s); }
         }
         self.setSheets(kept);
@@ -241,64 +319,122 @@ pub class StyleEngine {
 
     ## All sheets of the document in their order, instead of those there were.
     pub safe modifier func setSheets(sheets: list[StyleSheet]): void {
-        self.sheets = sheets;
+        self.main = TreeRules(sheets, self.bare.index);
         self.stale = true;
+    }
+
+    ## Whether these are the document's sheets as `setSheets` was given them last, and nothing else has made their rules others.
+    pub func hasSheets(sheets: list[StyleSheet]): bool { return self.main.isOf(sheets) and self.main.isTold(); }
+
+    ## The sheets of shadow trees, instead of those there were. Trees with the same sheets share what is made of them. Gives the roots
+    ## whose rules are others now.
+    pub safe modifier func setTreeSheets(all: list[TreeSheets]): list[int] {
+        var changed: list[int] = [];
+        if (all.len() == 0 and self.trees.len() == 0) { return changed; }
+        let before = self.treeOf;
+        var now: dict[int, TreeRules] = {};
+        for (t in self.trees) { t.setInUse(false); }
+        for (one in all) {
+            var found: TreeRules? = None;
+            match (before.get(one.root)) {
+                Some(t) => { if (t.isOf(one.all)) { found = Some(t); } }
+                None => {}
+            }
+            if (found == None) {
+                changed.push(one.root);
+                for (t in self.trees) {
+                    if (t.isOf(one.all)) {
+                        found = Some(t);
+                        break;
+                    }
+                }
+            } else if (!found.unwrap().isTold()) {
+                changed.push(one.root);
+            }
+            if (found == None) {
+                let made = TreeRules(one.all, self.bare.index);
+                self.trees.push(made);
+                found = Some(made);
+            }
+            let t = found.unwrap();
+            t.setInUse(true);
+            now[one.root] = t;
+        }
+        for (root in before.keys()) { if (!now.containsKey(root)) { changed.push(root); } }
+        var kept: list[TreeRules] = [];
+        for (t in self.trees) { if (t.inUse) { kept.push(t); } }
+        for (t in kept) { t.tell(); }
+        self.trees = kept;
+        self.treeOf = now;
+        return changed;
     }
 
     pub safe modifier func setEnvironment(environment: MediaEnvironment): void {
         self.environment = environment;
         self.cascade.setView(environment.width, environment.height, environment.dark);
-        if (self.index.mediaChanged(environment)) { self.stale = true; } else { self.generation = self.generation + 1; }
+        for (t in self.trees) { if (t.index.mediaChanged(environment)) { t.setStale(); } }
+        if (self.main.index.mediaChanged(environment)) { self.setStale(); } else { self.generation = self.generation + 1; }
     }
 
     ## The document's address, for urls in style attributes.
     pub safe modifier func setBase(base: string): void {
         if (base == self.base) { return; }
         self.base = base;
-        self.stale = true;
+        self.setStale();
     }
 
     ## Follows from the tree in `styleTree`.
     pub safe modifier func setQuirks(on: bool): void {
         if (on == self.cascade.quirks) { return; }
         self.cascade.setQuirks(on);
-        self.stale = true;
+        self.setStale();
     }
 
     pub safe modifier func setUserFontSize(px: int): void {
         self.cascade.setMedium(px);
+        self.setStale();
+    }
+
+    safe modifier func setStale(): void {
         self.stale = true;
+        self.main.setStale();
     }
 
     ## The sizes of the content boxes of containers, by node, in layout units.
     pub safe modifier func setContainerSizes(sizes: dict[int, (int, int)]): void { self.containerSizes = sizes; }
 
-    ## The rules, for what else is in them: `keyframes`, `fontFaces`, `usesState` and so on.
+    ## The document's rules, for what else is in them: `fontFaces` and so on.
     pub safe modifier func rules(): RuleIndex {
         self.refresh();
-        return self.index;
+        return self.main.index;
+    }
+
+    ## Whether a rule of any tree asks for a state (see `RuleIndex.usesState`).
+    pub safe modifier func usesState(state: int): bool {
+        self.refresh();
+        for (t in self.trees) { if (t.index.usesState(state)) { return true; } }
+        return self.main.index.usesState(state);
+    }
+
+    ## Whether a rule of any tree names an id, a class or an attribute (see `RuleIndex.mentions`).
+    pub safe modifier func mentions(key: string): bool {
+        self.refresh();
+        for (t in self.trees) { if (t.index.mentions(key)) { return true; } }
+        return self.main.index.mentions(key);
     }
 
     safe modifier func refresh(): void {
-        if (!self.stale and self.versions.len() == self.sheets.len()) {
-            var same = true;
-            for ((i, s) in self.sheets.enumerate()) {
-                if (s.version != self.versions[i]) { same = false; }
-            }
-            if (same) { return; }
+        if (!self.stale and !self.main.isStale()) {
+            for (t in self.trees) { if (t.isStale()) { t.renew(self.environment, self.bare.index); } }
+            return;
         }
         self.stale = false;
         self.generation = self.generation + 1;
-        self.versions = [];
-        self.bare = self.own.indexFor(self.cascade.quirks, self.environment);
-        let index = RuleIndex(self.environment, KnownProperties(), Some(self.bare));
-        for (s in self.sheets) {
-            index.addSheet(s);
-            self.versions.push(s.version);
-        }
-        index.finish();
-        self.index = index;
+        self.bare = TreeRules([], self.own.indexFor(self.cascade.quirks, self.environment));
+        self.main.renew(self.environment, self.bare.index);
         self.forget();
+        for (t in self.trees) { t.renew(self.environment, self.bare.index); }
+        let index = self.main.index;
         var initials: dict[string, string] = {};
         var unshared: list[string] = [];
         for (p in index.properties) {
@@ -318,17 +454,24 @@ pub class StyleEngine {
 
     safe modifier func forget(): void {
         self.cascade.forget();
-        self.ruleBlocks = {};
+        self.bare.forget();
+        self.main.forget();
+        for (t in self.trees) { t.forget(); }
         self.textBlocks = {};
+        self.unsettled = true;
     }
+
+    ## How many indexes for shadow trees and how many blocks of declarations are kept.
+    pub func counts(): list[int] { return [self.trees.len(), self.cascade.blocks.len()]; }
 
     # ---- Finding what counts for an element
 
-    safe modifier func blockOf(rule: MatchedRule): int {
-        let known = self.ruleBlocks.get(rule.order) ?? -1;
+    safe modifier func blockOf(rule: MatchedRule, of: TreeRules): int {
+        let home = if (rule.origin == ORIGIN_AUTHOR) { of } else { self.bare };
+        let known = home.blocks.get(rule.order) ?? -1;
         if (known >= 0) { return known; }
         let made = self.cascade.addBlock(rule.declarations(), rule.sheet.baseUrl, rule.origin);
-        self.ruleBlocks[rule.order] = made;
+        home.setBlock(rule.order, made);
         return made;
     }
 
@@ -375,70 +518,140 @@ pub class StyleEngine {
         return true;
     }
 
-    # The blocks in the order of the cascade: `extra` is one above all normal declarations, or -1.
-    func turnsOf(rules: list[MatchedRule], blocks: list[int], hints: int, inline: int, extra: int): list[Turn] {
+    # The blocks in the order of the cascade: `trees` has for each rule the place of its tree, 0 for the browser's, and `last` is that of
+    # the element's own; `extra` is one above all normal declarations, or -1.
+    func turnsOf(rules: list[MatchedRule], trees: list[int], last: int, blocks: list[int], hints: int, inline: int, extra: int): list[Turn] {
         var out: list[Turn] = [];
         var hinted = hints < 0;
         for ((i, r) in rules.enumerate()) {
             if (!hinted and r.origin == ORIGIN_AUTHOR) {
                 hinted = true;
-                out.push(Turn(block = hints, origin = ORIGIN_AUTHOR, layer = -1, important = false));
+                out.push(Turn(block = hints, origin = ORIGIN_AUTHOR, layer = -1, tree = 0, important = false));
             }
             if (!self.cascade.blocks[blocks[i]].normal.isEmpty()) {
-                out.push(Turn(block = blocks[i], origin = r.origin, layer = r.layer, important = false));
+                out.push(Turn(block = blocks[i], origin = r.origin, layer = r.layer, tree = trees[i], important = false));
             }
         }
-        if (!hinted) { out.push(Turn(block = hints, origin = ORIGIN_AUTHOR, layer = -1, important = false)); }
-        if (inline >= 0) { out.push(Turn(block = inline, origin = ORIGIN_AUTHOR, layer = LAYER_NONE + 1, important = false)); }
-        if (extra >= 0) { out.push(Turn(block = extra, origin = ORIGIN_AUTHOR, layer = LAYER_NONE + 2, important = false)); }
-        # Among important ones the author's come first, and in an origin the last layer.
+        if (!hinted) { out.push(Turn(block = hints, origin = ORIGIN_AUTHOR, layer = -1, tree = 0, important = false)); }
+        if (inline >= 0) { out.push(Turn(block = inline, origin = ORIGIN_AUTHOR, layer = LAYER_NONE + 1, tree = last, important = false)); }
+        if (extra >= 0) { out.push(Turn(block = extra, origin = ORIGIN_AUTHOR, layer = LAYER_NONE + 2, tree = last, important = false)); }
+        # Among important ones the author's come first, in an origin those of the element's own tree, and in a tree the last layer.
         for (origin in [2, 1, 0]) {
+            var ownDone = origin != ORIGIN_AUTHOR or inline < 0;
             var end = rules.len();
             while (end > 0) {
                 var start = end - 1;
-                while (start > 0 and rules[start - 1].origin == rules[start].origin and rules[start - 1].layer == rules[start].layer) {
+                while (start > 0 and rules[start - 1].origin == rules[start].origin and rules[start - 1].layer == rules[start].layer and
+                        trees[start - 1] == trees[start]) {
                     start = start - 1;
                 }
                 if (rules[start].origin == origin) {
+                    if (!ownDone and trees[start] != last) {
+                        ownDone = true;
+                        self.importantInline(edits: out, inline, last);
+                    }
                     for (i in start..end) {
                         if (!self.cascade.blocks[blocks[i]].important.isEmpty()) {
-                            out.push(Turn(block = blocks[i], origin = origin, layer = rules[i].layer, important = true));
+                            out.push(Turn(block = blocks[i], origin = origin, layer = rules[i].layer, tree = trees[i], important = true));
                         }
                     }
                 }
                 end = start;
             }
-            if (origin == ORIGIN_AUTHOR and inline >= 0) {
-                if (!self.cascade.blocks[inline].important.isEmpty()) {
-                    out.push(Turn(block = inline, origin = origin, layer = LAYER_NONE + 1, important = true));
+            if (!ownDone) { self.importantInline(edits: out, inline, last); }
+        }
+        return out;
+    }
+
+    func importantInline(edits out: list[Turn], inline: int, last: int): void {
+        if (self.cascade.blocks[inline].important.isEmpty()) { return; }
+        out.push(Turn(block = inline, origin = ORIGIN_AUTHOR, layer = LAYER_NONE + 1, tree = last, important = true));
+    }
+
+    # What other trees than its own have for an element, the innermost first: that of which it is the host, then those with a slot that it is in.
+    safe modifier func sharesFor(map: StyleMap, edits matcher: Matcher, node: int, pseudo: string): list[Share] {
+        var out: list[Share] = [];
+        let flat = map.flat;
+        let root = flat.rootOf(node);
+        if (root >= 0) {
+            match (self.treeOf.get(root)) {
+                Some(t) => {
+                    matcher.enter(root);
+                    let rules = t.index.matchingHost(edits: matcher, node, pseudo);
+                    out.push(Share(of = t, rules = rules));
                 }
+                None => {}
+            }
+        }
+        var slots: list[int] = [];
+        var slot = flat.slotOf(node);
+        while (slot >= 0) {
+            slots.push(slot);
+            slot = flat.slotOf(slot);
+        }
+        for (var i = slots.len() - 1; i >= 0; i = i - 1) {
+            let home = flat.scopeOf(matcher.tree, slots[i]);
+            match (self.treeOf.get(home)) {
+                Some(t) => {
+                    matcher.enter(home);
+                    let rules = t.index.matchingSlotted(edits: matcher, slots[i], node, pseudo);
+                    out.push(Share(of = t, rules = rules));
+                }
+                None => {}
             }
         }
         return out;
     }
 
+    func rulesOf(root: int): TreeRules { return if (root < 0) { self.main } else { self.treeOf.get(root) ?? self.bare }; }
+
     # Makes, or finds, the style of an element or of its pseudo-element, whose parent's style is `up`; gives its number.
     # A pseudo-element for which there are no rules has -1, but for a marker.
     safe modifier func make(edits map: StyleMap, edits matcher: Matcher, node: int, pseudo: string, up: int, extra: int = -1): int {
         let tree = matcher.tree;
-        # The document's rules are not for shadow trees.
         let flat = map.flat;
-        let index = if (flat.scopeOf(tree, node) < 0) { self.index } else { self.bare };
-        let all = index.matchingWith(edits: matcher, node, pseudo);
-        if (pseudo != "" and pseudo != "marker" and all.len() == 0) { return -1; }
+        var others: list[Share] = [];
+        var own = self.main;
+        if (!flat.isPlain) {
+            others = self.sharesFor(map, edits: matcher, node, pseudo);
+            let root = flat.scopeOf(tree, node);
+            own = self.rulesOf(root);
+            matcher.enter(root);
+        }
+        let all = own.index.matchingWith(edits: matcher, node, pseudo);
+        var count = all.len();
+        for (s in others) { count = count + s.rules.len(); }
+        if (pseudo != "" and pseudo != "marker" and count == 0) { return -1; }
+        # First the browser's rules, last those of the element's own tree.
+        var first = 0;
+        while (first < all.len()) {
+            if (all[first].origin == ORIGIN_AUTHOR) { break; }
+            first = first + 1;
+        }
+        let last = others.len() + 1;
         var rules: list[MatchedRule] = [];
+        var trees: list[int] = [];
         var blocks: list[int] = [];
         var key = pseudo + ">" + up.to_string();
         var attributes = false;
-        for (r in all) {
-            if (r.containers.len() > 0) {
-                if (!self.contained(map, tree, node, r.containers)) { continue; }
+        for (place in 0..last + 1) {
+            let isOwn = place == 0 or place == last;
+            let from_ = if (place == last) { first } else { 0 };
+            let to = if (place == 0) { first } else if (isOwn) { all.len() } else { others[place - 1].rules.len() };
+            for (i in from_..to) {
+                let r = if (isOwn) { all[i] } else { others[place - 1].rules[i] };
+                if (r.containers.len() > 0) {
+                    if (!self.contained(map, tree, node, r.containers)) { continue; }
+                }
+                let b = self.blockOf(r, if (isOwn) { own } else { others[place - 1].of });
+                rules.push(r);
+                trees.push(place);
+                blocks.push(b);
+                key = key + " " + b.to_string();
+                if (self.cascade.blocks[b].usesAttributes) { attributes = true; }
             }
-            let b = self.blockOf(r);
-            rules.push(r);
-            blocks.push(b);
-            key = key + " " + b.to_string();
-            if (self.cascade.blocks[b].usesAttributes) { attributes = true; }
+            # The same blocks can come from other trees, and count otherwise then.
+            if (!isOwn) { key = key + " |"; }
         }
         var hints = -1;
         var inline = -1;
@@ -468,7 +681,7 @@ pub class StyleEngine {
         let isRoot = up < 0 and pseudo == "";
         let parent = if (up < 0) { self.cascade.initial } else { map.styles[up] };
         let above = if (up < 0) { self.cascade.initialExtra } else { map.extras[up] };
-        self.cascade.compute(self.turnsOf(rules, blocks, hints, inline, extra), parent, above, isRoot, values);
+        self.cascade.compute(self.turnsOf(rules, trees, last, blocks, hints, inline, extra), parent, above, isRoot, values);
         return map.add(key, self.cascade.style, self.cascade.extra);
     }
 
@@ -490,7 +703,8 @@ pub class StyleEngine {
     pub safe modifier func restyle(edits map: StyleMap, tree: HtmlTree, m: MatchContext, node: int): list[int] {
         var changed: list[int] = [];
         self.begin(tree);
-        if (self.textBlocks.len() > TEXT_LIMIT) {
+        let isMuch = self.textBlocks.len() > TEXT_LIMIT or self.cascade.blocks.len() > MOST_BLOCKS + 2 * self.keptBlocks;
+        if (isMuch) {
             self.forget();
             self.generation = self.generation + 1;
         }
@@ -503,7 +717,7 @@ pub class StyleEngine {
             leave(edits: map, edits: changed, tree, node);
             return changed;
         }
-        let matcher = Matcher(tree, m);
+        let matcher = matcherFor(tree, m, map);
         var at = node;
         while (at >= 0) {
             let parent = flat.parent(tree, at);
@@ -525,6 +739,10 @@ pub class StyleEngine {
                 for (n in flat.leftOut(tree, at)) { leave(edits: map, edits: changed, tree, n); }
             }
             at = flat.following(tree, at, node);
+        }
+        if (self.unsettled and node == 0) {
+            self.keptBlocks = self.cascade.blocks.len();
+            self.unsettled = false;
         }
         return changed;
     }
@@ -577,7 +795,7 @@ pub class StyleEngine {
         self.begin(tree);
         map.prepare(self.generation);
         self.cascade.setRoot(map.of(map.rootNode()));
-        let matcher = Matcher(tree, m);
+        let matcher = matcherFor(tree, m, map);
         let id = self.make(edits: map, edits: matcher, node, name, map.idOf(node));
         return if (id < 0) { None } else { Some(map.styles[id]) };
     }
@@ -587,7 +805,7 @@ pub class StyleEngine {
             base: string): ComputedStyle {
         self.begin(tree);
         self.cascade.setRoot(map.of(map.rootNode()));
-        let matcher = Matcher(tree, m);
+        let matcher = matcherFor(tree, m, map);
         let own = StyleMap();
         own.setFlat(map.flat);
         let up = map.idOf(map.flat.parent(tree, node));
@@ -597,9 +815,33 @@ pub class StyleEngine {
         return own.styles[id];
     }
 
-    ## The @keyframes rule of a name.
-    pub safe modifier func keyframes(name: string): NamedRule? {
+    ## The @keyframes rule of a name for an element: that of its own tree, else of one that has a rule for it, else of the trees around.
+    pub safe modifier func keyframes(map: StyleMap, tree: HtmlTree, node: int, name: string): NamedRule? {
         self.refresh();
-        return self.index.keyframes(name);
+        let flat = map.flat;
+        if (flat.isPlain) { return self.main.index.keyframes(name); }
+        var root = flat.scopeOf(tree, node);
+        var roots = [root];
+        if (flat.rootOf(node) >= 0) { roots.push(flat.rootOf(node)); }
+        var slot = flat.slotOf(node);
+        while (slot >= 0) {
+            roots.push(flat.scopeOf(tree, slot));
+            slot = flat.slotOf(slot);
+        }
+        while (root >= 0) {
+            root = flat.scopeOf(tree, flat.hostOr(root));
+            roots.push(root);
+        }
+        for (r in roots) {
+            let found = self.rulesOf(r).index.keyframes(name);
+            if (found != None) { return found; }
+        }
+        return None;
     }
+}
+
+safe func matcherFor(tree: HtmlTree, m: MatchContext, map: StyleMap): Matcher {
+    let made = Matcher(tree, m);
+    made.setFlat(map.flat);
+    return made;
 }

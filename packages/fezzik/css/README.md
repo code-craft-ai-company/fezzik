@@ -17,7 +17,7 @@ read and by `insertRuleInto`.
 **`fezzik.css.selector`** — `parseSelectorText(text): list[Selector]?`, `selector.specificity`, `selector.pseudo`,
 `matches(sel, tree, node, context)`, `querySelector`, `querySelectorAll`, `Matcher(tree, context)` for many nodes, the interface
 `MatchContext {hasState(tree, node, STATE_*), scopeRoot()}`, `attributeState` for the states that attributes give, and
-`PlainContext`, which has no others.
+`PlainContext`, which has no others. `matcher.setFlat(flat)`, `enter(root)`: the selectors asked then stand in the sheets of that shadow tree, where `:host` is its host.
 
 **`fezzik.css.media`** — `parseMediaList(tokens)`, `mediaMatches(media, env)`, `MediaEnvironment`, `Condition` with
 `evaluateCondition(c, leaves)`, `ContainerCheck(width, height, units)` for `@container`.
@@ -32,7 +32,7 @@ the other way round. Also `keyframes(name)`, `fontFaces`, `properties`, `counter
 
 ## Not yet
 
-Shadow trees (`:host`, `::slotted`, `::part` are read and never match), `:state()`, a pseudo-class after a pseudo-element, `||`,
+`::part()` (read, never matches), `:has()` of a host in its own tree, `:state()`, a pseudo-class after a pseudo-element, `||`,
 `@page`, `@font-feature-values`, `@position-try`, `@function`, `style()` and `scroll-state()` in `@container` (unknown, so false);
 `@starting-style` is kept in the sheet but not indexed.
 
