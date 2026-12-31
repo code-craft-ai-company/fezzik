@@ -19,8 +19,9 @@ Shuts a helper process in, so that a hostile page that takes it over is meant to
 `fezzik.sandbox.process_linux`, `.process_macos`
 
 - `startSelf(arguments, channel, keepOutput): Result[int, string]` — starts this program again; `channel` becomes its descriptor 3
-  (`CHANNEL_DESCRIPTOR`). It gets no environment and, unless `keepOutput`, no output: a terminal can be read through its output descriptor.
-  Nor does it get anything else that is open. On Linux 5.11 and later this marks every descriptor of the calling process from 4 on as one that no program
+  (`CHANNEL_DESCRIPTOR`). On Linux its environment holds only the number of the process that started it, and `enterSandbox` ends a helper
+  whose parent has gone, as the system does later; on macOS it is empty. Unless `keepOutput` it has no output: a terminal can be read
+  through its output descriptor. Nor does it get anything else that is open. On Linux 5.11 and later this marks every descriptor of the calling process from 4 on as one that no program
   started by it gets; an application that means to hand one on to a program of its own has to give it a new mark after that.
 - `helperEnd(pid, wait): int?`, `endHelper(pid)`.
 
@@ -50,7 +51,8 @@ arm64: the filter's rules by `tests/`, not on a machine. **macOS and Windows hav
 - Threads in a helper. The filter refuses them.
 - Linux: what files are called and how large they are can still be seen by the network process (Landlock does not hide it). Host names resolve
   by DNS over the network only: no local resolver over a Unix socket.
-- macOS: a helper does not end with its parent, only with its channel. Built for arm64 only.
+- macOS: a helper does not end with its parent, only with its channel, and one that computes looks at that late: a script after 5 s, a long step of the engine
+  itself when it is over. Built for arm64 only.
 - The network process may ask servers on this machine as well.
 - Windows: files for the network process; keeping helpers from the window system (they are the same program, which links user32); a browser that itself
   runs in a job may be refused the desktop limits, and then no helper starts. While `startSandboxed` runs,
