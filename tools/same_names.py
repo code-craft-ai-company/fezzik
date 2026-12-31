@@ -3,11 +3,12 @@
 
 A native build decides by the bare name of a method who frees what it is given and what it answers. A call loses the value when its receiver is an
 interface, the value was made for the call, and another method of that name, which is called too, has something else in that place: nothing, a
-number or an object where this one has a text, a list, a struct. docs/port-guide.md, "Memory", says the same. The cure is a name that nothing
-else has, or a small function between, which gets the value as a parameter.
+number or an object where this one has a text, a list, a struct, or an enum in an answer. docs/port-guide.md, "Memory", says the same. The cure is a name
+that nothing else has, or a small function between, which gets the value as a parameter.
 
 Prints the methods of CURED that have such a namesake, whether or not a call loses by it now, and exits with 1 if there is one; with --all, also
-the calls through all the others, which count for nothing. The text alone is read; a call whose receiver has a type that cannot be read is printed. The packages of Loup itself are not looked at.
+the calls through all the others, which count for nothing. The text alone is read; a call whose receiver has a type that cannot be read is
+printed. The packages of Loup itself are not looked at.
 """
 import collections
 import pathlib
@@ -17,11 +18,13 @@ import sys
 # Interfaces, or single methods of them, that much goes through: they were given names of their own and are to keep them.
 CURED = {"Folder", "PartFile", "ScriptSocket", "SocketListener", "StreamListener", "StorageArea", "ScriptHost.baseUrl", "ScriptWorld.addHeld",
          "ScriptWorld.dropNodes", "ScriptHost.writeIntoPage", "ScriptHost.startKeyframes", "ScriptHost.navigateTo", "ScriptHost.sendToBridge",
-         "ScriptHost.askBridge", "PatternMatcher", "WorkerLine", "WasmHostFunction", "PictureAddress", "FontSource", "SharedMemory",
+         "ScriptHost.askBridge", "PageServices.askEmbedder", "MemorySource", "Transport.toHandle", "Handle.asMemory",
+         "PatternMatcher", "WorkerLine", "WasmHostFunction", "PictureAddress", "FontSource", "SharedMemory",
          "Entropy", "CacheStorage"}
 # Why these may stay as they are.
 RARE = {
     "PartFile.finish": "once for a file, a short text",
+    "SharedMemory.freeze": "answers nothing but a short text when it fails",
     "ScriptSocket.close": "once for a socket, a short text",
     "SocketListener.closed": "once for a socket, a short text",
     "SocketListener.opened": "once for a socket, a short text",
@@ -38,6 +41,8 @@ FUNC = re.compile(r"\bfunc\s+(\w+)\s*(?:\[[^\]]*\])?\(")
 ANSWER = re.compile(r"\s*:\s*((?:[^{;\[]|\[(?:[^\[\]]|\[[^\]]*\])*\])*)")
 Method = collections.namedtuple("Method", "owner isInterface takes answers at")
 STRUCTS = set()
+# Those that hold something.
+ENUMS = set()
 
 
 def plain(kind):
@@ -49,7 +54,7 @@ def isHeap(kind):
 
 
 def isCounted(kind):
-    """What a call can lose: not objects, enums, functions and a text that may be missing."""
+    """What a call can lose of what it is given: not objects, functions and a text that may be missing; for enums see isEnum."""
     kind = plain(kind)
     return isHeap(kind.removesuffix("?")) and kind != "string?" or kind.startswith("(") or kind in STRUCTS
 
@@ -61,10 +66,21 @@ def isOther(mine, theirs):
     return isHeap(plain(mine).removesuffix("?")) or theirs in ("int", "bool", "float")
 
 
+def isEnum(kind):
+    return kind.startswith("Result[") or kind in ENUMS
+
+
 def isOtherAnswer(mine, theirs):
-    if theirs in ("void", mine) or plain(theirs) == "string?":
+    mine, theirs = plain(mine), plain(theirs)
+    # A list that may be missing is lost only where it goes straight into a call, whoever answers it.
+    if theirs == mine or mine.endswith("?"):
         return False
-    return mine == "string" or not isHeap(theirs) and not (mine[0] == "(" and theirs[0] == "(")
+    if mine == "string":
+        return theirs not in ("void", "string?")
+    if isHeap(mine):
+        return theirs not in ("void", "string?") and not isHeap(theirs) and not isEnum(theirs)
+    # A struct or a tuple with something in it is lost under every name.
+    return isEnum(mine) and not isEnum(theirs)
 
 
 def split(text):
@@ -122,6 +138,8 @@ class Source:
                 kind, owner = t[1], t[2]
                 if kind == "struct":
                     STRUCTS.add(owner)
+                elif kind == "enum" and "(" in self.text[m.end():self.text.find("\n}", m.end())]:
+                    ENUMS.add(owner)
                 self.owners.append((m.start(), owner))
             elif line.startswith("}"):
                 owner = None
@@ -222,10 +240,13 @@ def main():
             lost = []
             for i, kind in enumerate(m.takes):
                 far = [x for x in rest if len(x.takes) <= i or isOther(kind, x.takes[i]) or kind == "string" and len(x.takes) != len(m.takes)]
-                if isCounted(kind) and far:
+                if isEnum(kind):
+                    far = [x for x in all_ if x.owner != m.owner and not x.takes]
+                if (isCounted(kind) or isEnum(kind)) and far:
                     lost.append((i, f"argument {i + 1}, {kind}", far))
-            far = [x for x in rest if isOtherAnswer(m.answers, x.answers)]
-            if isCounted(m.answers) and far:
+            # Here it is enough that there is such a method, called or not.
+            far = [x for x in all_ if x.owner != m.owner and isOtherAnswer(m.answers, x.answers)]
+            if far:
                 lost.append((-1, f"answer, {m.answers}", far))
             for i, what, far in lost:
                 places = []

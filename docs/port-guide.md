@@ -108,7 +108,7 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `[k for (k in l) if (c)]` and `{k: d[k] for (k in d.keys())}` where `l` or `d` is a parameter: the parameter (bootstrap). One that names `self` crashes at its first call (bootstrap, loup#4263), as `self` in a closure does: `let m = self;` before it; `tools/self_closures.py` finds them, in tests too | a loop |
 | in a class with a struct in a field `s` that holds a text or a list: `self.s.list = l`, `f(self.s.text)`, `o.m(self.s)`, and with the bootstrap compiler `self.s.n = 1` and `self.s.list.push(x)`: that struct in every object of the class, whether the method runs or not (loup#3360) | `var s = self.s; s.list = l; self.s = s;`, `let t = self.s.text; f(t);`, `let s = self.s; o.m(s);` |
 | `return Some(s)` of such a struct (loup#2167) | `let o = Some(s); return o;` |
-| `let (a, b) = f();` where a part is a text, list, dict or bytes; `return (g(), n);` where `g` makes a text (bootstrap, loup#2513) | `let t = f(); let a = t.0; let b = t.1;`; the text gets a name before the tuple. Clean: numbers, objects, `for ((a, b) in l)`, tuples that go into a list |
+| `let (a, b) = f();` where a part is a text, list, dict or bytes; `return (g(), n);` where `g` makes a text (bootstrap, loup#2513); `return (match …, n);` or `if` for a text or list: then all that the function answers, by its other `return`s too | `let t = f(); let a = t.0; let b = t.1;`; the text gets a name before the tuple. Clean: numbers, objects, `for ((a, b) in l)`, tuples that go into a list |
 | in a function that answers `string?`: `Some(if (c) { "" } else { t })`; `Some(t)` on one way out and another function's option (`return g();`) or `Some("…")` on another | `var t = ""; if (c) { t = …; } return Some(t);`; the other function answers "" for none, or its option is taken apart by `match` |
 | `f(l.slice(a, b)).m()` with a list `l`: the slice | `let x = f(l.slice(a, b)); x.m()` |
 | a list, or an object that is kept, given to a method of an interface; a struct given to a method of an interface that may answer it | the other side makes the object and answers it, and the caller fills it (`CacheStorage.place`); what is large goes beside the struct (`NetworkSession.lendBody`) |
@@ -141,12 +141,16 @@ tests too.
 
 Names of methods matter as well: a text, bytes, list, dict, struct or tuple that is made for a call through an interface is not freed when a method of
 the same name is called elsewhere that takes something else in that place (`write`, `send`, `load`), for a text also when it takes another number of
-values. An answer is not freed when the other method answers a number, a bool, an object or an enum. A parameter that is handed on, objects, enums
-and `string?` are freed, and so is all that goes through a class. Give a method that takes or answers such a value often a name that no other class
-has, as `keepValue` of `StorageBackend`, or call it in a small function that gets the value as its parameter, as `handArguments` does. Give what
-`unwrap()` answers its type (`let d: SharedBytes = …`): without it every call on it counts as such a call. Both compilers do this, and the loss
-grows with the size of the value.
+values. A text or a list that is answered is not freed when the other method answers a number, a bool or an object, a text also when it answers an
+enum. An enum that holds something, `Result` above all, is not freed when the other answers anything but an enum, also nothing. For answers it is
+enough that there is such a method, called or not. A parameter that is handed on, objects and `string?` that are given are freed, an enum too unless
+the other method takes nothing at all, and so is all that goes through a class. Give a method that takes or answers such a value often a name that no
+other class has, as `keepValue` of `StorageBackend`, or call it in a small function that gets the value as its parameter, as `handArguments` does.
+Give what `unwrap()` answers its type (`let d: SharedBytes = …`): without it every call on it counts as such a call. Both compilers do this, and the
+loss grows with the size of the value.
 `tools/same_names.py --all` lists such places; without `--all` it fails for the interfaces that were cured, and runs before each publication.
+
+A `list?` that goes straight into a call, `count(found())`, is lost, whoever answers it: `let all = found(); count(all)`.
 
 A closure that is kept uses no `bytes` of the function around it: compilers do not count it. Give it a `Held`, a `Packed` or a number.
 `tools/byte_closures.py` finds such places.

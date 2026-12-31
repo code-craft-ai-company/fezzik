@@ -13,7 +13,8 @@
    and `o.m(self.s)` (loup#3360).
 8. An extern with the name of a function of another file (then loup#2124 strikes), or of an extern of another file with another C symbol or other
    parameters. The bootstrap compiler calls the wrong one in every program that has both files (loup#4684). Loup's own files count too, those that Fezzik uses.
-9. `let (a, b) = f();` where a part is a text, list, dict or bytes, and `return (g(), n);` where the function `g` makes a text (loup#2513).
+9. `let (a, b) = f();` where a part is a text, list, dict or bytes, and `return (g(), n);` where the function `g` makes a text (loup#2513);
+   `return (if (c) { "a" } else { "b" }, n);`, also with `match`: then all that the function answers is lost, whichever `return` it comes from.
 10. A function that answers an option of a text: `Some(if …)`, or `Some(t)` beside `return g(…);`, which hands on another's option, or beside
    `Some("…")`; and the slice of a list in `f(l.slice(…)).m()`.
 11. `f(p.text)` with a text in a `p` that a `match` took out of an enum or a `Result`, when `f`, or what it calls, writes any field named `text`,
@@ -539,6 +540,12 @@ for f, t in files.items():
             g = re.match(r"(?:\w+\.)*(\w+)\(", p)
             if "," in t[m.end():close] and g and g[1] in texts and end(p, 0, "(", ")") == len(p):
                 found.append((f, t[:m.start()].count("\n") + 1, f"a text of `{g[1]}` made in a tuple that is returned"))
+        whole = parts(t[m.end():close - 1])
+        heads = [h for h in re.finditer(r"\bfunc \w+\(", t[:m.start()])]
+        kind = re.match(r"\s*: ?(\(.*?\)) ?\{", t[end(t, heads[-1].start(), "(", ")"):]) if heads and len(whole) > 1 else None
+        for p, k in zip(whole, parts(kind[1][1:-1])) if kind else ():
+            if re.match(r"\s*(if \(|match\b)", p) and re.search(r"\bstring\b|\bbytes\b|list\[|dict\[|set\[", k):
+                found.append((f, t[:m.start()].count("\n") + 1, "an `if` or `match` in a tuple that is returned: every answer of the function loses its texts and lists"))
 for f, t in files.items():
     for m in re.finditer(r"\bfunc (\w+)\(", t):
         rest = end(t, m.start(), "(", ")")
