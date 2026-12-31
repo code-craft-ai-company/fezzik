@@ -13,7 +13,7 @@ units; `fezzik.dom.syntax` converts them (`unitOfPoint`, `pointOfUnit`). What on
 
 | Module | What it has |
 |---|---|
-| `document` | `Document`: `createElement`…, `insert`/`append`/`remove`/`replace`/`clone`/`importFrom`/`normalize`, attributes, text, `elementById`, `innerHtml`/`setInnerHtml`/`insertAdjacentHtml`, `attachShadow`/`assignedNodes`/`flatChildren`, live ranges and iterators, `version`, `structure`, `takeChanges`, `setState` (S_*), `sweep(held)`. Failures are `Err(DomProblem)` with the DOMException's name. `DomHook` hears of every change |
+| `document` | `Document`: `createElement`…, `insert`/`append`/`remove`/`replace`/`clone`/`importFrom`/`normalize`, attributes, text, `elementById`, `innerHtml`/`setInnerHtml`/`insertAdjacentHtml`, `attachShadow`/`assignedNodes`/`flatChildren`, `flatTree` (`fezzik.base.flat`: what is shown, for style and layout), live ranges and iterators, `version`, `structure`, `takeChanges`, `setState` (S_*), `sweep(held)`. Failures are `Err(DomProblem)` with the DOMException's name. `DomHook` hears of every change |
 | `parser` | `DocumentParser`: `feed`, `finish`, `write` (document.write), `run(most)`, `script`, `endScript`; `parsePage` |
 | `events` | `Event`, `EventDetail`, `Listener`; `Events`: `add`, `remove`, `setHandler`, `newTarget`, `dispatch`, `fire`, `fireLater`/`runTask`, `click`, `submit`, `reset`, `reportValidity`, popovers, dialogs, `takeActions` (`DefaultAction`) |
 | `forms` | `Forms`: `value`/`setValue`, `isChecked`, `options`, `selection`, `validity` (V_*), `elements`, `dataSet`, `actionOf`, `submission`; `encodeUrlForm`, `encodeMultipart` |

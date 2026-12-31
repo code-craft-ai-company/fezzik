@@ -5,7 +5,7 @@ From the DOM tree and the computed styles to boxes, lines, the display list, and
 - `fezzik.layout.input`: what the caller gives. `StyleSource` (`of`, `before`, `after`, `marker`, and with default bodies `firstLine`, `firstLetter`), `ReplacedSource` (`sizeOf(node): ReplacedSize?`,
   `image(node)`, `background(url)`), `ScrollOffset(node, x, y)`; node 0 is the viewport.
 - `fezzik.layout.engine`:
-  - `layoutDocument(tree: HtmlTree, styles: StyleSource, replaced: ReplacedSource, fonts: FontSource, viewportWidth: int, viewportHeight: int, deepest: int = 200): LayoutResult`.
+  - `layoutDocument(tree: HtmlTree, styles: StyleSource, replaced: ReplacedSource, fonts: FontSource, viewportWidth: int, viewportHeight: int, deepest: int = 200, flat: FlatTree? = None): LayoutResult`.
     Boxes nest no deeper than `deepest` (a flex, grid, table or inline-block level counts three); deeper elements get no box, their text stays.
     The recursion needs stack: under the Stage0 interpreter 200 levels take 4 to 8 MB, more than a default thread has.
   - `LayoutResult.width`, `height`: the page's size, in layout units as everything here

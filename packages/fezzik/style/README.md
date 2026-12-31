@@ -9,7 +9,8 @@ From style sheets and a document to `fezzik.base.style.ComputedStyle`: property 
   `setBase(url)` (the document's address, for style attributes). A sheet whose `version` changes is seen by itself; quirks mode follows from the tree.
 - `styleTree(tree: HtmlTree, m: MatchContext): StyleMap` — every element's style.
 - `restyle(edits map, tree, m, node): list[int]` — again, for `node` and all in it, after a change of attributes, children or state; gives
-  the nodes that now have another style. A change that reaches siblings (`+`, `~`, `:nth-child`) wants the parent as `node`.
+  the nodes that now have another style. `map.setFlat(flat)` before it when the document has another `flatTree()`: nodes that are not in it
+  have no style, and the document's rules are not for shadow trees. A change that reaches siblings (`+`, `~`, `:nth-child`) wants the parent as `node`.
 - `styleOne(tree, m, node, parent: ComputedStyle?): ComputedStyle` — one element, without a map.
 - `pseudo(edits map, tree, m, node, name: string): ComputedStyle?` — any other pseudo-element (`placeholder`, `selection`, `backdrop`, ...).
 - `rules(): RuleIndex` — font faces, `usesState` and the rest of `fezzik.css.rules`.
