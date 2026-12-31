@@ -5,8 +5,9 @@
 
 pub func streamsSource(): string { return """;(h => {
 'use strict';
-const { k, TE, P, Sym, apply, method: kept, define, list, add, map, each, open, then, listen, deaf } = h, RE = k.RangeError, U8 = k.Uint8Array, own = {}, CLOSE = {};
-const states = h.states(), state = states.of, is = states.is, isView = k['ArrayBuffer.isView'];
+const { k, TE, P, Sym, apply, method: kept, define, list, add, map, each, open, then, listen, deaf } = h, RE = k.RangeError, U8 = k.Uint8Array, Buffer = k.ArrayBuffer, own = {}, CLOSE = {};
+const states = h.states(), state = states.of, is = states.is, moved = kept('ArrayBuffer.prototype.transfer'), put = kept('Uint8Array.prototype.set');
+const floor = k['Math.floor'];
 const isObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
 
 // ---- promises. Nothing here asks a promise for its `then`, which may be the page's: `then` is the engine's own. What it is given answers a plain
@@ -73,16 +74,18 @@ const take = d => { const all = d.requests; d.requests = line(); return all; };
 const eachOf = (q, f) => { for (let i = q.head; i < q.items.length; i++) f(q.items[i]); };
 const fail = (r, e) => {
   if (r.state !== 'readable') return;
-  empty(r.q); r.state = 'errored'; r.error = e; forget(r);
+  dropPulls(r); empty(r.q); r.state = 'errored'; r.error = e; forget(r);
   const d = r.reader;
   if (d) { refuse(d.closed, e); eachOf(take(d), x => x.no(e)); }
 };
 const finish = r => {
   r.state = 'closed'; forget(r);
   const d = r.reader;
-  if (d) { settle(d.closed); eachOf(take(d), x => x.end()); }
+  // What a reader waits to have filled comes back with the source's answer, or when the stream is cancelled.
+  if (d) { settle(d.closed); if (!d.byob) eachOf(take(d), x => x.end()); }
 };
 const enqueue = (r, v) => {
+  if (r.bytes) { enqueueBytes(r, v); return; }
   if (!may(r)) throw new TE('The stream is closed or has failed');
   if (r.reader && count_(r.reader.requests) > 0) shift(r.reader.requests).got(v);
   else {
@@ -93,25 +96,30 @@ const enqueue = (r, v) => {
   }
   pull(r);
 };
-const close = r => { if (!may(r)) throw new TE('The stream is closed or has failed'); r.closing = true; if (count_(r.q) === 0) finish(r); };
+const close = r => { if (!may(r)) throw new TE('The stream is closed or has failed'); if (r.bytes && r.q.total === 0) cutPull(r); r.closing = true; if (count_(r.q) === 0) finish(r); };
 const read = (d, x) => {
   const r = d.stream; r.disturbed = true;
   if (r.state === 'closed') x.end();
   else if (r.state === 'errored') x.no(r.error);
-  else if (count_(r.q) > 0) { const v = shift(r.q); if (r.closing && count_(r.q) === 0) finish(r); else pull(r); x.got(v); }
-  else { push(d.requests, x, 0); pull(r); }
+  else if (count_(r.q) > 0) { const v = shift(r.q); drained(r); x.got(r.bytes ? new U8(v.buffer, v.at, v.size) : v); }
+  else {
+    if (r.bytes && r.bytes.auto) { let b; try { b = new Buffer(r.bytes.auto); } catch (e) { x.no(e); return; } push(r.bytes.pulls, newPull(b, 0, r.bytes.auto, 1, 1, U8KIND, 'default'), 0); }
+    push(d.requests, x, 0); pull(r);
+  }
 };
 const next = d => new P((ok, no) => read(d, { __proto__: null, got: value => ok({ value, done: false }), end: () => ok({ value: undefined, done: true }), no }));
 const cancel = (r, why) => {
   r.disturbed = true;
   if (r.state === 'closed') return done.p;
   if (r.state === 'errored') return rejected(r.error);
-  const f = r.cancel; finish(r); empty(r.q);
+  const f = r.cancel; finish(r); empty(r.q); dropPulls(r);
+  if (r.reader && r.reader.byob) eachOf(take(r.reader), x => x.end());
   return then(call(f, why), nothing);
 };
-const acquire = r => {
+const acquire = (r, byob) => {
   if (r.reader) throw new TE('The stream is locked to a reader');
-  const d = { __proto__: null, kind: 'reader', stream: r, requests: line(), closed: later() };
+  if (byob && !r.bytes) throw new TE('The stream is not one of bytes');
+  const d = { __proto__: null, kind: byob ? 'byobReader' : 'reader', byob: !!byob, stream: r, requests: line(), closed: later() };
   r.reader = d;
   if (r.state === 'closed') settle(d.closed); else if (r.state === 'errored') refuse(d.closed, r.error);
   return d;
@@ -121,29 +129,120 @@ const release = d => {
   const e = new TE('The reader was released');
   if (d.closed.done) d.closed = failed(e); else refuse(d.closed, e);
   r.reader = null; d.stream = null;
+  if (r.bytes && count_(r.bytes.pulls) > 0) { const p = first(r); p.type = 'none'; r.bytes.pulls = line(); push(r.bytes.pulls, p, 0); }
   eachOf(take(d), x => x.no(e));
 };
 const newReadable = (source, q, o) => {
   const r = { __proto__: null, kind: 'readable', state: 'readable', error: undefined, reader: null, disturbed: false, q, closing: false, pulling: false, again: false, started: false,
-    pull: source.pull, cancel: source.cancel, controller: null, object: null };
+    pull: source.pull, cancel: source.cancel, controller: null, object: null, bytes: source.bytes ? { __proto__: null, auto: source.auto, pulls: line(), request: null } : null };
   r.object = o || new ReadableStream(own); states.set(r.object, r);
-  r.controller = new ReadableStreamDefaultController(own); states.set(r.controller, { __proto__: null, kind: 'readableController', stream: r });
+  r.controller = r.bytes ? new ReadableByteStreamController(own) : new ReadableStreamDefaultController(own);
+  states.set(r.controller, { __proto__: null, kind: r.bytes ? 'byteController' : 'readableController', stream: r });
   then(source.begun ? follow(source.begun) : resolve(source.start ? source.start(r.controller) : undefined), () => { r.started = true; pull(r); }, e => fail(r, e));
   return r;
 };
 const plain = mark => queue(undefined, mark);
+
+// ---- streams of bytes. Their queue holds { buffer, at, size }. A pull is a buffer to fill: `byob` for a reader that gave it, `default` for one that did
+// not, `none` when that reader has gone. The buffers that the page gives are taken from it, so that nobody else writes into them.
+const U8KIND = k.view(new U8(0))[0];
+const newPull = (buffer, at, size, unit, min, kind, type) => ({ __proto__: null, buffer, whole: k.sizeOf(buffer), at, size, filled: 0, unit, min, kind, type });
+const first = r => { const q = r.bytes.pulls; return q.items[q.head]; };
+const outdate = r => { const o = r.bytes.request; if (o) { const s = states.get(o); s.stream = s.view = null; r.bytes.request = null; } };
+const dropPulls = r => { if (r.bytes) { outdate(r); r.bytes.pulls = line(); } };
+const drained = r => { if (r.closing && count_(r.q) === 0) finish(r); else pull(r); };
+const viewOf = v => { const x = k.view(v); if (x === undefined) throw new TE('This is not a view of an ArrayBuffer'); if (x[3] < 0) throw new TE('The buffer is detached'); return x; };
+const pushBytes = (r, buffer, at, size) => push(r.q, { __proto__: null, buffer, at, size }, size);
+const pushCopy = (r, buffer, at, size) => { const u = new U8(size); put(u, new U8(buffer, at, size)); pushBytes(r, k.view(u)[1], 0, size); };
+// Fills it from the queue; whether the pull can be answered.
+const fill = (r, p) => {
+  const q = r.q, room = p.size - p.filled, most = q.total < room ? q.total : room, would = p.filled + most, whole = would - would % p.unit, ready = whole >= p.min;
+  let left = ready ? whole - p.filled : most;
+  while (left > 0) {
+    const c = q.items[q.head], n = c.size < left ? c.size : left;
+    put(new U8(p.buffer, p.at + p.filled, n), new U8(c.buffer, c.at, n));
+    if (n === c.size) shift(q); else { c.at += n; c.size -= n; q.sizes[q.head] -= n; q.total -= n; }
+    p.filled += n; left -= n;
+  }
+  return ready;
+};
+const filledOf = p => k.viewOn(p.kind, moved(p.buffer), p.at, p.filled / p.unit);
+const fillAll = r => { const out = list(), q = r.bytes.pulls; while (count_(q) > 0 && r.q.total > 0 && fill(r, first(r))) add(out, shift(q)); return out; };
+const commit = (r, p) => { const v = filledOf(p), x = shift(r.reader.requests); if (r.state !== 'closed') x.got(v); else x.end(p.type === 'byob' ? v : undefined); };
+const abandon = r => { const p = shift(r.bytes.pulls); if (p.filled > 0) pushCopy(r, p.buffer, p.at, p.filled); };
+// `ours`: the bytes are the browser's own.
+const enqueueBytes = (r, v, ours) => {
+  if (!may(r)) throw new TE('The stream is closed or has failed');
+  const x = viewOf(v), given = x[1], at = x[2], size = x[3], whole = x[5], d = r.reader;
+  if (size === 0 || whole === 0) throw new TE('A chunk of a stream of bytes must not be empty');
+  const b = ours ? given : moved(given), p = first(r);
+  if (p) { outdate(r); p.buffer = moved(p.buffer); if (p.type === 'none') abandon(r); }
+  if (d && !d.byob) {
+    while (count_(d.requests) > 0 && r.q.total > 0) { const c = shift(r.q); shift(d.requests).got(new U8(c.buffer, c.at, c.size)); }
+    if (count_(d.requests) === 0) pushBytes(r, b, at, size);
+    else { if (count_(r.bytes.pulls) > 0) shift(r.bytes.pulls); shift(d.requests).got(new U8(b, at, size)); }
+  } else { pushBytes(r, b, at, size); if (d) each(fillAll(r), x => commit(r, x)); }
+  pull(r);
+};
+// The end is not allowed within an element that is asked for.
+const cutPull = r => { const p = first(r); if (p && p.filled % p.unit !== 0) { const e = new TE('The stream ends within an element'); fail(r, e); throw e; } };
+const respondWith = (r, n) => {
+  const p = first(r), d = r.reader; outdate(r);
+  if (r.state === 'closed') {
+    if (p.type === 'none') shift(r.bytes.pulls);
+    if (d && d.byob) { const out = list(); while (out.length < count_(d.requests)) add(out, shift(r.bytes.pulls)); each(out, x => commit(r, x)); }
+  } else {
+    p.filled += n;
+    if (p.type === 'none') { abandon(r); each(fillAll(r), x => commit(r, x)); }
+    else if (p.filled >= p.min) {
+      shift(r.bytes.pulls);
+      const rest = p.filled % p.unit;
+      if (rest > 0) { pushCopy(r, p.buffer, p.at + p.filled - rest, rest); p.filled -= rest; }
+      const out = fillAll(r); commit(r, p); each(out, x => commit(r, x));
+    }
+  }
+  pull(r);
+};
+const respond = (r, n) => {
+  const p = first(r);
+  if (r.state === 'closed') { if (n !== 0) throw new TE('The stream is closed'); }
+  else { if (n === 0) throw new TE('Nothing was written'); if (p.filled + n > p.size) throw new RE('More was written than there is room for'); }
+  p.buffer = moved(p.buffer); respondWith(r, n);
+};
+const respondOther = (r, v) => {
+  const p = first(r), x = viewOf(v), n = x[3];
+  if (r.state === 'closed') { if (n !== 0) throw new TE('The stream is closed'); } else if (n === 0) throw new TE('Nothing was written');
+  if (p.at + p.filled !== x[2]) throw new RE('The view does not begin where it has to'); if (p.whole !== x[5]) throw new RE('The buffer has another size'); if (p.filled + n > p.size) throw new RE('The view is too long');
+  p.buffer = moved(x[1]); respondWith(r, n);
+};
+const pullInto = (d, v, min, x) => {
+  const r = d.stream, given = v[1], unit = v[4]; r.disturbed = true;
+  if (r.state === 'errored') { x.no(r.error); return; }
+  let p; try { p = newPull(moved(given), v[2], v[3], unit, min * unit, v[0], 'byob'); } catch (e) { x.no(e); return; }
+  if (count_(r.bytes.pulls) === 0) {
+    if (r.state === 'closed') { x.end(filledOf(p)); return; }
+    if (r.q.total > 0) {
+      if (fill(r, p)) { const done_ = filledOf(p); drained(r); x.got(done_); return; }
+      if (r.closing) { const e = new TE('The stream ends within an element'); fail(r, e); x.no(e); return; }
+    }
+  }
+  push(r.bytes.pulls, p, 0); push(d.requests, x, 0); pull(r);
+};
+// Ends a stream that the browser fills; a reader that waits gets its buffer back.
+const closeOurs = r => { if (!may(r)) return; try { close(r); } catch { return; } if (r.bytes && r.state === 'closed' && count_(r.bytes.pulls) > 0) respond(r, 0); };
+const copyOf = v => { const u = new U8(k.bytes(v)); put(u, v); return u; };
 const tee = r => {
   const d = acquire(r), all = later(), gone = list(false, false), why = [undefined, undefined], two = list(); let reading = false, again = false;
   const more = () => {
     if (reading) { again = true; return; }
     reading = true;
     read(d, { __proto__: null,
-      got(v) { then(done.p, () => { again = false; each(two, (b, i) => { if (!gone[i]) enqueue(b, v); }); reading = false; if (again) more(); }, nothing); },
-      end() { reading = false; each(two, (b, i) => { if (!gone[i]) close(b); }); if (!gone[0] || !gone[1]) all.ok(); },
+      got(v) { then(done.p, () => { again = false; const other = r.bytes && !gone[0] && !gone[1] ? copyOf(v) : v; each(two, (b, i) => { if (!gone[i]) { if (r.bytes) enqueueBytes(b, i ? other : v, true); else enqueue(b, v); } }); reading = false; if (again) more(); }, nothing); },
+      end() { reading = false; each(two, (b, i) => { if (!gone[i]) closeOurs(b); }); if (!gone[0] || !gone[1]) all.ok(); },
       no() { reading = false; }
     });
   };
-  for (let i = 0; i < 2; i++) add(two, newReadable({ __proto__: null, pull: () => { more(); }, cancel: e => { gone[i] = true; why[i] = e; if (gone[1 - i]) then(cancel(r, why), all.ok, all.no); return all.p; } }, plain(1)));
+  for (let i = 0; i < 2; i++) add(two, newReadable({ __proto__: null, bytes: r.bytes !== null, pull: () => { more(); }, cancel: e => { gone[i] = true; why[i] = e; if (gone[1 - i]) then(cancel(r, why), all.ok, all.no); return all.p; } }, plain(r.bytes ? 0 : 1)));
   then(d.closed.p, nothing, e => { fail(two[0], e); fail(two[1], e); if (!gone[0] || !gone[1]) all.ok(); });
   return two;
 };
@@ -290,17 +389,19 @@ const newWritable = (sink, q, o) => {
 };
 
 // ---- the classes
+// A whole number from 0 on, as the interfaces ask for one.
+const natural = v => { if (v === undefined) return undefined; const n = +v; if (!(n > -1 && n <= 9007199254740991)) throw new TE('The number is out of range'); return floor(n < 0 ? 0 : n); };
 const only = t => { if (t !== own) throw new TE('Illegal constructor'); };
 const object = v => { if (v !== undefined && !isObject(v)) throw new TE('The argument is not an object'); return v; };
 class ReadableStream {
   constructor(source, strategy) {
     if (source === own) return;
     source = object(source);
-    const stop = asked1(plainOf(source, 'cancel')), more = asked1(plainOf(source, 'pull')), start = plainOf(source, 'start'), type = source === undefined ? undefined : source.type;
+    const auto = source === undefined ? undefined : natural(source.autoAllocateChunkSize), stop = asked1(plainOf(source, 'cancel')), more = asked1(plainOf(source, 'pull')), start = plainOf(source, 'start'), type = source === undefined ? undefined : source.type;
     if (type !== undefined && `${type}` !== 'bytes') throw new TE('Invalid type of a stream');
-    const q = queue(strategy, type === undefined ? 1 : 0);
-    if (type !== undefined) q.size = v => { if (!isView(v) || v.byteLength === 0) throw new TE('A chunk of a byte stream must be a view that is not empty'); return v.byteLength; };
-    newReadable({ __proto__: null, start, pull: more, cancel: stop }, q, this);
+    const bytes = type !== undefined, q = queue(strategy, bytes ? 0 : 1);
+    if (bytes && q.size !== undefined) throw new RE('A stream of bytes takes no size function'); if (bytes && auto === 0) throw new TE('autoAllocateChunkSize must not be 0');
+    newReadable({ __proto__: null, start, pull: more, cancel: stop, bytes, auto }, q, this);
   }
   static from(all) {
     let f = all === undefined || all === null ? undefined : all[Sym.asyncIterator], sync = false;
@@ -326,8 +427,9 @@ class ReadableStream {
   cancel(reason) { return attempt(() => { const r = state(this, 'readable'); if (r.reader) throw new TE('The stream is locked'); return cancel(r, reason); }); }
   getReader(options) {
     const r = state(this, 'readable'), mode = object(options ?? undefined)?.mode;
-    if (mode !== undefined) throw new TE('This browser has no readers with a mode');
-    return new ReadableStreamDefaultReader(r.object);
+    if (mode === undefined) return new ReadableStreamDefaultReader(r.object);
+    if (`${mode}` !== 'byob') throw new TE('Invalid mode of a reader');
+    return new ReadableStreamBYOBReader(r.object);
   }
   tee() { return open(map(tee(state(this, 'readable')), r => r.object)); }
   pipeTo(to, options) { return attempt(() => { const r = state(this, 'readable'), w = state(to, 'writable'), o = pipeOptions(options); if (r.reader || w.writer) throw new TE('The stream is locked'); return pipe(r, w, o); }); }
@@ -374,6 +476,44 @@ class ReadableStreamDefaultReader {
   read() { return attempt(() => { const d = state(this, 'reader'); if (!d.stream) throw new TE('The reader was released'); return next(d); }); }
   cancel(reason) { return attempt(() => { const d = state(this, 'reader'); if (!d.stream) throw new TE('The reader was released'); return cancel(d.stream, reason); }); }
   releaseLock() { release(state(this, 'reader')); }
+}
+class ReadableStreamBYOBReader {
+  constructor(stream) { states.set(this, acquire(state(stream, 'readable'), true)); }
+  get closed() { return attempt(() => state(this, 'byobReader').closed.p); }
+  read(view, options) {
+    return attempt(() => {
+      const d = state(this, 'byobReader'), v = viewOf(view), given = object(options ?? undefined)?.min, min = given === undefined ? 1 : natural(given);
+      if (v[3] === 0 || v[5] === 0) throw new TE('The view is empty'); if (min === 0) throw new TE('min must not be 0'); if (min * v[4] > v[3]) throw new RE('min is more than the view has room for');
+      if (!d.stream) throw new TE('The reader was released');
+      return new P((ok, no) => pullInto(d, v, min, { __proto__: null, got: value => ok({ value, done: false }), end: value => ok({ value, done: true }), no }));
+    });
+  }
+  cancel(reason) { return attempt(() => { const d = state(this, 'byobReader'); if (!d.stream) throw new TE('The reader was released'); return cancel(d.stream, reason); }); }
+  releaseLock() { release(state(this, 'byobReader')); }
+}
+class ReadableStreamBYOBRequest {
+  constructor(t) { only(t); }
+  get view() { return state(this, 'byobRequest').view; }
+  respond(bytesWritten) {
+    const s = state(this, 'byobRequest'), n = natural(bytesWritten); if (arguments.length === 0) throw new TE('1 argument required, but only 0 present');
+    if (!s.stream) throw new TE('The request was answered'); viewOf(s.view); respond(s.stream, n);
+  }
+  respondWithNewView(view) { const s = state(this, 'byobRequest'); viewOf(view); if (!s.stream) throw new TE('The request was answered'); respondOther(s.stream, view); }
+}
+class ReadableByteStreamController {
+  constructor(t) { only(t); }
+  get byobRequest() {
+    const r = state(this, 'byteController').stream, p = first(r);
+    if (!r.bytes.request && p) {
+      const o = r.bytes.request = new ReadableStreamBYOBRequest(own);
+      states.set(o, { __proto__: null, kind: 'byobRequest', stream: r, view: new U8(p.buffer, p.at + p.filled, p.size - p.filled) });
+    }
+    return r.bytes.request;
+  }
+  get desiredSize() { const r = state(this, 'byteController').stream; return r.state === 'errored' ? null : r.state === 'closed' ? 0 : r.q.mark - r.q.total; }
+  close() { close(state(this, 'byteController').stream); }
+  enqueue(chunk) { const r = state(this, 'byteController').stream; viewOf(chunk); enqueueBytes(r, chunk); }
+  error(e) { fail(state(this, 'byteController').stream, e); }
 }
 class ReadableStreamDefaultController {
   constructor(t) { only(t); }
@@ -504,11 +644,10 @@ class TextDecoderStream {
   get readable() { return state(this.#t, 'transform').r.object; }
   get writable() { return state(this.#t, 'transform').w.object; }
 }
-const all = { __proto__: null, ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController,
+const all = { __proto__: null, ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBReader, ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController,
   TransformStream, TransformStreamDefaultController, CountQueuingStrategy, ByteLengthQueuingStrategy, TextEncoderStream, TextDecoderStream };
 each(h.keys(all), name => define(all[name].prototype, Sym.toStringTag, { value: name, configurable: true }));
 
-const put = kept('Uint8Array.prototype.set');
 return {
   __proto__: null, all,
   // For a transformer with much output for one chunk: undefined, or, with 256 chunks unread, a promise for when they were read.
@@ -524,12 +663,12 @@ return {
   is: v => is(v, 'readable'),
   // Whether a body can still be read: 0 yes, 1 it has been read from, 2 it is locked.
   use: v => { const r = states.get(v); return r.disturbed ? 1 : r.reader ? 2 : 0; },
-  of: b => { const r = newReadable({ __proto__: null }, plain(1)); if (b.byteLength > 0) enqueue(r, b); close(r); return r.object; },
-  spent: () => { const r = newReadable({ __proto__: null }, plain(1)); close(r); r.disturbed = true; return r.object; },
+  of: b => { const r = newReadable({ __proto__: null, bytes: true }, plain(0)); if (k.bytes(b) > 0) enqueueBytes(r, b, true); close(r); return r.object; },
+  spent: () => { const r = newReadable({ __proto__: null, bytes: true }, plain(0)); close(r); r.disturbed = true; return r.object; },
   // A stream that the browser fills.
   feed: stop => {
-    const r = newReadable({ __proto__: null, cancel: () => { stop(); } }, plain(0));
-    return { __proto__: null, stream: r.object, push: b => { if (may(r)) enqueue(r, b); }, close: () => { if (may(r)) close(r); }, fail: e => fail(r, e) };
+    const r = newReadable({ __proto__: null, bytes: true, cancel: () => { stop(); } }, plain(0));
+    return { __proto__: null, stream: r.object, push: b => { if (may(r) && k.bytes(b) > 0) enqueueBytes(r, b, true); }, close: () => closeOurs(r), fail: e => fail(r, e) };
   },
   tee: v => open(map(tee(states.get(v)), r => r.object)),
   drain: v => {
