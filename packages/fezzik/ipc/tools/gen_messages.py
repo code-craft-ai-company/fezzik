@@ -72,7 +72,7 @@ class Schema:
             if of.kind == "maybe":
                 fail(line, "maybe twice")
             return Type("maybe", of.loup + "?", 1, 1 + of.most, f"Some({of.sample})", of.handles, of.objects, of=of)
-        count = {"bool": 0, "int": 2, "px": 0, "text": 1, "data": 1, "shared": 1, "picture": 0, "channel": 0}.get(head, 0)
+        count = {"bool": 0, "int": 2, "px": 0, "text": 1, "data": 1, "packed": 1, "shared": 1, "picture": 0, "channel": 0}.get(head, 0)
         if len(rest) != count:
             fail(line, f"{head} takes {count} words")
         if head == "bool":
@@ -84,6 +84,9 @@ class Schema:
         if head in ("text", "data"):
             n = size(rest[0], line)
             return Type(head, {"text": "string", "data": "bytes"}[head], 4, 4 + n, {"text": '"é"', "data": 'b"ab"'}[head], count=n)
+        if head == "packed":
+            n = size(rest[0], line)
+            return Type("packed", "Packed", 4, 4 + n, 'packed(b"ab")', 0, True, count=n)
         if head == "shared":
             return Type("shared", "SharedBytes", 4, 4, "someBytes(source)", 1, count=size(rest[0], line))
         if head == "picture":
@@ -188,7 +191,7 @@ def write_value(t, value, level, depth=0):
         return [f"{pad}w.number({value}, {t.low}, {t.high}, {t.width});"]
     if t.kind == "px":
         return [f"{pad}w.px({value});"]
-    if t.kind in ("text", "data", "shared"):
+    if t.kind in ("text", "data", "packed", "shared"):
         return [f"{pad}w.{'sharedBytes' if t.kind == 'shared' else t.kind}({value}, {t.count});"]
     if t.kind in ("picture", "channel"):
         return [f"{pad}w.{t.kind}({value});"]
@@ -208,7 +211,7 @@ def read_plain(t):
         return f"r.number({t.low}, {t.high}, {t.width})"
     if t.kind == "px":
         return "r.px()"
-    if t.kind in ("text", "data"):
+    if t.kind in ("text", "data", "packed"):
         return f"r.{t.kind}({t.count})"
     if t.kind == "struct":
         return f"read{t.name}(edits: r)"
@@ -277,7 +280,7 @@ def wrap(head, parts, tail, pad):
 
 def generate(s):
     out = ["@mode(host.native)", "", f"# Written by tools/gen_messages.py from {source_name}. Do not change it by hand.", "",
-           "from .endpoint import (Direction, Endpoint);", "from .shared import (SharedBytes, SharedPicture);",
+           "from fezzik.compress.packed import (Packed);", "from .endpoint import (Direction, Endpoint);", "from .shared import (SharedBytes, SharedPicture);",
            "from .transport import (Packet, Transport);", "from .wire import (IpcReader, IpcWriter);", ""]
     for name, values in s.enums:
         out += [f"pub const {upper(name)}_{upper(v)}: int = {n};" for v, n in values] + [""]
@@ -446,7 +449,7 @@ def samples(s):
     messages = [m for d in s.directions.values() for m, _, _ in d]
     out = ["@mode(host.native)", "", f"# Written by tools/gen_messages.py from {source_name}: one filled-in message of each kind, for the tests.", ""]
     out += wrap(f"from fezzik.ipc.{Path(source_name).stem} import (", sorted(kinds + messages + list(s.directions)), ");", "")
-    out += ["from fezzik.ipc.local import (localPair);", "from fezzik.ipc.shared import (SharedBytes, SharedPicture, newPicture, shareBytes);",
+    out += ["from fezzik.compress.packed import (packed);", "from fezzik.ipc.local import (localPair);", "from fezzik.ipc.shared import (SharedBytes, SharedPicture, newPicture, shareBytes);",
             "from fezzik.ipc.transport import (MemorySource, Transport);", "",
             'func someBytes(source: MemorySource): SharedBytes { return shareBytes(source, b"abc")!; }',
             "func somePicture(source: MemorySource): SharedPicture { return newPicture(source, 3, 2)!; }",

@@ -3,20 +3,20 @@
 # How the fields of a message are written and read. A `IpcReader` believes nothing: the first thing that is wrong sets its `fault`, and from then
 # on it answers empty values, so that its callers need no checks of their own.
 
-from fezzik.base.bytes import (copiedBytes);
+from fezzik.compress.packed import (Packed, addPacked, partOfPacked, sliceOfPacked);
 from .shared import (MOST_SIDE, SharedBytes, SharedPicture);
 from .transport import (Handle, MOST_BODY, MOST_HANDLES, Packet, SharedMemory, Transport, closeAll);
 
 const TWO32: int = 4294967296;
 
 pub class IpcWriter {
-    var out: list[int];
+    var out: Packed;
     var handles: list[Handle];
     ## Why the message cannot be sent; "" while it can.
     pub var fault: string;
 
     pub func constructor() {
-        self.out = [];
+        self.out = Packed();
         self.handles = [];
         self.fault = "";
     }
@@ -76,6 +76,16 @@ pub class IpcWriter {
         }
     }
 
+    pub safe modifier func packed(p: Packed, most: int): void {
+        let n = p.length();
+        if (n > most) {
+            self.wrong(i"{$ n $} bytes, {$ most $} are allowed");
+            return;
+        }
+        self.little(n, 4);
+        addPacked(self.out, p, 0, n);
+    }
+
     ## How many elements follow.
     pub safe modifier func count(n: int, most: int): void {
         if (n > most) { self.wrong(i"{$ n $} elements, {$ most $} are allowed"); }
@@ -111,13 +121,16 @@ pub class IpcWriter {
             self.handles = [];
             return Err(name + ": " + self.fault);
         }
-        let p = packetOf(kind, self.out, self.handles);
+        # The packet has the bytes from here on.
+        let whole = self.out;
+        self.out = Packed();
+        let p = Packet(kind, 0, false, whole, self.handles);
         return Ok(p);
     }
 }
 
 pub class IpcReader {
-    let source: bytes;
+    let source: Packed;
     let handles: list[Handle];
     var at: int;
     var used: int;
@@ -143,19 +156,19 @@ pub class IpcReader {
 
     safe modifier func little(width: int): int {
         if (self.fault != "") { return 0; }
-        if (width > self.source.len() - self.at) {
+        if (width > self.source.length() - self.at) {
             self.wrong("it ends too early");
             return 0;
         }
         var v = 0;
         # 8 bytes hold at most 53 bits here; more would not fit a number.
-        if (width == 8 and ((self.source[self.at + 7] as int) != 0 or (self.source[self.at + 6] as int) > 63)) {
+        if (width == 8 and (self.source.at(self.at + 7) != 0 or self.source.at(self.at + 6) > 63)) {
             self.wrong("a number is too large");
             return 0;
         }
         var i = width - 1;
         while (i >= 0) {
-            v = (v << 8) | (self.source[self.at + i] as int);
+            v = (v << 8) | self.source.at(self.at + i);
             i = i - 1;
         }
         self.at = self.at + width;
@@ -186,18 +199,16 @@ pub class IpcReader {
         return (v as float) / 64.0 - 33554432.0;
     }
 
-    safe modifier func piece(most: int): bytes {
+    # How many bytes follow; 0 after a fault.
+    safe modifier func size(most: int): int {
         let n = self.little(4);
         if (n > most) { self.wrong("a text or data is too long"); }
-        else if (n > self.source.len() - self.at) { self.wrong("it ends too early"); }
-        if (self.fault != "") { return b""; }
-        let from_ = self.at;
-        self.at = from_ + n;
-        return self.source[from_:from_ + n];
+        else if (n > self.source.length() - self.at) { self.wrong("it ends too early"); }
+        return if (self.fault != "") { 0 } else { n };
     }
 
     pub safe modifier func text(most: int): string {
-        let b = self.piece(most);
+        let b = self.data(most);
         if (!isUtf8(b)) {
             self.wrong("a text is no UTF-8");
             return "";
@@ -205,12 +216,24 @@ pub class IpcReader {
         return b.decode();
     }
 
-    pub safe modifier func data(most: int): bytes { return self.piece(most); }
+    pub safe modifier func data(most: int): bytes {
+        let n = self.size(most);
+        let from_ = self.at;
+        self.at = from_ + n;
+        return partOfPacked(self.source, from_, n);
+    }
+    ## A `Packed` of its own: who receives it may change it.
+    pub safe modifier func packed(most: int): Packed {
+        let n = self.size(most);
+        let from_ = self.at;
+        self.at = from_ + n;
+        return sliceOfPacked(self.source, from_, n);
+    }
 
     ## How many elements follow; each takes a byte or more, so there are never more than bytes.
     pub safe modifier func count(most: int): int {
         let n = self.little(4);
-        if (n > most or n > self.source.len() - self.at) {
+        if (n > most or n > self.source.length() - self.at) {
             self.wrong("a list is too long");
             return 0;
         }
@@ -282,7 +305,7 @@ pub class IpcReader {
 
     ## "" when the message was right to its last byte and handle. Handles that nobody took are closed.
     pub safe modifier func done(): string {
-        if (self.at != self.source.len()) { self.wrong("there is more than belongs to it"); }
+        if (self.at != self.source.length()) { self.wrong("there is more than belongs to it"); }
         if (self.used != self.handles.length()) { self.wrong("it has more handles than belong to it"); }
         while (self.used < self.handles.length()) {
             self.handles[self.used].close();
@@ -327,21 +350,19 @@ pub func isUtf8(b: bytes): bool {
 ## A packet as bytes: the length of the body (4 bytes), the kind (2), 1 for an answer (1), how many handles belong to it (1), the id (4), then the body.
 pub const HEAD: int = 12;
 
-pub func frame(p: Packet): list[int] {
-    let n = p.body.len();
+## `tail`: what stands behind the body and counts in its length.
+pub func frame(p: Packet, tail: list[int] = []): Packed {
+    let n = p.body.length() + tail.length();
+    let out = Packed();
     let b = p.body;
-    var out = [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >> 24, p.kind & 255, p.kind >> 8, if (p.isAnswer) { 1 } else { 0 }, p.handles.length(),
-        p.id & 255, (p.id >> 8) & 255, (p.id >> 16) & 255, p.id >> 24];
-    var i = 0;
-    while (i < n) {
-        out.push(b[i] as int);
-        i = i + 1;
+    safe {
+        for (v in [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >> 24, p.kind & 255, p.kind >> 8, if (p.isAnswer) { 1 } else { 0 }, p.handles.length(),
+            p.id & 255, (p.id >> 8) & 255, (p.id >> 16) & 255, p.id >> 24]) { out.push(v); }
     }
+    addPacked(out, b, 0, b.length());
+    safe { for (v in tail) { out.push(v); } }
     return out;
 }
-
-# Natively bytes that go from a local straight into a new object are lost; those that a call answers there are not.
-func packetOf(kind: int, body: list[int], handles: list[Handle]): Packet { return Packet(kind, 0, false, copiedBytes(body), handles); }
 
 ## Finds packets in a stream of bytes.
 pub class IpcFramer {
@@ -352,7 +373,8 @@ pub class IpcFramer {
     var most: list[int];
     # On Windows the handles of a packet stand behind its body, 8 bytes each, and count in its length.
     let handleBytes: int;
-    var buffer: list[int];
+    ## What came and belongs to no packet yet, from `at` on.
+    pub var buffer: Packed;
     var at: int;
 
     pub func constructor(handleBytes: int = 0) {
@@ -361,7 +383,7 @@ pub class IpcFramer {
         self.handleBytes = handleBytes;
         self.limits = [];
         self.most = [];
-        self.buffer = [];
+        self.buffer = Packed();
         self.at = 0;
     }
 
@@ -377,7 +399,7 @@ pub class IpcFramer {
         var v = 0;
         var i = width - 1;
         while (i >= 0) {
-            v = (v << 8) | self.buffer[self.at + at + i];
+            v = (v << 8) | self.buffer.at(self.at + at + i);
             i = i - 1;
         }
         return v;
@@ -407,22 +429,16 @@ pub class IpcFramer {
         else if (n - handles * self.handleBytes > self.limits[kind]) { self.fault = i"message {$ kind $} is too long"; }
         if (self.fault != "" or there - HEAD < n) { return None; }
         let from_ = self.at + HEAD;
-        let p = Packet(kind, id, answer == 1, self.bodyAt(from_, n), []);
+        let p = Packet(kind, id, answer == 1, sliceOfPacked(self.buffer, from_, n), []);
         self.handles = handles;
         self.at = from_ + n;
         if (self.at == self.buffer.length()) {
-            self.buffer = [];
+            self.buffer = Packed();
             self.at = 0;
         } else if (self.at > 65536 and self.at > self.buffer.length() // 2) {
-            let rest = self.buffer[self.at:self.buffer.length()];
-            self.buffer = rest;
+            self.buffer = sliceOfPacked(self.buffer, self.at, there);
             self.at = 0;
         }
         return Some(p);
-    }
-    func bodyAt(from_: int, n: int): bytes {
-        var out: list[int] = [];
-        for (var i = 0; i < n; i = i + 1) { out.push(self.buffer[from_ + i]); }
-        return bytesFromInts(out);
     }
 }
