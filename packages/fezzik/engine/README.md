@@ -46,7 +46,7 @@ native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `test
 - A module that a script asks for unseen (`import(…)`, an import map) and a synchronous request make the page wait. Outside Linux connections do so
   while they open.
 - Layout runs whole, not for the part that changed.
-- Hit tests and the selection by shadow trees, `adoptedStyleSheets` of theirs, `@font-face` and `@property` in them; steps of inner frames after a page went to another process; a repeated POST on reload; `beforeunload`.
+- `adoptedStyleSheets` of shadow trees, `@font-face` and `@property` in them; steps of inner frames after a page went to another process; a repeated POST on reload; `beforeunload`.
 - Drag and drop, smooth scrolling, touch, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
 - A paste is lost when a `keydown` listener moves the focus into a frame. Shift+Insert pastes nothing.
 - On macOS and Windows `confirm` and `prompt` count as declined, since the window's loop cannot run inside of itself there.

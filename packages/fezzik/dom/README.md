@@ -33,7 +33,7 @@ give what it returns to each `forget`. `doc.close()` when the document is done w
 ## Not yet
 
 form data in other encodings than UTF-8; touch events and drag and drop after `dragstart`;
-tabindex scopes of shadow trees; form-associated custom elements in `Forms`; the goal column of up and down; tables in
+form-associated custom elements in `Forms`; the goal column of up and down; tables in
 editing; `patternMismatch` needs a `PatternMatcher` from the engine.
 
 ## Sources
