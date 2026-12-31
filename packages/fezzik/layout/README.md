@@ -13,7 +13,7 @@ From the DOM tree and the computed styles to boxes, lines, the display list, and
     `position: fixed` or sticky is already put where that offset wants it.
   - `drawn(): DisplayList`: the same list as an object, scrolled as `setScroll` said; after `restyle` it stays, and only the stacking contexts that
     changed are made anew in it
-  - `hitTest(x, y): HitResult`: `node` (-1 for none), `textNode` and `offset` (code points; -1 for none). Page coordinates, with the offsets of the last `displayList` or `setScroll`.
+  - `hitTest(x, y): HitResult`: `node` (-1 for none), `textNode` and `offset` (code points; -1 for none). Page coordinates, with the offsets of the last `displayList` or `setScroll`. `elementsAt(x, y): list[int]`: all elements there, the topmost first.
   - `setScroll(scrollOffsets)`
   - `restyle(nodes): list[LuRect]?`: takes over new transforms, opacity, shadows and colours of boxes without laying out again; what to draw again, or None when
     that does not do
