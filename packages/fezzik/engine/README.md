@@ -48,6 +48,7 @@ native program, with JavaScript. Test: `tools/t engine`. Pages to look at: `test
 - Layout runs whole, not for the part that changed.
 - Shadow trees in style and layout; steps of inner frames after a page went to another process; a repeated POST on reload; `beforeunload`.
 - Drag and drop, smooth scrolling, touch, fullscreen, pointer lock; the insides of `canvas` belong to the bindings.
+- A paste is lost when a `keydown` listener moves the focus into a frame. Shift+Insert pastes nothing.
 - On macOS and Windows `confirm` and `prompt` count as declined, since the window's loop cannot run inside of itself there.
 - Media are loaded whole, without range requests. `HostEmbedder` has no sound device. No reader but Linux's sees the tree yet.
 - XHTML is read as HTML. `frame-src` of a frame that redirects itself, COEP, `Cross-Origin-Opener-Policy-Report-Only`.
