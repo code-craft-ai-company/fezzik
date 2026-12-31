@@ -25,6 +25,7 @@ from fezzik.engine.js_tables import (IF_AbortController, IF_AbortSignal, IF_Befo
     SLOT_PointerEvent_tiltX, SLOT_PointerEvent_tiltY, SLOT_PointerEvent_width, SLOT_ProgressEvent_lengthComputable, SLOT_ProgressEvent_loaded,
     SLOT_ProgressEvent_total, SLOT_SubmitEvent_submitter, SLOT_ToggleEvent_newState, SLOT_ToggleEvent_oldState, SLOT_UIEvent_detail,
     SLOT_UIEvent_view, SLOT_UIEvent_which, SLOT_WheelEvent_deltaMode, SLOT_WheelEvent_deltaX, SLOT_WheelEvent_deltaY, SLOT_WheelEvent_deltaZ, lastOf);
+from fezzik.engine.ports import (LeftPorts, PortPair, Parcel, PortEnd, PortHome, PortMail, closeEnds);
 from fezzik.engine.scripting import (Callback, MOST_POSTED, POST_HEAD, ScriptHost);
 from fezzik.js.engine import (JsLimits);
 from fezzik.js.objects import (D1, D4);
@@ -47,21 +48,13 @@ class SignalData {
     pub func constructor() {}
 }
 
-class PortData {
-    pub let other: int;
-    pub var queue: list[string] = [];
-    pub var started: bool = false;
-    pub var closed: bool = false;
-    pub func constructor(other: int) { self.other = other; }
-}
-
 class TransferData {
     pub var effect: string = "none";
     pub var allowed: string = "uninitialized";
     pub func constructor() {}
 }
 
-pub abstract class JsEvents : JsClone {
+pub abstract class JsEvents : JsClone implements PortHome {
     var eventAt: dict[int, Event] = {};
     # The events under way, with their objects.
     var liveEvents: list[Event] = [];
@@ -71,9 +64,13 @@ pub abstract class JsEvents : JsClone {
     # The objects of targets that are no nodes.
     var targetObjects: dict[int, int] = {};
     var signals: dict[int, SignalData] = {};
-    var ports: dict[int, PortData] = {};
-    # How many bytes of messages wait for ports and channels.
-    var portBytes: int = 0;
+    var ports: dict[int, PortEnd] = {};
+    let leftPorts: LeftPorts = LeftPorts();
+    var portMail: PortMail = PortMail();
+    # This world's number there.
+    var portPlace: int = 0;
+    # How many bytes of messages wait for BroadcastChannels.
+    var channelBytes: int = 0;
     var transfers: dict[int, TransferData] = {};
 
     # Tells this world's listeners from those of others.
@@ -686,75 +683,162 @@ pub abstract class JsEvents : JsClone {
     # ---------------------------------------------------------------- messages
 
     ## A MessageEvent for a target, which is dispatched at once.
-    pub safe func deliverMessage(target: int, data: string, origin: string, source: int): void {
+    pub safe func deliverMessage(target: int, data: string, origin: string, source: int): void { self.deliverParcel(target, Parcel(data, []), origin, source); }
+    pub safe func deliverParcel(target: int, parcel: Parcel, origin: string, source: int): void {
+        let vm = self.vm;
+        let made = self.portsHere(parcel);
+        let ports = vm.arrayOf(made);
+        let frozen = vm.setIntegrity(ports, true);
+        vm.keepTemp(ports);
         let e = self.newEvent(IF_MessageEvent, "message", false, false);
-        self.putSlot(e, SLOT_MessageEvent_data, self.revived(data));
+        self.putSlot(e, SLOT_MessageEvent_ports, ports);
+        self.putSlot(e, SLOT_MessageEvent_data, self.opened(parcel, made));
         self.setSlotText(e, SLOT_MessageEvent_origin, origin);
         self.putSlot(e, SLOT_MessageEvent_source, source);
-        self.putSlot(e, SLOT_MessageEvent_ports, self.vm.newArray(0));
         self.dispatchObject(target, e);
+    }
+
+    # An object for an end that comes to this world.
+    safe func portFor(end: PortEnd): int {
+        let o = self.newTargetObject(IF_MessagePort);
+        self.vm.keepTemp(o);
+        # A script may still run when its document is gone, but nothing arrives there.
+        if (self.isClosed()) { closeEnds([end]); }
+        else {
+            let t = self.numberOfObject(o);
+            self.ports[t] = end;
+            end.here().settle(self, self.portPlace, t);
+        }
+        return o;
+    }
+    ## The ports of a message as objects of this world.
+    pub safe func portsHere(parcel: Parcel): list[int] {
+        var out: list[int] = [];
+        for (e in parcel.unpacked()) { out.push(self.portFor(e)); }
+        return out;
+    }
+    pub override safe func isPort(o: int): bool { return self.isA(o, IF_MessagePort); }
+    pub override safe func needPorts(ports: list[int]): void {
+        for (o in ports) { if (!self.ports.containsKey(self.numberOfObject(o))) { let x = self.cloneError("A MessagePort is detached."); } }
+    }
+    pub override safe func portsAway(ports: list[int]): list[PortEnd] {
+        var out: list[PortEnd] = [];
+        for (o in ports) {
+            let t = self.numberOfObject(o);
+            match (self.ports.get(t)) {
+                Some(end) => {
+                    self.portMail.sendAway(end, MOST_POSTED);
+                    self.ports.remove(t);
+                    out.push(end);
+                }
+                None => {}
+            }
+        }
+        return out;
+    }
+
+    ## The ports of all worlds that this one can reach.
+    pub safe modifier func joinMail(mail: PortMail): void {
+        self.portMail = mail;
+        self.portPlace = mail.next();
+        mail.enter();
+    }
+    pub override safe modifier func shut(): void {
+        if (!self.isClosed()) {
+            var all: list[PortEnd] = [];
+            for ((n, end) in self.ports.entries()) { all.push(end); }
+            closeEnds(all);
+            self.leftPorts.close();
+            self.ports = {};
+            if (self.portPlace != 0) { self.portMail.leave(); }
+        }
+        super.shut();
     }
 
     pub override safe func MessageChannel_new(): int {
         let o = self.newObject(IF_MessageChannel);
-        let a = self.newTargetObject(IF_MessagePort);
-        let b = self.newTargetObject(IF_MessagePort);
-        self.ports[self.vm.word(a, D1)] = PortData(self.vm.word(b, D1));
-        self.ports[self.vm.word(b, D1)] = PortData(self.vm.word(a, D1));
-        self.putSlot(o, SLOT_MessageChannel_port1, a);
-        self.putSlot(o, SLOT_MessageChannel_port2, b);
+        self.vm.keepTemp(o);
+        let c = PortPair(self.portMail);
+        self.putSlot(o, SLOT_MessageChannel_port1, self.portFor(PortEnd(c, 0)));
+        self.putSlot(o, SLOT_MessageChannel_port2, self.portFor(PortEnd(c, 1)));
         return o;
     }
 
     pub override safe func MessagePort_postMessage(t: int, o: int, message: int, transfer: int): void {
-        let data = self.sentAway(message, transfer);
-        let other = self.ports[t].other;
-        if (self.ports[t].closed or !self.ports.containsKey(other)) { return; }
-        if (self.ports[other].closed) { return; }
-        if (!self.hasRoom(data, 1)) { self.tooManyWait(); }
-        self.countWaiting(data, 1);
-        self.ports[other].queue.push(data);
-        if (self.ports[other].started) { self.pump(other); }
+        let moved = self.moving(transfer);
+        if (moved.places.containsKey(o)) { self.fail("DataCloneError", "A MessagePort cannot be sent through itself."); }
+        let parcel = self.sentAway(message, moved);
+        match (self.ports.get(t)) {
+            Some(end) => {
+                let there = end.there();
+                # A port that is sent to itself is lost, and the message with it.
+                if (end.here().isClosed or there.isClosed or parcel.holds(end.partner())) {
+                    parcel.close();
+                    return;
+                }
+                parcel.payer = self.host.origin();
+                parcel.isFar = there.place != self.portPlace;
+                if (!self.portMail.hasRoom(parcel, MOST_POSTED)) {
+                    parcel.close();
+                    if (!parcel.isFar) { self.tooManyWait(); }
+                    return;
+                }
+                self.portMail.put(end, parcel);
+                if (!there.isStarted) { return; }
+                match (there.home) {
+                    Some(h) => { h.wakePort(there.target); }
+                    None => {}
+                }
+            }
+            # Sent away before, or while the message was made.
+            None => { parcel.close(); }
+        }
     }
 
     ## Whether `times` more messages of that text may wait here.
-    pub safe func hasRoom(data: string, times: int): bool { return self.portBytes + (data.byteLength() + POST_HEAD) * times <= MOST_POSTED; }
+    pub safe func hasRoom(data: string, times: int): bool { return self.channelBytes + (data.byteLength() + POST_HEAD) * times <= MOST_POSTED; }
     pub safe func countWaiting(data: string, times: int): void {
         let m = self;
-        safe { m.portBytes = m.portBytes + (data.byteLength() + POST_HEAD) * times; }
+        safe { m.channelBytes = m.channelBytes + (data.byteLength() + POST_HEAD) * times; }
     }
     pub safe func tooManyWait(): void { let r = self.vm.throwRange("Too many messages wait to be delivered"); }
-    safe func countDropped(queue: list[string]): void { for (data in queue) { self.countWaiting(data, -1); } }
 
-    # Delivers what waits at a port, each message in a task of its own.
-    safe func pump(t: int): void {
+    # Each message is a task of its own. It finds nothing when the port has gone on meanwhile.
+    pub safe func wakePort(target: int): void {
         let w = self;
-        let o = self.targetObjects.get(t) ?? 0;
-        for (data in self.ports[t].queue) {
-            self.hold(o);
-            self.host.queueTask(HostCallback(func(time: float): void {
-                let act = func(): int {
-                    w.letGo(o);
-                    w.countWaiting(data, -1);
-                    if (w.ports.containsKey(t)) { if (!w.ports[t].closed) { w.deliverMessage(t, data, "", NULL); } }
-                    return UNDEF;
-                };
-                w.enter(act);
-            }));
+        self.later(self.targetObjects.get(target) ?? 0, func(): void { w.hearPort(target); });
+    }
+    safe func hearPort(t: int): void {
+        match (self.ports.get(t)) {
+            Some(end) => {
+                let mail = self.portMail;
+                let next = mail.take(end);
+                match (next) {
+                    Some(parcel) => { self.deliverParcel(t, parcel, "", NULL); }
+                    None => {}
+                }
+            }
+            None => {}
         }
-        self.ports[t].queue.clear();
     }
 
     pub override safe func MessagePort_start(t: int, o: int): void {
-        if (self.ports[t].started) { return; }
-        self.ports[t].started = true;
-        self.pump(t);
+        match (self.ports.get(t)) {
+            Some(end) => {
+                let s = end.here();
+                if (s.isStarted or s.isClosed) { return; }
+                s.isStarted = true;
+                for (var i = s.waiting(); i > 0; i = i - 1) { self.wakePort(t); }
+            }
+            None => {}
+        }
     }
 
     pub override safe func MessagePort_close(t: int, o: int): void {
-        self.ports[t].closed = true;
-        self.countDropped(self.ports[t].queue);
-        self.ports[t].queue.clear();
+        match (self.ports.get(t)) {
+            Some(end) => { closeEnds([end]); }
+            None => {}
+        }
     }
 
     # `onmessage` starts a port.
@@ -906,6 +990,11 @@ pub abstract class JsEvents : JsClone {
         self.dropDone();
         self.vm.markAll(self.liveObjects);
         self.vm.markAll(self.current);
+        # A message can come from outside to a port whose other end is there.
+        for ((t, end) in self.ports.entries()) {
+            let s = end.there();
+            if (end.here().isStarted and !s.isClosed and s.place != self.portPlace) { self.vm.keep(self.targetObjects.get(t) ?? 0); }
+        }
     }
 
     pub override safe func traceData(i: int, t: int): void {
@@ -925,7 +1014,10 @@ pub abstract class JsEvents : JsClone {
             }
         } else if (i == IF_MessagePort) {
             match (self.ports.get(t)) {
-                Some(d) => { self.vm.keep(self.targetObjects.get(d.other) ?? 0); }
+                Some(end) => {
+                    let s = end.there();
+                    if (s.place == self.portPlace) { self.vm.keep(self.targetObjects.get(s.target) ?? 0); }
+                }
                 None => {}
             }
         }
@@ -938,7 +1030,13 @@ pub abstract class JsEvents : JsClone {
         else if (gone.numbers[0] < WINDOW) {
             safe { m.targetObjects = {n: v for (n, v) in m.targetObjects.entries() if !gone.hasGone(n)}; }
             safe { m.signals = {n: v for (n, v) in m.signals.entries() if !gone.hasGone(n)}; }
-            for ((n, p) in self.ports.entries()) { if (gone.hasGone(n)) { self.countDropped(p.queue); } }
+            var ends: list[PortEnd] = [];
+            for ((n, end) in self.ports.entries()) {
+                if (!gone.hasGone(n)) { continue; }
+                let s = end.there();
+                if (end.here().isStarted or s.isClosed or s.place == self.portPlace) { ends.push(end); } else { self.leftPorts.add(end); }
+            }
+            closeEnds(ends);
             safe { m.ports = {n: v for (n, v) in m.ports.entries() if !gone.hasGone(n)}; }
         }
     }
