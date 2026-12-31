@@ -144,7 +144,7 @@ the same name is called elsewhere that takes something else in that place (`writ
 values. A text or a list that is answered is not freed when the other method answers a number, a bool or an object, a text also when it answers an
 enum. An enum that holds something, `Result` above all, is not freed when the other answers anything but an enum, also nothing. For answers it is
 enough that there is such a method, called or not. A parameter that is handed on, objects and `string?` that are given are freed, an enum too unless
-the other method takes nothing at all, and so is all that goes through a class. Give a method that takes or answers such a value often a name that no
+the other method has no parameter in that place, and so is all that goes through a class. Give a method that takes or answers such a value often a name that no
 other class has, as `keepValue` of `StorageBackend`, or call it in a small function that gets the value as its parameter, as `handArguments` does.
 Give what `unwrap()` answers its type (`let d: SharedBytes = …`): without it every call on it counts as such a call. Both compilers do this, and the
 loss grows with the size of the value.

@@ -241,7 +241,7 @@ def main():
             for i, kind in enumerate(m.takes):
                 far = [x for x in rest if len(x.takes) <= i or isOther(kind, x.takes[i]) or kind == "string" and len(x.takes) != len(m.takes)]
                 if isEnum(kind):
-                    far = [x for x in all_ if x.owner != m.owner and not x.takes]
+                    far = [x for x in all_ if x.owner != m.owner and len(x.takes) <= i]
                 if (isCounted(kind) or isEnum(kind)) and far:
                     lost.append((i, f"argument {i + 1}, {kind}", far))
             # Here it is enough that there is such a method, called or not.
