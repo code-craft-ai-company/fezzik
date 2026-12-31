@@ -20,7 +20,7 @@ CODINGS = ["gzip", "deflate", "br", "zstd"]
 PROGRAM = """@mode(host.native)
 
 from fezzik.compress.packed import (packed);
-from fezzik.compress.unpack import (Unpacker);
+from fezzik.compress.unpack import (BodyUnpacker);
 from io.fs import (readBytes);
 
 func number(d: bytes, i: int): int {
@@ -30,7 +30,7 @@ func number(d: bytes, i: int): int {
 # Why the case is wrong, or "".
 safe func fault(coding: string, code: bytes, plain: bytes): string {
     let data = packed(code);
-    let u = Unpacker(coding, data, 10000000);
+    let u = BodyUnpacker(coding, data, 10000000);
     var steps = 0;
     while (true) {
         steps = steps + 1;
