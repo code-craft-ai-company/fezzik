@@ -15,7 +15,7 @@ from core.math import (pow);
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, OBJ_BASE, STR_BASE, SYM_BASE, PTR_END, TAG_MIN, INT_MIN, INT_BIAS,
     NAN, ZERO, ONE, NEG_ZERO, isInt, isNum, isObj, isStr, isSym, isBig, isCell, isPtr, isBool, isNullish, ofInt, intOf, ofBool, ofNum, ofFloat, numOf,
     wrap32, JsThrow, JsStop);
-from fezzik.js.heap import (KIND_SHIFT, SIZE_MASK, T_ENTRIES, T_USED, K_DATA, K_ENV, K_SYMBOL);
+from fezzik.js.heap import (GROUP_WORDS, GROUP_TEMPS, KIND_SHIFT, SIZE_MASK, T_ENTRIES, T_USED, K_DATA, K_ENV, K_SYMBOL);
 from fezzik.js.bigint import (Big, bigAdd, bigSub, bigMul, bigDivMod, bigPow, bigShift, bigBits, bigNeg, bigOfInt, bigIsZero, bigToFloat);
 from fezzik.js.objects import (Desc, SHAPE, SLOTS, ELEMS, LEN, D0, D1, D2, D3, D4, D5, O_OBJECT, O_ARRAY, O_FUNCTION, O_NATIVE, O_ARGUMENTS, O_PROMISE,
     O_GENERATOR, O_ITERATOR, O_REGEXP, O_BOUND, O_TYPED, O_PROXY, F_CALL, F_CTOR, F_LAZY, F_CLASS, F_PROTO, F_NOEXT, F_SPARSE, F_SLOW, F_EXOTIC,
@@ -54,8 +54,12 @@ pub const MOST_LISTED: int = 134217728;
 pub abstract class Interp : JsMachine {
     pub var natives: list[fn(Interp, int, int, int): int] = [];
     # Places of `natives` that are to be filled again.
-    pub var nativeAt: int = 0;
-    pub var nativeEnd: int = 0;
+    ## How much the calls of JSON.parse hold whose revivers run now.
+    pub var jsonPlaces: int = 0;
+    ## The realm whose built-in functions are being made, or 0: those that are never given back.
+    pub var nativeOwner: int = 0;
+    pub var nativeOwners: list[int] = [];
+    pub var freeNatives: list[int] = [];
     ## Changes when a script declares a lexical name.
     pub var lexCount: int = 1;
     ## `localeCompare` and Intl.Collator.
@@ -239,21 +243,25 @@ pub abstract class Interp : JsMachine {
     }
 
     ## A function from Loup code; `length` is what the script sees.
-    pub func native(name: int, length: int, f: fn(Interp, int, int, int): int): int {
+    pub func native(name: int, length: int, f: fn(Interp, int, int, int): int): int { return self.nativeOf(self.register(name, length, f)); }
+
+    ## The number of the code of a built-in function, for `nativeOf` and `later`.
+    pub func register(name: int, length: int, f: fn(Interp, int, int, int): int): int {
         let m = self;
-        if (self.nativeAt < self.nativeEnd) {
-            # A new realm in the places of a closed one.
-            let i = self.nativeAt;
+        if (self.nativeOwner > 0 and self.freeNatives.length() > 0) {
+            # The place of one of a closed realm.
+            let i = m.freeNatives.pop();
             m.natives[i] = f;
             m.nativeNames[i] = name;
             m.nativeLengths[i] = length;
-            safe { m.nativeAt = i + 1; }
-            return self.nativeOf(i);
+            m.nativeOwners[i] = self.nativeOwner;
+            return i;
         }
+        self.nativeOwners.push(self.nativeOwner);
         self.natives.push(f);
         self.nativeNames.push(name);
         self.nativeLengths.push(length);
-        return self.nativeOf(self.natives.length() - 1);
+        return self.natives.length() - 1;
     }
 
     pub override func runNative(number: int, t: int, a: int, n: int): int {
@@ -343,7 +351,7 @@ pub abstract class Interp : JsMachine {
                                 }
                             }
                             fr[top] = pc;
-                            st[fp + ((w >> 8) & 0xFFFF)] = m.globalGet(mem[pc + 2], mem[pc + 4], c);
+                            st[fp + ((w >> 8) & 0xFFFF)] = m.globalGet(mem[pc + 2], mem[pc + 4], c, keep);
                             pc = pc + 5;
                         }
                         X_SETGLOBAL => {
@@ -1225,7 +1233,8 @@ pub abstract class Interp : JsMachine {
         self.mem[c + 3] = self.lexCount;
     }
 
-    func globalGet(name: int, mode: int, c: int): int {
+    # From `keep` on nobody needs the temps: a collection may come. -1: none may.
+    func globalGet(name: int, mode: int, c: int, keep: int): int {
         let lex = self.intrinsic(I_LEXICAL);
         let i = self.slotOf(lex, name);
         if (i > 0) {
@@ -1239,6 +1248,9 @@ pub abstract class Interp : JsMachine {
             let k = self.slotOf(g, name);
             if (k > 0) {
                 self.remember(c, g, k);
+                let v = self.mem[(self.word(g, SLOTS) & ADDR) + k];
+                # A group of built-in objects is to be made. While it is, no collection can come: when there is no room, it comes before.
+                if (keep >= 0 and isCell(v) and self.isWaiting(v) and !self.roomFor(GROUP_WORDS, GROUP_TEMPS)) { self.safePoint(keep); }
                 return self.get(g, name);
             }
         }
@@ -1361,7 +1373,7 @@ pub abstract class Interp : JsMachine {
         match (text) {
             "this" => { self.st[d] = self.intrinsic(I_GLOBAL_THIS); }
             "new.target" => { self.st[d] = UNDEF; }
-            _ => { self.st[d] = self.globalGet(name, mode, -1); }
+            _ => { self.st[d] = self.globalGet(name, mode, -1, -1); }
         }
     }
 
@@ -1377,7 +1389,7 @@ pub abstract class Interp : JsMachine {
     }
 
     func dynFrom(ref: int, name: int): int {
-        if (!isCell(ref)) { return self.globalGet(name, 0, -1); }
+        if (!isCell(ref)) { return self.globalGet(name, 0, -1, -1); }
         let a = ref & ADDR;
         let i = self.nameIn(a, name);
         if (i < 0) { return self.get(self.mem[a + E_OBJECT], name); }
@@ -1597,7 +1609,7 @@ pub abstract class Interp : JsMachine {
                 and !self.has_(far, F_LAZY) and self.slotOf(near, self.kLength) == 0) {
                 let i = self.slotOf(far, self.kLength);
                 let g = if (i > 0) { self.mem[(self.word(far, SLOTS) & ADDR) + i] } else { UNDEF };
-                if (isCell(g) and self.mem[(g & ADDR) + 1] == self.intrinsic(I_TYPED_LENGTH)) { return ofNum(if (self.viewLost(v)) { 0 } else { self.viewLength(v) }); }
+                if (isCell(g) and self.getterOf(g) == self.intrinsic(I_TYPED_LENGTH)) { return ofNum(if (self.viewLost(v)) { 0 } else { self.viewLength(v) }); }
             }
         }
         return self.valueAt(v, self.kLength);
@@ -1640,7 +1652,7 @@ pub abstract class Interp : JsMachine {
         let v = if (isObj(o)) { self.ownValue(o, name) } else { HOLE };
         if (v == HOLE) { return throwTypeIn(self, "Cannot read private member " + keyTextIn(self, name) + " from an object whose class did not declare it"); }
         if (!isCell(v)) { return v; }
-        if (self.mem[(v & ADDR) + 1] == UNDEF) { return throwTypeIn(self, "'" + keyTextIn(self, name) + "' was defined without a getter"); }
+        if (self.getterOf(v) == UNDEF) { return throwTypeIn(self, "'" + keyTextIn(self, name) + "' was defined without a getter"); }
         return self.callGetter(v, o);
     }
 
@@ -1648,7 +1660,7 @@ pub abstract class Interp : JsMachine {
         let cur = if (isObj(o)) { self.ownValue(o, name) } else { HOLE };
         if (cur == HOLE) { throwTypeIn(self, "Cannot write private member " + keyTextIn(self, name) + " to an object whose class did not declare it"); }
         if (isCell(cur)) {
-            let s = self.mem[(cur & ADDR) + 2];
+            let s = self.setterOf(cur);
             if (s == UNDEF) { throwTypeIn(self, "'" + keyTextIn(self, name) + "' was defined without a setter"); }
             self.call1(s, o, v);
             return;

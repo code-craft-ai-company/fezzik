@@ -2,14 +2,15 @@
 
 # The engine as an embedder sees it. README.md, "Embedding", tells how to use it.
 
-from fezzik.js.heap import (markAllIn);
+from fezzik.js.heap import (markAllIn, GROUP_WORDS, GROUP_TEMPS);
 from fezzik.js.modules import (importModuleIn, importSourceIn, runScriptIn);
 from fezzik.js.machine import (constructIn, errorTextIn, stackTextIn);
 from fezzik.js.strings import (strIn, textIn, throwTypeIn);
 from fezzik.js.objects import (callIn, keyIn, showIn);
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, isObj, isStr, isPtr, isInt, isSym, ofInt, ofFloat, ofBool, JsThrow, JsStop);
 from fezzik.js.heap import (FINAL);
-from fezzik.js.objects import (D0, D1, D2, D4, O_HOST, O_NATIVE, O_ERROR, O_PROMISE, O_TYPED, O_DATAVIEW, O_BUFFER, I_BUFFER, I_TYPED_FIRST, D3, F_CTOR, F_EXOTIC, F_LAZY, F_PROTO, A_WRITE, A_ENUM, A_CONF, A_HIDDEN, A_ALL,
+from fezzik.js.objects import (D0, D1, D2, D4, O_HOST, O_NATIVE, O_ERROR, O_PROMISE, O_TYPED, O_DATAVIEW, O_BUFFER, I_BUFFER, I_TYPED_FIRST, I_TYPED, I_TYPED_CTORS, I_TYPED_LENGTH, I_BUFFER_CTOR, I_DATAVIEW, I_MAP, I_SET, I_MAP_ITERATOR, I_SET_ITERATOR,
+    I_WEAKMAP, I_WEAKSET, I_WEAKREF, I_FINREG, I_DATE, I_INTL, I_TEMPORAL_FIRST, I_CALL, D3, F_CTOR, F_EXOTIC, F_LAZY, F_PROTO, A_WRITE, A_ENUM, A_CONF, A_HIDDEN, A_ACCESSOR, A_ALL,
     INTRINSICS, SHAPE, I_OBJECT, I_FUNCTION, I_GLOBAL, I_GLOBAL_THIS, I_LEXICAL, I_OBJECT_SHAPE, I_ARRAY_SHAPE, I_RESULT_SHAPE, I_ARRAY, I_TYPE_ERROR, I_ITERATOR, I_ASYNC_ITERATOR,
     I_GENERATOR, I_ASYNC_GENERATOR);
 from fezzik.js.exotics import (ByteStore, elementSize);
@@ -31,8 +32,8 @@ from fezzik.js.builtins_promise import (installPromise);
 from fezzik.js.builtins_date import (installDate);
 from fezzik.js.builtins_typed import (installTypedArrays, newBuffer, newOutsideBuffer, typedOn, detach);
 from fezzik.js.builtins_console import (installConsole, inspect);
-from fezzik.js.builtins_temporal import (installTemporal);
-from fezzik.js.builtins_intl import (installIntl, localeNumber, localeDate, compareTexts);
+from fezzik.js.builtins_temporal import (installTemporal, installToInstant);
+from fezzik.js.builtins_intl import (installIntl, installCases, localeNumber, localeDate, compareTexts);
 
 ## The units of `countWork` after which the host is asked whether to go on.
 pub const HOST_LOOK: int = 4096;
@@ -133,6 +134,40 @@ struct HostMember {
     pub let symbol: int;
 }
 
+# Groups of built-in objects that are made when they are first needed.
+const G_COLLECTIONS: int = 0;
+const G_DATE: int = 1;
+const G_BYTES: int = 2;
+const G_CONSOLE: int = 3;
+const G_INTL: int = 4;
+const G_TEMPORAL: int = 5;
+const GROUPS: int = 6;
+const GROUP_NAMES: list[string] = ["Map Set WeakMap WeakSet WeakRef FinalizationRegistry", "Date",
+    "ArrayBuffer Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array Float16Array DataView Atomics", "console", "Intl", "Temporal"];
+
+# The group that sets an intrinsic, or -1.
+func groupOf(i: int): int {
+    if (i >= I_TEMPORAL_FIRST and i < I_CALL) { return G_TEMPORAL; }
+    if ((i >= I_TYPED and i < I_GLOBAL) or (i >= I_TYPED_CTORS and i < I_TYPED_CTORS + 12)) { return G_BYTES; }
+    return match (i) {
+        I_MAP => G_COLLECTIONS,
+        I_SET => G_COLLECTIONS,
+        I_MAP_ITERATOR => G_COLLECTIONS,
+        I_SET_ITERATOR => G_COLLECTIONS,
+        I_WEAKMAP => G_COLLECTIONS,
+        I_WEAKSET => G_COLLECTIONS,
+        I_WEAKREF => G_COLLECTIONS,
+        I_FINREG => G_COLLECTIONS,
+        I_DATE => G_DATE,
+        I_BUFFER => G_BYTES,
+        I_BUFFER_CTOR => G_BYTES,
+        I_DATAVIEW => G_BYTES,
+        I_TYPED_LENGTH => G_BYTES,
+        I_INTL => G_INTL,
+        _ => -1
+    };
+}
+
 ## A class of the embedder's objects. Fill it, give it to `defineClass`, and make objects with `newHostObject`.
 pub class HostClass {
     pub let name: string;
@@ -208,9 +243,8 @@ pub class JsEngine : Modules {
     var freeFunctions: list[int] = [];
     # Numbers of realms, and first places in `natives`, that wait for another realm; by realm the first place, or -1; how many a realm has.
     var freeRealms: list[int] = [];
-    var freeNatives: list[int] = [];
-    var realmNatives: list[int] = [];
-    var realmCount: int = 0;
+    # For each realm and group: 0 not yet named, 1 waits, 2 made.
+    var groups: list[int] = [];
     var tracers: list[fn(JsEngine): void] = [];
     var numberOfHostCall: int = -1;
     var numberOfHostConstruct: int = -1;
@@ -236,6 +270,16 @@ pub class JsEngine : Modules {
     ## The same, whose global object is of a class of the embedder.
     pub func newRealmWith(globalClass: int, payload: int): int {
         let m = self;
+        let owner = self.nativeOwner;
+        try {
+            return self.makeRealm(globalClass, payload);
+        } finally {
+            safe { m.nativeOwner = owner; }
+        }
+    }
+
+    func makeRealm(globalClass: int, payload: int): int {
+        let m = self;
         var r = self.realms;
         safe {
             if (m.freeRealms.length() > 0) {
@@ -243,25 +287,19 @@ pub class JsEngine : Modules {
                 m.closedRealms[r] = 0;
                 m.realm = r;
                 for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics[r * INTRINSICS + i] = UNDEF; }
+                for (var i = 0; i < GROUPS; i = i + 1) { m.groups[r * GROUPS + i] = 0; }
             } else {
                 m.realms = r + 1;
                 m.realm = r;
                 for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics.push(UNDEF); }
                 m.closedRealms.push(0);
                 m.realmReached.push(0);
-                m.realmNatives.push(-1);
+                for (var i = 0; i < GROUPS; i = i + 1) { m.groups.push(0); }
             }
         }
         if (self.matchedRealm == r) { safe { m.matchedRealm = -1; } }
-        let first = r == 0 and self.numberOfHostCall < 0;
-        var begin = self.natives.length();
-        if (self.freeNatives.length() > 0) {
-            begin = m.freeNatives.pop();
-            safe {
-                m.nativeAt = begin;
-                m.nativeEnd = begin + m.realmCount;
-            }
-        }
+        let before = self.tempMark();
+        safe { m.nativeOwner = r; }
         let proto = self.newObjectOf(NULL);
         self.setIntrinsic(I_OBJECT, proto);
         self.setIntrinsic(I_OBJECT_SHAPE, self.rootShape(proto));
@@ -294,37 +332,121 @@ pub class JsEngine : Modules {
         let g = if (globalClass < 0) { self.newObject() } else { self.newHostObject(globalClass, payload) };
         self.setIntrinsic(I_GLOBAL, g);
         self.setIntrinsic(I_GLOBAL_THIS, g);
+        # Nothing collects here, and what the installers make is all reached from the realm.
         installObject(self);
+        self.forgetTemps(before);
         installFunction(self);
+        self.forgetTemps(before);
         installSymbol(self);
+        self.forgetTemps(before);
         installErrors(self);
+        self.forgetTemps(before);
         installReflect(self);
+        self.forgetTemps(before);
         installArray(self);
+        self.forgetTemps(before);
         installIterator(self);
-        installCollections(self);
+        self.forgetTemps(before);
+        self.nameGroup(G_COLLECTIONS);
         installString(self);
+        self.forgetTemps(before);
         installRegExp(self);
+        self.forgetTemps(before);
         installNumbers(self);
+        self.forgetTemps(before);
         installJson(self);
+        self.forgetTemps(before);
         installPromise(self);
+        self.forgetTemps(before);
         installDispose(self);
-        installDate(self);
-        installTypedArrays(self);
-        installConsole(self);
-        installIntl(self);
-        installTemporal(self);
+        self.forgetTemps(before);
+        self.nameGroup(G_DATE);
+        self.nameGroup(G_BYTES);
+        self.nameGroup(G_CONSOLE);
+        installCases(self);
+        self.forgetTemps(before);
+        self.nameGroup(G_INTL);
+        self.nameGroup(G_TEMPORAL);
         installGlobals(self);
-        # The first realm has some that all share: its places are not used again.
-        if (!first) {
-            m.realmNatives[r] = begin;
-            if (m.nativeEnd == 0) { safe { m.realmCount = m.natives.length() - begin; } }
-        }
-        safe {
-            m.nativeAt = 0;
-            m.nativeEnd = 0;
-        }
+        self.forgetTemps(before);
+        # The functions of the embedder's classes are for all realms.
+        safe { m.nativeOwner = 0; }
         if (globalClass >= 0) { self.showClass(globalClass); }
         return r;
+    }
+
+    # The names of a group's values on the global object, in the order in which it defines them itself. It is made when a script comes upon one
+    # of them, or when the engine needs one of its prototypes.
+    func nameGroup(group: int): void {
+        let g = self.intrinsic(I_GLOBAL);
+        for (name in GROUP_NAMES[group].split(" ")) { self.defineWaiting(g, keyIn(self, name), group); }
+        self.groups[self.realm * GROUPS + group] = 1;
+    }
+
+    pub override func lateIntrinsic(realm: int, i: int): int {
+        let g = groupOf(i);
+        if (g < 0 or self.groups[realm * GROUPS + g] != 1) { return UNDEF; }
+        self.makeGroup(realm, g);
+        return self.intrinsics[realm * INTRINSICS + i];
+    }
+
+    pub override func makeGroup(realm: int, group: int): void {
+        let m = self;
+        # It is made whole or not at all: there have to be temps for it, and the words that it takes at most are lent to it.
+        if (!m.roomFor(GROUP_WORDS, GROUP_TEMPS)) { self.noMemory(); }
+        let limit = self.limitWords;
+        let scarce_ = self.isScarce();
+        let was = self.realm;
+        let owner = self.nativeOwner;
+        let outer = self.makesGroup;
+        let failing = self.failAfter;
+        let attrs = self.foundAttrs;
+        let before = self.tempMark();
+        let g = self.intrinsics[realm * INTRINSICS + I_GLOBAL];
+        # The accessors that wait, each with its key.
+        var waiting: list[int] = [];
+        var whole = false;
+        try {
+            self.groups[realm * GROUPS + group] = 2;
+            self.raiseLimit(GROUP_WORDS);
+            safe {
+                m.makesGroup = true;
+                m.realm = realm;
+                m.nativeOwner = realm;
+                if (!m.failsInGroups) { m.failAfter = 0; }
+            }
+            for (name in GROUP_NAMES[group].split(" ")) { waiting.push(self.ownValue(g, keyIn(self, name))); }
+            match (group) {
+                G_COLLECTIONS => { installCollections(self); }
+                G_DATE => {
+                    installDate(self);
+                    installToInstant(self);
+                }
+                G_BYTES => { installTypedArrays(self); }
+                G_CONSOLE => { installConsole(self); }
+                G_INTL => { installIntl(self); }
+                _ => { installTemporal(self); }
+            }
+            self.forgetTemps(before);
+            whole = true;
+        } finally {
+            if (!whole) {
+                # What there is of it is forgotten: its names wait again. (No collection comes in between, so the accessors are still there.)
+                for (w in waiting) { m.define(g, m.mem[(w & ADDR) + 3], w, A_HIDDEN | A_ACCESSOR); }
+                for (var i = 0; i < INTRINSICS; i = i + 1) {
+                    if (groupOf(i) == group) { m.intrinsics[realm * INTRINSICS + i] = UNDEF; }
+                }
+                m.groups[realm * GROUPS + group] = 1;
+            }
+            safe {
+                m.makesGroup = outer;
+                m.realm = was;
+                m.nativeOwner = owner;
+                if (!m.failsInGroups) { m.failAfter = failing; }
+                m.foundAttrs = attrs;
+            }
+            m.lowerLimit(limit, scarce_);
+        }
     }
 
     ## The embedder is done with a realm, as when a frame goes away: what other realms or roots do not reach is collected, and the number
@@ -357,7 +479,13 @@ pub class JsEngine : Modules {
             } else if (self.closedRealms[r] == 1) {
                 m.closedRealms[r] = 3;
                 m.freeRealms.push(r);
-                if (self.realmNatives[r] >= 0) { m.freeNatives.push(self.realmNatives[r]); }
+                # Owner 0 stands for what all realms share, too: those places stay.
+                for (var i = 0; i < self.nativeOwners.length(); i = i + 1) {
+                    if (r > 0 and self.nativeOwners[i] == r) {
+                        m.nativeOwners[i] = -1;
+                        m.freeNatives.push(i);
+                    }
+                }
                 self.dropModules(r);
                 for (var c = 0; c < self.classes.length(); c = c + 1) {
                     let id = r * 100000 + c;
@@ -367,7 +495,8 @@ pub class JsEngine : Modules {
                     }
                 }
                 # What nothing reaches is not used; should a function of it have lost its prototypes, it works in the current realm.
-                for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics[r * INTRINSICS + i] = self.intrinsic(i); }
+                for (var i = 0; i < INTRINSICS; i = i + 1) { m.intrinsics[r * INTRINSICS + i] = self.intrinsics[self.realm * INTRINSICS + i]; }
+                for (var i = 0; i < GROUPS; i = i + 1) { m.groups[r * GROUPS + i] = 0; }
                 var left: list[int] = [];
                 for (var i = 0; i < self.realmPinned.length(); i = i + 2) {
                     if (self.realmPinned[i] != r) {
@@ -689,7 +818,7 @@ pub class JsEngine : Modules {
 
     ## Frees what cannot be reached, when enough was made since the last time. Not while a script runs.
     pub func collectWhenDue(): void {
-        if (self.fresh > self.due or self.heldBack or self.links > 1000) { self.collectNow(); } else if (self.inside == 0 and self.fault == "") {
+        if (self.fresh > self.due or self.heldBack) { self.collectNow(); } else if (self.inside == 0 and self.fault == "") {
             # What the host was given is not needed any more, here as there. A collection within the next script would keep it all.
             self.emptyTemps();
         }

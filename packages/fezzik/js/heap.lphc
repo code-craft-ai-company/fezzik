@@ -9,7 +9,7 @@
 # root or a cell. Loup code in between, a built-in for instance, may hold values in its own variables: every new cell is noted in
 # `temps`, which are roots until the safe point of an interpreter loop that began before them.
 
-from fezzik.js.value import (JsStop, UNDEF, HOLE, OBJ_BASE, PTR_END, ADDR, CELL_BASE, isPtr, isStr);
+from fezzik.js.value import (JsStop, UNDEF, HOLE, OBJ_BASE, PTR_END, ADDR, CELL_BASE, isCell, isPtr, isStr);
 from fezzik.js.words import (Words);
 
 # Kinds that are not objects.
@@ -65,6 +65,9 @@ const SPARE: int = 262144;
 const SPARE_ERROR: int = 100000;
 # How many of these a small cell gets at once when half of them are in use.
 const FEW_LENT: int = 2048;
+# More words than any group of built-in objects takes, and more temps.
+pub const GROUP_WORDS: int = 60000;
+pub const GROUP_TEMPS: int = 20000;
 # The free runs from EXACT words on are in lists by size, eight for each doubling.
 const RUN_CLASSES: int = 152;
 const MOST_TEMPS: int = 16777216;
@@ -94,6 +97,8 @@ pub abstract class Heap {
     var cur: int = 0;
     var curEnd: int = 0;
     pub let temps: Words = Words(MOST_TEMPS);
+    ## How many temps there may be before the script hears of a full heap.
+    pub var usualTemps: int = MOST_TEMPS - SPARE_TEMPS;
     var tempTop: int = 0;
     # How many temps there may be before `moreTemps`.
     var tempLimit: int = 0;
@@ -179,6 +184,8 @@ pub abstract class Heap {
 
     ## For CHECK_HELD: the allocation of this number from now on finds no memory; 0: none does.
     pub var failAfter: int = 0;
+    ## Also while a group of built-in objects is made, which else has all it needs before it begins.
+    pub var failsInGroups: bool = false;
 
     func countDown(): void {
         let m = self;
@@ -235,7 +242,7 @@ pub abstract class Heap {
     func moreTemps(): void {
         let t = self.tempTop;
         let m = self;
-        let usual = MOST_TEMPS - SPARE_TEMPS;
+        let usual = self.usualTemps;
         if (t < usual) {
             let to = if (t * 2 < usual) { t * 2 } else { usual };
             if (self.spareFrom == 0 and m.temps.reachWith(to, SPARE_TEMPS)) {
@@ -260,6 +267,32 @@ pub abstract class Heap {
             m.due = 0;
         }
         self.noMemory();
+    }
+
+    ## Gives back a store that was the owner's alone and that has just been replaced by a larger one, so that the next collection need not find
+    ## it. A temp may still have its address: a cell stands there until then, this one or another.
+    pub func giveBack(a: int, owner: int): void {
+        let m = self;
+        let n = m.mem[a] & SIZE_MASK;
+        if (CHECK_HELD) {
+            for (var i = 0; i < m.tempTop; i = i + 1) {
+                if (m.temps[i] == a) { m.temps[i] = owner; }
+            }
+            m.mem.fill(a, n, 57005);
+        }
+        self.release(a, n);
+    }
+
+    ## How many temps there are, for `dropTemps`.
+    pub func tempMark(): int { return self.tempTop; }
+
+    ## How many more temps there may be before the script hears of a full heap.
+    pub func tempsLeft(): int { return self.usualTemps - self.tempTop; }
+
+    ## Lets go of the temps since `keep`: all that is needed of what was made since is reached from elsewhere.
+    pub func forgetTemps(keep: int): void {
+        let m = self;
+        if (m.tempTop > keep) { safe { m.tempTop = keep; } }
     }
 
     ## Whether the system has refused memory since the last collection.
@@ -419,6 +452,36 @@ pub abstract class Heap {
         if (n > self.mem.opened or !m.mem.reach(n)) { throw JsStop("out of memory"); }
     }
 
+    ## Whether n words and k temps more can be used beside those for an error; asks the system if it has to. When not, a collection is due.
+    pub func roomFor(n: int, k: int): bool {
+        let m = self;
+        let t = self.tempTop + k;
+        # Free words inside of the heap do as well, when there are many: some of them are pieces that nothing fits in.
+        let inside = self.mem.opened - SPARE_ERROR - self.liveWords - self.fresh >= n * 3;
+        let there = self.spareFrom == 0 and t <= self.usualTemps and m.temps.reachWith(t, SPARE_TEMPS) and (inside or m.mem.opens(self.mem.size + n + SPARE_ERROR));
+        safe {
+            if (!there) { m.due = 0; } else if (m.tempLimit < t) { m.tempLimit = t; }
+        }
+        return there;
+    }
+
+    ## Whether the system has refused memory for the heap since the last collection.
+    pub func isScarce(): bool { return self.usualLimit != 0; }
+
+    ## Takes back what was lent when the limit was `limit` and isScarce() was `scarce_`.
+    pub func lowerLimit(limit: int, scarce_: bool): void {
+        let m = self;
+        safe {
+            if (m.usualLimit != 0 and !scarce_) {
+                # Refused meanwhile: the lower limit for that stays until the next collection.
+                m.usualLimit = limit;
+                if (m.limitWords > limit) { m.limitWords = limit; }
+            } else {
+                m.limitWords = limit;
+            }
+        }
+    }
+
     pub func raiseLimit(words: int): void {
         let m = self;
         let to = m.limitWords + words;
@@ -537,7 +600,7 @@ pub abstract class Heap {
                 self.mark(self.mem[a + T_INDEX]);
                 continue;
             }
-            if (self.anyClosing and (kind == FUNCTION_KIND or kind == NATIVE_KIND)) { self.reachRealm(a); }
+            if (self.anyClosing and (kind == FUNCTION_KIND or kind == NATIVE_KIND or (kind == K_ACCESSOR and (h & SIZE_MASK) > 3))) { self.reachRealm(a); }
             if (kind == HOST_OBJECT) { self.traceHost(a); } else if (kind == K_UNIT) { self.traceUnit(a); }
             if (kind == K_WEAK_CELL) {
                 self.weakCells.push(a);
@@ -720,9 +783,13 @@ pub abstract class Heap {
                 n = n + 1;
             }
         }
+        let before = self.mem[t + T_ENTRIES];
+        let index = self.mem[t + T_INDEX];
         self.mem[t + T_ENTRIES] = e + CELL_BASE;
         self.mem[t + T_USED] = n;
         self.mem[t + T_LIVE] = n;
+        if (isCell(before)) { self.giveBack(before & ADDR, t); }
+        if (isCell(index)) { self.giveBack(index & ADDR, t); }
         if (x == 0) {
             self.mem[t + T_INDEX] = UNDEF;
             return;

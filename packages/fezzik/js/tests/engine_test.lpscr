@@ -6,7 +6,7 @@ from fezzik.js.heap import (CHECK_HELD);
 from fezzik.js.modules import (ModuleSource);
 from fezzik.js.objects import (keyIn);
 from fezzik.js.words import (Words);
-from fezzik.js.value import (ADDR, JsThrow, UNDEF, HOLE, isInt, intOf, numOf, ofBool, ofInt);
+from fezzik.js.value import (ADDR, JsStop, JsThrow, UNDEF, HOLE, isInt, intOf, numOf, ofBool, ofInt);
 
 func run(e: JsEngine, source: string): string {
     let r = e.evalScript(0, source, "t.js");
@@ -195,6 +195,8 @@ safe func test_refused_memory(): void {
         check(e, "{ const t = []; for (let j = 0; j < 40; j++) { head = []; n = 0; try { while (n < 400000) { head.push('t' + n + 'x'); n++; } } catch (e) { } t.push(n); } head = null; Math.min(...t) * 2 > Math.max(...t) || t.join() }", "true");
         # Nor is a small thing refused once the script has dropped the large one.
         check(e, "{ let second = 0; for (let j = 0; j < 40; j++) { head = []; n = 0; try { while (n < 400000) { head.push('t' + n + 'x'); n++; } } catch (e) { t = e.name + n; t = t + ' ' + j; } for (let i = 0; i < 100; i++) { } head = null; for (let i = 0; i < 100; i++) { } try { new Error(t) } catch (e) { second++; } } second }", "0");
+        # Built-in objects that are made at their first use find room, too, once the script has let go.
+        if (which == 1) { check(e, "head = []; n = 0; t = ''; try { while (n < 400000) { head.push('t' + n + 'x'); n++; } } catch (e) { t = e.name + n; } head = null; Temporal.PlainDate.from('2020-01-31').toString() + new Intl.NumberFormat('en').format(1234.5)", "\"2020-01-311,234.5\""); }
         # What was dropped a moment ago is collected before anything is refused.
         check(e, "{ let small = 0; for (let j = 0; j < 6; j++) { head = null; n = 0; try { while (n < 400000) { head = { next: head, a: n, b: n }; n++ } } catch (e) { if (n < 1000) small++; } for (let h = head; h; h = h.next) { } } head = null; small }", "0");
         safe {
@@ -217,6 +219,96 @@ safe func test_gaps_used_again(): void {
     # Every second of many arrays is dropped: the next ones find room between the others, though none of the gaps has their size.
     let other = engine(QuietHost(), JsLimits());
     check(other, "{ const all = []; for (let k = 0; k < 400000; k++) { const a = new Array(60).fill(k); if (k % 2) all.push(a); } all.length }", "200000");
+}
+
+const GROUPS_: list[string] = ["Map", "Date", "Uint8Array", "console", "Intl", "Temporal"];
+
+# Whether the built-in objects of `theirs` are as those of the first realm, in functions and names.
+const SAME: string = "(k => { const names = o => Reflect.ownKeys(o).map(String).join(); const a = globalThis[k], b = theirs[k]; return a !== b && names(a) == names(b) && (!a.prototype || names(a.prototype) == names(b.prototype)) })";
+
+# A group is made whole or not at all when the system refuses, wherever that happens, and the limit of the heap is as before.
+safe func test_groups_without_memory(): void {
+    if (CHECK_HELD) { return; }
+    let touch = "(() => { let r = []; for (let k of ['Temporal', 'Intl', 'Map', 'Uint8Array']) try { r.push(typeof globalThis[k]) } catch (x) { r.push(x.name + ': ' + x.message) } return r.join() })()";
+    var refused = 0;
+    for (which in [0, 1]) {
+        for (var room = 90000; room <= 290000; room = room + 10000) {
+            let e = engine(QuietHost(), JsLimits());
+            let limit = e.limitWords;
+            var said = "";
+            if (which == 0) {
+                # So many words are left of those that the system has given.
+                run(e, "var all = []");
+                safe { e.mem.allowed = e.mem.opened; }
+                while (e.mem.opened - e.mem.size > room and run(e, "try { for (let i = 0; i < 20; i++) all.push([i]); 1 } catch (x) { 2 }") == "1") { }
+                said = run(e, touch);
+            } else {
+                let until = 45536 + (room - 190000) / 6;
+                e.defineFunction(e.globalOf(0), "held", 1, func(vm: JsEngine, t: int, args: list[int]): int {
+                    while (vm.tempMark() < until) { vm.hold(args[0]); }
+                    return vm.call(args[0], UNDEF, []);
+                });
+                safe { e.temps.allowed = e.temps.opened; }
+                said = run(e, "held(() => " + touch + ")");
+            }
+            for (s in said.replace("\"", "").split(",")) { expect(["function", "object", "RangeError: Out of memory"].contains(s), "room " + room.to_string() + ": " + said); }
+            if (said.contains("RangeError")) { refused = refused + 1; }
+            # Again and again: the limit does not grow by what a group is lent.
+            for (i in 0..3) {
+                e.collectNow();
+                expectEq(e.limitWords, limit, "the limit, room " + room.to_string());
+                expect(!e.makesGroup and e.nativeOwner == 0 and e.realm == 0, "nothing is left behind");
+                run(e, touch);
+            }
+            safe {
+                e.mem.allowed = 1000000000;
+                e.temps.allowed = 1000000000;
+            }
+            check(e, "new Intl.NumberFormat('en').format(1234.5) + Temporal.PlainDate.from('2020-01-31').add({ months: 1 }).toString() + new Map([[1, 2]]).get(1) + new Uint8Array(3).length", "\"1,234.52020-02-2923\"");
+        }
+    }
+    expect(refused > 5, "refused " + refused.to_string());
+}
+
+# With the check: every allocation (then ever fewer of them) is refused inside of a group, of a realm that is not the current one. It is made again.
+safe func test_groups_refused_inside(): void {
+    if (!CHECK_HELD) { return; }
+    for (name in GROUPS_) {
+        var refused = 0;
+        var n = 1;
+        while (true) {
+            let e = engine(QuietHost(), JsLimits());
+            let theirs = e.newRealm();
+            e.put(e.globalOf(0), keyIn(e, "theirs"), e.globalOf(theirs));
+            run(e, "var said = '', touch = k => { try { theirs[k]; return 'made' } catch (x) { return x.name } }; touch('Object')");
+            safe {
+                e.failsInGroups = true;
+                e.failAfter = n;
+            }
+            let limit = e.limitWords;
+            let realm = e.realm;
+            let owner = e.nativeOwner;
+            let said = run(e, "touch('" + name + "')");
+            let left = e.failAfter;
+            safe { e.failAfter = 0; }
+            expect(!e.makesGroup, name + ": no group is being made");
+            expectEq(e.realm, realm, name + ": the realm");
+            expectEq(e.nativeOwner, owner, name + ": the owner");
+            # An error outside of the group is lent 100,000; nothing that the group was lent stays.
+            expect(e.limitWords == limit or e.limitWords == limit + 100000, name + ": the limit " + e.limitWords.to_string());
+            e.collectNow();
+            expect(e.tempMark() < 100, name + ": temps " + e.tempMark().to_string());
+            if (said != "\"made\"") {
+                # The first refusals meet the script before it has got to its `try`.
+                expect(said == "\"RangeError\"" or n < 10 and said == "RangeError: Out of memory", name + " " + n.to_string() + ": " + said);
+                refused = refused + 1;
+            }
+            check(e, SAME + "('" + name + "')", "true");
+            if (left > 0) { break; }
+            n = n + 1 + n / 15;
+        }
+        expect(refused > 10, name + " " + refused.to_string());
+    }
 }
 
 # With room for few marks the rest is found by walks through the heap: the same lives and the same goes.
@@ -248,6 +340,10 @@ safe func test_compile_in_replacer(): void {
 
 safe func test_from_libjs(): void {
     let e = engine(QuietHost(), JsLimits());
+    check(e, "let long = { length: 2 ** 32 }; let why = []; for (let c of [Array, {}]) { try { Array.from.call(c, long) } catch (e) { why.push(e.message) } } why.join()", "\"Invalid array length,Invalid array length\"");
+    run(e, "Array.fromAsync.call({}, long).catch(e => { why = e.name + ': ' + e.message })");
+    e.runJobs();
+    check(e, "why", "\"RangeError: Invalid array length\"");
     check(e, "let second = ({ 1: y }) => y; second({ a: 1 }); second({ a: 2, 1: 'y' }) + (({ 0x10: h }) => h)({ 16: 'h' })", "\"yh\"");
     check(e, "let v = [1]; let same = ([v] = v); same.length + v", "2");
     check(e, "/(\\d+)-(b)/.exec('a12-bc'); [RegExp.$1, RegExp.$2, RegExp.lastMatch, RegExp.leftContext, RegExp['$+'], RegExp.$3].join()", "\"12,b,12-b,a,b,\"");
@@ -331,6 +427,7 @@ safe func test_compared_and_named(): void {
     check(e, "var d = Temporal.PlainDate.from('2024-01-31'); [d.add({ months: 1 }), d.until('2025-03-01', { largestUnit: 'year' }), d.since('2020-02-29', { largestUnit: 'month' })].join(' ')", "\"2024-02-29 P1Y1M1D P47M\"");
     check(e, "var z = Temporal.ZonedDateTime.from('2024-03-10T01:30[America/New_York]'); [z.add({ hours: 1 }), z.getTimeZoneTransition('next').toInstant(), z.hoursInDay].join(' ')", "\"2024-03-10T03:30:00-04:00[America/New_York] 2024-03-10T07:00:00Z 23\"");
     check(e, "[Temporal.Duration.from('P1Y2M10DT5H').round({ smallestUnit: 'month', relativeTo: '2024-01-31' }), new Temporal.Duration(0, 0, 0, 0, 130, 20).round({ largestUnit: 'day', smallestUnit: 'hour' }), Temporal.Duration.from('PT2H45M').total('hour')].join(' ')", "\"P1Y2M P5DT10H 2.75\"");
+    check(e, "{ const b = new ArrayBuffer(4), u = new Uint8Array(b); let r = ''; try { u.with(0, { valueOf() { b.transfer(); return 1; } }); } catch (x) { r = x.name; } r }", "\"RangeError\"");
     check(e, "[Float64Array, Int32Array].map(T => { const z = T.BYTES_PER_ELEMENT, u = new ArrayBuffer(3 * z, { maxByteLength: 3 * z }), s = new T(u); s.set([1, 2, 3]); return s.with({ valueOf() { u.resize(z); return 0 } }, 9).join() }).join(' ')", "\"9,NaN,NaN 9,0,0\"");
     check(e, "(() => { const a = [0, , 2, 3]; let once = 0; Object.defineProperty(Array.prototype, 1, { configurable: true, get() { if (!once++) { a.length = 3; a[2] = 'n'; for (let i = 3; i < 90; i++) a[i] = {}; } return 'g'; }, set(v) {} }); try { return ((...r) => r).apply(null, a).slice(0, 3).join() + Reflect.apply((...r) => r.length, null, a); } finally { delete Array.prototype[1]; } })()", "\"0,g,n90\"");
     check(e, "[Temporal.Instant.from('2024-01-01T00:00:00.123456789+01:00').epochNanoseconds, Temporal.PlainTime.from('12:30').toLocaleString('en'), Temporal.PlainDate.from('2024-05-01').toLocaleString('de', { dateStyle: 'long' })].join(' ')", "\"1704063600123456789 12:30:00 PM 1. Mai 2024\"");
@@ -659,6 +756,130 @@ safe func test_handlers_with_a_full_heap(): void {
         for (let i = 0; i < 4; i++) { fill(2); try { got[i] = all[i * 2](all[i * 2 + 1], text); } catch (e) { got[i] = e.name; } }
         collect(); log.push(...got); log.push(add(last), same(ropes[3], text), other(ropes[4], text), branch(ropes[5], text)); log.join()""",
         "\"added,added,added,added,added,true,false,yes,RangeError,RangeError,RangeError,RangeError,added,true,false,yes\"");
+}
+
+# Built-in objects are made when a script first comes upon them: it must not be able to tell.
+safe func test_built_ins_not_made_yet(): void {
+    let names = "Map Set WeakMap WeakSet WeakRef FinalizationRegistry Date ArrayBuffer Uint8Array Float16Array DataView Atomics Intl Temporal console";
+    let a = engine(QuietHost(), JsLimits());
+    let order = run(a, "globalThis.keysAtFirst = Reflect.ownKeys(globalThis).map(String).filter(k => k != 'keysAtFirst').join(); keysAtFirst");
+    check(a, "for (const k of '" + names + "'.split(' ')) void globalThis[k].name; new Intl.NumberFormat('en').format(1) + Temporal.Duration.from('PT1S').toString() + new Date(0).getTime()", "\"1PT1S0\"");
+    expectEq(run(a, "Reflect.ownKeys(globalThis).map(String).filter(k => k != 'keysAtFirst').join()"), order, "the same names in the same order");
+    let b = engine(QuietHost(), JsLimits());
+    check(b, "'" + names + "'.split(' ').map(k => { const d = Object.getOwnPropertyDescriptor(globalThis, k); return typeof d.value + d.writable + d.enumerable + d.configurable }).filter((x, i, all) => all.indexOf(x) == i).join()",
+        "\"functiontruefalsetrue,objecttruefalsetrue\"");
+    let c = engine(QuietHost(), JsLimits());
+    check(c, "[delete globalThis.Map, 'Map' in globalThis, new Set([1, 1]).size, typeof Map, new WeakMap().has({})].join()", "\"true,false,1,undefined,false\"");
+    check(c, "Object.defineProperty(globalThis, 'Date', { value: 7 }); [Date, Object.getOwnPropertyDescriptor(globalThis, 'Date').writable, typeof new Intl.DateTimeFormat('en').format(0)].join()", "\"7,true,string\"");
+    check(c, "Intl = 5; var DataView = 6; [Intl, DataView, new Uint8Array(2).length, 'Temporal' in globalThis, (1234.5).toLocaleString('en')].join()", "\"5,6,2,true,1,234.5\"");
+    let d = engine(QuietHost(), JsLimits());
+    check(d, "const before = Reflect.ownKeys(globalThis).length; Object.freeze(globalThis); [Object.isFrozen(globalThis), Reflect.ownKeys(globalThis).length == before, new Map([[1, 2]]).get(1), new Uint8Array([300])[0], (() => { 'use strict'; try { Date = 1 } catch (e) { return e.name } })()].join()",
+        "\"true,true,2,44,TypeError\"");
+    check(d, "const g = (o, k) => Object.getOwnPropertyDescriptor(o, k).get; [g(RegExp.prototype, 'flags').name, g(RegExp.prototype, 'flags') === g(RegExp.prototype, 'flags'), g(Array, Symbol.species).name, g(Map.prototype, 'size').length, g(RegExp.prototype, 'global').call(/a/g)].join()",
+        "\"get flags,true,get [Symbol.species],0,true\"");
+    # Dates have a method of Temporal before anybody has asked for that.
+    check(engine(QuietHost(), JsLimits()), "[Reflect.ownKeys(Date.prototype).includes('toTemporalInstant'), new Date(0).toTemporalInstant().toString()].join()", "\"true,1970-01-01T00:00:00Z\"");
+    # The prototypes of another world that has not made them.
+    let two = engine(QuietHost(), JsLimits());
+    let theirs = two.newRealm();
+    let f = two.evalScript(theirs, "const C = new Function(); C.prototype = null; C", "t.js");
+    two.put(two.globalOf(0), keyIn(two, "C"), f.value);
+    two.put(two.globalOf(0), keyIn(two, "theirs"), two.globalOf(theirs));
+    check(two, "['Map', 'WeakRef', 'Date', 'ArrayBuffer', 'Uint8Array'].map(k => { const o = Reflect.construct(globalThis[k], k == 'WeakRef' ? [{}] : [], C), p = Object.getPrototypeOf(o); return p === theirs[k].prototype && p !== globalThis[k].prototype; }).join()",
+        "\"true,true,true,true,true\"");
+}
+
+safe func test_proxies_in_each_other(): void {
+    let e = engine(QuietHost(), JsLimits());
+    check(e, """const chain = n => { let p = { a: 1 }; for (let i = 0; i < n; i++) p = new Proxy(p, {}); return p; }, tried = f => { try { return f(); } catch (e) { return e.name; } };
+        const all = [p => p.a, p => 'a' in p, p => Object.keys(p).join(), p => delete p.b, p => Object.getPrototypeOf(p) === Object.prototype, p => Reflect.isExtensible(p)];
+        // From the innermost object a write asks the outermost proxy again: it goes through all of them twice.
+        const write = p => { p.a = 2; return p.a; };
+        [990, 1010].map(n => all.map(f => tried(() => f(chain(n)))).join()).join(' ') + [490, 510].map(n => tried(() => write(chain(n))))""",
+        "\"1,true,a,true,true,true RangeError,RangeError,RangeError,RangeError,RangeError,RangeError2,RangeError\"");
+}
+
+# What all worlds share stays when the first of them is closed.
+safe func test_first_realm_closed(): void {
+    let e = engine(QuietHost(), JsLimits());
+    let second = e.newRealm();
+    e.put(e.globalOf(second), keyIn(e, "hf"), e.hostFunction("hf", 2, func(vm: JsEngine, t: int, a: list[int]): int { return ofInt(40 + a.length()); }));
+    let asked = "[hf(1, 2), typeof Map, typeof Date, new Uint8Array([300])[0]].join()";
+    e.closeRealm(0);
+    for (i in 0..3) { e.collectNow(); }
+    expectEq(e.closedRealms[0], 3, "it is gone");
+    for (i in 0..3) {
+        let r = e.newRealm();
+        let others = e.evalScript(r, "[typeof Map, typeof Date, typeof Uint8Array, typeof Intl, typeof Temporal].join()", "o.js");
+        expectEq(e.show(others.value), "\"function,function,function,object,object\"", "another");
+        let still = e.evalScript(second, asked, "s.js");
+        expect(still.ok, still.message);
+        expectEq(e.show(still.value), "\"42,function,function,44\"", "the second goes on");
+    }
+}
+
+# With hardly a place left for values that built-in code holds, a group of built-ins is not begun, and it is made later.
+safe func test_groups_without_room(): void {
+    let e = engine(QuietHost(), JsLimits());
+    safe { e.usualTemps = 200000; }
+    let limit = e.limitWords;
+    e.defineFunction(e.globalOf(0), "full", 0, func(vm: JsEngine, t: int, a: list[int]): int {
+        let g = vm.globalOf(0);
+        while (vm.tempsLeft() > 200) { vm.hold(g); }
+        let x = vm.evalScript(0, "['Map', 'Date', 'Uint8Array', 'Intl', 'console'].map(k => { try { return typeof globalThis[k] } catch (e) { return e.name } }).join()", "in.js");
+        expect(x.ok, x.message);
+        expectEq(vm.show(x.value), "\"RangeError,RangeError,RangeError,RangeError,RangeError\"", "no room");
+        return UNDEF;
+    });
+    check(e, "full()", "undefined");
+    expect(!e.makesGroup and e.nativeOwner == 0, "nothing is left behind");
+    expect(e.limitWords - limit <= 500000, "only what an error may add: " + (e.limitWords - limit).to_string());
+    e.collectNow();
+    check(e, "[typeof Date, typeof Intl, typeof console, new Uint8Array([300])[0], new Map([[1, 2]]).size, new Date(5).getTime()].join()", "\"function,object,object,44,1,5\"");
+}
+
+class Later : QuietHost {
+    pub var asked: int = 0;
+    pub var stops: int = 0;
+    pub override func loadModule(url: string): ModuleSource {
+        let m = self;
+        safe { m.asked = m.asked + 1; }
+        if (self.stops > 0) {
+            safe { m.stops = m.stops - 1; }
+            throw JsStop("stopped");
+        }
+        return ModuleSource.Later;
+    }
+}
+
+safe func test_modules_that_wait(): void {
+    let host = Later();
+    let e = engine(host, JsLimits());
+    check(e, "globalThis.log = []; for (let i = 0; i < 300; i++) import(i % 2 ? 'root' : 'other').then(n => log.push(n.a), e => log.push(e.name)); 0", "0");
+    e.runJobs();
+    e.provideModule("root", ModuleSource.Script("export * from 'low';"));
+    e.provideModule("other", ModuleSource.Script("import 'root'; export const a = 2;"));
+    e.runJobs();
+    check(e, "log.length", "0");
+    e.provideModule("low", ModuleSource.Script("export const a = 1;"));
+    e.runJobs();
+    check(e, "log.length + ' ' + log.reduce((a, b) => a + b)", "\"300 450\"");
+    # Too many that wait at once are refused, and the others go on.
+    safe { e.mostNoted = 3; }
+    check(e, "log = []; for (const k of ['p', 'q', 'r', 's', 't']) import(k).then(n => log.push(k + n.a), e => log.push(k + e.name)); 0", "0");
+    for (k in ["p", "q", "r", "s", "t"]) { e.provideModule(k, ModuleSource.Script("export const a = 1;")); }
+    e.runJobs();
+    check(e, "log.sort().join()", "\"p1,q1,r1,sRangeError,tRangeError\"");
+    # One whose request was stopped is asked for again by the next import.
+    safe { host.stops = 1; }
+    let r = e.evalScript(0, "import('again'); 1", "t.js");
+    expect(r.stopped, "stopped");
+    safe { host.asked = 0; }
+    check(e, "log = []; import('again').then(n => log.push(n.a)); 0", "0");
+    expectEq(host.asked, 1, "asked for again");
+    e.provideModule("again", ModuleSource.Script("export const a = 9;"));
+    e.runJobs();
+    check(e, "log.join()", "\"9\"");
 }
 
 safe func test_built_in_functions_in_each_other(): void {

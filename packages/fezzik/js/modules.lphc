@@ -8,9 +8,10 @@
 from fezzik.js.machine import (throwProblemAtIn);
 from fezzik.js.objects import (KeyList, callIn, keyIn, keyTextIn, newErrorIn, ownKeysIn, throwErrorIn, toTextIn);
 from fezzik.js.builtins_json import (parseJson);
+from fezzik.js.builtins_array import (mergeSort);
 from fezzik.js.strings import (strIn, textIn, throwRangeIn, throwTypeIn);
 from fezzik.js.value import (UNDEF, NULL, TRUE, FALSE, HOLE, ADDR, CELL_BASE, isObj, isStr, isSym, isCell, ofBool, JsThrow);
-from fezzik.js.objects import (D0, D1, D4, O_NAMESPACE, F_EXOTIC, F_NOEXT, I_SYNTAX_ERROR, I_TYPE_ERROR, I_GLOBAL_THIS);
+from fezzik.js.objects import (D0, D1, D4, O_NAMESPACE, F_EXOTIC, F_NOEXT, I_SYNTAX_ERROR, I_TYPE_ERROR, I_RANGE_ERROR, I_GLOBAL_THIS);
 from fezzik.js.machine import (E_NAMES, E_PARENT, CO_DONE, SEND_NEXT);
 from fezzik.js.interp import (Interp);
 from fezzik.js.ast import (Ast, ModuleRequest, EXPORT_LOCAL, EXPORT_INDIRECT, EXPORT_NAMESPACE, EXPORT_STAR, FN_STRICT);
@@ -48,6 +49,10 @@ pub class ModuleRecord {
     pub var space: int = -2251799813685248;
     pub var error: int = -2251799813685248;
     pub var meta: int = -2251799813685248;
+    ## Of its export entries: the place of each name, and the places of `export *`.
+    pub var places: dict[string, int] = {};
+    pub var stars: list[int] = [];
+    pub var listed: bool = false;
     ## What its namespace's names stand for, once it ran: a name and a cell each.
     pub var found: dict[int, int] = {};
 
@@ -57,28 +62,12 @@ pub class ModuleRecord {
     }
 }
 
-# How many modules may pass a name on to each other.
-const MOST_PASSED: int = 1000;
-
-# Someone who waits for all that a module needs.
 # What one search through the modules has asked already: each is asked once, on however many ways it is reached.
 class SeenNames {
     var names: dict[string, bool] = {};
     ## How many modules pass the question on to each other now.
     pub var depth: int = 0;
     pub func constructor() {}
-
-    # Too many modules in a row are an error: each takes some of the stack.
-    pub func down(): bool {
-        let m = self;
-        safe { m.depth = m.depth + 1; }
-        return self.depth <= MOST_PASSED;
-    }
-
-    pub func up(): void {
-        let m = self;
-        safe { m.depth = m.depth - 1; }
-    }
 
     ## Whether it was asked before; from now on it was.
     pub func before(name: string): bool {
@@ -89,6 +78,18 @@ class SeenNames {
     }
 }
 
+# How many modules may pass a name on to each other.
+const MOST_PASSED: int = 1000;
+
+# A walk through all that a module needs. It stops at one that still loads, and goes on there the next time.
+class Walk {
+    pub var seen: dict[int, bool] = {};
+    pub var open: list[int] = [];
+    pub var failed: int = -1;
+    pub func constructor(module: int) { self.open.push(module); }
+}
+
+# Someone who waits for all that a module needs.
 class Waiter {
     pub let module: int;
     pub let promise: int;
@@ -109,6 +110,10 @@ pub abstract class Modules : Interp {
     var taken: int = 0;
     var taking: bool = false;
     var waiters: list[Waiter] = [];
+    # By module that someone waits for: the walk that all of them share.
+    var walks: dict[int, Walk] = {};
+    ## How many modules these walks may have noted together.
+    pub var mostNoted: int = 4000000;
     # The promises of modules that are being finished, which no waiter has any more.
     var finishing: list[int] = [];
 
@@ -250,12 +255,12 @@ pub abstract class Modules : Interp {
             while (self.taken < self.modules.length()) {
                 let i = self.taken;
                 let x = self.modules[i];
-                safe {
-                    m.taken = i + 1;
-                    m.realm = x.realm;
+                # One that came with its source is no longer waited for, and one of a dropped realm has none.
+                if (x.realm >= 0 and x.state == M_LOADING) {
+                    safe { m.realm = x.realm; }
+                    self.take(i, self.requestModule(x.url));
                 }
-                # One that came with its source is no longer waited for.
-                if (x.state == M_LOADING) { self.take(i, self.requestModule(x.url)); }
+                safe { m.taken = i + 1; }
             }
         } finally {
             safe {
@@ -314,6 +319,7 @@ pub abstract class Modules : Interp {
     func parseInto(i: int, source: string): void {
         let x = self.modules[i];
         let m = self;
+        var whole = false;
         try {
             let ast = treeOf(source, true, EvalPlace());
             if (ast.problem != "") { self.throwAt(ast.problem, x.url, ast.problemLine, ast.problemColumn); }
@@ -332,9 +338,13 @@ pub abstract class Modules : Interp {
                     None => { throwTypeIn(self, "Cannot resolve the module '" + r.specifier + "' from " + x.url); }
                 }
             }
+            whole = true;
         } catch (JsThrow as e) {
             self.fail(i, self.thrown);
             safe { m.thrown = UNDEF; }
+        } finally {
+            # After a stop as well: what it needs is not known in full.
+            if (!whole) { safe { x.state = M_FAILED; } }
         }
     }
 
@@ -357,31 +367,51 @@ pub abstract class Modules : Interp {
         safe { m.realm = r; }
     }
 
-    # M_LOADING while something that module i needs is missing; the first failed module's number + 100 when one failed; else M_LOADED.
-    func graphState(i: int): int {
-        var seen: dict[int, bool] = {};
-        var open: list[int] = [i];
-        var failed = -1;
-        while (open.length() > 0) {
-            let k = open.pop();
-            if (seen.get(k) ?? false) { continue; }
-            seen[k] = true;
+    # M_LOADING while something that the walk's module needs is missing; the first failed module's number + 100 when one failed; else M_LOADED.
+    func graphState(walk: Walk): int {
+        let w = walk;
+        while (w.open.length() > 0) {
+            let k = w.open[w.open.length() - 1];
             let x = self.modules[k];
             if (x.state == M_LOADING) { return M_LOADING; }
-            if (x.state == M_FAILED and failed < 0) { failed = k; }
-            for (a in x.asked) { open.push(a); }
+            w.open.pop();
+            if (w.seen.get(k) ?? false) { continue; }
+            w.seen[k] = true;
+            if (x.state == M_FAILED and w.failed < 0) { safe { w.failed = k; } }
+            for (a in x.asked) {
+                if (!(w.seen.get(a) ?? false)) { w.open.push(a); }
+            }
         }
-        return if (failed >= 0) { failed + 100 } else { M_LOADED };
+        return if (w.failed >= 0) { w.failed + 100 } else { M_LOADED };
     }
 
     func checkWaiters(): void {
         let m = self;
         var left: list[Waiter] = [];
         var ready: list[Waiter] = [];
+        var refused: list[Waiter] = [];
+        # By module: whether its walk has to wait on, and how many modules the walks have noted.
+        var waits: dict[int, bool] = {};
+        var tooMany: dict[int, bool] = {};
+        var noted = 0;
         for (w in self.waiters) {
-            if (self.graphState(w.module) == M_LOADING) { left.push(w); } else { ready.push(w); }
+            if (!waits.containsKey(w.module)) {
+                var walk = Walk(w.module);
+                if (self.walks.containsKey(w.module)) { walk = self.walks[w.module]; }
+                waits[w.module] = self.graphState(walk) == M_LOADING;
+                noted = noted + walk.seen.length() + walk.open.length();
+                if (waits[w.module] and noted <= self.mostNoted) {
+                    m.walks[w.module] = walk;
+                } else {
+                    noted = noted - walk.seen.length() - walk.open.length();
+                    tooMany[w.module] = waits[w.module];
+                    m.walks.remove(w.module);
+                }
+            }
+            if (!waits[w.module]) { ready.push(w); } else if (tooMany.containsKey(w.module)) { refused.push(w); } else { left.push(w); }
         }
         safe { m.waiters = left; }
+        for (w in refused) { self.rejectPromise(w.promise, newErrorIn(self, I_RANGE_ERROR, "Too many modules wait for others")); }
         # Scripts run in between.
         let before = self.finishing.length();
         for (w in ready) { m.finishing.push(w.promise); }
@@ -401,7 +431,9 @@ pub abstract class Modules : Interp {
 
     func importInto(url: string, p: int): void {
         let i = self.moduleAt(url);
-        if (self.graphState(i) == M_LOADING) { self.waiters.push(Waiter(i, p)); } else { self.finishLoad(i, p); }
+        # What a stop left: also when this one is known already.
+        self.takeAll();
+        self.loadInto(i, p);
         self.checkWaiters();
     }
 
@@ -413,13 +445,26 @@ pub abstract class Modules : Interp {
         self.modules.push(ModuleRecord(url, self.realm));
         self.parseInto(i, source);
         let p = self.newPromise();
-        if (self.graphState(i) == M_LOADING) { self.waiters.push(Waiter(i, p)); } else { self.finishLoad(i, p); }
+        self.loadInto(i, p);
         return p;
+    }
+
+    func loadInto(i: int, p: int): void {
+        let m = self;
+        var w = Walk(i);
+        if (self.walks.containsKey(i)) { w = self.walks[i]; }
+        if (self.graphState(w) == M_LOADING) {
+            m.walks[i] = w;
+            self.waiters.push(Waiter(i, p));
+        } else {
+            self.finishLoad(i, p);
+        }
     }
 
     func finishLoad(i: int, p: int): void {
         let m = self;
-        let state = self.graphState(i);
+        # Anew: one that was loaded may have failed since.
+        let state = self.graphState(Walk(i));
         if (state >= 100) {
             self.rejectPromise(p, self.modules[state - 100].error);
             return;
@@ -518,23 +563,44 @@ pub abstract class Modules : Interp {
         return -1;
     }
 
+    # Sorts a module's export entries once: a page may ask for each of many names.
+    func listExports(module: ModuleRecord): void {
+        let x = module;
+        let u = self.unitAt(x.unit);
+        self.spend(u.ast.exportEntries.length() / 4);
+        for ((i, e) in u.ast.exportEntries.enumerate()) {
+            if (e.kind == EXPORT_STAR) { x.stars.push(i); } else if (!x.places.containsKey(e.exportName)) { x.places[e.exportName] = i; }
+        }
+        safe { x.listed = true; }
+    }
+
     # ResolveExport: a cell as `importedValue` reads it, or UNDEF.
-    func exportOf(i: int, name: string, seen: SeenNames): int {
+    func exportOf(i: int, name: string, asked: SeenNames): int {
+        let seen = asked;
         self.spend(1);
         if (seen.before(i.to_string() + " " + name)) { return UNDEF; }
+        if (seen.depth >= MOST_PASSED) { return throwRangeIn(self, "Too many modules pass '" + name + "' on to each other"); }
+        safe { seen.depth = seen.depth + 1; }
+        let c = self.exportHere(i, name, seen);
+        safe { seen.depth = seen.depth - 1; }
+        return c;
+    }
+
+    func exportHere(i: int, name: string, seen: SeenNames): int {
         let x = self.modules[i];
+        if (!x.listed) { self.listExports(x); }
         let u = self.unitAt(x.unit);
-        for (e in u.ast.exportEntries) {
-            if (e.kind == EXPORT_STAR or e.exportName != name) { continue; }
+        let at = x.places.get(name) ?? -1;
+        if (at >= 0) {
+            let e = u.ast.exportEntries[at];
             if (e.kind == EXPORT_LOCAL) { return self.link(x.env, self.slotNamed(u, e.name)); }
             if (e.kind == EXPORT_NAMESPACE) { return self.link(self.namespaceOf(x.asked[e.request]), -1); }
-            return self.exportFrom(x.asked[e.request], e.name, seen);
+            return self.exportOf(x.asked[e.request], e.name, seen);
         }
         if (name == "default") { return UNDEF; }
         var found = UNDEF;
-        for (e in u.ast.exportEntries) {
-            if (e.kind != EXPORT_STAR) { continue; }
-            let c = self.exportFrom(x.asked[e.request], name, seen);
+        for (k in x.stars) {
+            let c = self.exportOf(x.asked[u.ast.exportEntries[k].request], name, seen);
             if (c == UNDEF) { continue; }
             if (found != UNDEF and (self.mem[(c & ADDR) + 1] != self.mem[(found & ADDR) + 1] or self.mem[(c & ADDR) + 2] != self.mem[(found & ADDR) + 2])) { return UNDEF; }
             found = c;
@@ -542,29 +608,28 @@ pub abstract class Modules : Interp {
         return found;
     }
 
-    # The same for a module that another one asks.
-    func exportFrom(i: int, name: string, seen: SeenNames): int {
-        if (!seen.down()) { return throwRangeIn(self, "Too many modules pass '" + name + "' on to each other"); }
-        let c = self.exportOf(i, name, seen);
-        seen.up();
-        return c;
-    }
-
-    func exportNames(i: int, seen: SeenNames): list[string] {
+    # The names that a module exports, itself or by `export *`, in no order.
+    func exportNames(i: int): list[string] {
         var out: list[string] = [];
-        self.spend(1);
-        if (seen.before(i.to_string())) { return out; }
-        let x = self.modules[i];
-        for (e in self.units[x.unit].ast.exportEntries) {
-            if (e.kind != EXPORT_STAR) {
-                if (!out.contains(e.exportName)) { out.push(e.exportName); }
-                continue;
+        var known: dict[string, bool] = {};
+        var seen: dict[int, bool] = {i: true};
+        var open: list[int] = [i];
+        while (open.length() > 0) {
+            let k = open.pop();
+            let x = self.modules[k];
+            if (!x.listed) { self.listExports(x); }
+            self.spend(1 + (x.places.length() + x.stars.length()) / 4);
+            for ((n, place) in x.places.entries()) {
+                if ((k != i and n == "default") or known.containsKey(n)) { continue; }
+                known[n] = true;
+                out.push(n);
             }
-            if (!seen.down()) { throwRangeIn(self, "Too many modules pass their names on to each other"); }
-            let names = self.exportNames(x.asked[e.request], seen);
-            seen.up();
-            for (n in names) {
-                if (n != "default" and !out.contains(n)) { out.push(n); }
+            let u = self.unitAt(x.unit);
+            for (at in x.stars) {
+                let to = x.asked[u.ast.exportEntries[at].request];
+                if (seen.containsKey(to)) { continue; }
+                seen[to] = true;
+                open.push(to);
             }
         }
         return out;
@@ -598,19 +663,22 @@ pub abstract class Modules : Interp {
     }
 
     pub override func moduleKeys(o: int): KeyList {
+        let m = self;
         var keys: list[int] = [];
-        for (n in self.exportNames(self.word(o, D0), SeenNames())) {
+        for (n in self.exportNames(self.word(o, D0))) {
             if (self.exportOf(self.word(o, D0), n, SeenNames()) == UNDEF) { continue; }
             let k = keyIn(self, n);
-            var at = keys.length();
+            self.keepTemp(k);
             keys.push(k);
-            while (at > 0 and self.strCompare(self.keyValue(keys[at - 1]), self.keyValue(k)) > 0) {
-                keys[at] = keys[at - 1];
-                at = at - 1;
-            }
-            keys[at] = k;
         }
-        return KeyList(keys);
+        let names = keys;
+        let inOrder = func(i: int, j: int): bool {
+            m.spend(1);
+            return m.strCompare(m.keyValue(names[i]), m.keyValue(names[j])) <= 0;
+        };
+        var sorted: list[int] = [];
+        for (i in mergeSort(names.length(), inOrder)) { sorted.push(names[i]); }
+        return KeyList(sorted);
     }
 
     # ---- Evaluating ----
