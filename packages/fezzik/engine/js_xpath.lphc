@@ -1,0 +1,1224 @@
+@mode(host.native)
+
+# XPath 1.0 over a document: reads an expression once and finds its value for a node. As in all browsers the nodes are those of the DOM, so texts side
+# by side stay apart, there are no namespace nodes, and text is measured in UTF-16 units.
+
+from core.math import (ceil, floor);
+from fezzik.base.order import (orderOf);
+from fezzik.dom.document import (Document, localPart);
+from fezzik.dom.syntax import (asciiLower, bytesCut, parseNumber, unitLength, unitSlice);
+from fezzik.js.interp import (remainder);
+from fezzik.js.strings import (numText);
+from fezzik.js.value import (NAN, numOf, ofFloat);
+from loup.html.tree import (ATTR_NS_XMLNS, HTML_COMMENT, HTML_DOCTYPE, HTML_ELEMENT, HTML_INSTRUCTION, HTML_TEXT, NS_HTML);
+
+pub class XPathFault : Exception {
+    ## The name of the DOMException.
+    pub let kind: string;
+    pub func constructor(kind: string, message: string) {
+        super(message);
+        self.kind = kind;
+    }
+}
+
+## What the prefixes of an expression stand for; "" for one that is not known.
+pub interface PathPrefixes {
+    func spaceOfPrefix(prefix: string): string;
+}
+## Hears how many nodes were looked at, or as much other work, and may stop it all.
+pub interface PathMeter {
+    func looked(nodes: int): void;
+}
+
+# The kinds of an expression. A chain is a row of operators that bind alike, from left to right.
+const E_NUMBER: int = 0;
+const E_TEXT: int = 1;
+const E_CHAIN: int = 2;
+const E_MINUS: int = 3;
+const E_UNION: int = 4;
+const E_FILTER: int = 5;
+const E_PATH: int = 6;
+const E_CALL: int = 7;
+
+const T_END: int = 0;
+const T_SIGN: int = 1;
+const T_OPERATOR: int = 2;
+const T_WORD: int = 3;
+const T_TEXT: int = 4;
+const T_NUMBER: int = 5;
+
+# From the loosest to the tightest.
+const LEVELS: list[string] = [" or ", " and ", " = != ", " < <= > >= ", " + - ", " * div mod "];
+const DEEPEST_PATH: int = 64;
+const LONGEST_PATH: int = 65536;
+
+const AXES: list[string] = ["child", "descendant", "descendant-or-self", "self", "attribute", "parent", "ancestor", "ancestor-or-self", "following",
+    "following-sibling", "preceding", "preceding-sibling", "namespace"];
+const A_CHILD: int = 0;
+const A_DESCENDANT: int = 1;
+const A_DESCENDANT_SELF: int = 2;
+const A_SELF: int = 3;
+const A_ATTRIBUTE: int = 4;
+const A_PARENT: int = 5;
+const A_ANCESTOR: int = 6;
+const A_ANCESTOR_SELF: int = 7;
+const A_FOLLOWING: int = 8;
+const A_FOLLOWING_SIBLING: int = 9;
+const A_PRECEDING: int = 10;
+const A_PRECEDING_SIBLING: int = 11;
+
+const TEST_NODE: int = 0;
+const TEST_NAME: int = 1;
+const TEST_TEXT: int = 2;
+const TEST_COMMENT: int = 3;
+const TEST_INSTRUCTION: int = 4;
+
+const NUMBER_FUNCTIONS: string = " last position count string-length number sum floor ceiling round ";
+# What the values that wait for others may hold together.
+const MOST_HELD: int = 0x4000000;
+
+class PathStep {
+    pub var axis: int;
+    pub var test: int = TEST_NODE;
+    # "*" for each name; `lower` is it in small letters.
+    pub var name: string = "";
+    pub var lower: string = "";
+    pub var space: string = "";
+    pub var hasPrefix: bool = false;
+    pub var preds: list[int] = [];
+    pub func constructor(axis: int) { self.axis = axis; }
+}
+
+class PathExpr {
+    pub let kind: int;
+    pub var text: string = "";
+    pub var number: float = 0.0;
+    pub var kids: list[int] = [];
+    pub var ops: list[string] = [];
+    pub var steps: list[PathStep] = [];
+    pub var isAbsolute: bool = false;
+    pub func constructor(kind: int) { self.kind = kind; }
+}
+
+## An expression that was read.
+pub class PathPlan {
+    pub let all: list[PathExpr];
+    pub let top: int;
+    pub func constructor(all: list[PathExpr], top: int) {
+        self.all = all;
+        self.top = top;
+    }
+}
+
+func isWordByte(c: int, first: bool): bool {
+    if ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c >= 128) { return true; }
+    return !first and ((c >= 48 and c <= 57) or c == 45 or c == 46);
+}
+func isBlank(c: int): bool { return c == 32 or c == 9 or c == 10 or c == 13; }
+
+func axisNamed(name: string): int {
+    for ((i, a) in AXES.enumerate()) { if (a == name) { return i; } }
+    return -1;
+}
+# Whether there is such a function, and it can have n arguments.
+func takesArguments(name: string, n: int): bool {
+    return match (name) {
+        "last" => n == 0, "position" => n == 0, "true" => n == 0, "false" => n == 0,
+        "string" => n < 2, "number" => n < 2, "name" => n < 2, "local-name" => n < 2, "namespace-uri" => n < 2, "string-length" => n < 2, "normalize-space" => n < 2,
+        "count" => n == 1, "id" => n == 1, "boolean" => n == 1, "not" => n == 1, "lang" => n == 1, "sum" => n == 1, "floor" => n == 1, "ceiling" => n == 1, "round" => n == 1,
+        "starts-with" => n == 2, "contains" => n == 2, "substring-before" => n == 2, "substring-after" => n == 2,
+        "substring" => n == 2 or n == 3, "translate" => n == 3, "concat" => n > 1, _ => false
+    };
+}
+
+class PathReader {
+    let source: string;
+    var kinds: list[int] = [];
+    var texts: list[string] = [];
+    var at: int = 0;
+    var depth: int = 0;
+    pub var all: list[PathExpr] = [];
+    # Those whose namespace is still to be asked for.
+    pub var named: list[PathStep] = [];
+
+    pub func constructor(source: string) { self.source = source; }
+
+    safe func fault(): void { throw XPathFault("SyntaxError", "The string '" + self.source + "' is not a valid XPath expression."); }
+
+    # ---------------------------------------------------------------- words
+
+    safe func byte(i: int): int { return if (i < self.source.byteLength()) { self.source.byteAt(i) as int } else { -1 }; }
+    safe modifier func put(kind: int, text: string): void {
+        self.kinds.push(kind);
+        self.texts.push(text);
+    }
+    # Whether an operator can come: `*` and `and` are one after a value.
+    safe func isAfterValue(): bool {
+        if (self.kinds.length() == 0) { return false; }
+        let last = self.kinds[self.kinds.length() - 1];
+        if (last == T_OPERATOR) { return false; }
+        return last != T_SIGN or [")", "]", ".", ".."].contains(self.texts[self.texts.length() - 1]);
+    }
+    safe func wordEnd(start: int): int {
+        if (!isWordByte(self.byte(start), true)) { return start; }
+        var i = start + 1;
+        while (isWordByte(self.byte(i), false)) { i = i + 1; }
+        return i;
+    }
+    safe modifier func split(): void {
+        let s = self.source;
+        var i = 0;
+        while (i < s.byteLength()) {
+            let c = self.byte(i);
+            let next = self.byte(i + 1);
+            var end = i + 1;
+            if (isBlank(c)) {
+                i = i + 1;
+                continue;
+            }
+            if (c == 34 or c == 39) {
+                while (self.byte(end) != c) {
+                    if (end >= s.byteLength()) { self.fault(); }
+                    end = end + 1;
+                }
+                self.put(T_TEXT, bytesCut(s, i + 1, end));
+                i = end + 1;
+                continue;
+            }
+            if ((c >= 48 and c <= 57) or (c == 46 and next >= 48 and next <= 57)) {
+                end = i;
+                while (self.byte(end) >= 48 and self.byte(end) <= 57) { end = end + 1; }
+                if (self.byte(end) == 46) {
+                    end = end + 1;
+                    while (self.byte(end) >= 48 and self.byte(end) <= 57) { end = end + 1; }
+                }
+                self.put(T_NUMBER, bytesCut(s, i, end));
+                i = end;
+                continue;
+            }
+            if (isWordByte(c, true)) {
+                end = self.wordEnd(i);
+                if (self.isAfterValue()) {
+                    let word = bytesCut(s, i, end);
+                    if (!["and", "or", "div", "mod"].contains(word)) { self.fault(); }
+                    self.put(T_OPERATOR, word);
+                    i = end;
+                    continue;
+                }
+                if (self.byte(end) == 58 and self.byte(end + 1) != 58) {
+                    let more = if (self.byte(end + 1) == 42) { end + 2 } else { self.wordEnd(end + 1) };
+                    if (more == end + 1) { self.fault(); }
+                    end = more;
+                }
+                self.put(T_WORD, bytesCut(s, i, end));
+                i = end;
+                continue;
+            }
+            if (c == 42) {
+                self.put(if (self.isAfterValue()) { T_OPERATOR } else { T_WORD }, "*");
+                i = end;
+                continue;
+            }
+            if ((c == 47 and next == 47) or (c == 46 and next == 46) or (c == 58 and next == 58) or ((c == 33 or c == 60 or c == 62) and next == 61)) { end = i + 2; }
+            let word = bytesCut(s, i, end);
+            if (["(", ")", "[", "]", ".", "..", "@", ",", "::"].contains(word)) { self.put(T_SIGN, word); }
+            else if (["/", "//", "|", "+", "-", "=", "!=", "<", "<=", ">", ">="].contains(word)) { self.put(T_OPERATOR, word); }
+            else { self.fault(); }
+            i = end;
+        }
+        self.put(T_END, "");
+    }
+
+    safe func isHere(kind: int, text: string): bool { return self.kinds[self.at] == kind and self.texts[self.at] == text; }
+    safe modifier func passes(kind: int, text: string): bool {
+        if (!self.isHere(kind, text)) { return false; }
+        self.at = self.at + 1;
+        return true;
+    }
+    safe modifier func needs(sign: string): void { if (!self.passes(T_SIGN, sign)) { self.fault(); } }
+    safe func isCall(): bool { return self.kinds[self.at] == T_WORD and self.kinds[self.at + 1] == T_SIGN and self.texts[self.at + 1] == "("; }
+    safe modifier func add(e: PathExpr): int {
+        self.all.push(e);
+        return self.all.length() - 1;
+    }
+
+    # ---------------------------------------------------------------- expressions
+
+    pub safe modifier func read(): PathPlan {
+        if (self.source.byteLength() > LONGEST_PATH) { throw XPathFault("SyntaxError", "The XPath expression is too long."); }
+        self.split();
+        let top = self.level(0);
+        if (self.kinds[self.at] != T_END) { self.fault(); }
+        return PathPlan(self.all, top);
+    }
+
+    safe modifier func level(l: int): int {
+        if (l == LEVELS.length()) { return self.minus(); }
+        if (l == 0) {
+            self.depth = self.depth + 1;
+            if (self.depth > DEEPEST_PATH) { self.fault(); }
+        }
+        let first = self.level(l + 1);
+        var kids = [first];
+        var ops: list[string] = [];
+        while (self.kinds[self.at] == T_OPERATOR and LEVELS[l].contains(" " + self.texts[self.at] + " ")) {
+            ops.push(self.texts[self.at]);
+            self.at = self.at + 1;
+            kids.push(self.level(l + 1));
+        }
+        if (l == 0) { self.depth = self.depth - 1; }
+        if (ops.length() == 0) { return first; }
+        let e = PathExpr(E_CHAIN);
+        e.kids = kids;
+        e.ops = ops;
+        return self.add(e);
+    }
+    safe modifier func minus(): int {
+        var count = 0;
+        while (self.passes(T_OPERATOR, "-")) { count = count + 1; }
+        let first = self.pathExpr();
+        var kids = [first];
+        while (self.passes(T_OPERATOR, "|")) { kids.push(self.pathExpr()); }
+        var out = first;
+        if (kids.length() > 1) {
+            let e = PathExpr(E_UNION);
+            e.kids = kids;
+            out = self.add(e);
+        }
+        if (count == 0) { return out; }
+        let m = PathExpr(E_MINUS);
+        m.kids = [out];
+        m.number = if (count % 2 == 0) { 1.0 } else { -1.0 };
+        return self.add(m);
+    }
+
+    safe modifier func pathExpr(): int {
+        let kind = self.kinds[self.at];
+        let isNodeTest = ["node", "text", "comment", "processing-instruction"].contains(self.texts[self.at]);
+        let e = PathExpr(E_PATH);
+        if (kind == T_TEXT or kind == T_NUMBER or self.isHere(T_SIGN, "(") or (self.isCall() and !isNodeTest)) {
+            let first = self.filter();
+            if (self.passes(T_OPERATOR, "//")) { e.steps.push(PathStep(A_DESCENDANT_SELF)); }
+            else if (!self.passes(T_OPERATOR, "/")) { return first; }
+            e.kids.push(first);
+            self.steps(e);
+            return self.add(e);
+        }
+        if (self.passes(T_OPERATOR, "//")) {
+            e.isAbsolute = true;
+            e.steps.push(PathStep(A_DESCENDANT_SELF));
+        } else if (self.passes(T_OPERATOR, "/")) {
+            e.isAbsolute = true;
+            if (!self.isStep()) { return self.add(e); }
+        }
+        self.steps(e);
+        return self.add(e);
+    }
+    safe func isStep(): bool { return self.kinds[self.at] == T_WORD or (self.kinds[self.at] == T_SIGN and [".", "..", "@"].contains(self.texts[self.at])); }
+
+    safe modifier func filter(): int {
+        let kind = self.kinds[self.at];
+        let text = self.texts[self.at];
+        self.at = self.at + 1;
+        var first = -1;
+        if (kind == T_SIGN) {
+            first = self.level(0);
+            self.needs(")");
+        } else {
+            let e = PathExpr(if (kind == T_TEXT) { E_TEXT } else if (kind == T_NUMBER) { E_NUMBER } else { E_CALL });
+            e.text = text;
+            if (kind == T_NUMBER) { e.number = numberIn(text); }
+            if (kind == T_WORD) {
+                e.kids = self.arguments();
+                if (!takesArguments(text, e.kids.length())) { self.fault(); }
+            }
+            first = self.add(e);
+        }
+        let preds = self.predicates();
+        if (preds.length() == 0) { return first; }
+        let e = PathExpr(E_FILTER);
+        e.kids.push(first);
+        for (p in preds) { e.kids.push(p); }
+        return self.add(e);
+    }
+    safe modifier func arguments(): list[int] {
+        var out: list[int] = [];
+        self.needs("(");
+        if (self.passes(T_SIGN, ")")) { return out; }
+        out.push(self.level(0));
+        while (self.passes(T_SIGN, ",")) { out.push(self.level(0)); }
+        self.needs(")");
+        return out;
+    }
+    safe modifier func predicates(): list[int] {
+        var out: list[int] = [];
+        while (self.passes(T_SIGN, "[")) {
+            out.push(self.level(0));
+            self.needs("]");
+        }
+        return out;
+    }
+
+    # ---------------------------------------------------------------- steps
+
+    safe modifier func steps(given: PathExpr): void {
+        let e = given;
+        while (true) {
+            let s = self.step();
+            let last = e.steps.length() - 1;
+            var joins = last >= 0 and s.axis == A_CHILD;
+            if (joins) { joins = e.steps[last].axis == A_DESCENDANT_SELF and e.steps[last].test == TEST_NODE and e.steps[last].preds.length() == 0; }
+            for (p in s.preds) { if (self.asksPlace(p)) { joins = false; } }
+            if (joins) {
+                s.axis = A_DESCENDANT;
+                e.steps[last] = s;
+            } else { e.steps.push(s); }
+            if (self.passes(T_OPERATOR, "//")) { e.steps.push(PathStep(A_DESCENDANT_SELF)); }
+            else if (!self.passes(T_OPERATOR, "/")) { return; }
+        }
+    }
+    # Whether a predicate depends on the place of the node in its list.
+    safe func asksPlace(p: int): bool {
+        let e = self.all[p];
+        if (e.kind == E_NUMBER or e.kind == E_MINUS) { return true; }
+        if (e.kind == E_CALL and NUMBER_FUNCTIONS.contains(" " + e.text + " ")) { return true; }
+        if (e.kind == E_CHAIN and [" + ", " - ", " * ", " div ", " mod "].contains(" " + e.ops[0] + " ")) { return true; }
+        return self.saysPlace(p);
+    }
+    safe func saysPlace(p: int): bool {
+        let e = self.all[p];
+        if (e.kind == E_CALL and (e.text == "last" or e.text == "position")) { return true; }
+        # What stands in the predicates of a filter has a list of its own.
+        if (e.kind == E_FILTER) { return self.saysPlace(e.kids[0]); }
+        for (k in e.kids) { if (self.saysPlace(k)) { return true; } }
+        return false;
+    }
+    safe modifier func step(): PathStep {
+        if (self.passes(T_SIGN, ".")) { return PathStep(A_SELF); }
+        if (self.passes(T_SIGN, "..")) { return PathStep(A_PARENT); }
+        var axis = A_CHILD;
+        if (self.passes(T_SIGN, "@")) { axis = A_ATTRIBUTE; }
+        else if (self.kinds[self.at] == T_WORD and self.kinds[self.at + 1] == T_SIGN and self.texts[self.at + 1] == "::") {
+            axis = axisNamed(self.texts[self.at]);
+            if (axis < 0) { self.fault(); }
+            self.at = self.at + 2;
+        }
+        if (self.kinds[self.at] != T_WORD) { self.fault(); }
+        let s = PathStep(axis);
+        let word = self.texts[self.at];
+        if (self.isCall()) {
+            self.at = self.at + 2;
+            match (word) {
+                "node" => { s.test = TEST_NODE; }
+                "text" => { s.test = TEST_TEXT; }
+                "comment" => { s.test = TEST_COMMENT; }
+                "processing-instruction" => {
+                    s.test = TEST_INSTRUCTION;
+                    if (self.kinds[self.at] == T_TEXT) {
+                        s.name = self.texts[self.at];
+                        self.at = self.at + 1;
+                    }
+                }
+                _ => { self.fault(); }
+            }
+            self.needs(")");
+        } else {
+            self.at = self.at + 1;
+            s.test = TEST_NAME;
+            s.name = localPart(word);
+            s.lower = asciiLower(s.name);
+            if (word.contains(":")) {
+                let prefix = word.substring(0, word.indexOf(":"));
+                s.hasPrefix = true;
+                s.space = prefix;
+                self.named.push(s);
+            }
+        }
+        s.preds = self.predicates();
+        return s;
+    }
+}
+
+## Reads an expression; throws an XPathFault.
+pub safe func readPath(source: string, prefixes: PathPrefixes): PathPlan {
+    let r = PathReader(source);
+    let plan = r.read();
+    for (given in r.named) {
+        let s = given;
+        let space = prefixes.spaceOfPrefix(s.space);
+        if (space == "") { throw XPathFault("NamespaceError", "The prefix '" + s.space + "' has no namespace."); }
+        s.space = space;
+    }
+    return plan;
+}
+
+# ---------------------------------------------------------------- values
+
+pub const V_NUMBER: int = 1;
+pub const V_TEXT: int = 2;
+pub const V_FLAG: int = 3;
+pub const V_NODES: int = 4;
+
+# A node is its number; an attribute is that of its element and, above it, one more than its own place in the tree.
+const ATTRIBUTE_BIT: int = 0x100000000;
+const NODE_BITS: int = 0xFFFFFFFF;
+
+## The element of an attribute, or the node itself.
+pub func nodeOfKey(key: int): int { return key & NODE_BITS; }
+## The place of an attribute in the tree; -1 for a node.
+pub func attributeOfKey(key: int): int { return (key >> 32) - 1; }
+
+pub func keyOfAttribute(element: int, a: int): int { return (a + 1) * ATTRIBUTE_BIT + element; }
+
+pub class PathValue {
+    pub let kind: int;
+    pub var number: float = 0.0;
+    pub var text: string = "";
+    pub var flag: bool = false;
+    pub var nodes: list[int] = [];
+    # In the order of the document; none stands in another.
+    pub var isSorted: bool = true;
+    pub var isFlat: bool = false;
+    pub func constructor(kind: int) { self.kind = kind; }
+}
+safe func numberValue(x: float): PathValue {
+    let v = PathValue(V_NUMBER);
+    v.number = x;
+    return v;
+}
+safe func textValue(s: string): PathValue {
+    let v = PathValue(V_TEXT);
+    v.text = s;
+    return v;
+}
+safe func flagValue(b: bool): PathValue {
+    let v = PathValue(V_FLAG);
+    v.flag = b;
+    return v;
+}
+safe func nodesValue(nodes: list[int]): PathValue {
+    let v = PathValue(V_NODES);
+    v.nodes = nodes;
+    v.isFlat = nodes.length() < 2;
+    return v;
+}
+
+## A number as XPath writes it: digits, no exponent and no plus.
+func numberIn(text: string): float {
+    var from_ = 0;
+    var end = text.byteLength();
+    while (from_ < end) {
+        if (!isBlank(text.byteAt(from_) as int)) { break; }
+        from_ = from_ + 1;
+    }
+    while (end > from_) {
+        if (!isBlank(text.byteAt(end - 1) as int)) { break; }
+        end = end - 1;
+    }
+    var digits = 0;
+    var dots = 0;
+    for (var i = from_; i < end; i = i + 1) {
+        let c = text.byteAt(i) as int;
+        if (c >= 48 and c <= 57) { digits = digits + 1; } else if (c == 46 and dots == 0) { dots = 1; } else if (c != 45 or i > from_) { return numOf(NAN); }
+    }
+    if (digits == 0) { return numOf(NAN); }
+    let s = bytesCut(text, from_, end);
+    return parseNumber(if (s.endsWith(".")) { s + "0" } else { s }) ?? numOf(NAN);
+}
+
+func rounded(x: float): float {
+    if (x != x or x - x != 0.0 or x == 0.0) { return x; }
+    if (x < 0.0 and x >= -0.5) { return -0.0; }
+    let whole = floor(x);
+    return if (x - whole >= 0.5) { whole + 1.0 } else { whole };
+}
+
+# A long text of small pieces. They are joined again and again, for each costs more than what stands in it.
+class Pieces {
+    var few: list[string] = [];
+    var all: list[string] = [];
+    pub modifier func add(s: string): void {
+        self.few.push(s);
+        if (self.few.length() == 4096) {
+            self.all.push(self.few.join(""));
+            self.few = [];
+        }
+    }
+    pub func isEmpty(): bool { return self.few.length() + self.all.length() == 0; }
+    pub func text(): string { return self.all.join("") + self.few.join(""); }
+}
+
+safe func normalSpaces(s: string): string {
+    let out = Pieces();
+    var from_ = 0;
+    for (var i = 0; i <= s.byteLength(); i = i + 1) {
+        if (i < s.byteLength()) { if (!isBlank(s.byteAt(i) as int)) { continue; } }
+        if (i > from_) {
+            if (!out.isEmpty()) { out.add(" "); }
+            out.add(cut(s, from_, i));
+        }
+        from_ = i + 1;
+    }
+    return out.text();
+}
+
+# A piece by its bytes; a long one in parts, for each byte of a part costs eight.
+func cut(s: string, a: int, b: int): string {
+    if (b - a <= 65536) { return bytesCut(s, a, b); }
+    var out: list[string] = [];
+    var from_ = a;
+    while (from_ < b) {
+        var end = if (b - from_ > 65536) { from_ + 65536 } else { b };
+        while (end < b and (s.byteAt(end) as int) & 0xC0 == 0x80) { end = end - 1; }
+        out.push(bytesCut(s, from_, end));
+        from_ = end;
+    }
+    return out.join("");
+}
+
+# Where the character that begins at `i` ends.
+func characterEnd(s: string, i: int): int {
+    var end = i + 1;
+    while (end < s.byteLength()) {
+        if ((s.byteAt(end) as int) & 0xC0 != 0x80) { break; }
+        end = end + 1;
+    }
+    return end;
+}
+
+func compares(op: string, a: float, b: float): bool {
+    return match (op) { "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b };
+}
+func turned(op: string): string { return match (op) { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => op }; }
+
+## Finds the value of an expression. The document must stay as it is meanwhile.
+pub class PathRun {
+    let doc: Document;
+    let all: list[PathExpr];
+    # Unprefixed names are those of HTML, in any letters.
+    let isHtml: bool;
+    let meter: PathMeter;
+    # The nodes of the tree in order, and the place of each; made when they are first needed.
+    var inOrder: list[int] = [];
+    var placeOf: dict[int, int] = {};
+    # What the values hold that wait for others.
+    var held: int = 0;
+
+    pub func constructor(doc: Document, plan: PathPlan, isHtml: bool, meter: PathMeter) {
+        self.doc = doc;
+        self.all = plan.all;
+        self.isHtml = isHtml;
+        self.meter = meter;
+    }
+
+    # ---------------------------------------------------------------- what values are
+
+    pub safe func textOfKey(key: int): string {
+        let t = self.doc.tree;
+        let a = attributeOfKey(key);
+        let s = if (a >= 0) { t.attrValue[a] } else { t.textOf(key) };
+        self.read(s);
+        return s;
+    }
+    safe func read(s: string): void { self.meter.looked(1 + s.byteLength() / 64); }
+    safe func tooMuch(): void { throw XPathFault("RangeError", "The values of the expression are too large."); }
+    # What it weighs while the others of a call or a chain are found.
+    safe func holds(v: PathValue): int {
+        let m = self;
+        let n = v.text.byteLength() + v.nodes.length() * 8;
+        safe { m.held = m.held + n; }
+        if (self.held > MOST_HELD) { self.tooMuch(); }
+        return n;
+    }
+    safe func releases(n: int): void {
+        let m = self;
+        safe { m.held = m.held - n; }
+    }
+    # The byte where the one text stands in the other for the first time, or -1.
+    safe func foundAt(s: string, wanted: string): int {
+        let n = wanted.byteLength();
+        if (n == 0) { return 0; }
+        if (n > s.byteLength()) { return -1; }
+        # How much of its beginning stands at each end of it.
+        var fits: list[int] = [0];
+        var k = 0;
+        for (var i = 1; i < n; i = i + 1) {
+            let c = wanted.byteAt(i) as int;
+            while (k > 0 and (wanted.byteAt(k) as int) != c) { k = fits[k - 1]; }
+            if ((wanted.byteAt(k) as int) == c) { k = k + 1; }
+            fits.push(k);
+            if (i % 65536 == 0) { self.meter.looked(4096); }
+        }
+        k = 0;
+        for (var i = 0; i < s.byteLength(); i = i + 1) {
+            let c = s.byteAt(i) as int;
+            while (k > 0 and (wanted.byteAt(k) as int) != c) { k = fits[k - 1]; }
+            if ((wanted.byteAt(k) as int) == c) { k = k + 1; }
+            if (k == n) { return i + 1 - n; }
+            if (i % 65536 == 65535) { self.meter.looked(4096); }
+        }
+        return -1;
+    }
+    pub safe func asText(v: PathValue): string {
+        if (v.kind == V_TEXT) { return v.text; }
+        if (v.kind == V_NUMBER) { return numText(ofFloat(v.number)); }
+        if (v.kind == V_FLAG) { return if (v.flag) { "true" } else { "false" }; }
+        if (v.nodes.length() == 0) { return ""; }
+        self.sort(v);
+        return self.textOfKey(v.nodes[0]);
+    }
+    pub safe func asNumber(v: PathValue): float {
+        if (v.kind == V_NUMBER) { return v.number; }
+        if (v.kind == V_FLAG) { return if (v.flag) { 1.0 } else { 0.0 }; }
+        return numberIn(self.asText(v));
+    }
+    pub safe func asFlag(v: PathValue): bool {
+        if (v.kind == V_FLAG) { return v.flag; }
+        if (v.kind == V_NUMBER) { return v.number == v.number and v.number != 0.0; }
+        return if (v.kind == V_TEXT) { v.text != "" } else { v.nodes.length() > 0 };
+    }
+    safe func asNodes(v: PathValue): PathValue {
+        if (v.kind != V_NODES) { throw XPathFault("SyntaxError", "The expression has nodes where it can have none."); }
+        return v;
+    }
+    ## Puts the nodes in the order of the document.
+    pub safe func sort(given: PathValue): void {
+        let v = given;
+        if (v.isSorted) { return; }
+        v.isSorted = true;
+        if (v.nodes.length() < 2) { return; }
+        let m = self;
+        if (self.inOrder.length() == 0) {
+            let root = self.doc.rootOf(nodeOfKey(v.nodes[0]));
+            var n = root;
+            var order: list[int] = [];
+            safe {
+                while (n >= 0) {
+                    m.placeOf[n] = order.length();
+                    order.push(n);
+                    n = m.doc.following(n, root);
+                }
+                m.inOrder = order;
+            }
+            self.meter.looked(order.length());
+        }
+        var ranks: list[int] = [];
+        for (key in v.nodes) { ranks.push((self.placeOf[nodeOfKey(key)] << 31) + (key >> 32)); }
+        self.meter.looked(ranks.length());
+        var out: list[int] = [];
+        for (i in orderOf(ranks)) { out.push(v.nodes[i]); }
+        v.nodes = out;
+    }
+
+    # ---------------------------------------------------------------- expressions
+
+    pub safe func value(e: int, key: int, place: int, size: int): PathValue {
+        let x = self.all[e];
+        self.meter.looked(1 + x.text.byteLength() / 64);
+        match (x.kind) {
+            E_NUMBER => { return numberValue(x.number); }
+            E_TEXT => { return textValue(x.text); }
+            E_CHAIN => { return self.chain(x, key, place, size); }
+            E_MINUS => {
+                let v = self.value(x.kids[0], key, place, size);
+                return numberValue(self.asNumber(v) * x.number);
+            }
+            E_UNION => {
+                var nodes: list[int] = [];
+                var seen: dict[int, bool] = {};
+                for (k in x.kids) {
+                    let v = self.asNodes(self.value(k, key, place, size));
+                    self.meter.looked(v.nodes.length());
+                    for (n in v.nodes) {
+                        if (seen.containsKey(n)) { continue; }
+                        seen[n] = true;
+                        nodes.push(n);
+                    }
+                }
+                let out = nodesValue(nodes);
+                out.isSorted = nodes.length() < 2;
+                return out;
+            }
+            E_FILTER => {
+                let v = self.asNodes(self.value(x.kids[0], key, place, size));
+                self.sort(v);
+                let out = nodesValue(self.kept(v.nodes, x.kids, 1));
+                out.isFlat = v.isFlat;
+                return out;
+            }
+            E_PATH => { return self.walk(x, key, place, size); }
+            _ => { return self.call(x, key, place, size); }
+        }
+    }
+
+    safe func chain(x: PathExpr, key: int, place: int, size: int): PathValue {
+        var v = self.value(x.kids[0], key, place, size);
+        let first = x.ops[0];
+        if (first == "or" or first == "and") {
+            for (var i = 1; i < x.kids.length(); i = i + 1) {
+                if (self.asFlag(v) == (first == "or")) { break; }
+                v = self.value(x.kids[i], key, place, size);
+            }
+            return flagValue(self.asFlag(v));
+        }
+        for ((i, op) in x.ops.enumerate()) {
+            let waits = self.holds(v);
+            let w = self.value(x.kids[i + 1], key, place, size);
+            self.releases(waits);
+            match (op) {
+                "=" => { v = flagValue(self.isSame(v, w, true)); }
+                "!=" => { v = flagValue(self.isSame(v, w, false)); }
+                "+" => { v = numberValue(self.asNumber(v) + self.asNumber(w)); }
+                "-" => { v = numberValue(self.asNumber(v) - self.asNumber(w)); }
+                "*" => { v = numberValue(self.asNumber(v) * self.asNumber(w)); }
+                "div" => { v = numberValue(self.asNumber(v) / self.asNumber(w)); }
+                "mod" => { v = numberValue(remainder(self.asNumber(v), self.asNumber(w))); }
+                _ => { v = flagValue(self.isBefore(op, v, w)); }
+            }
+        }
+        return v;
+    }
+
+    # `=`, or `!=` when `wanted` is false. With nodes: whether some node makes it true.
+    safe func isSame(a: PathValue, b: PathValue, wanted: bool): bool {
+        if (a.kind != V_NODES and b.kind == V_NODES) { return self.isSame(b, a, wanted); }
+        if (a.kind == V_FLAG or b.kind == V_FLAG) { return (self.asFlag(a) == self.asFlag(b)) == wanted; }
+        if (a.kind != V_NODES) {
+            if (a.kind == V_NUMBER or b.kind == V_NUMBER) { return (self.asNumber(a) == self.asNumber(b)) == wanted; }
+            return (a.text == b.text) == wanted;
+        }
+        if (b.kind == V_NUMBER) {
+            for (n in a.nodes) { if ((numberIn(self.textOfKey(n)) == b.number) == wanted) { return true; } }
+            return false;
+        }
+        if (b.kind == V_TEXT) {
+            for (n in a.nodes) { if ((self.textOfKey(n) == b.text) == wanted) { return true; } }
+            return false;
+        }
+        if (a.nodes.length() == 0 or b.nodes.length() == 0) { return false; }
+        if (wanted) {
+            var there: dict[string, bool] = {};
+            var sum = 0;
+            for (n in a.nodes) {
+                let s = self.textOfKey(n);
+                if (there.containsKey(s)) { continue; }
+                sum = sum + s.byteLength() + 64;
+                if (sum > MOST_HELD) { self.tooMuch(); }
+                there[s] = true;
+            }
+            for (n in b.nodes) { if (there.containsKey(self.textOfKey(n))) { return true; } }
+            return false;
+        }
+        let one = self.textOfKey(a.nodes[0]);
+        for (n in a.nodes) { if (self.textOfKey(n) != one) { return true; } }
+        for (n in b.nodes) { if (self.textOfKey(n) != one) { return true; } }
+        return false;
+    }
+    safe func isBefore(op: string, a: PathValue, b: PathValue): bool {
+        if (a.kind != V_NODES and b.kind == V_NODES) { return self.isBefore(turned(op), b, a); }
+        if (a.kind != V_NODES or b.kind == V_FLAG) {
+            let x = if (b.kind == V_FLAG) { if (self.asFlag(a)) { 1.0 } else { 0.0 } } else { self.asNumber(a) };
+            return compares(op, x, self.asNumber(b));
+        }
+        # The least of the one side against the greatest of the other decides.
+        var bound = numOf(NAN);
+        if (b.kind == V_NODES) {
+            for (n in b.nodes) {
+                let y = numberIn(self.textOfKey(n));
+                if (y == y and (bound != bound or compares(op, bound, y))) { bound = y; }
+            }
+        } else { bound = self.asNumber(b); }
+        for (n in a.nodes) { if (compares(op, numberIn(self.textOfKey(n)), bound)) { return true; } }
+        return false;
+    }
+
+    # ---------------------------------------------------------------- paths
+
+    safe func kept(nodes: list[int], preds: list[int], from_: int): list[int] {
+        var left = nodes;
+        for (var p = from_; p < preds.length(); p = p + 1) {
+            let e = self.all[preds[p]];
+            let size = left.length();
+            self.meter.looked(1 + size);
+            var out: list[int] = [];
+            if (e.kind == E_NUMBER) {
+                if (e.number >= 1.0 and e.number <= (size as float)) {
+                    let i = e.number as int;
+                    if ((i as float) == e.number) { out.push(left[i - 1]); }
+                }
+            } else {
+                for (var i = 0; i < size; i = i + 1) {
+                    let v = self.value(preds[p], left[i], i + 1, size);
+                    let stays = if (v.kind == V_NUMBER) { v.number == ((i + 1) as float) } else { self.asFlag(v) };
+                    if (stays) { out.push(left[i]); }
+                }
+            }
+            left = out;
+        }
+        return left;
+    }
+
+    safe func walk(x: PathExpr, key: int, place: int, size: int): PathValue {
+        var v = nodesValue([if (x.isAbsolute) { self.doc.rootOf(nodeOfKey(key)) } else { key }]);
+        if (x.kids.length() > 0) { v = self.asNodes(self.value(x.kids[0], key, place, size)); }
+        for (s in x.steps) {
+            if (v.nodes.length() == 0) { break; }
+            let isSingle = v.nodes.length() < 2;
+            let isPlain = s.axis <= A_ATTRIBUTE;
+            let isOnce = isSingle or s.axis == A_CHILD or s.axis == A_ATTRIBUTE or s.axis == A_SELF or (isPlain and v.isFlat);
+            var seen: dict[int, bool] = {};
+            var out: list[int] = [];
+            let waits = self.holds(v);
+            for (n in v.nodes) {
+                let found = self.kept(self.alongAxis(s, n), s.preds, 0);
+                if (isOnce) {
+                    for (f in found) { out.push(f); }
+                    continue;
+                }
+                for (f in found) {
+                    if (seen.containsKey(f)) { continue; }
+                    seen[f] = true;
+                    out.push(f);
+                }
+            }
+            self.releases(waits);
+            let isBack = s.axis == A_ANCESTOR or s.axis == A_ANCESTOR_SELF or s.axis == A_PRECEDING or s.axis == A_PRECEDING_SIBLING;
+            if (isBack and isSingle) { out = turnedList(out); }
+            let next = nodesValue(out);
+            let isDeep = s.axis == A_DESCENDANT or s.axis == A_DESCENDANT_SELF or s.axis == A_CHILD;
+            next.isSorted = isSingle or (v.isSorted and isPlain and (!isDeep or v.isFlat));
+            if (isDeep) { next.isFlat = next.isFlat or (s.axis == A_CHILD and v.isFlat); }
+            else { next.isFlat = next.isFlat or s.axis == A_ATTRIBUTE or (s.axis == A_SELF and v.isFlat) or (isSingle and s.axis == A_FOLLOWING_SIBLING); }
+            v = next;
+        }
+        return v;
+    }
+
+    # What the step reaches from a node, the nearest first.
+    safe func alongAxis(s: PathStep, key: int): list[int] {
+        let d = self.doc;
+        let t = d.tree;
+        let node = nodeOfKey(key);
+        let isAttribute = key != node;
+        var out: list[int] = [];
+        var count = 1;
+        match (s.axis) {
+            A_CHILD => {
+                if (isAttribute) { return out; }
+                var c = t.first[node];
+                while (c >= 0) {
+                    if (self.fits(s, c)) { out.push(c); }
+                    count = count + 1;
+                    c = t.next[c];
+                }
+            }
+            A_ATTRIBUTE => {
+                if (isAttribute or t.kind[node] != HTML_ELEMENT) { return out; }
+                var a = t.attrs[node];
+                while (a >= 0) {
+                    if (self.fitsAttribute(s, node, a)) { out.push(keyOfAttribute(node, a)); }
+                    count = count + 1;
+                    a = t.attrNext[a];
+                }
+            }
+            A_SELF => { if (self.fits(s, key)) { out.push(key); } }
+            A_PARENT => {
+                let p = if (isAttribute) { node } else { t.parent[node] };
+                if (p >= 0) { if (self.fits(s, p)) { out.push(p); } }
+            }
+            A_ANCESTOR => { count = self.upwards(s, if (isAttribute) { node } else { t.parent[node] }, edits: out); }
+            A_ANCESTOR_SELF => {
+                if (self.fits(s, key)) { out.push(key); }
+                count = self.upwards(s, if (isAttribute) { node } else { t.parent[node] }, edits: out);
+            }
+            A_FOLLOWING_SIBLING => {
+                var c = if (isAttribute) { -1 } else { t.next[node] };
+                while (c >= 0) {
+                    if (self.fits(s, c)) { out.push(c); }
+                    count = count + 1;
+                    c = t.next[c];
+                }
+            }
+            A_PRECEDING_SIBLING => {
+                var c = if (isAttribute) { -1 } else { t.prev[node] };
+                while (c >= 0) {
+                    if (self.fits(s, c)) { out.push(c); }
+                    count = count + 1;
+                    c = t.prev[c];
+                }
+            }
+            A_FOLLOWING => {
+                let root = d.rootOf(node);
+                var c = if (isAttribute) { d.following(node, root) } else { d.followingAfter(node, root) };
+                while (c >= 0) {
+                    if (self.fits(s, c)) { out.push(c); }
+                    count = count + 1;
+                    c = d.following(c, root);
+                }
+            }
+            A_PRECEDING => {
+                # Those before it without the ones that it stands in.
+                var at = node;
+                while (at >= 0) {
+                    if (t.prev[at] < 0) {
+                        at = t.parent[at];
+                        continue;
+                    }
+                    at = t.prev[at];
+                    let top = at;
+                    while (t.last[at] >= 0) { at = t.last[at]; }
+                    while (true) {
+                        if (self.fits(s, at)) { out.push(at); }
+                        count = count + 1;
+                        if (at == top) { break; }
+                        if (t.prev[at] >= 0) {
+                            at = t.prev[at];
+                            while (t.last[at] >= 0) { at = t.last[at]; }
+                        } else { at = t.parent[at]; }
+                    }
+                }
+            }
+            A_DESCENDANT => { if (!isAttribute) { count = self.inside(s, node, edits: out); } }
+            A_DESCENDANT_SELF => {
+                if (self.fits(s, key)) { out.push(key); }
+                if (!isAttribute) { count = self.inside(s, node, edits: out); }
+            }
+            _ => {}
+        }
+        self.meter.looked(count);
+        return out;
+    }
+    safe func inside(s: PathStep, node: int, edits out: list[int]): int {
+        var count = 1;
+        var c = self.doc.following(node, node);
+        while (c >= 0) {
+            if (self.fits(s, c)) { out.push(c); }
+            count = count + 1;
+            c = self.doc.following(c, node);
+        }
+        return count;
+    }
+    safe func upwards(s: PathStep, from_: int, edits out: list[int]): int {
+        var count = 1;
+        var c = from_;
+        while (c >= 0) {
+            if (self.fits(s, c)) { out.push(c); }
+            count = count + 1;
+            c = self.doc.tree.parent[c];
+        }
+        return count;
+    }
+
+    safe func fits(s: PathStep, key: int): bool {
+        if (key != nodeOfKey(key)) { return s.test == TEST_NODE; }
+        let t = self.doc.tree;
+        let kind = t.kind[key];
+        if (s.test == TEST_NAME) {
+            if (kind != HTML_ELEMENT) { return false; }
+            if (s.hasPrefix) { return (s.name == "*" or s.name == t.name[key]) and self.doc.namespaceUri(key) == s.space; }
+            if (s.name == "*") { return true; }
+            if (self.isHtml and t.ns[key] == NS_HTML) { return s.lower == t.name[key] or (s.lower.byteLength() == t.name[key].byteLength() and s.lower == asciiLower(t.name[key])); }
+            return s.name == t.name[key] and self.doc.namespaceUri(key) == "";
+        }
+        if (s.test == TEST_NODE) { return kind != HTML_DOCTYPE; }
+        if (s.test == TEST_TEXT) { return kind == HTML_TEXT; }
+        if (s.test == TEST_COMMENT) { return kind == HTML_COMMENT; }
+        return kind == HTML_INSTRUCTION and (s.name == "" or s.name == t.name[key]);
+    }
+    safe func fitsAttribute(s: PathStep, node: int, a: int): bool {
+        let t = self.doc.tree;
+        if (t.attrNs[a] == ATTR_NS_XMLNS) { return false; }
+        if (s.test != TEST_NAME) { return s.test == TEST_NODE; }
+        let name = t.attrName[a];
+        let space = self.doc.attributeNamespaceUri(t.attrNs[a]);
+        if (s.hasPrefix) { return space == s.space and (s.name == "*" or (name.endsWith(s.name) and s.name == localPart(name))); }
+        if (s.name == "*") { return true; }
+        return space == "" and (s.name == name or (self.isHtml and t.ns[node] == NS_HTML and s.lower == name));
+    }
+
+    # ---------------------------------------------------------------- functions
+
+    safe func call(x: PathExpr, key: int, place: int, size: int): PathValue {
+        match (x.text) {
+            "last" => { return numberValue(size as float); }
+            "position" => { return numberValue(place as float); }
+            "true" => { return flagValue(true); }
+            "false" => { return flagValue(false); }
+            _ => {}
+        }
+        var given: list[PathValue] = [];
+        var waits = 0;
+        for (k in x.kids) {
+            let g = self.value(k, key, place, size);
+            waits = waits + self.holds(g);
+            given.push(g);
+        }
+        let out = self.answer(x, given, key);
+        self.releases(waits);
+        self.read(out.text);
+        return out;
+    }
+    safe func answer(x: PathExpr, values: list[PathValue], key: int): PathValue {
+        var given = values;
+        # Without an argument they take the node.
+        if (given.length() == 0) { given.push(nodesValue([key])); }
+        let v = given[0];
+        match (x.text) {
+            "count" => { return numberValue(self.asNodes(v).nodes.length() as float); }
+            "boolean" => { return flagValue(self.asFlag(v)); }
+            "not" => { return flagValue(!self.asFlag(v)); }
+            "number" => { return numberValue(self.asNumber(v)); }
+            "string" => { return textValue(self.asText(v)); }
+            "floor" => { return numberValue(floor(self.asNumber(v))); }
+            "ceiling" => { return numberValue(ceil(self.asNumber(v))); }
+            "round" => { return numberValue(rounded(self.asNumber(v))); }
+            "string-length" => { return numberValue(unitLength(self.asText(v)) as float); }
+            "normalize-space" => { return textValue(normalSpaces(self.asText(v))); }
+            "sum" => {
+                var sum = 0.0;
+                for (n in self.asNodes(v).nodes) { sum = sum + numberIn(self.textOfKey(n)); }
+                return numberValue(sum);
+            }
+            "id" => { return self.withIds(v, key); }
+            "lang" => { return flagValue(self.isLanguage(asciiLower(self.asText(v)), nodeOfKey(key))); }
+            "concat" => {
+                var parts: list[string] = [];
+                var total = 0;
+                for (g in given) {
+                    let s = self.asText(g);
+                    total = total + s.byteLength();
+                    if (total > MOST_HELD) { self.tooMuch(); }
+                    parts.push(s);
+                }
+                return textValue(parts.join(""));
+            }
+            "local-name" => { return textValue(localPart(self.nameOf(v))); }
+            "name" => { return textValue(self.nameOf(v)); }
+            "namespace-uri" => { return textValue(self.spaceOf(v)); }
+            _ => {}
+        }
+        let s = self.asText(v);
+        if (x.text == "substring") {
+            let start = rounded(self.asNumber(given[1]));
+            let end = if (given.length() > 2) { start + rounded(self.asNumber(given[2])) } else { 1000000000000000000.0 };
+            let length = unitLength(s) as float;
+            let a = if (start < 1.0) { 1.0 } else { start };
+            let b = if (end > length + 1.0) { length + 1.0 } else { end };
+            # Not so either when one of them is no number.
+            if (!(a < b) or start != start) { return textValue(""); }
+            return textValue(unitSlice(s, (a as int) - 1, (b as int) - 1));
+        }
+        let other = self.asText(given[1]);
+        match (x.text) {
+            "contains" => { return flagValue(self.foundAt(s, other) >= 0); }
+            "starts-with" => { return flagValue(s.startsWith(other)); }
+            "substring-before" => {
+                let i = self.foundAt(s, other);
+                return textValue(if (i < 0) { "" } else { cut(s, 0, i) });
+            }
+            "substring-after" => {
+                let i = self.foundAt(s, other);
+                return textValue(if (i < 0) { "" } else { cut(s, i + other.byteLength(), s.byteLength()) });
+            }
+            _ => { return textValue(self.translated(s, other, self.asText(given[2]))); }
+        }
+    }
+
+    safe func withIds(v: PathValue, key: int): PathValue {
+        let root = self.doc.rootOf(nodeOfKey(key));
+        var seen: dict[int, bool] = {};
+        var out: list[int] = [];
+        if (v.kind == V_NODES) { for (n in v.nodes) { self.addIds(self.textOfKey(n), root, edits: seen, edits: out); } } else { self.addIds(self.asText(v), root, edits: seen, edits: out); }
+        let r = nodesValue(out);
+        r.isSorted = out.length() < 2;
+        return r;
+    }
+    # Finds each word of the text as an id.
+    safe func addIds(s: string, root: int, edits seen: dict[int, bool], edits out: list[int]): void {
+        var from_ = 0;
+        for (var i = 0; i <= s.byteLength(); i = i + 1) {
+            if (i < s.byteLength()) { if (!isBlank(s.byteAt(i) as int)) { continue; } }
+            if (i > from_) {
+                self.meter.looked(if (root == 0) { 1 } else { 1 + self.doc.tree.kind.length() / 8 });
+                let n = self.doc.elementById(root, cut(s, from_, i));
+                if (n >= 0 and !seen.containsKey(n)) {
+                    seen[n] = true;
+                    out.push(n);
+                }
+            }
+            from_ = i + 1;
+        }
+    }
+    # Each character that stands in `from_` becomes the one at its place in `to`, or nothing.
+    safe func translated(s: string, from_: string, to: string): string {
+        var map: dict[string, string] = {};
+        var i = 0;
+        var k = 0;
+        while (i < from_.byteLength()) {
+            let end = characterEnd(from_, i);
+            let c = bytesCut(from_, i, end);
+            let there = if (k < to.byteLength()) { characterEnd(to, k) } else { k };
+            if (!map.containsKey(c)) { map[c] = if (there > k) { bytesCut(to, k, there) } else { "" }; }
+            i = end;
+            k = there;
+            self.meter.looked(1);
+        }
+        let out = Pieces();
+        var same = 0;
+        i = 0;
+        while (i < s.byteLength()) {
+            let end = characterEnd(s, i);
+            let c = bytesCut(s, i, end);
+            if (map.containsKey(c)) {
+                if (i > same) { out.add(cut(s, same, i)); }
+                out.add(map.get(c) ?? "");
+                same = end;
+            }
+            i = end;
+            self.meter.looked(1);
+        }
+        if (i > same) { out.add(cut(s, same, i)); }
+        return out.text();
+    }
+    safe func isLanguage(wanted: string, node: int): bool {
+        var n = node;
+        while (n >= 0) {
+            self.meter.looked(1);
+            match (self.doc.attribute(n, "xml:lang")) {
+                Some(s) => {
+                    self.read(s);
+                    let own = asciiLower(s);
+                    return own == wanted or own.startsWith(wanted + "-");
+                }
+                None => { n = self.doc.parent(n); }
+            }
+        }
+        return false;
+    }
+    safe func nameOf(v: PathValue): string {
+        let from_ = self.asNodes(v);
+        self.sort(from_);
+        if (from_.nodes.length() == 0) { return ""; }
+        let key = from_.nodes[0];
+        let a = attributeOfKey(key);
+        if (a >= 0) { return self.doc.tree.attrName[a]; }
+        let kind = self.doc.tree.kind[key];
+        if (kind == HTML_ELEMENT) { return self.doc.qualifiedName(key); }
+        return if (kind == HTML_INSTRUCTION) { self.doc.nodeName(key) } else { "" };
+    }
+    safe func spaceOf(v: PathValue): string {
+        let from_ = self.asNodes(v);
+        self.sort(from_);
+        if (from_.nodes.length() == 0) { return ""; }
+        let key = from_.nodes[0];
+        let a = attributeOfKey(key);
+        if (a >= 0) { return self.doc.attributeNamespaceUri(self.doc.tree.attrNs[a]); }
+        return if (self.doc.tree.kind[key] == HTML_ELEMENT) { self.doc.namespaceUri(key) } else { "" };
+    }
+}
+
+func turnedList(all: list[int]): list[int] {
+    var out: list[int] = [];
+    for (var i = all.length() - 1; i >= 0; i = i - 1) { out.push(all[i]); }
+    return out;
+}

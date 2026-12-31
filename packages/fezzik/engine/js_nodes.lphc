@@ -16,11 +16,11 @@ from fezzik.dom.syntax import (asciiLower, isDigit, isLetter, isValidAttributeNa
 from fezzik.dom.traverse import (EveryNode, NodeFilter, NodeIterator, TreeWalker, newNodeIterator);
 from fezzik.dom.view import (Box, Place);
 from fezzik.engine.js_base import (GoneOnes, NumberMap, finiteOr0, roundPx);
-from fezzik.engine.js_data_types import (AttrData);
+from fezzik.engine.js_data_types import (AttrData, PathAnswer);
 from fezzik.engine.js_events import (JsEvents);
 from fezzik.engine.js_tables import (IF_DocumentType, IF_Attr, IF_DOMImplementation, IF_DOMRect, IF_DOMRectList, IF_DOMRectReadOnly, IF_HTMLElement,
     IF_HTMLUnknownElement, IF_IntersectionObserver, IF_IntersectionObserverEntry, IF_MutationObserver, IF_MutationRecord, IF_Node, IF_NodeIterator,
-    IF_NodeList, IF_Range, IF_ResizeObserver, IF_ResizeObserverEntry, IF_ResizeObserverSize, IF_Selection, IF_TreeWalker,
+    IF_NodeList, IF_Range, IF_ResizeObserver, IF_ResizeObserverEntry, IF_ResizeObserverSize, IF_Selection, IF_TreeWalker, IF_XPathExpression, IF_XPathResult,
     SLOT_DOMRectReadOnly_height, SLOT_DOMRectReadOnly_width, SLOT_DOMRectReadOnly_x, SLOT_DOMRectReadOnly_y,
     SLOT_IntersectionObserverEntry_boundingClientRect, SLOT_IntersectionObserverEntry_intersectionRatio,
     SLOT_IntersectionObserverEntry_intersectionRect, SLOT_IntersectionObserverEntry_isIntersecting, SLOT_IntersectionObserverEntry_rootBounds,
@@ -32,6 +32,7 @@ from fezzik.engine.js_tables import (IF_DocumentType, IF_Attr, IF_DOMImplementat
     SLOT_ResizeObserverEntry_devicePixelContentBoxSize, SLOT_ResizeObserverEntry_target, SLOT_ResizeObserverSize_blockSize,
     SLOT_ResizeObserverSize_inlineSize, SLOT_TreeWalker_filter, SLOT_TreeWalker_root, SLOT_TreeWalker_whatToShow, interfaceOfTag);
 from fezzik.engine.js_xml import (readXml, writeFault);
+from fezzik.engine.js_xpath import (PathMeter, PathPlan, PathPrefixes, PathRun, V_FLAG, V_NODES, V_NUMBER, XPathFault, attributeOfKey, keyOfAttribute, nodeOfKey, readPath);
 from fezzik.engine.scripting import (ScriptHost, ScriptWorld);
 from fezzik.js.engine import (HOST_LOOK, JsLimits);
 from fezzik.js.objects import (D1, D4);
@@ -47,6 +48,21 @@ class ScriptFilter implements NodeFilter {
         self.f = f;
     }
     pub safe func accept(n: int): int { return self.world.filtered(self.f, n); }
+}
+
+class ScriptPrefixes implements PathPrefixes {
+    let world: JsNodes;
+    let resolver: int;
+    pub func constructor(world: JsNodes, resolver: int) {
+        self.world = world;
+        self.resolver = resolver;
+    }
+    pub safe func spaceOfPrefix(prefix: string): string { return self.world.spaceFrom(self.resolver, prefix); }
+}
+class ScriptMeter implements PathMeter {
+    let world: JsNodes;
+    pub func constructor(world: JsNodes) { self.world = world; }
+    pub safe func looked(nodes: int): void { self.world.vm.countWork(nodes); }
 }
 
 class MutationCall implements MutationCallback {
@@ -92,6 +108,8 @@ pub abstract class JsNodes : JsEvents {
     let focusWatch: FocusWatch = FocusWatch();
     var attrs: dict[int, AttrData] = {};
     var walkers: dict[int, TreeWalker] = {};
+    var pathPlans: dict[int, PathPlan] = {};
+    var pathAnswers: dict[int, PathAnswer] = {};
     var iterators: dict[int, NodeIterator] = {};
     var ranges: dict[int, bool] = {};
     # Observers that watch something, by their numbers.
@@ -398,6 +416,12 @@ pub abstract class JsNodes : JsEvents {
             let made = self.addNode(d, self.ok(self.doc.createElementNS(space ?? "", name)));
         }
         return d;
+    }
+
+    pub override safe func Document_createCDATASection(t: int, data: string): int {
+        if (!self.xmlKinds.containsKey(t)) { self.fail("NotSupportedError", "This operation is not supported for HTML documents."); }
+        if (data.contains("]]>")) { self.fail("InvalidCharacterError", "String cannot contain ']]>' since that is the end delimiter of a CData section."); }
+        return self.doc.createData(data);
     }
 
     pub override safe func Document_createElement(t: int, name: string, options: int): int {
@@ -898,6 +922,106 @@ pub abstract class JsNodes : JsEvents {
         let done = self.host.editor().move(asciiLower(granularity), way == "forward" or way == "right", extend);
     }
 
+    # ---------------------------------------------------------------- XPath
+
+    pub safe func spaceFrom(resolver: int, prefix: string): string {
+        if (!isObj(resolver)) { return ""; }
+        let given = [self.vm.str(prefix)];
+        let v = if (self.vm.isCallable(resolver)) { self.called(resolver, UNDEF, given) } else { self.callNamed(resolver, "lookupNamespaceURI", given) };
+        return if (isNullish(v)) { "" } else { self.vm.toText(v) };
+    }
+    safe func pathPlan(expression: string, resolver: int): PathPlan {
+        try {
+            return readPath(expression, ScriptPrefixes(self, resolver));
+        } catch (XPathFault as e) {
+            self.fail(e.kind, e.message);
+            throw e;
+        }
+    }
+    pub override safe func newPathExpression(expression: string, resolver: int): int {
+        let plan = self.pathPlan(expression, resolver);
+        let n = self.nextNumber();
+        self.pathPlans[n] = plan;
+        self.weighs(256 + plan.all.length() * 400);
+        return self.newObjectAt(IF_XPathExpression, n);
+    }
+    pub override safe func evaluatedPath(expression: string, context: int, resolver: int, kind: int): int {
+        let known = self.pathContext(context);
+        let plan = self.pathPlan(expression, resolver);
+        # The resolver may have changed the document.
+        return self.pathResult(plan, self.pathContext(context), kind);
+    }
+    pub override safe func XPathExpression_evaluate(t: int, o: int, context: int, kind: int, used: int): int { return self.pathResult(self.pathPlans[t], self.pathContext(context), kind); }
+
+    safe func pathContext(v: int): int {
+        if (!self.isA(v, IF_Attr)) {
+            let n = self.nodeArgument(v, IF_Node, false);
+            let type_ = self.doc.nodeType(n);
+            if (type_ == 10 or type_ == 11) { self.fail("NotSupportedError", "The node provided cannot be the context of an XPath expression."); }
+            return n;
+        }
+        let d = self.attr(v);
+        var a = if (d.element < 0) { -1 } else { self.doc.tree.attrs[d.element] };
+        while (a >= 0) {
+            if (self.doc.tree.attrName[a] == d.name) { return keyOfAttribute(d.element, a); }
+            a = self.doc.tree.attrNext[a];
+        }
+        return self.fail("NotSupportedError", "The attribute stands at no element.");
+    }
+
+    safe func pathResult(plan: PathPlan, key: int, kind: int): int {
+        if (kind > 9) { self.fail("NotSupportedError", "The result type " + kind.to_string() + " is not known."); }
+        let node = nodeOfKey(key);
+        let run = PathRun(self.doc, plan, !self.xmlKinds.containsKey(self.doc.ownerDocument(node)), ScriptMeter(self));
+        try {
+            let v = run.value(plan.top, key, 1, 1);
+            let type_ = if (kind != 0) { kind } else if (v.kind == V_NODES) { 4 } else { v.kind };
+            let r = PathAnswer(type_, self.doc.structure);
+            if (type_ == V_NUMBER) { r.number = run.asNumber(v); }
+            else if (type_ == V_FLAG) { r.flag = run.asFlag(v); }
+            else if (type_ < 4) { r.text = run.asText(v); }
+            else if (v.kind != V_NODES) { self.vm.throwType("The result is not a node set, and therefore cannot be converted to the desired type."); }
+            else { run.sort(v); }
+            let n = self.nextNumber();
+            self.pathAnswers[n] = r;
+            let o = self.newObjectAt(IF_XPathResult, n);
+            if (type_ < 4) { return o; }
+            r.count = if (type_ > 7 and v.nodes.length() > 1) { 1 } else { v.nodes.length() };
+            self.vm.keepTemp(o);
+            let row = self.vm.newArray(r.count);
+            self.setHidden(o, "nodes", row);
+            for (var i = 0; i < r.count; i = i + 1) {
+                let at = v.nodes[i];
+                let a = attributeOfKey(at);
+                self.vm.push(row, if (a >= 0) { self.attrObjectAt(nodeOfKey(at), a) } else { self.wrap(at) });
+            }
+            self.vm.countWork(r.count);
+            return o;
+        } catch (XPathFault as e) {
+            return self.fail(e.kind, e.message);
+        }
+    }
+    # The result, which must be of a type between these.
+    pub override safe func pathAnswer(t: int, first: int, last: int): PathAnswer {
+        let r = self.pathAnswers[t];
+        if (r.type_ < first or r.type_ > last) { self.vm.throwType("The result type is " + r.type_.to_string() + ", which has no such value."); }
+        return r;
+    }
+    safe func pathNode(o: int, r: PathAnswer, i: int): int { return if (i < r.count) { self.vm.get(self.hidden(o, "nodes"), ofNum(i)) } else { NULL }; }
+    pub override safe func XPathResult_singleNodeValue(t: int, o: int): int { return self.pathNode(o, self.pathAnswer(t, 8, 9), 0); }
+    pub override safe func XPathResult_snapshotItem(t: int, o: int, index: int): int { return self.pathNode(o, self.pathAnswer(t, 6, 7), index); }
+    pub override safe func XPathResult_invalidIteratorState(t: int, o: int): bool {
+        let r = self.pathAnswers[t];
+        return (r.type_ == 4 or r.type_ == 5) and r.structure != self.doc.structure;
+    }
+    pub override safe func XPathResult_iterateNext(t: int, o: int): int {
+        let r = self.pathAnswer(t, 4, 5);
+        if (r.structure != self.doc.structure) { self.fail("InvalidStateError", "The document has mutated since the result was returned."); }
+        let i = r.at;
+        r.at = i + 1;
+        return self.pathNode(o, r, i);
+    }
+
     # ---------------------------------------------------------------- walkers
 
     pub safe func filtered(f: int, n: int): int {
@@ -1362,6 +1486,7 @@ pub abstract class JsNodes : JsEvents {
                 return self.doc.firstChild(from_);
             }
             3 => { out.push(escaped(self.doc.data(n), false)); }
+            4 => { out.push("<![CDATA[" + self.doc.data(n) + "]]>"); }
             7 => { out.push("<?" + self.doc.nodeName(n) + " " + self.doc.data(n) + "?>"); }
             8 => { out.push("<!--" + self.doc.data(n) + "-->"); }
             10 => {
@@ -1424,6 +1549,8 @@ pub abstract class JsNodes : JsEvents {
         match (i) {
             IF_Attr => { safe { m.attrs = {n: v for (n, v) in m.attrs.entries() if !gone.hasGone(n)}; } }
             IF_TreeWalker => { safe { m.walkers = {n: v for (n, v) in m.walkers.entries() if !gone.hasGone(n)}; } }
+            IF_XPathExpression => { safe { m.pathPlans = {n: v for (n, v) in m.pathPlans.entries() if !gone.hasGone(n)}; } }
+            IF_XPathResult => { safe { m.pathAnswers = {n: v for (n, v) in m.pathAnswers.entries() if !gone.hasGone(n)}; } }
             IF_NodeIterator => {
                 for (t in gone.numbers) { self.iterators[t].detach(); }
                 safe { m.iterators = {n: v for (n, v) in m.iterators.entries() if !gone.hasGone(n)}; }
