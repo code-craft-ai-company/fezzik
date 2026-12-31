@@ -29,7 +29,7 @@ from fezzik.js.machine import (JsMachine, FR_PC, FR_FP, FR_CODE, FR_DST, FR_ARGC
 from fezzik.js.intl_locale import (LocaleData);
 from fezzik.js.zones import (Zone);
 from fezzik.js.normalize import (Normalizer);
-from fezzik.js.regexp_compile import (RegExpProgram);
+from fezzik.js.regexp_compile import (RegExpProgram, weightOfRegExp);
 from fezzik.js.regexp_run import (Subject);
 from fezzik.js.ast import (FN_STRICT, FN_ASYNC, FN_GENERATOR, FN_DERIVED);
 from fezzik.js.bytecode import (X_ADD, X_ADDFIELD, X_ADDI, X_ADDPRIV, X_AITERCALL, X_AITERCLOSE, X_ARGS, X_ARRHOLE, X_ARRPUSH, X_ARRSPREAD, X_ASYNCSTART, X_AWAIT,
@@ -100,11 +100,21 @@ pub abstract class Interp : JsMachine {
     pub var registries: list[int] = [];
     ## The compiled expressions, and their numbers by flags and source.
     pub var regexps: list[RegExpProgram] = [];
+    # A key whose expression is gone has -1 until the table is made anew: taking one out of a dict costs a walk through all of it.
     pub var regexpNumbers: dict[string, int] = {};
+    var goneNumbers: int = 0;
+    # Twice the bytes of those keys, a part of `codeBytes`.
+    var goneBytes: int = 0;
     # By number: how many RegExp objects use it, and its key. A thousand or so stay without any use.
     var regexpUses: list[int] = [];
     var regexpKeys: list[string] = [];
+    # What each counts for in `codeBytes`; 0 when it is gone.
+    var regexpWeights: list[int] = [];
     var freeRegexps: list[int] = [];
+    # How many have no use.
+    var idleRegexps: int = 0;
+    # Stands for those that are gone.
+    let noRegExp: RegExpProgram = RegExpProgram([], 0, [], [], 0, [], [0], [], [], [], false, false, false, false, false, None);
 
     ## The program of a RegExp object, which `compile` or the collector may replace meanwhile.
     pub func regexpAt(i: int): RegExpProgram { return self.regexps[i]; }
@@ -112,33 +122,99 @@ pub abstract class Interp : JsMachine {
     ## Registers a compiled expression; answers its number.
     pub func addRegExp(p: RegExpProgram, key: string): int {
         let m = self;
+        let weight = weightOfRegExp(p) + key.byteLength() * 2;
+        # Those without any use make room first.
+        if (self.idleRegexps > 0 and self.codeBytes + weight > self.mostCode / 4) { self.dropIdle(); }
+        self.roomForCode(weight, false);
         var i = self.regexps.length();
         if (self.freeRegexps.length() > 0) {
             i = m.freeRegexps.pop();
             m.regexps[i] = p;
             m.regexpUses[i] = 0;
             m.regexpKeys[i] = key;
+            m.regexpWeights[i] = weight;
         } else {
             m.regexps.push(p);
             m.regexpUses.push(0);
             m.regexpKeys.push(key);
+            m.regexpWeights.push(weight);
+        }
+        if ((self.regexpNumbers.get(key) ?? 0) == -1) {
+            let bytes_ = key.byteLength() * 2;
+            safe {
+                m.goneNumbers = m.goneNumbers - 1;
+                m.goneBytes = m.goneBytes - bytes_;
+                m.codeBytes = m.codeBytes - bytes_;
+            }
         }
         m.regexpNumbers[key] = i;
         # The program lies outside of the heap.
-        safe { m.fresh = m.fresh + p.code.length() + p.setData.length() + 100; }
+        safe {
+            m.idleRegexps = m.idleRegexps + 1;
+            m.fresh = m.fresh + weight / 8;
+        }
+        self.codeCame(weight);
         return i;
     }
 
-    ## A RegExp object `by` more (or less) has the expression.
+    ## Counts the RegExp objects that use a program. Without any it stays for a while: the same expression often comes again.
     pub func useRegExp(i: int, by: int): void {
         let m = self;
-        m.regexpUses[i] = self.regexpUses[i] + by;
-        if (self.regexpUses[i] > 0 or self.regexps.length() - self.freeRegexps.length() < 1000) { return; }
+        let had = self.regexpUses[i];
+        m.regexpUses[i] = had + by;
+        if (had == 0 and by > 0) { safe { m.idleRegexps = m.idleRegexps - 1; } }
+        if (had + by > 0) { return; }
+        safe { m.idleRegexps = m.idleRegexps + 1; }
+        if (self.regexps.length() - self.freeRegexps.length() < 1000 and self.codeBytes < self.mostCode / 4) { return; }
+        self.dropRegExp(i);
+    }
+
+    func dropIdle(): void {
+        for (var i = 0; i < self.regexps.length(); i = i + 1) {
+            if (self.regexpUses[i] == 0 and self.regexpWeights[i] > 0) { self.dropRegExp(i); }
+        }
+    }
+
+    # One without any use.
+    func dropRegExp(i: int): void {
+        let m = self;
         let key = self.regexpKeys[i];
-        if ((self.regexpNumbers.get(key) ?? -1) == i) { m.regexpNumbers.remove(key); }
+        safe {
+            m.idleRegexps = m.idleRegexps - 1;
+            m.codeBytes = m.codeBytes - m.regexpWeights[i];
+        }
+        if ((self.regexpNumbers.get(key) ?? -1) == i) {
+            # The table keeps the key for now, and it counts as long.
+            let bytes_ = key.byteLength() * 2;
+            m.regexpNumbers[key] = -1;
+            safe {
+                m.goneNumbers = m.goneNumbers + 1;
+                m.goneBytes = m.goneBytes + bytes_;
+                m.codeBytes = m.codeBytes + bytes_;
+            }
+        }
         m.regexpKeys[i] = "";
-        m.regexps[i] = self.regexps[0];
+        m.regexpWeights[i] = 0;
+        m.regexps[i] = self.noRegExp;
         m.freeRegexps.push(i);
+        let many = self.goneNumbers > 1000 and self.goneNumbers * 2 > self.regexpNumbers.length();
+        if (many or (self.goneBytes > 16000000 and self.goneBytes > self.codeBytes / 4)) { self.renumber(); }
+    }
+
+    # The table of the expressions without those that are gone.
+    func renumber(): void {
+        let m = self;
+        var numbers: dict[string, int] = {};
+        for (var i = 0; i < self.regexpKeys.length(); i = i + 1) {
+            let key = self.regexpKeys[i];
+            if (key != "" and (self.regexpNumbers.get(key) ?? -1) == i) { numbers[key] = i; }
+        }
+        safe {
+            m.regexpNumbers = numbers;
+            m.goneNumbers = 0;
+            m.codeBytes = m.codeBytes - m.goneBytes;
+            m.goneBytes = 0;
+        }
     }
 
     pub override func finalizeCell(a: int): void {
