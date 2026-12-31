@@ -2,12 +2,12 @@
 
 # Loading for JavaScript: Headers, Request, Response, fetch and XMLHttpRequest.
 
-from fezzik.compress.packed import (Packed, bytesOfPacked, packed);
+from fezzik.compress.packed import (Packed, bytesOfPacked, packed, partOfPacked);
 from fezzik.dom.syntax import (asciiLower, asciiUpper, sameNoCase);
-from fezzik.encoding.decode import (decodeText, decodeTextOf, decodeWithoutBom, encodingFromLabel);
+from fezzik.encoding.decode import (decodeText, decodeTextOf, decodeWithoutBom, encodingFromBom, encodingFromLabel);
 from fezzik.engine.js_base import (GoneOnes, JsBase);
 from fezzik.engine.js_clone import (JsClone);
-from fezzik.engine.js_data import (JsData, hexText, intsOf, parameterOf, sortedTexts, utf8);
+from fezzik.engine.js_data import (JsData, hexText, intsOf, parameterOf, sortedTexts, utf8, wholeLength);
 from fezzik.engine.js_data_types import (Arriving, BlobData, BodyData, Extracted, FormValue, Xhr);
 from fezzik.engine.js_events import (HostCallback);
 from fezzik.engine.js_html import (JsHtml);
@@ -59,6 +59,11 @@ pub class PartCalls implements StreamListener {
         f(error);
     }
 }
+
+# So often at most the listeners of a request hear that more has come, ms.
+const PART_PAUSE: float = 50.0;
+# As much as an answer that comes whole can have.
+const MOST_ANSWER: int = 536870912;
 
 # A guard of a Headers object: who may change what.
 const FREE: int = 0;
@@ -768,11 +773,19 @@ pub abstract class JsNet : JsData {
         x.round = x.round + 1;
         if (x.request >= 0) { self.host.cancelFetch(x.request); }
         if (x.timer != 0) { self.host.clearTimer(x.timer); }
+        if (x.partTimer != 0) { self.host.clearTimer(x.partTimer); }
         if (x.sent) { self.letGo(o); }
         x.request = -1;
         x.timer = 0;
+        x.partTimer = 0;
         x.sent = false;
         x.answer = None;
+        x.inParts = false;
+        x.total = 0;
+        x.toldSize = 0;
+        x.toldAt = 0.0;
+        x.text = "";
+        x.textAt = 0;
         x.status = 0;
         x.statusText = "";
         x.url = "";
@@ -874,22 +887,31 @@ pub abstract class JsNet : JsData {
         self.progress(t, "loadstart", 0, 0);
         if (size > 0) { self.progress(upload, "loadstart", 0, size); }
         if (x.round != round or x.state != 1) { return; }
-        x.request = self.host.fetch(request, FetchCallback(func(r: ScriptResponse): void {
-            let act = func(): int {
-                if (w.requests.containsKey(t)) { if (w.xhr(o).round == round) { w.arrived(o, t, round, r, size); } }
-                return UNDEF;
-            };
-            w.enter(act);
-        }));
-        if (x.timeout > 0) {
-            x.timer = self.host.setTimer(x.timeout as float, false, HostCallback(func(time: float): void {
+        if (self.inParts(request)) { self.sendForParts(o, t, request, size); } else {
+            x.request = self.host.fetch(request, FetchCallback(func(r: ScriptResponse): void {
                 let act = func(): int {
-                    if (w.requests.containsKey(t)) { if (w.xhr(o).round == round) { w.broke(o, "timeout"); } }
+                    if (w.isRound(o, t, round)) { w.arrived(o, t, round, r, size); }
                     return UNDEF;
                 };
                 w.enter(act);
             }));
         }
+        if (x.timeout > 0) {
+            x.timer = self.host.setTimer(x.timeout as float, false, HostCallback(func(time: float): void {
+                let act = func(): int {
+                    if (w.isRound(o, t, round)) { w.broke(o, "timeout"); }
+                    return UNDEF;
+                };
+                w.enter(act);
+            }));
+        }
+    }
+
+    # Whether the object is there still and has not begun something else.
+    safe func isRound(o: int, t: int, round: int): bool {
+        if (!self.requests.containsKey(t)) { return false; }
+        let x = self.xhr(o);
+        return x.round == round;
     }
 
     safe func accept(o: int, r: ScriptResponse): void {
@@ -904,29 +926,155 @@ pub abstract class JsNet : JsData {
     safe func arrived(o: int, t: int, round: int, r: ScriptResponse, sent: int): void {
         let x = self.xhr(o);
         x.request = -1;
-        if (r.kind == "error") {
-            self.broke(o, "error");
-            return;
-        }
-        let upload = self.numberOfObject(self.hidden(o, "upload"));
-        if (sent > 0) { for (kind in ["progress", "load", "loadend"]) { self.progress(upload, kind, sent, sent); } }
-        self.accept(o, r);
-        self.moveTo(o, 2);
-        if (x.round != round) { return; }
+        if (!self.answerBegins(o, t, round, r, sent)) { return; }
         let n = r.body.length();
         if (n > 0) {
             self.moveTo(o, 3);
             if (x.round == round) { self.progress(t, "progress", n, n); }
         }
-        if (x.round != round) { return; }
+        if (x.round == round) { self.answerEnds(o, t, round, n, n); }
+    }
+    # The answer's head is there. False: a listener ended the request, or it failed.
+    safe func answerBegins(o: int, t: int, round: int, r: ScriptResponse, sent: int): bool {
+        let x = self.xhr(o);
+        if (r.kind == "error") {
+            self.broke(o, "error");
+            return false;
+        }
+        let upload = self.numberOfObject(self.hidden(o, "upload"));
+        if (sent > 0) {
+            for (kind in ["progress", "load", "loadend"]) {
+                self.progress(upload, kind, sent, sent);
+                if (x.round != round) { return false; }
+            }
+        }
+        self.accept(o, r);
+        self.moveTo(o, 2);
+        return x.round == round;
+    }
+    safe func answerEnds(o: int, t: int, round: int, n: int, total: int): void {
+        let x = self.xhr(o);
         if (x.timer != 0) { self.host.clearTimer(x.timer); }
         x.timer = 0;
         x.sent = false;
         self.letGo(o);
         self.moveTo(o, 4);
         if (x.round != round) { return; }
-        self.progress(t, "load", n, n);
-        if (x.round == round) { self.progress(t, "loadend", n, n); }
+        self.progress(t, "load", n, total);
+        if (x.round == round) { self.progress(t, "loadend", n, total); }
+    }
+
+    # The body is handed on while it comes.
+    safe func sendForParts(o: int, t: int, request: ScriptRequest, sent: int): void {
+        let w = self;
+        let x = self.xhr(o);
+        let round = x.round;
+        x.inParts = true;
+        x.request = self.host.fetchParts(request, PartCalls(func(r: ScriptResponse): void {
+            let act = func(): int {
+                if (w.isRound(o, t, round)) {
+                    w.xhr(o).total = bodyLength(r.headers);
+                    let goesOn = w.answerBegins(o, t, round, r, sent);
+                }
+                return UNDEF;
+            };
+            w.enter(act);
+        }, func(part: bytes): void {
+            let act = func(): int {
+                if (w.isRound(o, t, round)) { w.addPart(o, t, round, part); }
+                return UNDEF;
+            };
+            w.enter(act);
+        }, func(error: string): void {
+            let act = func(): int {
+                if (w.isRound(o, t, round)) { w.partsEnd(o, t, round, error == ""); }
+                return UNDEF;
+            };
+            w.enter(act);
+        }));
+    }
+    safe func addPart(o: int, t: int, round: int, part: bytes): void {
+        let x = self.xhr(o);
+        if (part.length() > MOST_ANSWER - self.bodySize(x)) {
+            self.broke(o, "error");
+            return;
+        }
+        match (x.answer) {
+            Some(r) => { r.body.add(part); }
+            None => { return; }
+        }
+        self.weighs(part.length());
+        let left = x.toldAt + PART_PAUSE - self.host.now();
+        if (left <= 0.0) {
+            self.tellPart(o, t, round);
+            return;
+        }
+        if (x.partTimer != 0) { return; }
+        let w = self;
+        x.partTimer = self.host.setTimer(left, false, HostCallback(func(time: float): void {
+            let act = func(): int {
+                if (w.isRound(o, t, round)) {
+                    w.xhr(o).partTimer = 0;
+                    w.tellPart(o, t, round);
+                }
+                return UNDEF;
+            };
+            w.enter(act);
+        }));
+    }
+    safe func tellPart(o: int, t: int, round: int): void {
+        let x = self.xhr(o);
+        x.toldAt = self.host.now();
+        x.toldSize = self.bodySize(x);
+        self.moveTo(o, 3);
+        if (x.round == round) { self.progress(t, "progress", x.toldSize, x.total); }
+    }
+    safe func partsEnd(o: int, t: int, round: int, isWhole: bool): void {
+        let x = self.xhr(o);
+        if (!isWhole or x.answer.is_none()) {
+            self.broke(o, "error");
+            return;
+        }
+        x.request = -1;
+        if (x.partTimer != 0) { self.host.clearTimer(x.partTimer); }
+        x.partTimer = 0;
+        if (self.bodySize(x) != x.toldSize) { self.tellPart(o, t, round); }
+        if (x.round == round) { self.answerEnds(o, t, round, self.bodySize(x), x.total); }
+    }
+    safe func bodySize(x: Xhr): int {
+        match (x.answer) {
+            Some(r) => { return r.body.length(); }
+            None => { return 0; }
+        }
+    }
+    # What has come as text; the beginning of a character waits for the rest of it.
+    safe func textSoFar(given: Xhr, r: ScriptResponse, name: string): string {
+        let x = given;
+        let n = r.body.length();
+        let isWhole = x.state == 4;
+        if (x.textAt == 0) {
+            if (n < 3 and !isWhole) { return ""; }
+            let start = partOfPacked(r.body, 0, 3);
+            let mark = encodingFromBom(start);
+            x.textName = if (mark == "") { name } else { mark };
+            x.textAt = if (mark == "") { 0 } else if (mark == "utf-8") { 3 } else { 2 };
+        }
+        if (x.textAt == n) { return x.text; }
+        if (!x.textName.startsWith("utf-")) {
+            # Where a character of these ends is known only from the beginning on.
+            let all = decodeTextOf(r.body, x.textName);
+            if (isWhole) {
+                x.text = all;
+                x.textAt = n;
+            }
+            return all;
+        }
+        let fresh = partOfPacked(r.body, x.textAt, n - x.textAt);
+        let whole = if (isWhole) { fresh.length() } else { wholeLength(intsOf(fresh), x.textName) };
+        let part = partOfPacked(r.body, x.textAt, whole);
+        x.text = x.text + decodeWithoutBom(part, x.textName);
+        x.textAt = x.textAt + whole;
+        return x.text;
     }
     # `kind`: error, timeout or abort.
     safe func broke(o: int, kind: string): void {
@@ -977,7 +1125,8 @@ pub abstract class JsNet : JsData {
         match (x.answer) {
             Some(r) => {
                 let label = parameterOf(self.answerMime(x, r), "charset") ?? "";
-                return decodeTextOf(r.body, encodingFromLabel(label) ?? "utf-8");
+                let name = encodingFromLabel(label) ?? "utf-8";
+                return if (x.inParts) { self.textSoFar(x, r, name) } else { decodeTextOf(r.body, name) };
             }
             None => { return ""; }
         }
@@ -1060,6 +1209,19 @@ pub abstract class JsNet : JsData {
         }
         super.releaseData(i, gone);
     }
+}
+
+# What `Content-Length` says of a body that nothing packed; 0: not known.
+func bodyLength(headers: list[(string, string)]): int {
+    if (joinedHeader(headers, "content-encoding").is_some()) { return 0; }
+    let s = joinedHeader(headers, "content-length") ?? "";
+    var n = 0;
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let d = (s.byteAt(i) as int) - 48;
+        if (d < 0 or d > 9 or i > 14) { return 0; }
+        n = n * 10 + d;
+    }
+    return n;
 }
 
 safe func option_(w: JsNet, o: int, name: string): int {

@@ -1634,6 +1634,91 @@ class GatedWeb implements Connector {
     pub override func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { return GatedDialing(self.gate); }
 }
 
+# A server whose answer comes in pieces: `cuts` says where each ends, and `count` of them may come; after the last the line closes.
+class PieceWeb implements Connector {
+    pub let whole: bytes;
+    pub let cuts: list[int];
+    pub var count: int = 1;
+    pub var closed: int = 0;
+    pub func constructor(whole: bytes, cuts: list[int]) {
+        self.whole = whole;
+        self.cuts = cuts;
+    }
+    pub safe modifier func let_(count: int): void { self.count = count; }
+    pub safe modifier func lineCloses(): void { self.closed = self.closed + 1; }
+    pub func connect(host: string, port: int): Connection { return PieceLine(self); }
+    pub override func tells(): bool { return true; }
+    pub override func canDial(): bool { return true; }
+    pub override func dial(host: string, port: int, rule: Option[AddressRule]): Dialing { return PieceDialing(self); }
+}
+class PieceDialing implements Dialing {
+    let web: PieceWeb;
+    pub func constructor(web: PieceWeb) { self.web = web; }
+    pub func poll(): int { return 1; }
+    pub func why(): string { return ""; }
+    pub func connection(): Connection { return PieceLine(self.web); }
+    pub func drop(): void {}
+}
+class PieceLine implements Connection {
+    let web: PieceWeb;
+    var at: int = 0;
+    pub func constructor(web: PieceWeb) { self.web = web; }
+    pub override safe func ready(): int { return if (self.at < self.web.count) { 1 } else { 0 }; }
+    pub safe modifier func receive(): Held {
+        let i = self.at;
+        self.at = i + 1;
+        if (i >= self.web.cuts.length()) { return Held(b""); }
+        var out: list[int] = [];
+        for (k in (if (i == 0) { 0 } else { self.web.cuts[i - 1] })..self.web.cuts[i]) { out.push(self.web.whole[k] as int); }
+        return Held(bytesFromInts(out));
+    }
+    pub func sendRaw(data: Held): void {}
+    pub safe modifier func close(): void { self.web.lineCloses(); }
+}
+
+# An answer that nothing keeps comes to an XMLHttpRequest while it is on its way.
+safe func test_js_xhr_in_parts(): void {
+    let head = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\n";
+    let n = head.byteLength();
+    let web = PieceWeb(bytesOf(head + "one \u{E9}\u{20AC}"), [n, n + 5, n + 7, n + 9]);
+    let r = Rig({"a": """<!DOCTYPE html><title>T</title><script>
+      const go = (type, more) => { const x = new XMLHttpRequest(); x.open('GET', 'http://b.test/'); x.setRequestHeader('Accept', 'text/event-stream'); x.responseType = type;
+        for (const k of ['progress', 'load', 'error', 'abort', 'loadend']) x.addEventListener(k, e => { console.log(k, e.loaded, e.total, e.lengthComputable); });
+        x.onreadystatechange = () => { let t; try { t = x.responseText; } catch (e) { t = e.name; } console.log(x.readyState, x.status, t, x.response instanceof ArrayBuffer ? x.response.byteLength : x.response === null); more?.(x); }; x.send(); return x; };
+      </script>"""}, None, None, Some(NetworkSession(web, TrustStore(), FarClock(), FarChance())));
+    let begin = func(call_: string): void {
+        safe {
+            web.let_(1);
+            r.site.lines.clear();
+            expect(r.page.evaluate(SCRIPT_JAVASCRIPT, call_ + "; 1").is_ok(), call_);
+            r.wait(100.0);
+        }
+    };
+    let next = func(count: int): string {
+        safe {
+            r.site.lines.clear();
+            web.let_(count);
+            r.wait(200.0);
+            return r.said();
+        }
+    };
+    r.open("a");
+    begin("go('')");
+    expectEq(r.said(), "2 200  false", "the head");
+    expectEq(next(2), "3 200 one  false|progress 5 9 true", "half a character waits");
+    expectEq(next(3), "3 200 one \u{E9} false|progress 7 9 true", "for the rest of it");
+    expectEq(next(4), "3 200 one \u{E9}\u{20AC} false|progress 9 9 true|4 200 one \u{E9}\u{20AC} false|load 9 9 true|loadend 9 9 true", "the end");
+
+    begin("go('arraybuffer')");
+    expectEq(next(4), "3 200 InvalidStateError true|progress 5 9 true|3 200 InvalidStateError true|progress 9 9 true|4 200 InvalidStateError 9|load 9 9 true|loadend 9 9 true", "bytes, all at once");
+
+    begin("go('', x => { if (x.readyState === 3) x.abort(); })");
+    let closed = web.closed;
+    expectEq(next(2), "3 200 one  false|4 0  false|abort 0 0 false|loadend 0 0 false", "a listener ends it");
+    expect(web.closed > closed, "the line is closed");
+    expectEq(next(4), "", "and nothing more comes");
+}
+
 # Servers that nobody reaches before the gate opens; `asked`: what came to them.
 class LateWeb implements Connector {
     let gate: BodyGate;
