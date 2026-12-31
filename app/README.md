@@ -12,7 +12,8 @@ is empty at first and `*` is refused. HOSTS is any of `--allow HOST` (this run),
 `--console` prints what pages write to their console, their errors and refused loads.
 On Linux each tab's site runs in a process of its own, without access to files or the network (`fezzik.process`). Frames have none: a frame of another site
 runs in the process of the page around it. Where the system cannot shut such a process in, pages show an error that says so.
-`--one-process` runs all pages in the window's process, for one run; the setting `page.processes` = `off` does it for good.
+`--one-process` runs all pages in the window's process, for one run; the setting `page.processes` = `off` does it for good. On Linux that process
+then lets its stack grow to 8 MB, whatever `ulimit -s` says. Each page's process gets as much. Where the hard limit is lower, Fezzik says so and ends.
 On macOS and Windows all pages run in the window's process, and `--processes` is refused (`PROCESSES_ON_…` in `hosts`).
 
 `example.com` covers the names below it, `example.com:8080` one port. A page from another host shows why it is not loaded.
