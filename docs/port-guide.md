@@ -113,6 +113,7 @@ frame or page, write the right-hand column. The full list, `docs/loup-findings.m
 | `f(l.slice(a, b)).m()` with a list `l`: the slice | `let x = f(l.slice(a, b)); x.m()` |
 | a list, or an object that is kept, given to a method of an interface; a struct given to a method of an interface that may answer it | the other side makes the object and answers it, and the caller fills it (`CacheStorage.place`); what is large goes beside the struct (`NetworkSession.lendBody`) |
 | `Some(func(…) { … })` with a function inside that writes a `nonlocal` of it: the write is lost, silently (bootstrap, loup#4685) | the function gets a name first: `let f = func(…) { … }; Some(f)` |
+| `match (r) { Ok(x) => { var said = ""; f(func() { nonlocal said; … }); … } }`: a `var` that is declared in a `match` arm, and written by a closure: the write is lost, silently, interpreted and native (bootstrap, loup#4597; right from Loup 1.36.3 on). Nor does a closure that only reads it see what the arm sets it to later | `var said = "";` before the `match` |
 | `self.o!` on a field that is an Option of such a struct (loup#2837); such a struct assigned to a `T?` field (loup#4680) | `match (self.o) { Some(s) => … }`; `self.o = Some(s);` |
 | `f() == g()` on new objects | `let a = f(); a == b` |
 | `for (x in d.get(k) ?? [])` where `k` is missing | `let l = d.get(k) ?? []; for (x in l) { … }` |

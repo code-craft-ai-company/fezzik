@@ -48,7 +48,7 @@ from fezzik.url.url import (parseUrl);
 from fezzik.shell.view import (PxRect, pxRect, KeyInput, MOD_CTRL, MOD_SHIFT, MOUSE_DOWN, MouseInput, WheelInput);
 from fezzik.files.linux import (linuxFiles);
 from fezzik.files.tests.scratch import (inScratch, link);
-from fezzik.ipc.messages import (AskHop, AskLoup, AskRedirect, DropLoup, Fetch, Fetched, FromPage, IpcHeader, IpcRequest, IpcResponse, IpcStored, ReadStored, SiteGuest, SiteHost, StreamData, Title, ToPage, ToWorker, encodeFromPage);
+from fezzik.ipc.messages import (Address, AskHop, AskLoup, AskRedirect, DropLoup, Fetch, Fetched, FromPage, IpcHeader, IpcRequest, IpcResponse, IpcStep, IpcStored, ReadStored, SiteGuest, SiteHost, StreamData, Title, ToPage, ToWorker, encodeFromPage);
 from fezzik.process.page_link import (PageLink, RedirectJudge);
 from fezzik.process.page_embedder import (MessageEmbedder);
 from fezzik.process.page_services import (MessageBackend);
@@ -76,7 +76,8 @@ func childRole() {
     if (arguments.contains(ROLE_NETWORK)) { exit(runNetworkProcess(LinuxProcesses(true), TinyConnector(), SystemEntropy(), arguments)); }
 }
 
-# Programs for Loup that never look at their connection, as while they compile; the second takes that many MB first.
+# Programs for Loup that never look at their connection, as while they compile; the second takes that many MB first. They end by themselves after
+# two minutes: a test that fails does not come to the end of them.
 const LOUP_THAT_COMPUTES: string = "--test-loup-computes";
 const LOUP_THAT_GROWS: string = "--test-loup-grows";
 const LOUP_SHUT_IN: string = "--test-loup-shut-in";
@@ -84,7 +85,9 @@ const LOUP_NOT_SHUT_IN: string = "--test-loup-not-shut-in";
 func computeForEver(megabytes: int): void {
     let all: list[bytes] = [];
     for (i in 0..megabytes) { all.push(manyBytes(1048576)); }
-    while (true) { if (all.length() > megabytes) { return; } }
+    let end_ = clockMs() + 120000;
+    while (clockMs() < end_) { if (all.length() > megabytes) { return; } }
+    exit(98);
 }
 
 # What starts helpers. A helper that gets here, with some other runner, ends: it would start its own, and those theirs.
@@ -2114,6 +2117,8 @@ class LoupSystem implements ProcessSystem {
     let real: LinuxProcesses;
     pub var pages: list[PlayedPage] = [];
     pub var loups: list[StartedHelper] = [];
+    pub var isMissing: bool = false;
+    pub var tries: int = 0;
     # Whether its pages are not played.
     let isReal: bool;
     pub func constructor(what: string, isReal: bool = false) {
@@ -2130,6 +2135,8 @@ class LoupSystem implements ProcessSystem {
         return Ok(h);
     }
     pub safe modifier func startLoup(memory: int): Result[StartedLoup, string] {
+        self.tries = self.tries + 1;
+        if (self.isMissing) { return Err("It does not start."); }
         match (self.real.startLoup(memory)) {
             Ok(s) => {
                 self.loups.push(s.helper);
@@ -2233,9 +2240,90 @@ safe func test_loup_starts() {
     s.close();
     for (h in system.loups) { expect(h.ending() != STILL_RUNS, "loup starts 5"); }
 }
+# The tab goes there, and a new process gets it. It is not shown yet.
+safe func newProcessFor(s: Setup, system: LoupSystem, w: Window, url: string): PlayedPage {
+    let before = system.pages.length();
+    w.page.navigate(url);
+    expect(until(s.engine, 5000, func(): bool { return system.pages.length() > before; }), "a process for " + url);
+    return system.pages[system.pages.length() - 1];
+}
+# The page has its document, so the tab shows it and leaves the one before.
+safe func isThere(s: Setup, p: PlayedPage, w: Window, url: string): void {
+    let told = p.guest.tell(FromPage.Address(Address(page = w.page.number(), url = url, at = 0, steps = [IpcStep(number = 1, isUnasked = false)])));
+    expect(until(s.engine, 5000, func(): bool { return w.page.url() == url and w.page.historyLength() > 0; }), "the tab shows " + url);
+}
+func running(system: LoupSystem): int {
+    var n = 0;
+    for (h in system.loups) { if (h.ending() == STILL_RUNS) { n = n + 1; } }
+    return n;
+}
+## A tab that goes from site to site does not get all programs: what it left gives its own up. Another tab keeps its own.
+safe func test_loup_of_a_tab() {
+    let system = LoupSystem(LOUP_THAT_COMPUTES);
+    let s = Setup(8, false, DirectFetcher(), [], 4294967296, "", Some(system));
+    s.settings.loup = true;
+    s.settings.mostLoups = 3;
+    let v = s.window("https://other.example/");
+    expect(loupFor(s, system.pages[0]).0, "loup of a tab 1");
+    let w = s.window("https://a.example/");
+    var here = system.pages[1];
+    var left = here;
+    expect(loupFor(s, here).0, "loup of a tab 2");
+    isThere(s, here, w, "https://a.example/");
+    var since = clockMs();
+    for (name in ["b", "c", "d", "e", "f"]) {
+        let url = i"https://{$ name $}.example/";
+        left = here;
+        here = newProcessFor(s, system, w, url);
+        let (yes, why) = loupFor(s, here);
+        expect(yes, "loup of a tab 3: " + name + ": " + why);
+        expect(running(system) <= 3 and system.loups[0].ending() == STILL_RUNS, i"loup of a tab 4: {$ name $}: {$ running(system) $}");
+        since = clockMs();
+        isThere(s, here, w, url);
+    }
+    # No honest process does this: one that was left asks again. It is there for 3 s.
+    let last = system.loups.length() - 1;
+    var said = "";
+    match (left.guest.ask(FromPage.AskLoup(AskLoup()))) {
+        Ok(id) => {
+            let heard = until(s.engine, 2000, func(): bool {
+                nonlocal said;
+                safe {
+                    match (left.guest.receive()) {
+                        Some(m) => { match (m.message) { ToPage.LoupOpened(o) => { said = if (o.line.is_some()) { "a line" } else { o.why }; } _ => {} } }
+                        None => {}
+                    }
+                }
+                return said != "";
+            });
+            expect(said == "The page is gone." or (said == "" and clockMs() - since > 2500), "loup of a tab 5: " + said);
+        }
+        Err(e) => { expect(clockMs() - since > 2500, "loup of a tab 6: " + e); }
+    }
+    expect(system.loups.length() == last + 1 and system.loups[last].ending() == STILL_RUNS, "loup of a tab 7");
+    s.close();
+}
+## Who is refused because there are enough has not used up a start; a start that fails is one.
+safe func test_loup_asks_again() {
+    let system = LoupSystem(LOUP_THAT_COMPUTES);
+    let s = withLoup(system);
+    s.settings.mostLoups = 0;
+    for (k in 0..25) { expect(loupFor(s, system.pages[0]).1.contains("too many"), "loup asks again 1"); }
+    s.settings.mostLoups = 1;
+    let (yes, why) = loupFor(s, system.pages[0]);
+    expect(yes, "loup asks again 2: " + why);
+    s.close();
+    let none = LoupSystem("x");
+    none.isMissing = true;
+    let t = withLoup(none);
+    for (k in 0..25) { expect(!loupFor(t, none.pages[0]).0, "loup asks again 3"); }
+    expect(none.tries == 20, i"loup asks again 4: {$ none.tries $}");
+    t.close();
+}
 class FromSystem implements LoupStarter {
     let system: LoupSystem;
     pub func constructor(system: LoupSystem) { self.system = system; }
+    pub func loupRefusal(process: int): string { return ""; }
     pub safe func beginLoup(): Result[StartedLoup, string] { return self.system.startLoup(268435456); }
 }
 ## A program that has ended leaves nothing in the browser process.
@@ -2245,7 +2333,7 @@ safe func test_loup_starts_leave_nothing() {
     for (round in 0..11) {
         let one = LoupOfPage();
         for (k in 0..20) {
-            match (one.opened(starter).line) {
+            match (one.opened(starter, 0).line) {
                 Some(l) => { l.close(); }
                 None => { expect(false, "loup leaves 1"); }
             }
