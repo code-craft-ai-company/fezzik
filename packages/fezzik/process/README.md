@@ -21,7 +21,7 @@ Then, in the browser process:
   rules of a sandbox, which never share; when all are taken, a further one shows an error page; `share`: see "Tabs that share a process"; `spare`: one stands ready;
   `memory`: what a page process may hold; `home`: the user's home folder when it is not the system's; `limits`: see below; `hosts`, `hostHint`: the hosts that may be asked, as `HostList.add` of `fezzik.net` takes them. **Without them none is asked**; `setHosts` changes them.
 - `local.LocalEngine(engine)`: the same interfaces over `fezzik.engine` in this process.
-- `port`: the interfaces `PageEngine`, `EmbeddedPage` and `EngineMaker`. `evaluate` and `find` answer through a function.
+- `port`: the interfaces `PageEngine`, `EmbeddedPage` and `EngineMaker`. `evaluateText` and `searchText` answer through a function.
 - `network_pool.PoolFetcher(system, settings, most)`: requests in up to `most` network processes. `fetching.DirectFetcher()`: in the browser process, which waits
   for each.
 - Web sockets and bodies that come in parts are streams (`lines`, `page_lines`): the page reads them while the server sends, and a server waits when

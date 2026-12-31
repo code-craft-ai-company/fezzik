@@ -20,7 +20,7 @@ CURED = {"Folder", "PartFile", "ScriptSocket", "SocketListener", "StreamListener
          "ScriptWorld.dropNodes", "ScriptHost.writeIntoPage", "ScriptHost.startKeyframes", "ScriptHost.navigateTo", "ScriptHost.sendToBridge",
          "ScriptHost.askBridge", "PageServices.askEmbedder", "MemorySource", "Transport.toHandle", "Handle.asMemory",
          "PatternMatcher", "WorkerLine", "WasmHostFunction", "PictureAddress", "FontSource", "SharedMemory",
-         "Entropy", "CacheStorage"}
+         "Entropy", "CacheStorage", "EmbeddedPage.evaluateText", "EmbeddedPage.searchText", "EmbeddedPage.sendToPage"}
 # Why these may stay as they are.
 RARE = {
     "PartFile.finish": "once for a file, a short text",

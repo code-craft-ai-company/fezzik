@@ -19,7 +19,7 @@ from fezzik.net.sites import (siteOf);
 from fezzik.net.types import (Request, Response, headerOf, networkError);
 from fezzik.url.url import (parseUrl);
 from system.time import (monotonicNs);
-from .access_mirror import (AccessWay);
+from .access_mirror import (AccessWay, ReplyTaker);
 from .convert import (LABEL, LONG_TEXT, MOST_BODY_SENT, MOST_REQUEST, cutText, headersIn, headersOut, pairsIn, pairsOut);
 from .documents import (Documents, SENT_BY_PAGE);
 from .fetching import (Fetcher, PUMP_MS);
@@ -115,10 +115,39 @@ func nowMs(): int { return monotonicNs() / 1000000; }
 const ENDED: string = "The page's process has ended.";
 pub const MEMORY_OVER: string = "The page used too much memory.";
 
-# A native build does not free what a function holds that is taken out of a dict of functions; so the dict holds this.
+# A native build does not free what stands behind an interface when it is taken out of a dict; so the dict holds this.
 final class AwaitedAnswer {
-    pub let done: fn(Result[FromPage, string]): void;
-    pub func constructor(done: fn(Result[FromPage, string]): void) { self.done = done; }
+    pub let taker: ReplyTaker;
+    pub func constructor(taker: ReplyTaker) { self.taker = taker; }
+}
+# Answers go to objects and not to functions: a native build does not free a `Result` that a function gets.
+class NobodyWaits implements ReplyTaker {
+    pub func constructor() {}
+    pub func takeReply(got: FromPage): void {}
+    pub func takeNoReply(why: string): void {}
+}
+class PlaceReply implements ReplyTaker {
+    let process: SiteProcess;
+    let prefix: string;
+    pub func constructor(process: SiteProcess, prefix: string) {
+        self.process = process;
+        self.prefix = prefix;
+    }
+    pub func takeReply(got: FromPage): void { safe { self.process.forgot(self.prefix); } }
+    # What it does not know of it would go on with.
+    pub func takeNoReply(why: string): void { safe { self.process.end("It could not be told that a place in the storage is gone."); } }
+}
+class RedirectReply implements ReplyTaker {
+    let done: fn(string): void;
+    pub func constructor(done: fn(string): void) { self.done = done; }
+    pub func takeReply(got: FromPage): void {
+        let done = self.done;
+        done(verdictOf(got));
+    }
+    pub func takeNoReply(why: string): void {
+        let done = self.done;
+        done(why);
+    }
 }
 
 # A stream of a page, as its process knows it.
@@ -545,15 +574,7 @@ pub class SiteProcess implements LoadOwner, AccessWay {
         self.untold[prefix] = (self.untold.get(prefix) ?? 0) + 1;
         let me = self;
         let note = PlaceCleared(prefix = prefix);
-        self.ask(ToPage.PlaceCleared(note), func(r: Result[FromPage, string]): void {
-            safe {
-                match (r) {
-                    Ok(m) => { me.forgot(prefix); }
-                    # What it does not know of it would go on with.
-                    Err(why) => { me.end("It could not be told that a place in the storage is gone."); }
-                }
-            }
-        });
+        self.question(ToPage.PlaceCleared(note), PlaceReply(me, prefix));
     }
     safe modifier func forgot(prefix: string): void {
         let left = (self.untold.get(prefix) ?? 1) - 1;
@@ -573,20 +594,21 @@ pub class SiteProcess implements LoadOwner, AccessWay {
 
     pub safe modifier func tell(m: ToPage): bool { return !self.ended and self.host.tell(m).is_ok(); }
     pub safe modifier func answer(id: int, m: ToPage): bool { return !self.ended and self.host.answer(id, m).is_ok(); }
-    ## `done` gets the answer, or why there will be none.
-    ## The number of the question; 0 when `done` has been called already.
-    pub safe modifier func ask(m: ToPage, done: fn(Result[FromPage, string]): void): int {
+    ## `taker` gets the answer, or why there will be none.
+    ## The number of the question; 0 when it has heard already.
+    pub safe modifier func question(m: ToPage, taker: ReplyTaker): int {
         if (self.ended) {
-            done(Err("The page's process has ended."));
+            taker.takeNoReply("The page's process has ended.");
             return 0;
         }
         match (self.host.ask(m)) {
             Ok(id) => {
-                self.replies[id] = AwaitedAnswer(done);
+                self.replies[id] = AwaitedAnswer(taker);
                 return id;
             }
             Err(e) => {
-                done(Err(e));
+                let why = e;
+                taker.takeNoReply(why);
                 return 0;
             }
         }
@@ -614,8 +636,8 @@ pub class SiteProcess implements LoadOwner, AccessWay {
         self.spare = [];
         self.dropStreams(-1);
         for (w in waiting) {
-            let done = w.done;
-            done(Err("The page's process has ended."));
+            let taker = w.taker;
+            taker.takeNoReply("The page's process has ended.");
         }
         # How it ended is known only now.
         self.owner.over(self, if (why == ENDED and self.helper.ending() == EXIT_MEMORY) { MEMORY_OVER } else { why });
@@ -661,7 +683,7 @@ pub class SiteProcess implements LoadOwner, AccessWay {
         }
         if (self.pages.len() > 0 and now - self.heard > QUIET_MS and self.pinged < 0) {
             self.pinged = now;
-            self.ask(ToPage.Ping(Ping(number = 1)), func(r: Result[FromPage, string]): void {});
+            self.question(ToPage.Ping(Ping(number = 1)), NobodyWaits());
         }
         if (self.pinged >= 0 and now - self.pinged > HANG_MS) { self.end("The page does not respond."); }
         return n > 0;
@@ -712,7 +734,7 @@ pub class SiteProcess implements LoadOwner, AccessWay {
                         None => { let some = self.host.wait(20); }
                     }
                 }
-                self.replies[id] = AwaitedAnswer(func(r: Result[FromPage, string]): void {});
+                self.replies[id] = AwaitedAnswer(NobodyWaits());
                 return "The page does not respond.";
             }
             Err(e) => { return e; }
@@ -721,12 +743,7 @@ pub class SiteProcess implements LoadOwner, AccessWay {
 
     pub safe modifier func judge(ask: int, url: string, method: string, done: fn(string): void): int {
         let note = AskRedirect(ask = ask, url = url, method = method);
-        return self.ask(ToPage.AskRedirect(note), func(r: Result[FromPage, string]): void {
-            match (r) {
-                Ok(m) => { done(verdictOf(m)); }
-                Err(e) => { done(e); }
-            }
-        });
+        return self.question(ToPage.AskRedirect(note), RedirectReply(done));
     }
 
     ## Ends what a page is loading: its process waits for that.
@@ -801,8 +818,9 @@ pub class SiteProcess implements LoadOwner, AccessWay {
             match (self.replies.get(id)) {
                 Some(w) => {
                     self.replies.remove(id);
-                    let done = w.done;
-                    done(Ok(got.message));
+                    let taker = w.taker;
+                    let message = got.message;
+                    taker.takeReply(message);
                 }
                 None => {}
             }
@@ -1330,7 +1348,7 @@ pub class SiteProcess implements LoadOwner, AccessWay {
         let whole_ = load;
         whole_.close();
         # A page that does not answer would keep the load by its question.
-        if (self.replies.containsKey(load.question)) { self.replies[load.question] = AwaitedAnswer(func(r: Result[FromPage, string]): void {}); }
+        if (self.replies.containsKey(load.question)) { self.replies[load.question] = AwaitedAnswer(NobodyWaits()); }
         if (load.isSocket) {
             let n = match line {
                 Some(l) => self.begin(load, l),
