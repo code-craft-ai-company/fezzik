@@ -155,6 +155,10 @@ A `list?` that goes straight into a call, `count(found())`, is lost, whoever ans
 A closure that is kept uses no `bytes` of the function around it: compilers do not count it. Give it a `Held`, a `Packed` or a number.
 `tools/byte_closures.py` finds such places.
 
+When a closure calls a method on a local that it captures, give that local its type: `let s: string = "x" + str(n);`. Without it, if that is the last
+one it captures, every enum that is given to a function value is lost, wherever in the program (bootstrap). A function value that is called often
+takes the parts instead of a `Result`: `fn(bool, string)`, as `ReplyTo` in `engine/js_window.lphc` does.
+
 With the bootstrap compiler a function that returns the list it got from `split` loses that list at each call. Push its items into a list of the
 function's own and return that one, or call `split` where the items are used.
 
