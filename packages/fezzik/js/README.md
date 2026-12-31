@@ -93,10 +93,13 @@ No method of these classes may be called `finalize`: Loup takes that for a destr
 
 Functions called `<method>In(vm, …)` do nothing but call the method. Natively a method that a class inherits loses its text, list, tuple, struct or Option, given or answered,
 when it is called on a variable whose own class has subclasses; a plain function whose parameter has the class that declares the method does not. So: call `textIn(vm, v)` for
-`vm.text(v)`; answer an object of a class where an abstract method would answer a list or text; name a list before giving it on; no tuples with texts or lists in them; and
+`vm.text(v)`; answer an object of a class where an abstract method would answer a list or text;
+name a list before giving it on or walking through it when an `if` answers it; write `s.split("%1").join(t)` for `s.replace("%1", t)` when `t` was
+built at run time, and give such a text to no `split`; no tuples with texts or lists in them; and
 no `throw e;` in an `if` of a `catch`.
 
-Limits: `JsLimits`, 2000 levels of JSON, 1500 of an expression, 500 MB of source at once.
+Limits: `JsLimits`; compiled code and the trees behind it, 16 bytes for each word of `heapWords`, at least 64 MB and at most 1 GB, which a script meets as a
+RangeError; 2000 levels of JSON, 1500 of an expression, 500 MB of source at once.
 
 Steps (`JsLimits.steps`, after which `JsHost` is asked) are calls and turns of loops; built-in functions, regular expressions, the collector and long texts and
 numbers count their work as steps too (`Heap.work`, `Heap.spend`). An embedder counts its own, such as nodes looked at, with `countWork(n)`. So any function of the engine that reads a text or a number may end in `JsStop`.
@@ -116,7 +119,62 @@ zh), all others get English; the time zones of the IANA database; collation by l
 | `tools/soak.py` | what memory grows by over many rounds, each part in a process of its own; `--valgrind` for losses and wrong reads |
 | `tools/intl_data.mjs`, `locale_data.mjs`, `emoji_data.mjs`, `zone_data.py` | make the modules of those names |
 
-Their results for this version are not here yet: the runs of LibJS's tests and of test262 are still to be made.
+## Results
+
+Built with Loup 7a73127f8 for x86-64 Linux, on 31 December 2026; the speed is that of commit e8d37e3.
+
+LibJS's tests (1,533 files; a file passes when all its tests do; "words": only the text of an error's message differs, which counts as passed):
+
+| passed | words | failed | died |
+|---:|---:|---:|---:|
+| 862 | 490 | 181 | 0 |
+
+Most failures are in Intl (29 files), Temporal (23), RegExp (11), TypedArray (10) and SharedArrayBuffer (7), and 25 in the top folder. 21 want a
+SharedArrayBuffer, 24 LibJS's InternalError, about 20 use functions that only LibJS's own test program has, and 10 DisplayNames or DurationFormat.
+
+test262 (commit 3bdf15a6; a file passes when it does so in every mode that it asks for):
+
+| Folder | passed | failed | left out | of those run |
+|---|---:|---:|---:|---:|
+| annexB | 1036 | 2 | 36 | 99.8 % |
+| built-ins | 23138 | 23 | 847 | 99.9 % |
+| harness | 119 | 0 | 0 | 100.0 % |
+| intl402 | 1391 | 308 | 1737 | 81.9 % |
+| language | 23402 | 17 | 568 | 99.9 % |
+| staging | 1432 | 34 | 21 | 97.7 % |
+| all | 50518 | 384 | 3209 | 99.2 % |
+
+Of the 384 that fail, 153 want a calendar that is not there (chinese, dangi, hebrew, islamic and others), 43 are the rest of Temporal in intl402, 112 the
+rest of intl402, 34 are in `staging`, and 42 are left for the language and its built-ins: `caller` and `arguments` of functions, `Script=Unknown` in regular
+expressions, errors of another realm, and single cases.
+
+Left out are files whose features are not there: calendars' months and eras (1,577), SharedArrayBuffer and what needs it (509), DurationFormat and
+DisplayNames (170), and proposals that are not in the standard.
+
+Speed of `tools/speed.py` in ms, the least of six runs in turns, optimised at link time; the first version was measured on another day:
+
+| | first | before the last changes | now | | first | before the last changes | now |
+|---|---:|---:|---:|---|---:|---:|---:|
+| fib(25) | 124 | 32 | 28 | map | 281 | 179 | 173 |
+| loop, a million turns | 163 | 46 | 38 | regexp | 80 | 8 | 7 |
+| float | 195 | 51 | 45 | json | 117 | 95 | 97 |
+| properties | 122 | 44 | 34 | try | 23 | 5 | 4 |
+| arrays | 160 | 60 | 49 | objects | 197 | 104 | 100 |
+| methods | 249 | 122 | 108 | generators | 98 | 47 | 49 |
+| strings | 279 | 100 | 84 | destructuring | 132 | 83 | 79 |
+| closures | 156 | 63 | 67 | typed arrays | 681 | 242 | 216 |
+| sort | 321 | 133 | 136 | spread | – | 148 | 145 |
+| apply | – | 284 | 142 | rest | – | 133 | 131 |
+
+Scripts of real pages, the least of four runs in turns, before the last changes and now: a new realm 906 and 432 µs; loading Vue 27.7 and 25.0 ms, jQuery 17.7 and
+17.5 ms; Vue compiles templates 48 and 43 ms, mounts 60 and 51 ms, updates 129 and 113 ms; jQuery on a small document 55 and 40 ms, its helpers 290 and 172 ms.
+
+`tools/soak.py` repeats 23 small programs, each in a process of its own. Once they are warm, the resident memory of each grows by at most 212 KB in all over
+3,000 rounds (fewer for whole realms and engines), and of the eight that grew most by at most 156 KB over four times as many: it levels off. Under
+valgrind, 60 rounds of each, there are no wrong reads or writes, and 336 bytes are lost in all.
+
+Of 245 deeply nested programs 244 end as they should; the last one, a regular expression that tries each start in 200,000 characters, is only slow (more than
+ten seconds): a host that sets a limit of time stops it, 0.1 s after a limit of one second.
 
 ## Known
 
