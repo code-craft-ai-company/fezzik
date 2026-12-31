@@ -128,9 +128,10 @@ Their results for this version are not here yet: the runs of LibJS's tests and o
 - Proper tail calls; `caller` and `arguments` of functions.
 - SharedArrayBuffer (Atomics work on plain buffers; nothing can wait), decorators.
 - Temporal: calendars other than iso8601, gregory, buddhist, roc and japanese; offsets of zones finer than a minute, and before 1970; `toLocaleString` of a duration.
-- Up to 1,000 proxies inside each other, or 3,000 things that need less: nested arrays in JSON or `flat`, classes without a
-  constructor. They have one sum, over all engines that call each other. A write to a data property passes each proxy twice, so 500 of them are the
-  most. What goes deeper gets a RangeError, "Maximum call stack size exceeded", which it can catch. Browsers have such a limit, too; theirs is higher.
+- Up to 1,000 proxies inside each other, 750 where a property is described (as by `Object.keys`) or defined, or 3,000 things that need less:
+  nested arrays in JSON or `flat`, classes without a constructor. They have one sum, over all engines that call each other. A write to a data
+  property passes each proxy twice, so some 420 of them are the most. What goes deeper gets a RangeError, "Maximum call stack size exceeded",
+  which it can catch. Browsers have such a limit, too; theirs is higher.
 - Intl has 60 locales (CLDR 48). No DisplayNames or DurationFormat; the full tables of the Unicode Collation Algorithm.
 
 Sources of the runtime: written from ECMAScript 2025 and ECMA-402, not ported from LibJS. `normalize_data.lphc` is made by `tooling/gen_normalize.py` from the Unicode
