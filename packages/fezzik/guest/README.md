@@ -46,8 +46,8 @@ asks for more, and there text at the limit ends the process: a worker with Loup 
 build with `LOUP_NATIVE_CODEGEN_OPT=0` needs `ulimit -s 524288`.
 
 Test: `tests/line_test.lpscr` runs both ends of the line with a stand-in for Loup, in seconds; `tests/native/main.lphc --line` runs the cases over a line.
-`tools/check` runs `tests/cases.lphc` on Stage0's interpreter (5 to 10 minutes, nearly all of it compiling Loup's compiler), `tools/check test`
-the same from the test file (Stage0's test runner cannot run Loup's compiler itself: "unsupported instruction: FfiBoundaryCheck"), `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
+`tools/check` runs `tests/cases.lphc` on Stage0's interpreter (20 minutes or more: each compiles programs, and there the compiler is
+interpreted), `tools/check test` two of them from the test file (Stage0's test runner cannot run Loup's compiler itself: "unsupported instruction: FfiBoundaryCheck"), `tools/check build` a native program of the cases: 53 MB, built in 20 minutes on a busy machine without LTO and with the fast
 code generator. It runs the 31 scripts of the cases in 2.3 s of processor time, compiling included, with 274 MB at most.
 
 `web.dom` asks its host for most things by a text through `web.js` ("loup:page listen …"); `WebPage.asked` answers. What it does not know it refuses, and
