@@ -117,10 +117,12 @@ others for a process of its own while there is room; a page and the windows that
 
 Where one origin still has two processes, one of them has the database; the other waits for it a short while and is told when it is free.
 
+A page that nobody sees (`showing(false)`) paints nothing. Every process that has a part of it is told, and one that it goes on to later before anything else.
+
 ## Checked
 
 `tools/native_test.py --own process`: a small stand-in engine (`tests/stand_in.lphc`) in real sandboxed processes on Linux: load, click, scroll, sites and
-history, a killed one, dialogs, the limits, memory, the network process, streams, the watcher, the list of hosts, and for each rule above a page that breaks it.
+history, a killed one, a page behind another tab, dialogs, the limits, memory, the network process, streams, the watcher, the list of hosts, and for each rule above a page that breaks it.
 `tools/real`: `fezzik.engine` without JavaScript, in this process and in a sandboxed one. The pictures are equal pixel by pixel when the page is loaded, scrolled
 and typed into. Build it through `tools/big_build` with `loup-bootstrap build --target native --backend llvm`; run it with `page.html`. **One check fails**:
 `Page.caret()` of the engine answers None in a form field, sandboxed or not.

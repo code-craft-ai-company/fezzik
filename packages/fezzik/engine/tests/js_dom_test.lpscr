@@ -27,6 +27,7 @@ from fezzik.engine.windows import (FarWindows);
 from fezzik.engine.scripting import (Callback, FaceState, HostFunction, ReplyCallback, ScriptHost, ScriptLanguage, ScriptSource, ScriptWorld);
 from fezzik.engine.tasks import (Tasks);
 from fezzik.font.fontset import (FontSet);
+from fezzik.shell.headless import (HeadlessShell, openShell);
 from fezzik.url.base64 import (encodeBase64);
 from fezzik.url.data import (parseDataUrl);
 from fezzik.url.url import (parseUrl);
@@ -169,7 +170,15 @@ class Site : Embedder {
     pub override func onPageOpened(page: int, opener: int): void { self.opened.push(page); }
     # The pages that were left something to do.
     pub let woken: list[int] = [];
-    pub override func onWork(page: int): void { self.woken.push(page); }
+    # Who ticks them then.
+    pub var waker: Option[fn(int): void] = None;
+    pub override safe func onWork(page: int): void {
+        self.woken.push(page);
+        match (self.waker) {
+            Some(f) => { f(page); }
+            None => {}
+        }
+    }
     pub override func onFrontRequest(page: int): void { self.lines.push(i"front {$ page $}"); }
     pub override safe func onCloseRequest(page: int): void {
         self.lines.push("close");
@@ -3246,6 +3255,110 @@ safe func test_js_broadcast_pages(): void {
     pages[1].close();
     run_(100.0);
     expectEq(r.said(), "sent|?1 heard last", "a page that closes");
+}
+
+safe func test_js_hidden_page(): void {
+    let tells = "document.addEventListener('visibilitychange', e => console.log(name_, 'change', e.bubbles, document.hidden, document.visibilityState));";
+    let r = Rig({"a": "<!DOCTYPE html><title>a</title><p>x</p><iframe src=f></iframe><script>const name_ = 'a';" + tells + """
+        addEventListener('pagehide', () => console.log('pagehide', document.hidden)); addEventListener('unload', () => console.log('unload', document.hidden));
+        const d = new DOMParser().parseFromString('<p>', 'text/html'); console.log(document.hidden, document.visibilityState, d.hidden, d.visibilityState);
+        </script>""", "f": "<script>const name_ = 'f';" + tells + "</script>", "g": "<script>const name_ = 'g'; console.log(name_, document.hidden);" + tells + "</script>", "b": "<!DOCTYPE html><title>b</title><script>console.log('b', document.hidden)</script>"});
+    let step = func(ms: float): string {
+        r.site.lines.clear();
+        r.wait(ms);
+        return r.said();
+    };
+    r.open("a");
+    expectEq(r.said(), "false visible true hidden", "at first");
+    r.page.showing(true);
+    expectEq(step(50.0), "", "nothing changed");
+    r.page.showing(false);
+    r.page.showing(false);
+    expectEq(step(50.0), "a change true true hidden|f change true true hidden", "hidden");
+    expectEq(step(50.0), "", "told once");
+    expect(r.page.tick(0) == -1, "it wants no tick");
+    # What changes in it needs no frame before it is seen.
+    let added = r.page.evaluate(SCRIPT_JAVASCRIPT, "document.body.append(Object.assign(document.createElement('iframe'), { src: 'g' })); 1");
+    expectEq(step(100.0), "g true", "a frame that comes meanwhile");
+    let asked = r.page.evaluate(SCRIPT_JAVASCRIPT, "document.title = 'other'; document.body.style.color = 'red'; document.body.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, iterations: Infinity });" +
+        "requestAnimationFrame(() => console.log('frame')); setTimeout(() => console.log('timer'), 1000); 1");
+    r.wait(50.0);
+    expect(r.page.tick(0) > 500, "it waits for its timer");
+    expectEq(step(1100.0), "timer", "which runs, and no frame");
+    expect(r.page.tick(0) == -1, "again it wants no tick");
+    r.page.showing(true);
+    expectEq(step(50.0), "a change true false visible|f change true false visible|g change true false visible|frame", "seen again");
+    r.page.navigate("app://x/b");
+    expectEq(step(200.0), "pagehide false|a change true true hidden|unload true|b false", "another document comes");
+}
+
+# The user goes to another tab while a question of the page is open. The event goes on afterwards as it was.
+safe func test_js_hidden_while_asking(): void {
+    let r = Rig({"a": """<!DOCTYPE html><title>a</title><div><p id=p>x</p></div><script>const p = document.getElementById('p');
+        p.addEventListener('ping', () => { p.remove(); document.body.textContent = ''; console.log(confirm('x'));
+            for (let i = 0; i < 20; i++) { const n = document.createElement('section'); document.body.append(n); n.addEventListener('ping', () => console.log('wrong')); } });
+        document.addEventListener('visibilitychange', () => console.log(document.hidden));</script>"""});
+    let page = r.page;
+    let site = r.site;
+    r.site.meanwhile = Some(func(): void {
+        safe {
+            page.showing(false);
+            for (i in 0..5) {
+                site.clock[0] = site.clock[0] + 2000.0;
+                let next = page.tick(0);
+            }
+        }
+    });
+    r.open("a");
+    let asked = r.page.evaluate(SCRIPT_JAVASCRIPT, "p.dispatchEvent(new Event('ping', { bubbles: true })); 1");
+    r.wait(50.0);
+    expectEq(r.said(), "false|true", "it hears of the tab when the question is over");
+}
+
+# A script takes out an element that the parser still writes into, and time passes before the rest of it comes.
+safe func test_js_open_element_goes(): void {
+    let r = Rig({"a": "<!DOCTYPE html><title>a</title><p>x"});
+    r.open("a");
+    let asked = r.page.evaluate(SCRIPT_JAVASCRIPT, "document.open(); document.write('<body><div>one'); document.body.textContent = ''; setTimeout(() => { for (let i = 0; i < 20; i++) document.body.append(document.createElement('section'));" +
+        "document.write('two</div>three'); console.log(document.body.textContent); document.close(); }, 3000); 1");
+    r.wait(3500.0);
+    expectEq(r.said(), "three", "what was for it is not in another");
+}
+
+# A window that nobody sees hears a message though it wanted no tick any more.
+safe func test_js_hidden_opener(): void {
+    let r = Rig({"a": """<!DOCTYPE html><title>a</title><script>let w; onclick = () => { w = open('app://y/p', 'p'); };
+        onmessage = e => { const text = 'answer ' + e.data; w.postMessage(text, '*'); };</script>""",
+        "app://y/p": """<!DOCTYPE html><title>p</title><script>onmessage = e => { document.title = e.data; };
+        setTimeout(() => opener.postMessage('one', '*'), 3000); setTimeout(() => opener.postMessage('two', '*'), 6000);</script>"""});
+    r.site.opens = true;
+    r.open("a");
+    let shell = openShell("test");
+    let h = HeadlessShell(shell);
+    let w = shell.openWindow("", 400, 300).unwrap();
+    let below = w.addPane(shares: r.page, pxRect(0, 0, 400, 300));
+    let run_ = func(ms: float): void {
+        let end = r.site.clock[0] + ms;
+        while (r.site.clock[0] < end) {
+            r.site.clock[0] = r.site.clock[0] + 20.0;
+            h.run(20);
+        }
+    };
+    run_(100.0);
+    h.click(edits: w, 50, 50);
+    run_(100.0);
+    let front = r.engine.page(r.site.opened[0]).unwrap();
+    let above = w.addPane(shares: front, pxRect(0, 0, 400, 300));
+    w.showPane(below, false);
+    run_(4000.0);
+    expect(r.site.woken.contains(r.page.number()), "the engine says so");
+    expectEq(front.title(), "p", "but nobody ticked it");
+    r.site.waker = Some(func(page: int): void { w.wakePane(if (page == r.page.number()) { below } else { above }); });
+    w.wakePane(below);
+    run_(100.0);
+    expectEq(front.title(), "answer one", "ticked at last");
+    run_(3000.0);
+    expectEq(front.title(), "answer two", "and at once when somebody listens");
 }
 
 safe func test_js_transfers(): void {
