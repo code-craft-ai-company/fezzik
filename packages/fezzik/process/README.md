@@ -150,7 +150,9 @@ A frame of 1280 × 720 takes 11 to 16 ms longer than in one process: two copies 
   told anew within some tenths of a second.
 - Two processes of one origin cannot have its IndexedDB at the same time. Later the browser process is to own the databases, and page processes ask it.
 - Uploads of a page beyond 64 MB fail, and so does one value beyond that in IndexedDB or a cache. A longer file that the page makes itself comes in
-  parts (`Embedder.savePart`), 2 GB for all that a process saves at a time; when the browser itself ends abruptly, a `.part` file stays. With
-  `DirectFetcher` the body of a request takes eight times its size in a native build for a moment. https promises (HSTS) are forgotten when the browser ends. A network process keeps its HTTP cache to itself.
+  parts (`Embedder.savePart`), a megabyte in one call and one or a few in a turn of the browser, and 2 GB for all that a process saves at a time. What
+  the browser has whole it writes to its end when the tab closes; its own end waits up to ten seconds for that. When it ends abruptly, a `.part` file
+  stays. With `DirectFetcher` the body of a request takes eight times its size in a native build for a moment. https promises (HSTS) are forgotten
+  when the browser ends. A network process keeps its HTTP cache to itself.
 
 Sources: the HTML Standard (origins, sites, navigation), RFC 6265bis (cookies), Fetch (CORS, response tainting).

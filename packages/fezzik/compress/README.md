@@ -19,7 +19,7 @@ each byte).
 | `fezzik.compress.brotli` | `unbrotli(data: bytes, limit: int): Result[bytes, string]` | Brotli |
 | `fezzik.compress.zstd` | `unzstd(data: bytes, limit: int): Result[bytes, string]` | Zstandard, several frames; checks the size and the checksum that a frame states |
 | `fezzik.compress.unpack` | `class BodyUnpacker(coding: string, data: Packed, limit: int)` | what `Content-Encoding` names (`gzip`, `deflate`, `br`, `zstd`), undone in steps: `step(): Result[bool, string]` makes about 64 KB and answers true at the end, then `made(): Packed` has it all. A `modifier` method |
-| `fezzik.compress.packed` | `class Packed` | bytes that lie for a while: one byte of memory for each, where `bytes` take eight in a native build. `partOfPacked(p, from, count)`, `bytesOfPacked(p)`, `packed(data)`. Who is given one that others may hold only reads it |
+| `fezzik.compress.packed` | `class Packed` | bytes that lie for a while: one byte of memory for each, where `bytes` take eight in a native build. `partOfPacked(p, from, count)`, `sliceOfPacked(p, from, count)`, `bytesOfPacked(p)`, `packed(data)`. Who is given one that others may hold only reads it |
 | `fezzik.compress.deflate` | `deflateRaw(data: bytes): bytes`, `zlibCompress(data: bytes): bytes`, `gzip(data: bytes): bytes` | compression |
 | `fezzik.compress.checksum` | `class Crc32` (`update`, `value`), `crc32(data: bytes): int`, `adler32(data: bytes): int` | |
 | `fezzik.compress.huffman` | `class CodeLengths`, `class HuffmanTable` | canonical prefix codes read from the low bit: `add` the lengths, then `take` them; also for WebP |

@@ -5,6 +5,7 @@
 
 from fezzik.access.node import (ACT_FOCUS, ACT_REPLACE_TEXT, ACT_SCROLL_TO, ACT_SELECT_TEXT, ACT_SET_TEXT);
 from fezzik.access.tree import (AccessTree);
+from fezzik.compress.packed import (Packed, sliceOfPacked);
 from fezzik.engine.embed import (ASK_ALERT, ASK_CONFIRM, ASK_FILES, ASK_PERMISSION, ASK_PROMPT, ASK_SLOW, ASK_VALUE, DownloadOffer, Embedder, MenuPlace, PERMISSION_CLIPBOARD_READ, PageMessage, PageOptions, Question);
 from fezzik.font.fontset import (FontProvider);
 from fezzik.ipc.messages import (Showing, HeardFar, OpenedByFar, AskDownload, AskNewWindow, CanvasFree, ClipboardText, Create, Dark, Decision, DownloadDecision, Evaluate, Find, Focus, FrameReady, FromPage, FromPageArrival, Go, HistoryLength, Invoked, IpcAnswer, IpcCanvas, IpcMenuPlace, IpcMessage, IpcQuestion, IpcStep, KeyEvent, LoadHtml, MouseEvent, Navigate, NewWindowDecision, Paste, Permitted, PickOption, PlaceFree, Preedit, Reload, Resize, SelectAll, Stop, StopDialogs, TextEvent, ToPage, WheelEvent);
@@ -46,6 +47,13 @@ const MOST_ENTRIES: int = 500;
 const LONG_ADDRESS: int = 2048;
 # Places for downloads that the pages of a process may still fill: each takes a press of the user, and more than these are not on their way at once.
 const MOST_DOWNLOADS: int = 16;
+# So much of one is written at once. A turn of the loop writes one such piece, and more only while it has time left.
+const SLICE: int = 1048576;
+const SLICE_MS: int = 8;
+# How long the end of the browser waits for what is here whole and not written yet.
+const WRITE_OUT_MS: int = 10000;
+# The owner of a download whose process is gone.
+const NOBODY: int = -1;
 # And so many bytes, by what it says of them.
 const MOST_SAVED: int = 2147483648;
 ## So many processes that die by themselves within a minute: after that a page gets no new one by itself.
@@ -259,12 +267,21 @@ class TabGuest {
 # Which process may give the content of a download, by its serial number, and where that goes. No tuple: what `remove` takes out
 # of a dict of tuples is not freed by a native build.
 final class AskedDownload {
-    pub let owner: int;
+    pub var owner: int;
     pub let path: string;
     # How long it is to be, as the page said, and what is there of it.
     let length: int;
     var got: int;
+    # What is there and not written yet, from `at` on; whether it is the end of the file; the question that waits for it.
+    var waiting: Packed;
+    var at: int;
+    var isLast: bool;
+    var question: int;
     pub func constructor(owner: int, path: string, length: int) {
+        self.waiting = Packed();
+        self.at = 0;
+        self.isLast = false;
+        self.question = 0;
         self.owner = owner;
         self.path = path;
         self.length = length;
@@ -276,6 +293,27 @@ final class AskedDownload {
     pub safe modifier func grows(n: int): bool {
         self.got = self.got + n;
         return n > 0 and self.got <= self.length;
+    }
+    ## These bytes are to be written, and then the question `id` is answered.
+    pub safe modifier func put(data: Packed, isLast: bool, id: int): void {
+        self.got = if (self.got < data.length()) { data.length() } else { self.got };
+        self.waiting = data;
+        self.at = 0;
+        self.isLast = isLast;
+        self.question = id;
+    }
+    pub func isWaiting(): bool { return self.waiting.length() > 0; }
+    pub func answers(): int { return self.question; }
+    ## Whether all of the file is here, so that it needs its process no more.
+    pub func isWhole(): bool { return self.isLast and self.isWaiting(); }
+    pub safe modifier func leave(): void { self.owner = NOBODY; }
+    ## Whether nothing comes after the next slice.
+    pub func ends(): bool { return self.isLast and self.at + SLICE >= self.waiting.length(); }
+    pub safe modifier func slice(): Packed {
+        let some = sliceOfPacked(self.waiting, self.at, SLICE);
+        self.at = self.at + SLICE;
+        if (self.at >= self.waiting.length()) { self.waiting = Packed(); }
+        return some;
     }
 }
 
@@ -1827,6 +1865,8 @@ pub class RemoteEngine implements PageEngine, ProcessOwner, LoupStarter {
     var lastQuestion: int;
     var downloads: dict[int, AskedDownload];
     var lastDownload: int;
+    # The download that was written to last.
+    var lastWritten: int = 0;
     var pumping: bool;
     var saved: int;
     var isClosing: bool;
@@ -1911,9 +1951,10 @@ pub class RemoteEngine implements PageEngine, ProcessOwner, LoupStarter {
     pub func hasUnsent(): bool { return self.watch.hasUnsent(); }
     ## Downloads that pages have not filled yet.
     pub func openDownloads(): int { return self.downloads.len(); }
-    ## Whether a process was not heard to the end: what it said waits here, so no descriptor tells of it.
+    ## Whether something is left to do here: a process was not heard to the end, or a download is not written yet. No descriptor tells of it.
     pub func isCut(): bool {
         for (p in self.processes) { if (p.isCut) { return true; } }
+        for (d in self.downloads.values()) { if (d.isWaiting()) { return true; } }
         return self.fetcher_.isCut();
     }
     ## The bytes that lie here for all pages.
@@ -2054,6 +2095,10 @@ pub class RemoteEngine implements PageEngine, ProcessOwner, LoupStarter {
         let left = self.processes;
         for (p in left) { p.end(""); }
         for (h in self.homes.values()) { h.save(); }
+        let last = nowMs() + WRITE_OUT_MS;
+        while (self.downloads.len() > 0 and nowMs() < last) { self.writeDownloads(); }
+        for (d in self.downloads.values()) { self.embedder_.dropParts(d.path); }
+        self.downloads = {};
         self.fonts_.close();
         self.fetcher_.close();
     }
@@ -2066,6 +2111,7 @@ pub class RemoteEngine implements PageEngine, ProcessOwner, LoupStarter {
         self.fetcher_.pump();
         let all = self.processes;
         for (p in all) { let some = p.pump(); }
+        self.writeDownloads();
         for (p in self.pages.values()) { p.follow(); }
         for (p in all) { if (!p.isOver() and !p.memory().keepsTo(self.settings.memory)) { p.end(MEMORY_OVER); } }
         for (p in all) { if (!p.isOver()) { p.loup.keepsTo(self.settings.loupMemory); } }
@@ -2075,6 +2121,36 @@ pub class RemoteEngine implements PageEngine, ProcessOwner, LoupStarter {
             for (h in self.homes.values()) { h.save(); }
         }
         self.prepare();
+    }
+    # A slice of each download in turn, so that the windows and the other pages go on meanwhile.
+    safe modifier func writeDownloads(): void {
+        let start = nowMs();
+        while (true) {
+            # The first one after the last, else the first of all.
+            var after = 0;
+            var first = 0;
+            for (n in self.downloads.keys()) {
+                if (!self.downloads[n].isWaiting()) { continue; }
+                if (first == 0 or n < first) { first = n; }
+                if (n > self.lastWritten and (after == 0 or n < after)) { after = n; }
+            }
+            let next = if (after > 0) { after } else { first };
+            if (next == 0) { return; }
+            self.lastWritten = next;
+            self.writeSlice(next);
+            if (nowMs() - start >= SLICE_MS) { return; }
+        }
+    }
+    safe modifier func writeSlice(number: int): void {
+        let d = self.downloads[number];
+        let isEnd = d.ends();
+        let some = d.slice();
+        let good = self.embedder_.savePart(d.path, some, isEnd);
+        if (good and d.isWaiting()) { return; }
+        if (isEnd or !good) { self.downloads.remove(number); }
+        for (p in self.processes) {
+            if (p.serial == d.owner) { p.answer(d.answers(), ToPage.Decision(Decision(yes = good))); }
+        }
     }
     ## `ms`, or less when it has to look at a process before that.
     pub func within(ms: int): int {
@@ -2233,10 +2309,17 @@ pub class RemoteEngine implements PageEngine, ProcessOwner, LoupStarter {
             for ((place, serial) in h.owned()) { if (serial == process.serial) { self.placeFree(place, h.release(place, serial)); } }
             h.forget(process.serial);
         }
-        # What it was to fill, nobody fills now.
+        # What it was to fill, nobody fills now. A file that is here whole is still written.
+        var kept = 0;
+        for (d in self.downloads.values()) { if (d.owner == NOBODY) { kept = kept + 1; } }
         for (number in self.downloads.keys()) {
             let d = self.downloads[number];
             if (d.owner != process.serial) { continue; }
+            if (d.isWhole() and kept < MOST_DOWNLOADS) {
+                d.leave();
+                kept = kept + 1;
+                continue;
+            }
             self.downloads.remove(number);
             if (d.isBegun()) { self.embedder_.dropParts(d.path); }
         }
@@ -2322,16 +2405,24 @@ pub class RemoteEngine implements PageEngine, ProcessOwner, LoupStarter {
             FromPage.KeepDownload(q) => {
                 if (!process.hasBody(q.length)) { return; }
                 let data = process.takeBody();
+                # A page's process waits for the answer to each part before it sends another.
+                for (d in self.downloads.values()) {
+                    if (d.owner == process.serial and d.isWaiting()) {
+                        process.lied("it sent a part of a download before the last was kept.");
+                        return;
+                    }
+                }
                 var yes = false;
                 match (self.downloads.get(q.number)) {
                     Some(d) => {
                         let path = d.path;
                         if (d.owner == process.serial) {
                             let isWhole = q.isLast and !d.isBegun();
-                            if (isWhole) {
+                            if (isWhole and data.length() <= SLICE) {
                                 yes = self.embedder_.savePacked(path, data);
-                            } else if (d.grows(data.length())) {
-                                yes = self.embedder_.savePart(path, data, q.isLast);
+                            } else if (isWhole or d.grows(data.length())) {
+                                d.put(data, q.isLast, id);
+                                return;
                             } else { self.embedder_.dropParts(path); }
                             if (q.isLast or !yes) { self.downloads.remove(q.number); }
                         }
